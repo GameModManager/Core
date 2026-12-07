@@ -1,6 +1,7 @@
 #include "engine/index/conflict_index.h"
 
 #include "engine/parallel/parallel.h"
+#include "engine/mod/meta/mod_meta.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -47,11 +48,19 @@ void ConflictIndex::scan(const std::string &db_path) {
       mod_folders.push_back(entry.path().filename().string());
     }
   }
-  std::sort(mod_folders.begin(), mod_folders.end());
-
   for (int i = 0; i < static_cast<int>(mod_folders.size()); i++) {
-    priorities_[mod_folders[i]] = i;
+    const auto meta             = ModMeta::load(mods_path_, mod_folders[i]);
+    const int saved             = meta.priority();
+    priorities_[mod_folders[i]] = saved >= 0 ? saved : i;
   }
+  std::sort(mod_folders.begin(), mod_folders.end(),
+            [&](const std::string &a, const std::string &b) {
+              int pa = priorities_.count(a) ? priorities_[a] : 999999;
+              int pb = priorities_.count(b) ? priorities_[b] : 999999;
+              if (pa != pb)
+                return pa < pb;
+              return a < b;
+            });
 
   // Per-mod work is embarrassingly parallel: each mod's directory is
   // independent, the filesystem read is read-only, and the SQLite cache

@@ -203,10 +203,12 @@ namespace Source {
       return false;
     }
 
-    // Sanitize folder name (replace problematic characters)
-    for (auto &c : folder_name) {
-      if (c == '/' || c == '\\' || c == '\0')
-        c = '_';
+    folder_name = sanitize_directory_name(folder_name);
+    if (folder_name.empty()) {
+      Logger::instance().error("InstallStage: mod folder name is unsafe");
+      ctx.error_message =
+          "the mod name is empty or unsafe, so it cannot be used as a folder name";
+      return false;
     }
 
     // Destination in mods/
@@ -261,6 +263,7 @@ namespace Source {
     // category=0 into every meta it creates and the carry's "only if the new
     // meta does not hold the key" rule would read that default as an answer.
     std::string replaced_categories;
+    std::filesystem::path replace_staging;
     // The mod's own meta.ini as the folder held it, whole, held in memory until
     // the new one is stamped. This is the general form of every per-key carry
     // below: MO2 saves the whole file around the delete and restores it
@@ -344,10 +347,7 @@ namespace Source {
 
       if (decision.action == OverwriteAction::Rename) {
         folder_name = decision.new_name;
-        for (auto &c : folder_name) {
-          if (c == '/' || c == '\\' || c == '\0')
-            c = '_';
-        }
+        folder_name = sanitize_directory_name(folder_name);
         if (folder_name.empty()) {
           Logger::instance().error(
               "InstallStage: rename produced an empty folder name");
@@ -363,8 +363,32 @@ namespace Source {
         Logger::instance().warn("InstallStage: replacing existing mod folder " +
                                 dest_dir.string());
         capture_replaced_state(dest_dir);
+        replace_staging =
+            dest_dir.parent_path() / (dest_dir.filename().string() + ".gmm_new");
         std::error_code ec;
-        std::filesystem::remove_all(dest_dir, ec);
+        std::filesystem::remove_all(replace_staging, ec);
+        if (!copy_recursive(staging_dir, replace_staging)) {
+          ctx.error_message = "could not prepare the replacement mod folder " +
+                              replace_staging.string();
+          return false;
+        }
+        std::filesystem::path old_dir =
+            dest_dir.parent_path() / (dest_dir.filename().string() + ".gmm_old");
+        std::filesystem::remove_all(old_dir, ec);
+        std::filesystem::rename(dest_dir, old_dir, ec);
+        if (ec) {
+          ctx.error_message =
+              "could not retain the existing mod folder for replacement";
+          std::filesystem::remove_all(replace_staging, ec);
+          return false;
+        }
+        std::filesystem::rename(replace_staging, dest_dir, ec);
+        if (ec) {
+          std::filesystem::rename(old_dir, dest_dir, ec);
+          ctx.error_message = "could not activate the replacement mod folder";
+          return false;
+        }
+        std::filesystem::remove_all(old_dir, ec);
       }
 
       // Merge (existing folder kept) or Replace (fresh empty folder) both
@@ -382,7 +406,14 @@ namespace Source {
     // Copy extracted files to mods/{folder_name}/
     Logger::instance().debug("InstallStage: installing to " + dest_dir.string());
     const std::string install_status = "Installing to " + folder_name + "…";
-    if (!copy_recursive(staging_dir, dest_dir, [&ctx, &install_status](int percent) {
+    bool installed                   = false;
+    std::error_code install_ec;
+    if (!std::filesystem::exists(dest_dir, install_ec)) {
+      std::filesystem::rename(staging_dir, dest_dir, install_ec);
+      installed = !install_ec;
+    }
+    if (!installed &&
+        !copy_recursive(staging_dir, dest_dir, [&ctx, &install_status](int percent) {
           if (ctx.on_stage_progress)
             ctx.on_stage_progress(percent, install_status);
         })) {

@@ -222,15 +222,18 @@ bool PluginList::deserialize(pugi::xml_node &node) {
   order = getOrderType(node.attribute("order").as_string(), OrderTypeEnum::Ascending);
 
   // Sort the plugins based on the specified order
-  std::sort(plugins.begin(), plugins.end(), [this](const Plugin &a, const Plugin &b) {
-    if (order == OrderTypeEnum::Ascending) {
-      return a.name < b.name;
-    }
-    if (order == OrderTypeEnum::Descending) {
-      return a.name > b.name;
-    }
-    return false;  // Default case, no sorting
-  });
+  if (order == OrderTypeEnum::Explicit)
+    return true;
+  std::stable_sort(plugins.begin(), plugins.end(),
+                   [this](const Plugin &a, const Plugin &b) {
+                     if (order == OrderTypeEnum::Ascending) {
+                       return a.name < b.name;
+                     }
+                     if (order == OrderTypeEnum::Descending) {
+                       return a.name > b.name;
+                     }
+                     return false;  // Default case, no sorting
+                   });
 
   return true;
 }
@@ -248,15 +251,18 @@ bool GroupList::deserialize(pugi::xml_node &node) {
   order = getOrderType(node.attribute("order").as_string());
 
   // Sort the groups based on the specified order
-  std::sort(groups.begin(), groups.end(), [this](const Group &a, const Group &b) {
-    if (order == OrderTypeEnum::Ascending) {
-      return a.name < b.name;
-    }
-    if (order == OrderTypeEnum::Descending) {
-      return a.name > b.name;
-    }
-    return false;  // Default case, no sorting
-  });
+  if (order == OrderTypeEnum::Explicit)
+    return true;
+  std::stable_sort(groups.begin(), groups.end(),
+                   [this](const Group &a, const Group &b) {
+                     if (order == OrderTypeEnum::Ascending) {
+                       return a.name < b.name;
+                     }
+                     if (order == OrderTypeEnum::Descending) {
+                       return a.name > b.name;
+                     }
+                     return false;  // Default case, no sorting
+                   });
   return true;
 }
 

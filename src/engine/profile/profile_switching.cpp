@@ -69,7 +69,14 @@ bool save_current_profile(ProfileManager &profile, const ProfileSaveState &state
   //    of truth, not per-toggle disk reads.
   if (plugin_db != nullptr) {
     const auto profiles_dir = profile.directory().parent_path();
-    plugin_db->save_profile(profiles_dir, profile.name());
+    if (!plugin_db->save_profile(profiles_dir, profile.name())) {
+      const std::string message = "failed to save plugin profile state in " +
+                                  (profiles_dir / profile.name()).string();
+      if (error)
+        *error = message;
+      Logger::instance().error(message);
+      return false;
+    }
   }
 
   // 3. archives.txt (always written; an empty list is a valid state).

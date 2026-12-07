@@ -6,6 +6,7 @@
 #include "engine/log/logger.h"
 #include "engine/source/update_policy.h"
 #include "engine/uri/modl/provider.h"
+#include "engine/util/fs_utils.h"
 
 #include <sstream>
 
@@ -101,6 +102,13 @@ bool FetchStage::execute(Mod &mod, PipelineContext &ctx) {
     fname << ".zip";
   }
   mod.archive_filename = fname.str();
+  mod.archive_filename = sanitize_directory_name(mod.archive_filename);
+  if (mod.archive_filename.empty()) {
+    ctx.error_message =
+        "the download name is unsafe and would not stay inside the Downloads folder";
+    ctx.canceled = false;
+    return false;
+  }
 
   // The archive NAME is the one thing in a download nobody can reconstruct
   // afterwards, and "which file is this on disk" has to be answerable without

@@ -116,21 +116,23 @@ std::string percent_decode(const std::string &in) {
 }
 
 std::string url_path_basename(const std::string &url) {
-  // Skip "scheme://" if present, otherwise the first '/' is the start of
-  // the path. Bare paths (no scheme) work the same way.
   const std::size_t scheme = url.find("://");
   const std::size_t start  = (scheme == std::string::npos) ? 0 : scheme + 3;
   const std::size_t slash  = url.find('/', start);
   if (slash == std::string::npos)
     return {};
-  // Strip query / fragment from the path - we only want the file leaf.
   const std::size_t q = url.find_first_of("?#", slash);
   std::string path = url.substr(slash + 1, (q == std::string::npos) ? std::string::npos
                                                                     : q - slash - 1);
-  const std::size_t last = path.find_last_of('/');
+  path             = percent_decode(path);
+  if (path.find('\0') != std::string::npos)
+    return {};
+  const std::size_t last = path.find_last_of("/\\");
   if (last != std::string::npos)
     path = path.substr(last + 1);
-  return percent_decode(path);
+  if (path.empty() || path == "." || path == "..")
+    return {};
+  return path;
 }
 
 std::string parse_content_disposition_filename(const std::string &header_value) {

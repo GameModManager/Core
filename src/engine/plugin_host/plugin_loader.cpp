@@ -939,6 +939,30 @@ static void cb_v2_register_save_parser(GmmRegistrationCtxV2 *ctx, const char *ga
         out.pc_level      = c_out.pc_level;
         out.pc_location   = c_out.pc_location ? c_out.pc_location : "";
         out.save_number   = c_out.save_number;
+        if (loader) {
+          for (const auto &p : loader->plugins()) {
+            if (p.save_overlay_fn && p.game_id == gid) {
+              auto *overlay_fn =
+                  reinterpret_cast<GmmSaveOverlayFnV2>(p.save_overlay_fn);
+              if (GmmSaveOverlayV2 *ov = overlay_fn(&c_out, p.save_overlay_user_data)) {
+                if (ov->kv_keys && ov->kv_values) {
+                  for (uint32_t i = 0; i < ov->kv_count; ++i) {
+                    out.overlay.push_back({ov->kv_keys[i] ? ov->kv_keys[i] : "",
+                                           ov->kv_values[i] ? ov->kv_values[i] : ""});
+                    free(ov->kv_keys[i]);
+                    free(ov->kv_values[i]);
+                  }
+                }
+                free(ov->kv_keys);
+                free(ov->kv_values);
+                free(ov->title);
+                free(ov->subtitle);
+                free(ov);
+              }
+              break;
+            }
+          }
+        }
         for (uint32_t i = 0; i < c_out.plugin_count && i < 256; ++i) {
           out.plugins.push_back(c_out.plugins[i] ? c_out.plugins[i] : "");
           free(c_out.plugins[i]);
@@ -980,35 +1004,6 @@ static void cb_v2_register_save_parser(GmmRegistrationCtxV2 *ctx, const char *ga
           // The outer char** array itself is plugin-malloc'd per the ABI
           // ownership comment; free it now that we've copied all strings.
           free(c_out.all_files);
-        }
-
-        // Save overlay: if some plugin registered an overlay fn for this
-        // game, invoke it on the freshly-parsed GmmSaveDataV2 and copy
-        // the kv rows into SaveGame::overlay. The overlay builder owns
-        // the malloc'd GmmSaveOverlayV2 + its strings; we free them all
-        // before returning. Mirrors the pre-v2.1 field ownership.
-        if (loader) {
-          for (const auto &p : loader->plugins()) {
-            if (p.save_overlay_fn && p.game_id == gid) {
-              auto overlay_fn = reinterpret_cast<GmmSaveOverlayFnV2>(p.save_overlay_fn);
-              if (GmmSaveOverlayV2 *ov = overlay_fn(&c_out, p.save_overlay_user_data)) {
-                if (ov->kv_keys && ov->kv_values) {
-                  for (uint32_t i = 0; i < ov->kv_count; ++i) {
-                    out.overlay.push_back({ov->kv_keys[i] ? ov->kv_keys[i] : "",
-                                           ov->kv_values[i] ? ov->kv_values[i] : ""});
-                    free(ov->kv_keys[i]);
-                    free(ov->kv_values[i]);
-                  }
-                }
-                free(ov->kv_keys);
-                free(ov->kv_values);
-                free(ov->title);
-                free(ov->subtitle);
-                free(ov);
-              }
-              break;  // first overlay wins (single-registration contract)
-            }
-          }
         }
 
         // Free the pre-v2.1 string fields.

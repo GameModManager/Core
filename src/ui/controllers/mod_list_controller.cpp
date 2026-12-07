@@ -106,22 +106,22 @@ namespace ui {
 
 namespace {
 
-// Mod row for `id` when it names a real folder-backed mod, else nullptr.
-// Shared by the plugins-tab double-click handlers (Workspace-aon) so Mod
-// Info and folder reveal agree on what an owner id may open: a phantom row
-// (Overwrite / MERGED / game-native, Workspace-pmrh) and a separator have no
-// mod folder, so a plugin owned by one does nothing. The returned pointer
-// stays valid only until the model is reshaped - use it before any call that
-// can rebuild the list.
-const ModEntry *openable_mod_row(const ModList *model, const QString &id) {
-  if (!model || id.isEmpty())
+  // Mod row for `id` when it names a real folder-backed mod, else nullptr.
+  // Shared by the plugins-tab double-click handlers (Workspace-aon) so Mod
+  // Info and folder reveal agree on what an owner id may open: a phantom row
+  // (Overwrite / MERGED / game-native, Workspace-pmrh) and a separator have no
+  // mod folder, so a plugin owned by one does nothing. The returned pointer
+  // stays valid only until the model is reshaped - use it before any call that
+  // can rebuild the list.
+  const ModEntry *openable_mod_row(const ModList *model, const QString &id) {
+    if (!model || id.isEmpty())
+      return nullptr;
+    for (const auto &mod : model->mods()) {
+      if (mod.id == id)
+        return (is_phantom_row(mod) || mod.is_separator) ? nullptr : &mod;
+    }
     return nullptr;
-  for (const auto &mod : model->mods()) {
-    if (mod.id == id)
-      return (is_phantom_row(mod) || mod.is_separator) ? nullptr : &mod;
   }
-  return nullptr;
-}
 
   bool write_separator_color_file(const std::filesystem::path &mod_dir,
                                   const QString &color) {
@@ -411,11 +411,11 @@ void ModListController::setup_mod_list(QVBoxLayout *left_layout) {
               refresh_conflicts_tab();
               return;
             }
-            const auto &mods = w_->mod_model_->mods();
-            const int src_row = w_->sort_proxy_ ? w_->sort_proxy_->mapToSource(current).row()
-                                                : current.row();
-            if (src_row >= 0 && src_row < mods.size() &&
-                !mods[src_row].is_separator &&
+            const auto &mods  = w_->mod_model_->mods();
+            const int src_row = w_->sort_proxy_
+                                    ? w_->sort_proxy_->mapToSource(current).row()
+                                    : current.row();
+            if (src_row >= 0 && src_row < mods.size() && !mods[src_row].is_separator &&
                 !mods[src_row].is_overwrite) {
               auto &selected = mods[src_row];
               w_->mod_model_->set_selected_mods({selected.id});
@@ -449,7 +449,7 @@ void ModListController::setup_mod_list(QVBoxLayout *left_layout) {
           // folder name - the content_dir lookup, resolve_mod_folder, the
           // profile modlist and the deferred queue. Feeding the display name
           // in resolved no folder at all and silently dropped the toggle.
-          const int row = topLeft.row();
+          const int row       = topLeft.row();
           const auto &entries = w_->mod_model_->mods();
           if (row < 0 || row >= static_cast<int>(entries.size()))
             return;
@@ -515,7 +515,8 @@ void ModListController::setup_mod_list(QVBoxLayout *left_layout) {
   connect(w_->mod_view_, &QTreeView::clicked, this, [this](const QModelIndex &idx) {
     if (!idx.isValid() || idx.column() != ModList::Fold)
       return;
-    const int row = w_->sort_proxy_ ? w_->sort_proxy_->mapToSource(idx).row() : idx.row();
+    const int row =
+        w_->sort_proxy_ ? w_->sort_proxy_->mapToSource(idx).row() : idx.row();
     if (row < 0 || row >= w_->mod_model_->mods().size())
       return;
     if (!w_->mod_model_->has_content(row))
@@ -548,7 +549,8 @@ void ModListController::setup_mod_list(QVBoxLayout *left_layout) {
             // request.
             if (w_->mod_view_->checkbox_toggle_recent())
               return;
-            const int row = w_->sort_proxy_ ? w_->sort_proxy_->mapToSource(idx).row() : idx.row();
+            const int row =
+                w_->sort_proxy_ ? w_->sort_proxy_->mapToSource(idx).row() : idx.row();
             if (row < 0 || row >= w_->mod_model_->mods().size())
               return;
             const auto &entry = w_->mod_model_->mods()[row];
@@ -589,7 +591,8 @@ void ModListController::setup_mod_list(QVBoxLayout *left_layout) {
           [this](const QModelIndex &idx) {
             if (!idx.isValid())
               return;
-            const int row = w_->sort_proxy_ ? w_->sort_proxy_->mapToSource(idx).row() : idx.row();
+            const int row =
+                w_->sort_proxy_ ? w_->sort_proxy_->mapToSource(idx).row() : idx.row();
             if (row < 0 || row >= w_->mod_model_->mods().size())
               return;
             const auto &entry = w_->mod_model_->mods()[row];
@@ -660,18 +663,19 @@ void ModListController::setup_mod_list(QVBoxLayout *left_layout) {
   // Column sorting (MO2 semantics) via the proxy. Fold clicks are ignored.
   mod_header->setSortIndicatorShown(true);
   mod_header->setSectionsClickable(true);
-  connect(mod_header, &QHeaderView::sectionClicked, this, [this, mod_header](int logical) {
-    if (logical == ModList::Fold)
-      return;
-    if (!w_->sort_proxy_)
-      return;
-    Qt::SortOrder order = Qt::AscendingOrder;
-    if (w_->sort_proxy_->sort_column() == logical &&
-        w_->sort_proxy_->display_order() == Qt::AscendingOrder)
-      order = Qt::DescendingOrder;
-    mod_header->setSortIndicator(logical, order);
-    w_->sort_proxy_->sort(logical, order);
-  });
+  connect(mod_header, &QHeaderView::sectionClicked, this,
+          [this, mod_header](int logical) {
+            if (logical == ModList::Fold)
+              return;
+            if (!w_->sort_proxy_)
+              return;
+            Qt::SortOrder order = Qt::AscendingOrder;
+            if (w_->sort_proxy_->sort_column() == logical &&
+                w_->sort_proxy_->display_order() == Qt::AscendingOrder)
+              order = Qt::DescendingOrder;
+            mod_header->setSortIndicator(logical, order);
+            w_->sort_proxy_->sort(logical, order);
+          });
   // default indicator
   mod_header->setSortIndicator(ModList::Priority, Qt::AscendingOrder);
 
@@ -1020,6 +1024,13 @@ void ModListController::switch_profile(const QString &profile) {
   // resolved case-insensitively) so the selector and the active-profile
   // guard agree.
   w_->current_profile_name_ = w_->active_profile_->name();
+  {
+    engine::Instance inst = engine::Instance::from_root(w_->current_instance_root_);
+    if (inst.read_toml()) {
+      inst.info().active_profile = w_->active_profile_->name();
+      inst.write_toml();
+    }
+  }
   w_->update_title();
   refresh_profiles();
 
@@ -1283,9 +1294,9 @@ void ModListController::sync_mod_enable_state(const QString &mod_id, bool enable
     if (!engine::ModScanner::enable_mod(*w_->knowledge_, w_->current_game_id_,
                                         mod_folder, &reason)) {
       if (reason.empty())
-        engine::Logger::instance().debug(
-            "Toggle: '" + mod_id.toStdString() + "' had no sentinel to remove in " +
-            mod_folder.string());
+        engine::Logger::instance().debug("Toggle: '" + mod_id.toStdString() +
+                                         "' had no sentinel to remove in " +
+                                         mod_folder.string());
       else
         engine::Logger::instance().warn("Toggle: " + reason);
     }
@@ -1302,14 +1313,13 @@ void ModListController::sync_mod_enable_state(const QString &mod_id, bool enable
       // nothing for the row to contradict - the log keeps the reason, the row
       // does not claim one.
       engine::Logger::instance().warn(
-          "Toggle: " + (reason.empty() ? std::string("could not write the sentinel")
-                                       : reason) +
+          "Toggle: " +
+          (reason.empty() ? std::string("could not write the sentinel") : reason) +
           " for '" + mod_id.toStdString() + "' - the mod is still active on disk");
       w_->mod_model_->set_toggle_error(
-          mod_id, ui::toggle_badge_reason(
-                      engine::game_native_disable_for(*w_->knowledge_,
-                                                      w_->current_game_id_),
-                      reason));
+          mod_id, ui::toggle_badge_reason(engine::game_native_disable_for(
+                                              *w_->knowledge_, w_->current_game_id_),
+                                          reason));
     } else {
       w_->mod_model_->set_toggle_error(mod_id, QString());
     }
@@ -1754,8 +1764,8 @@ void ModListController::check_mod_updates(bool force) {
 
   if (!w_->source_update_thread_) {
     w_->source_update_thread_ = new ui::SourceUpdateThread(w_);
-    connect(w_->source_update_thread_->worker(), &ui::SourceUpdateWorker::finished, this,
-            &ModListController::on_source_update_finished, Qt::UniqueConnection);
+    connect(w_->source_update_thread_->worker(), &ui::SourceUpdateWorker::finished,
+            this, &ModListController::on_source_update_finished, Qt::UniqueConnection);
   }
   w_->source_update_thread_->start(std::move(request), w_->source_update_generation_);
 }
@@ -1789,11 +1799,11 @@ void ModListController::on_source_update_finished(ui::SourceUpdateResult result,
   //   skip notes     sources that could not be asked at all - the checked
   //                  sources' counts ride along with them
   //   otherwise      a complete answer, and only now may "none" be said
-  int failures       = 0;
-  QString first_bad;    // the first failing source's message
+  int failures = 0;
+  QString first_bad;      // the first failing source's message
   QString first_partial;  // the first partial source's message
-  int updates        = 0;
-  int checked        = 0;
+  int updates = 0;
+  int checked = 0;
   for (const auto &outcome : result.outcomes) {
     if (!outcome.report.ok) {
       ++failures;
@@ -1847,8 +1857,8 @@ void ModListController::on_source_update_finished(ui::SourceUpdateResult result,
     bar->set_update_notice(notes, true);
     return;
   }
-  bar->set_update_notice(tr("No mods from a source with update checks in this instance"),
-                         false);
+  bar->set_update_notice(
+      tr("No mods from a source with update checks in this instance"), false);
 }
 
 void ModListController::set_mod_update_ignored(const QString &mod_id, bool ignore) {
@@ -1994,18 +2004,17 @@ void ModListController::on_mod_scan_finished(ui::ModScanResult result,
             // refused write leaves a disabled-looking mod that still deploys.
             // The reason is named instead of logged bare, and the row is
             // flagged so the discrepancy is visible in the list.
-            const std::string reason =
-                "could not write " + disable_file + " into " +
-                (backup / disable_file).string() + ": " + write_ec.message();
-            engine::Logger::instance().warn(
-                "on_mod_scan_finished: " + reason +
-                " (source-missing mirror '" + mod.folder_name + "')");
+            const std::string reason = "could not write " + disable_file + " into " +
+                                       (backup / disable_file).string() + ": " +
+                                       write_ec.message();
+            engine::Logger::instance().warn("on_mod_scan_finished: " + reason +
+                                            " (source-missing mirror '" +
+                                            mod.folder_name + "')");
             // Flagged only where the sentinel is the game's own marker.
             w_->mod_model_->set_toggle_error(
-                id, ui::toggle_badge_reason(
-                        engine::game_native_disable_for(*w_->knowledge_,
-                                                        w_->current_game_id_),
-                        reason));
+                id, ui::toggle_badge_reason(engine::game_native_disable_for(
+                                                *w_->knowledge_, w_->current_game_id_),
+                                            reason));
           }
         }
       }
@@ -2310,7 +2319,7 @@ void ModListController::focus_installed_mod(const std::string &folder_name) {
   }
 
   const QModelIndex src_index = w_->mod_model_->index(row, 0);
-  QModelIndex index = src_index;
+  QModelIndex index           = src_index;
   if (w_->sort_proxy_)
     index = w_->sort_proxy_->mapFromSource(src_index);
   if (!index.isValid())
@@ -3525,12 +3534,12 @@ void ModListController::refresh_conflicts_tab() {
   if (!ct || !w_->mod_view_ || !w_->mod_model_)
     return;
   const QModelIndex current = w_->mod_view_->selectionModel()->currentIndex();
-  int cur_row = current.isValid() ? current.row() : -1;
+  int cur_row               = current.isValid() ? current.row() : -1;
   if (w_->sort_proxy_ && current.isValid())
     cur_row = w_->sort_proxy_->mapToSource(current).row();
-  const auto &mods          = w_->mod_model_->mods();
-  if (cur_row < 0 || cur_row >= mods.size() ||
-      mods[cur_row].is_separator || mods[cur_row].is_overwrite) {
+  const auto &mods = w_->mod_model_->mods();
+  if (cur_row < 0 || cur_row >= mods.size() || mods[cur_row].is_separator ||
+      mods[cur_row].is_overwrite) {
     ct->clear_content();
     return;
   }
@@ -3668,25 +3677,24 @@ void ModListController::refresh_plugins_tab(bool write_back) {
                 return;
               on_data_mod_info(id);
             });
-    connect(pt, &ui::PluginsTab::reveal_requested, this,
-            [this](const std::string &owner) {
-              const ModEntry *entry =
-                  openable_mod_row(w_->mod_model_, QString::fromStdString(owner));
-              if (!entry)
-                return;
-              // Same resolution as the mod list's Ctrl+Double-Click.
-              const auto mods_subpath =
-                  w_->knowledge_
-                      ? w_->knowledge_->get(w_->current_game_id_, "mods_subpath", "")
-                      : "";
-              const std::filesystem::path folder = w_->resolve_mod_folder(
-                  entry->id.toStdString(), mods_subpath,
-                  entry->content_dir.toStdString());
-              if (folder.empty())
-                return;
-              QDesktopServices::openUrl(
-                  QUrl::fromLocalFile(QString::fromStdString(folder.string())));
-            });
+    connect(
+        pt, &ui::PluginsTab::reveal_requested, this, [this](const std::string &owner) {
+          const ModEntry *entry =
+              openable_mod_row(w_->mod_model_, QString::fromStdString(owner));
+          if (!entry)
+            return;
+          // Same resolution as the mod list's Ctrl+Double-Click.
+          const auto mods_subpath =
+              w_->knowledge_
+                  ? w_->knowledge_->get(w_->current_game_id_, "mods_subpath", "")
+                  : "";
+          const std::filesystem::path folder = w_->resolve_mod_folder(
+              entry->id.toStdString(), mods_subpath, entry->content_dir.toStdString());
+          if (folder.empty())
+            return;
+          QDesktopServices::openUrl(
+              QUrl::fromLocalFile(QString::fromStdString(folder.string())));
+        });
     w_->plugins_tab_widget_ = pt;
   }
   pt->set_plugins(w_->plugins_db_.plugins());
@@ -4330,7 +4338,7 @@ void ModListController::visit_selected_mod_source() {
   if (sel.isEmpty())
     return;
   const auto &mods = w_->mod_model_->mods();
-  int row = sel.first().row();
+  int row          = sel.first().row();
   if (w_->sort_proxy_)
     row = w_->sort_proxy_->mapToSource(sel.first()).row();
   if (row < 0 || row >= mods.size())

@@ -87,6 +87,7 @@ public:
 private:
   std::vector<Entry> entries_;
   std::filesystem::path path_;
+  bool load_failed_ = false;
 
   [[nodiscard]] std::string now_iso8601() const;
   [[nodiscard]] std::string sanitize_name(const std::string &name) const;

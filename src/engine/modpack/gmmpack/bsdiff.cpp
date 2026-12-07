@@ -265,6 +265,13 @@ bool bsdiff_apply(const uint8_t *old_data, size_t old_len, const uint8_t *patch,
     error = "corrupt patch header (bad block lengths)";
     return false;
   }
+  const uint64_t base_limit      = static_cast<uint64_t>(old_len);
+  constexpr uint64_t fixed_limit = 1024u * 1024u * 1024u;
+  if (base_limit > (UINT64_MAX - fixed_limit) / 64u ||
+      static_cast<uint64_t>(new_size) > base_limit * 64u + fixed_limit) {
+    error = "corrupt patch (output size exceeds safe limit)";
+    return false;
+  }
   const uint8_t *ctrl_cmp  = patch + kHeaderLen;
   const uint8_t *diff_cmp  = ctrl_cmp + ctrl_len;
   const uint8_t *extra_cmp = diff_cmp + diff_len;
@@ -283,7 +290,13 @@ bool bsdiff_apply(const uint8_t *old_data, size_t old_len, const uint8_t *patch,
   }
 
   const int64_t olds = static_cast<int64_t>(old_len);
-  std::vector<uint8_t> fresh(static_cast<size_t>(new_size));
+  std::vector<uint8_t> fresh;
+  try {
+    fresh.resize(static_cast<size_t>(new_size));
+  } catch (const std::bad_alloc &) {
+    error = "patch output allocation failed";
+    return false;
+  }
   int64_t oldpos = 0, newpos = 0, ctrlpos = 0, diffpos = 0, extrapos = 0;
   const int64_t ctrls  = static_cast<int64_t>(ctrl.size());
   const int64_t diffs  = static_cast<int64_t>(diff.size());
@@ -298,8 +311,8 @@ bool bsdiff_apply(const uint8_t *old_data, size_t old_len, const uint8_t *patch,
     get_le64(ctrl.data() + ctrlpos + 8, 8, y);
     get_le64(ctrl.data() + ctrlpos + 16, 8, z);
     ctrlpos += 24;
-    if (x < 0 || y < 0 || newpos + x > new_size || diffpos + x > diffs ||
-        oldpos + x > olds || extrapos + y > extras) {
+    if (x < 0 || y < 0 || x > new_size - newpos || y > new_size - newpos ||
+        diffpos > diffs - x || oldpos > olds - x || extrapos > extras - y) {
       error = "corrupt patch (segment out of range - wrong base file?)";
       return false;
     }
@@ -315,6 +328,14 @@ bool bsdiff_apply(const uint8_t *old_data, size_t old_len, const uint8_t *patch,
     }
     newpos += y;
     extrapos += y;
+    if (z > 0 && oldpos > olds - z) {
+      error = "corrupt patch (base offset overflow)";
+      return false;
+    }
+    if (z < 0 && oldpos < -z) {
+      error = "corrupt patch (base offset overflow)";
+      return false;
+    }
     oldpos += z;
     if (oldpos < 0 || oldpos > olds) {
       error = "corrupt patch (base offset out of range)";

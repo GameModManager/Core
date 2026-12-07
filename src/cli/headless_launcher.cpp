@@ -223,9 +223,14 @@ int HeadlessLauncher::run() {
   // MO2-equivalent plugin order: build + write the game's Plugins.txt (and
   // the instance profile) right before launch. No-op for games without
   // plugin support (no localappdata_folder hook).
+  std::string active_profile = engine::PluginDb::Database::kDefaultProfile;
+  engine::Instance inst      = engine::Instance::from_root(config_.instance_root);
+  if (inst.read_toml() && !inst.info().active_profile.empty())
+    active_profile = inst.info().active_profile;
   engine::PluginDb::Database::write_plugins_txt_for_launch(
       config_.game_dir, config_.instance_root, config_.game_id, config_.steam_appid,
-      config_.knowledge ? *config_.knowledge : engine::GameKnowledge(), platform_);
+      config_.knowledge ? *config_.knowledge : engine::GameKnowledge(), platform_,
+      active_profile);
 
   auto launch_time = fs::file_time_type::clock::now();
   auto result      = engine::launch_game(lparams);

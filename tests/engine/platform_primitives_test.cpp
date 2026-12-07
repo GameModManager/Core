@@ -14,6 +14,7 @@
 #include "engine/log/logger.h"
 #include "engine/profile/safe_write_file.h"
 #include "engine/util/fs_utils.h"
+#include "engine/deploy/launch/overlay_launcher.h"
 #include "platform/platform.h"
 
 #include <sys/resource.h>
@@ -736,3 +737,13 @@ TEST_CASE("spawn_detached_process execs the executable, not argv[0]", "[platform
 
   fs::remove_all(dir);
 }
+
+#ifndef _WIN32
+TEST_CASE("overlay support probe mounts a throwaway overlay", "[platform][overlay]") {
+  const auto upper = fs::temp_directory_path() / "gmm_probe_test";
+  fs::remove_all(upper);
+  fs::create_directories(upper);
+  REQUIRE(OverlayFsLauncher::is_supported(upper));
+  fs::remove_all(upper);
+}
+#endif

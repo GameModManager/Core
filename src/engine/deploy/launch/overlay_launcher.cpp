@@ -6,6 +6,7 @@
 #include "platform/platform.h"
 
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -34,6 +35,12 @@ using gid_t = int;
 namespace engine {
 
 bool OverlayFsLauncher::is_supported(const std::filesystem::path &upper_dir) {
+  auto probe_stderr_debug = [](const std::string &message) {
+    if (gmm_debug_enabled())
+      std::fprintf(stderr, "[GMM DBG] %s\n", message.c_str());
+  };
+  Logger::instance().debug("Overlay probe: starting support check");
+  probe_stderr_debug("Overlay probe: starting support check");
   // 1. Kernel must support overlay filesystem
   std::ifstream fs("/proc/filesystems");
   if (!fs.is_open()) {
@@ -52,6 +59,7 @@ bool OverlayFsLauncher::is_supported(const std::filesystem::path &upper_dir) {
     Logger::instance().warn("Overlay: 'overlay' not found in /proc/filesystems");
     return false;
   }
+  Logger::instance().debug("Overlay probe: overlay appears in /proc/filesystems");
 
   // 2. Kernel >= 5.11 for unprivileged overlay with userxattr
   std::ifstream ver("/proc/version");
@@ -73,6 +81,8 @@ bool OverlayFsLauncher::is_supported(const std::filesystem::path &upper_dir) {
     return false;
   }
   int major = std::atoi(line.substr(space_before + 1, dot1 - space_before - 1).c_str());
+  Logger::instance().debug("Overlay probe: detected kernel major=" +
+                           std::to_string(major));
   if (major < 5) {
     Logger::instance().warn("Overlay: kernel major " + std::to_string(major) + " < 5");
     return false;
@@ -85,6 +95,8 @@ bool OverlayFsLauncher::is_supported(const std::filesystem::path &upper_dir) {
       return false;
     }
     int minor = std::atoi(line.substr(dot1 + 1, dot2 - dot1 - 1).c_str());
+    Logger::instance().debug("Overlay probe: detected kernel minor=" +
+                             std::to_string(minor));
     if (minor < 11) {
       Logger::instance().warn("Overlay: kernel " + std::to_string(major) + "." +
                               std::to_string(minor) + " < 5.11");
@@ -102,6 +114,13 @@ bool OverlayFsLauncher::is_supported(const std::filesystem::path &upper_dir) {
       ofs << "x";
     }
     int ret = setxattr(probe.string().c_str(), "user.gmm.test", "1", 1, 0);
+    Logger::instance().debug(
+        "Overlay probe: user xattr check for " + upper_dir.string() + " returned " +
+        std::to_string(ret) +
+        (ret == 0 ? "" : " errno=" + std::string(strerror(errno))));
+    probe_stderr_debug("Overlay probe: user xattr check for " + upper_dir.string() +
+                       " returned " + std::to_string(ret) +
+                       (ret == 0 ? "" : " errno=" + std::string(strerror(errno))));
     std::filesystem::remove(probe, ec);
     if (ret != 0) {
       Logger::instance().warn(
@@ -110,6 +129,114 @@ bool OverlayFsLauncher::is_supported(const std::filesystem::path &upper_dir) {
           "). OverlayFS unavailable on this filesystem.");
       return false;
     }
+  }
+
+  // Probe with util-linux's unshare helper instead of manually recreating
+  // uid/gid mapping inside the forked child. Writing uid_map from the child
+  // can be refused even when unshare -Urnm works because the mapping must be
+  // established through the namespace helper/parent process.
+  int result_pipe[2];
+  if (pipe(result_pipe) != 0) {
+    Logger::instance().warn("Overlay probe: cannot create diagnostic pipe: " +
+                            std::string(strerror(errno)));
+    return false;
+  }
+  char lower_template[] = "/tmp/gmm-overlay-lower-XXXXXX";
+  char upper_template[] = "/tmp/gmm-overlay-upper-XXXXXX";
+  char work_template[]  = "/tmp/gmm-overlay-work-XXXXXX";
+  char merge_template[] = "/tmp/gmm-overlay-merge-XXXXXX";
+  char *lower           = mkdtemp(lower_template);
+  char *upper           = mkdtemp(upper_template);
+  char *work            = mkdtemp(work_template);
+  char *merge           = mkdtemp(merge_template);
+  if (!lower || !upper || !work || !merge) {
+    close(result_pipe[0]);
+    close(result_pipe[1]);
+    if (lower)
+      rmdir(lower_template);
+    if (upper)
+      rmdir(upper_template);
+    if (work)
+      rmdir(work_template);
+    if (merge)
+      rmdir(merge_template);
+    Logger::instance().warn("Overlay probe: cannot create throwaway directories: " +
+                            std::string(strerror(errno)));
+    return false;
+  }
+  pid_t probe = fork();
+  if (probe == 0) {
+    close(result_pipe[0]);
+    auto report_probe_failure = [result_pipe](int stage) {
+      int result[2] = {stage, errno};
+      (void)write(result_pipe[1], result, sizeof(result));
+      close(result_pipe[1]);
+    };
+    std::string data = std::string("lowerdir=") + lower_template +
+                       ",upperdir=" + upper_template + ",workdir=" + work_template +
+                       ",userxattr";
+    execlp("unshare", "unshare", "-Urnm", "mount", "-t", "overlay", "overlay",
+           merge_template, "-o", data.c_str(), nullptr);
+    report_probe_failure(1);
+    _exit(127);
+  }
+  if (probe > 0) {
+    close(result_pipe[1]);
+    int status    = 0;
+    int result[2] = {0, 0};
+    ssize_t got   = read(result_pipe[0], result, sizeof(result));
+    close(result_pipe[0]);
+    if (waitpid(probe, &status, 0) != probe || !WIFEXITED(status) ||
+        WEXITSTATUS(status) != 0) {
+      rmdir(merge_template);
+      rmdir(upper_template);
+      rmdir(work_template);
+      rmdir(lower_template);
+      const char *stage_name = "unknown";
+      if (got == sizeof(result)) {
+        if (result[0] == 1)
+          stage_name = "unshare(CLONE_NEWUSER|CLONE_NEWNS)";
+        else if (result[0] == 2)
+          stage_name = "namespace uid/gid mapping or private mount";
+        else if (result[0] == 5)
+          stage_name = "setgroups(/proc/self/setgroups)";
+        else if (result[0] == 6)
+          stage_name = "uid_map mapping";
+        else if (result[0] == 7)
+          stage_name = "gid_map mapping";
+        else if (result[0] == 8)
+          stage_name = "private mount propagation setup";
+        else if (result[0] == 3)
+          stage_name = "throwaway directory creation";
+        else if (result[0] == 4)
+          stage_name = "throwaway overlay mount";
+      }
+      if (got == sizeof(result)) {
+        Logger::instance().warn(
+            "Overlay: cannot create an unprivileged user/mount namespace - failed at " +
+            std::string(stage_name) + " (errno=" + std::to_string(result[1]) + ": " +
+            std::string(strerror(result[1])) + ")");
+        probe_stderr_debug(
+            "Overlay: cannot create an unprivileged user/mount namespace - failed at " +
+            std::string(stage_name) + " (errno=" + std::to_string(result[1]) + ": " +
+            std::string(strerror(result[1])) + ")");
+      } else {
+        Logger::instance().warn(
+            "Overlay: cannot create an unprivileged user/mount namespace");
+        probe_stderr_debug("Overlay: cannot create an unprivileged user/mount "
+                           "namespace (no diagnostic result)");
+      }
+      return false;
+    }
+    Logger::instance().debug("Overlay probe: unshare, uid/gid mapping, private mount, "
+                             "and throwaway overlay mount succeeded");
+    probe_stderr_debug("Overlay probe: unshare, uid/gid mapping, private mount, and "
+                       "throwaway overlay mount succeeded");
+  } else {
+    close(result_pipe[0]);
+    close(result_pipe[1]);
+    Logger::instance().warn("Overlay: failed to fork the support probe");
+    return false;
   }
 
   return true;
@@ -267,7 +394,7 @@ int64_t OverlayFsLauncher::launch(
         }
 
         char map[64];
-        int len = snprintf(map, sizeof(map), "%u %u 1", ca->outer_uid, ca->outer_uid);
+        int len = snprintf(map, sizeof(map), "0 %u 1", ca->outer_uid);
         fd      = open("/proc/self/uid_map", O_WRONLY);
         if (fd < 0)
           _exit(6);
@@ -277,7 +404,7 @@ int64_t OverlayFsLauncher::launch(
         }
         close(fd);
 
-        len = snprintf(map, sizeof(map), "%u %u 1", ca->outer_gid, ca->outer_gid);
+        len = snprintf(map, sizeof(map), "0 %u 1", ca->outer_gid);
         fd  = open("/proc/self/gid_map", O_WRONLY);
         if (fd < 0)
           _exit(7);
@@ -298,6 +425,17 @@ int64_t OverlayFsLauncher::launch(
 
         std::string lowerdir_str;
         std::string orig_dir;
+
+        auto escape_overlay_value = [](const std::string &value) {
+          std::string escaped;
+          escaped.reserve(value.size());
+          for (char c : value) {
+            if (c == '\\' || c == ':' || c == ',')
+              escaped.push_back('\\');
+            escaped.push_back(c);
+          }
+          return escaped;
+        };
 
         if (!ca->extra_lowerdirs.empty()) {
           // Validate each extra_lowerdir before attempting overlay setup
@@ -338,19 +476,20 @@ int64_t OverlayFsLauncher::launch(
             for (size_t i = 0; i < valid.size(); ++i) {
               if (i > 0)
                 lowerdir_str += ":";
-              lowerdir_str += valid[i];
+              lowerdir_str += escape_overlay_value(valid[i]);
             }
-            lowerdir_str += ":" + orig_dir;
+            lowerdir_str += ":" + escape_overlay_value(orig_dir);
           } else {
-            lowerdir_str = ca->game_dir.string();
+            lowerdir_str = escape_overlay_value(ca->game_dir.string());
           }
         } else {
-          lowerdir_str = ca->game_dir.string();
+          lowerdir_str = escape_overlay_value(ca->game_dir.string());
         }
-
-        std::string data = "lowerdir=" + lowerdir_str +
-                           ",upperdir=" + ca->upper_dir.string() +
-                           ",workdir=" + ca->overlay_work.string() + ",userxattr";
+        std::string data =
+            "lowerdir=" + lowerdir_str +
+            ",upperdir=" + escape_overlay_value(ca->upper_dir.string()) +
+            ",workdir=" + escape_overlay_value(ca->overlay_work.string()) +
+            ",userxattr";
 
         if (mount("overlay", ca->mount_point.c_str(), "overlay", 0, data.c_str()) !=
             0) {

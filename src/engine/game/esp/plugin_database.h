@@ -137,7 +137,7 @@ namespace PluginDb {
                       const std::string &profile_name, bool *repaired = nullptr);
 
     // Persist the current state in MO2-compatible files.
-    void save_profile(const std::filesystem::path &profiles_dir,
+    bool save_profile(const std::filesystem::path &profiles_dir,
                       const std::string &profile_name) const;
 
     // Write the game's plugins.txt (enabled = '*', game-native + CC excluded).
@@ -175,7 +175,8 @@ namespace PluginDb {
                                              const std::string &game_id,
                                              uint32_t steam_appid,
                                              const GameKnowledge &knowledge,
-                                             const Platform *platform);
+                                             const Platform *platform,
+                                             const std::string &profile_name);
 
     // Default profile name (matches MO2's "Default" profile).
     static constexpr const char *kDefaultProfile = "Default";

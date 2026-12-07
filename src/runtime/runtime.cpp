@@ -101,7 +101,8 @@ bool ProtonRuntime::launch(const std::filesystem::path &executable,
   // No shell fallback: a missing or broken proton runner is a real failure the
   // caller must see as one, not something to paper over by re-running the
   // runner script through /bin/sh.
-  last_pid_ = spawn_detached_process(proton, argv, work_dir, /*shell_fallback=*/false);
+  last_pid_ = spawn_detached_process(proton, argv, work_dir, /*shell_fallback=*/false,
+                                     stderr_log_path_);
   return last_pid_ > 0;
 }
 
@@ -142,18 +143,9 @@ ProtonRuntime::proton_environment_defaults(const Platform *platform,
   if (compat_data.empty())
     return {};
 
-  // The Steam root that OWNS this compatdata may be a secondary library
-  // (resolve_proton_prefix already handles that). Derive it from the
-  // resolved compatdata path so STEAM_COMPAT_CLIENT_INSTALL_PATH points at
-  // the same root Proton uses to locate the client, instead of always the
-  // default root. compatdata = <lib>/steamapps/compatdata/<appid>.
-  auto owning_root = compat_data.parent_path().parent_path().parent_path();
-  // compat_data = <lib>/steamapps/compatdata/<appid>
-  // parent_path() = <lib>/steamapps/compatdata
-  // parent_path() = <lib>/steamapps
-  // parent_path() = <lib>
-  if (owning_root.empty() || !std::filesystem::exists(owning_root))
-    owning_root = steam_root;
+  // STEAM_COMPAT_CLIENT_INSTALL_PATH must name the Steam client installation,
+  // not the Steam library that happens to contain this game's prefix.
+  auto owning_root = steam_root;
 
   // Build library paths - all Steam library folders
   auto libs = platform->steam_library_paths();
@@ -173,6 +165,9 @@ ProtonRuntime::proton_environment_defaults(const Platform *platform,
       {"STEAM_COMPAT_INSTALL_PATH", game_dir.string()},
       {"STEAM_COMPAT_APP_ID", std::to_string(steam_appid)},
       {"STEAM_COMPAT_LIBRARY_PATHS", library_paths},
+      {"SteamAppId", std::to_string(steam_appid)},
+      {"SteamGameId", std::to_string(steam_appid)},
+      {"SteamOverlayGameId", std::to_string(steam_appid)},
   };
 }
 

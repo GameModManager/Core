@@ -71,9 +71,15 @@ static void copy_dir_children(const std::filesystem::path &srcDir,
 // Normalize and reject paths that escape the mod root (path traversal).
 static std::optional<std::filesystem::path> safe_join(const std::filesystem::path &root,
                                                       const std::string &relative) {
-  const auto rootStr = root.lexically_normal().string();
-  const auto joined  = (root / relative).lexically_normal();
-  if (!joined.string().starts_with(rootStr)) {
+  const auto root_normal = root.lexically_normal();
+  const auto rel         = std::filesystem::path(normalize_separators(relative));
+  if (rel.is_absolute())
+    return std::nullopt;
+  const auto joined           = (root_normal / rel).lexically_normal();
+  const auto relative_to_root = joined.lexically_relative(root_normal);
+  if (relative_to_root.empty() || relative_to_root == ".." ||
+      (relative_to_root.begin() != relative_to_root.end() &&
+       *relative_to_root.begin() == "..")) {
     Logger::instance().error("FomodFileInstaller: path escapes mod root, skipping: " +
                              relative);
     return std::nullopt;
@@ -82,6 +88,8 @@ static std::optional<std::filesystem::path> safe_join(const std::filesystem::pat
 }
 
 bool FomodFileInstaller::apply(std::vector<std::string> *missing) {
+  std::vector<std::string> missing_store;
+  auto &missing_ref = missing ? *missing : missing_store;
   // Build the install into a fresh sibling directory, then swap it in place
   // of the staging dir - mirrors FOMOD Plus building a new orphan tree.
   const auto installTmp =
@@ -158,7 +166,7 @@ bool FomodFileInstaller::apply(std::vector<std::string> *missing) {
         }
         dstRel = safeDest->lexically_relative(mModRoot);
       }
-      copy_dir_children(sourcePath, dstRel, installTmp, *missing, destPaths);
+      copy_dir_children(sourcePath, dstRel, installTmp, missing_ref, destPaths);
     } else {
       // The destination relative path (from the mod root) is what ends up
       // inside the install tree, at the spelling first written for it.

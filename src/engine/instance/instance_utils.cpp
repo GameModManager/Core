@@ -789,6 +789,9 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
   const bool overlay_supported = Deploy::Core::overlay_supported(params.overwrite_dir);
   if (use_overlay && !overlay_supported) {
     Logger::instance().warn("OverlayFS not supported, launching without overlay");
+    params.launch_blocked      = true;
+    params.launch_block_reason = "OverlayFS is unavailable. Enable direct deploy or "
+                                 "choose a supported launch strategy.";
     return params;
   }
 
@@ -817,8 +820,10 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
         deploy_cfg.deploy_include_mod_id, deploy_cfg.disable_mechanism,
         deploy_cfg.case_sensitive, 0, progress);
     if (!deployed) {
-      Logger::instance().warn(
-          "Some mods failed to deploy to staging - continuing anyway");
+      Logger::instance().warn("Some mods failed to deploy to staging");
+      params.launch_blocked = true;
+      params.launch_block_reason =
+          "One or more mods failed to deploy to the staging view.";
     }
     params.extra_lowerdirs.push_back(staging_dir);
     Logger::instance().debug("Launch: OverlayFS staging at " + staging_dir.string());
@@ -841,8 +846,10 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
     Deploy::Direct strategy(std::move(cfg));
     deployed = strategy.deploy_all(progress);
     if (!deployed) {
-      Logger::instance().warn(
-          "Some mods failed to deploy into game_dir - continuing anyway");
+      Logger::instance().warn("Some mods failed to deploy into game_dir");
+      params.launch_blocked = true;
+      params.launch_block_reason =
+          "One or more mods failed to deploy into the game directory.";
     }
     Logger::instance().debug("Launch: direct deploy into " +
                              deploy_cfg.deploy_target().string());
@@ -859,8 +866,10 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
         deploy_cfg.case_sensitive, deploy_cfg.ledger_file, deploy_cfg.backup_root, 0,
         progress);
     if (!deployed) {
-      Logger::instance().warn(
-          "Some mods failed to deploy into game_dir - continuing anyway");
+      Logger::instance().warn("Some mods failed to deploy into game_dir");
+      params.launch_blocked = true;
+      params.launch_block_reason =
+          "One or more mods failed to deploy into the game directory.";
     }
     Logger::instance().debug("Launch: direct-symlink deploy into " +
                              deploy_cfg.deploy_target().string());

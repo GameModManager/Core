@@ -3,11 +3,13 @@
 #include "engine/instance/toml_utils.h"
 #include "engine/log/logger.h"
 #include "engine/util/fs_utils.h"
+#include "engine/profile/safe_write_file.h"
 #include "engine/game/registry/game_features/game_feature_registry.h"
 #include "platform/platform.h"
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <ctime>
 #include <fstream>
 #include <iomanip>
@@ -43,17 +45,23 @@ InstanceRegistry::~InstanceRegistry() = default;
 // --- Persistence ---
 
 fs::path InstanceRegistry::registry_path() {
-  return safe_home_dir() / ".config" / "GameModManager" / "instance_registry.toml";
+  const char *xdg = std::getenv("XDG_CONFIG_HOME");
+  fs::path config_root =
+      (xdg && xdg[0] != '\0') ? fs::path(xdg) : safe_home_dir() / ".config";
+  return config_root / "GameModManager" / "instance_registry.toml";
 }
 
 bool InstanceRegistry::load() {
   std::error_code ec;
-  if (!fs::exists(path_, ec))
+  if (!fs::exists(path_, ec)) {
+    load_failed_ = false;
     return true;  // empty registry is fine
+  }
 
   std::ifstream in(path_);
   if (!in) {
     Logger::instance().warn("InstanceRegistry: cannot open " + path_.string());
+    load_failed_ = true;
     return false;
   }
 
@@ -66,6 +74,13 @@ bool InstanceRegistry::load() {
   } catch (const toml::parse_error &err) {
     Logger::instance().error("InstanceRegistry: parse error: " +
                              std::string(err.what()));
+    std::error_code rename_ec;
+    fs::rename(
+        path_,
+        path_.string() + ".corrupt-" +
+            std::to_string(std::chrono::system_clock::now().time_since_epoch().count()),
+        rename_ec);
+    load_failed_ = true;
     return false;
   }
 
@@ -73,14 +88,17 @@ bool InstanceRegistry::load() {
   auto version = tbl["version"].value<int>();
   if (!version) {
     Logger::instance().warn("InstanceRegistry: missing version field");
+    load_failed_ = true;
     return false;
   }
   if (*version > kRegistryVersion) {
     Logger::instance().warn("InstanceRegistry: unsupported version " +
                             std::to_string(*version));
+    load_failed_ = true;
     return false;
   }
 
+  load_failed_ = false;
   entries_.clear();
   auto instances = tbl["instances"].as_array();
   if (!instances)
@@ -119,6 +137,11 @@ bool InstanceRegistry::load() {
 }
 
 bool InstanceRegistry::save() const {
+  if (load_failed_) {
+    Logger::instance().error("InstanceRegistry: refusing to write because the existing "
+                             "registry could not be loaded");
+    return false;
+  }
   toml::table tbl;
   tbl.emplace("version", kRegistryVersion);
 
@@ -137,22 +160,9 @@ bool InstanceRegistry::save() const {
   }
   tbl.emplace("instances", std::move(instances_arr));
 
-  // Write atomically: write to .tmp, then rename
-  auto tmp_path = path_.string() + ".tmp";
-  std::ofstream out(tmp_path);
-  if (!out) {
-    Logger::instance().error("InstanceRegistry: cannot write to " + tmp_path);
-    return false;
-  }
-
-  out << serialize_instance_toml(tbl);
-  out.close();
-
-  std::error_code ec;
-  fs::rename(tmp_path, path_, ec);
-  if (ec) {
-    Logger::instance().error("InstanceRegistry: rename failed: " + ec.message());
-    fs::remove(tmp_path, ec);  // cleanup
+  if (!profile::safe_write_file(path_, serialize_instance_toml(tbl))) {
+    Logger::instance().error("InstanceRegistry: atomic save failed for " +
+                             path_.string());
     return false;
   }
 
@@ -185,8 +195,15 @@ InstanceRegistry::find_by_name(const std::string &name) const {
 
 std::optional<InstanceRegistry::Entry>
 InstanceRegistry::find_by_root(const fs::path &root) const {
+  std::error_code ec;
+  const fs::path canonical = fs::weakly_canonical(root, ec);
+  const fs::path key       = ec ? root.lexically_normal() : canonical;
   for (const auto &e : entries_) {
-    if (e.root == root.string())
+    std::error_code e_ec;
+    fs::path entry_root = fs::weakly_canonical(fs::path(e.root), e_ec);
+    if (e_ec)
+      entry_root = fs::path(e.root).lexically_normal();
+    if (entry_root == key)
       return e;
   }
   return std::nullopt;
@@ -206,6 +223,7 @@ void InstanceRegistry::register_instance(const std::string &name, const fs::path
                                          const std::string &type,
                                          const std::string &game_id,
                                          const std::string &display_name) {
+  (void)load();
   // Check if already registered - update if so
   for (auto &e : entries_) {
     if (e.name == name) {
@@ -235,6 +253,7 @@ void InstanceRegistry::register_instance(const std::string &name, const fs::path
 }
 
 void InstanceRegistry::unregister_instance(const std::string &name) {
+  (void)load();
   auto it = std::remove_if(entries_.begin(), entries_.end(), [&name](const Entry &e) {
     return e.name == name;
   });
@@ -245,6 +264,7 @@ void InstanceRegistry::unregister_instance(const std::string &name) {
 }
 
 void InstanceRegistry::set_active(const std::string &name) {
+  (void)load();
   for (auto &e : entries_) {
     e.is_active = (e.name == name);
   }
@@ -252,6 +272,7 @@ void InstanceRegistry::set_active(const std::string &name) {
 }
 
 void InstanceRegistry::update_last_used(const std::string &name) {
+  (void)load();
   for (auto &e : entries_) {
     if (e.name == name) {
       e.last_used_at = now_iso8601();
@@ -262,6 +283,7 @@ void InstanceRegistry::update_last_used(const std::string &name) {
 }
 
 void InstanceRegistry::update_root(const std::string &name, const fs::path &new_root) {
+  (void)load();
   for (auto &e : entries_) {
     if (e.name == name) {
       e.root = new_root.string();

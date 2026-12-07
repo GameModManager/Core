@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <fstream>
 #include <system_error>
+#include <unistd.h>
+#include <fcntl.h>
 
 namespace engine::profile {
 
@@ -52,10 +54,35 @@ bool safe_write_file(const std::filesystem::path &target, const std::string &con
     out.close();
   }
 
+#ifdef __linux__
+  const int file_fd = ::open(temp.c_str(), O_RDONLY);
+  if (file_fd >= 0) {
+    if (::fsync(file_fd) != 0) {
+      ::close(file_fd);
+      std::filesystem::remove(temp, ec);
+      return false;
+    }
+    ::close(file_fd);
+  } else {
+    std::filesystem::remove(temp, ec);
+    return false;
+  }
+#endif
+
   if (!atomic_replace(temp, target)) {
     std::filesystem::remove(temp, ec);
     return false;
   }
+#ifdef __linux__
+  const int dir_fd =
+      ::open(parent.empty() ? "." : parent.c_str(), O_RDONLY | O_DIRECTORY);
+  if (dir_fd >= 0) {
+    const bool synced = (::fsync(dir_fd) == 0);
+    ::close(dir_fd);
+    if (!synced)
+      return false;
+  }
+#endif
   return true;
 }
 
