@@ -20,6 +20,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
+#include <exception>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -71,18 +73,34 @@ inline void for_each(size_t n, Fn &&fn) {
   std::atomic<size_t> next{0};
   std::vector<std::thread> pool;
   pool.reserve(t);
-  for (unsigned k = 0; k < t; ++k) {
-    pool.emplace_back([&fn, &next, n]() {
-      for (;;) {
-        size_t i = next.fetch_add(1, std::memory_order_relaxed);
-        if (i >= n)
-          break;
-        fn(i);
-      }
-    });
+  std::exception_ptr first_error;
+  std::mutex error_mutex;
+  try {
+    for (unsigned k = 0; k < t; ++k) {
+      pool.emplace_back([&fn, &next, n, &first_error, &error_mutex]() {
+        for (;;) {
+          size_t i = next.fetch_add(1, std::memory_order_relaxed);
+          if (i >= n)
+            break;
+          try {
+            fn(i);
+          } catch (...) {
+            std::lock_guard<std::mutex> lock(error_mutex);
+            if (!first_error)
+              first_error = std::current_exception();
+            return;
+          }
+        }
+      });
+    }
+  } catch (...) {
+    first_error = std::current_exception();
   }
   for (auto &th : pool)
-    th.join();
+    if (th.joinable())
+      th.join();
+  if (first_error)
+    std::rethrow_exception(first_error);
 }
 
 }  // namespace engine::parallel

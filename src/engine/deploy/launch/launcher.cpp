@@ -100,7 +100,7 @@ void apply_proton_env_defaults(
           ") is not applied.");
       continue;
     }
-    set_process_env_var(key, value);
+    (void)set_process_env_var(key, value);
   }
 }
 
@@ -393,8 +393,7 @@ static LaunchResult do_launch(const LaunchParams &params) {
     if (!plan.supported || plan.argv.size() < 2) {
       Logger::instance().error(
           "Elevation unavailable: " +
-          (plan.supported ? std::string("no command was produced")
-                          : plan.reason));
+          (plan.supported ? std::string("no command was produced") : plan.reason));
       return {};
     }
     const std::string wrapper = plan.argv.front();
@@ -418,6 +417,22 @@ static LaunchResult do_launch(const LaunchParams &params) {
   // friends reach the tool while leaving everything else untouched.
   apply_launch_env(params.environment);
 
+  // Ensure SDL applications inherit a usable display backend. Explicit
+  // user/instance SDL_VIDEODRIVER values win; only fill an unset value.
+  if (!std::getenv("SDL_VIDEODRIVER")) {
+    const char *session_type = std::getenv("XDG_SESSION_TYPE");
+    const char *wayland      = std::getenv("WAYLAND_DISPLAY");
+    const char *display      = std::getenv("DISPLAY");
+    if (wayland && wayland[0] != '\0' && session_type &&
+        std::string(session_type) == "wayland") {
+      // Xalia/SDL3 is most reliable in this Wine/Wayland setup through
+      // Xwayland. DISPLAY=:0 is already inherited by the launch.
+      (void)set_process_env_var("SDL_VIDEODRIVER", "x11");
+    } else if (display && display[0] != '\0') {
+      (void)set_process_env_var("SDL_VIDEODRIVER", "x11");
+    }
+  }
+
   // Proton's STEAM_COMPAT_* defaults go in HERE, once, rather than from inside
   // the branches below. Applied after apply_launch_env they overwrote a value
   // the user had set for the same key, with nothing said - the user pointed the
@@ -429,6 +444,18 @@ static LaunchResult do_launch(const LaunchParams &params) {
                                   params.platform, params.game_dir, params.steam_appid),
                               params.environment);
   }
+
+  auto log_graphical_environment = [](const char *name) {
+    const char *value = std::getenv(name);
+    Logger::instance().debug(std::string("Launch graph env: ") + name + "=" +
+                             (value && value[0] ? value : "<unset>"));
+  };
+  log_graphical_environment("DISPLAY");
+  log_graphical_environment("WAYLAND_DISPLAY");
+  log_graphical_environment("XDG_RUNTIME_DIR");
+  log_graphical_environment("XDG_SESSION_TYPE");
+  log_graphical_environment("DBUS_SESSION_BUS_ADDRESS");
+  log_graphical_environment("SDL_VIDEODRIVER");
 
 #ifdef GMM_PLATFORM_LINUX
   // Priority 1: OverlayFS - kernel VFS level, works for any binary format.
@@ -550,6 +577,12 @@ static LaunchResult do_launch(const LaunchParams &params) {
       // while the OverlayFS path above honored it.
       auto proton = std::make_unique<ProtonRuntime>(params.platform);
       proton->set_runner_override(params.proton_runner);
+      if (params.platform) {
+        const auto runner = ProtonRuntime::find_proton_binary(
+            params.platform, params.steam_appid, params.proton_runner);
+        if (!runner.empty())
+          Logger::instance().debug("ProtonRuntime: selected runner " + runner.string());
+      }
       // Capture the child's stderr (Proton failures) into the instance cache
       // so a failed launch leaves a trace the watchdog can surface.
       {
@@ -610,7 +643,6 @@ void capture_overwrite(const fs::path &game_dir, const fs::path &overwrite_dir,
                 fs::copy_file(entry.path(), dest, fs::copy_options::overwrite_existing,
                               ec);
                 if (!ec) {
-                  fs::remove(entry.path(), ec);
                   captured.push_back(rel.string());
                 }
               }

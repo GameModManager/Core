@@ -196,11 +196,13 @@ TEST_CASE("direct strategy sync is O(delta)", "[engine]") {
   fs::create_directories(base);
   auto strategy = make_strategy(base);
 
-  // Run 1: AMod and CMod fight over Data/shared.esp; lexicographically last
-  // (CMod) wins. CMod also owns cunique.esp.
+  // Run 1: AMod and CMod fight over Data/shared.esp; AMod has the lower
+  // priority value and wins. CMod also owns cunique.esp.
   write_file(base / "mods" / "AMod" / "shared.esp", "A");
   write_file(base / "mods" / "CMod" / "shared.esp", "C");
   write_file(base / "mods" / "CMod" / "cunique.esp", "C");
+  write_file(base / "mods" / "AMod" / "meta.ini", "[GameModManager]\npriority=1\n");
+  write_file(base / "mods" / "CMod" / "meta.ini", "[GameModManager]\npriority=10\n");
 
   auto result = strategy.sync();
   check(result.files_failed == 0, "first sync succeeds");
@@ -208,8 +210,8 @@ TEST_CASE("direct strategy sync is O(delta)", "[engine]") {
   check(result.files_removed == 0, "first sync removes nothing");
   check(result.files_unchanged == 0, "first sync has no unchanged entries");
   const fs::path shared = base / "game" / "Data" / "shared.esp";
-  check(fs::read_symlink(shared) == base / "mods" / "CMod" / "shared.esp",
-        "last-in-folder-order mod wins the contested file");
+  check(fs::read_symlink(shared) == base / "mods" / "AMod" / "shared.esp",
+        "highest mod-list priority wins the contested file");
 
   // Run 2: unchanged re-run touches zero files (ledger O(Δ)).
   result = strategy.sync();
@@ -218,10 +220,11 @@ TEST_CASE("direct strategy sync is O(delta)", "[engine]") {
   check(result.files_removed == 0, "unchanged sync removes nothing");
   check(result.files_unchanged == 2, "unchanged sync counts both as unchanged");
 
-  // Run 3: DMod appears with the same file plus a unique file — it is now
-  // the last mod, so it wins the contest and owns dunique.esp.
+  // Run 3: DMod appears with the same file plus a unique file and a lower
+  // priority value, so it wins the contest and owns dunique.esp.
   write_file(base / "mods" / "DMod" / "shared.esp", "D");
   write_file(base / "mods" / "DMod" / "dunique.esp", "D");
+  write_file(base / "mods" / "DMod" / "meta.ini", "[GameModManager]\npriority=0\n");
   result = strategy.sync();
   check(result.files_failed == 0, "winner-change sync succeeds");
   check(result.files_deployed == 2,
@@ -232,7 +235,7 @@ TEST_CASE("direct strategy sync is O(delta)", "[engine]") {
   check(fs::read_symlink(shared) == base / "mods" / "DMod" / "shared.esp",
         "winner change re-points the symlink to the new owner");
 
-  // Run 4: DMod disabled -> dunique.esp unlinked, contest reverts to CMod.
+  // Run 4: DMod disabled -> dunique.esp unlinked, contest reverts to AMod.
   write_file(base / "mods" / "DMod" / ".gmmdisabled", "x");
   result = strategy.sync();
   check(result.files_failed == 0, "disable sync succeeds");
@@ -242,7 +245,7 @@ TEST_CASE("direct strategy sync is O(delta)", "[engine]") {
         "disable sync unlinks the disabled mod's unique file");
   check(!fs::exists(base / "game" / "Data" / "dunique.esp"),
         "disabled mod's file unlinked from game_dir");
-  check(fs::read_symlink(shared) == base / "mods" / "CMod" / "shared.esp",
+  check(fs::read_symlink(shared) == base / "mods" / "AMod" / "shared.esp",
         "contest re-points to the next winner after disable");
 
   fs::remove_all(base);

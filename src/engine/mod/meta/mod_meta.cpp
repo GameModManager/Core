@@ -1,4 +1,5 @@
 #include "engine/mod/meta/mod_meta.h"
+#include "engine/profile/safe_write_file.h"
 
 #include <algorithm>
 #include <chrono>
@@ -677,18 +678,9 @@ ModMeta ModMeta::load(const std::filesystem::path &mods_dir,
 
 bool ModMeta::save(const std::filesystem::path &mods_dir,
                    const std::string &folder_name) const {
-  auto dir = mods_dir / folder_name;
-  std::error_code ec;
-  std::filesystem::create_directories(dir, ec);
-  if (ec)
-    return false;
-
+  auto dir      = mods_dir / folder_name;
   auto filepath = dir / "meta.ini";
-  std::ofstream f(filepath);
-  if (!f)
-    return false;
-  f << serialize();
-  return f.good();
+  return profile::safe_write_file(filepath, serialize());
 }
 
 ModMeta ModMeta::load_file(const std::filesystem::path &ini_file) {
@@ -703,15 +695,7 @@ ModMeta ModMeta::load_file(const std::filesystem::path &ini_file) {
 }
 
 bool ModMeta::save_file(const std::filesystem::path &ini_file) const {
-  std::error_code ec;
-  std::filesystem::create_directories(ini_file.parent_path(), ec);
-  if (ec)
-    return false;
-  std::ofstream f(ini_file);
-  if (!f)
-    return false;
-  f << serialize();
-  return f.good();
+  return profile::safe_write_file(ini_file, serialize());
 }
 
 bool ModMeta::exists(const std::filesystem::path &mods_dir,

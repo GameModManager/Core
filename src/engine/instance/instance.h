@@ -86,6 +86,9 @@ public:
     // = the game plugin's "deploy_strategy" knowledge default. Persisted to
     // instance.toml; wins over the knowledge key when set.
     std::string deploy_strategy;
+    // Profile used for plugin and mod state at launch. Empty means Default.
+    // Persisted to instance.toml.
+    std::string active_profile;
     // Game variant / edition chosen at instance creation (e.g. "Steam",
     // "GOG", "Epic"). Empty = none / not specified. Persisted to
     // instance.toml as "game_variant" only when non-empty.

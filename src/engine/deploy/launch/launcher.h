@@ -81,6 +81,10 @@ struct LaunchParams {
   // fakes uid 0) or Root (the desktop environment's own authorisation prompt).
   // Fakeroot is the usual answer on Linux and macOS; Root is discouraged.
   Elevation elevation = Elevation::None;
+  // Set by launch preparation when deployment or staging validation blocks
+  // a safe launch. Callers must surface this instead of invoking launch_game.
+  bool launch_blocked = false;
+  std::string launch_block_reason;
 };
 
 struct LaunchResult {

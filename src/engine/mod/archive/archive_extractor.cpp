@@ -11,6 +11,7 @@
 #include <cstring>
 #include <deque>
 #include <fstream>
+#include <set>
 #include <string>
 #include <system_error>
 
@@ -151,8 +152,8 @@ namespace {
     // a multi-part set split across a .rev file is unreadable here and fails
     // like any other archive this cannot open.
     const ArchiveEngine engine = route_archive(archive);
-    Logger::instance().debug("ArchiveExtractor: " + archive.filename().string() + " -> " +
-                             archive_engine_name(engine));
+    Logger::instance().debug("ArchiveExtractor: " + archive.filename().string() +
+                             " -> " + archive_engine_name(engine));
     if (engine == ArchiveEngine::kSevenZip) {
       // The 7-Zip callbacks ask through the same session as the libarchive
       // path, so one archive spends one attempt budget no matter which engine
@@ -174,6 +175,19 @@ namespace {
     int64_t total_bytes = -1;
     if (on_progress)
       total_bytes = archive_total_size(archive, session);
+    if (total_bytes > 100LL * 1024 * 1024 * 1024) {
+      error = "archive is too large to extract safely";
+      return false;
+    }
+    std::error_code space_ec;
+    const auto space = std::filesystem::space(dest_dir, space_ec);
+    if (!space_ec && total_bytes >= 0 &&
+        static_cast<uint64_t>(total_bytes) > (space.available > 1024 * 1024 * 1024
+                                                  ? space.available - 1024 * 1024 * 1024
+                                                  : 0)) {
+      error = "not enough free space to extract archive";
+      return false;
+    }
 
     struct archive *a = archive_read_new();
     if (!a) {
@@ -199,11 +213,19 @@ namespace {
     // most one per ~128 KiB so a single huge file doesn't flood the callback.
     int64_t written       = 0;
     int64_t last_reported = -1;
-    auto report_progress  = [&] {
+    std::set<std::string> extracted_paths;
+    size_t entry_count   = 0;
+    auto report_progress = [&] {
       if (on_progress)
         on_progress(written, total_bytes);
     };
     while ((r = archive_read_next_header(a, &entry)) == ARCHIVE_OK) {
+      ++entry_count;
+      if (entry_count > 100000) {
+        error  = "archive contains too many entries";
+        failed = true;
+        break;
+      }
       const char *name = archive_entry_pathname(entry);
       if (!name)
         continue;
@@ -219,14 +241,21 @@ namespace {
 
       const std::filesystem::path name_path(name_str);
       if (name_path.is_absolute() ||
-          std::any_of(name_path.begin(), name_path.end(),
-                      [](const auto &part) { return part == ".."; })) {
+          std::any_of(name_path.begin(), name_path.end(), [](const auto &part) {
+            return part == "..";
+          })) {
         error  = "archive entry has an unsafe path: " + name_str;
         failed = true;
         break;
       }
 
-      auto dest_path = dest_dir / name_path;
+      auto dest_path             = dest_dir / name_path;
+      const std::string path_key = toLower(dest_path.lexically_normal().string());
+      if (!extracted_paths.insert(path_key).second) {
+        error  = "archive contains duplicate or case-colliding entry: " + name_str;
+        failed = true;
+        break;
+      }
 
       // Strip trailing slash from dir entries for consistent detection.
       // RAR/WinRAR stores directory entries WITHOUT a trailing slash - the
@@ -238,7 +267,7 @@ namespace {
         std::error_code ec;
         std::filesystem::create_directories(dest_path, ec);
         if (ec) {
-          error  = "cannot create directory " + dest_path.string() + ": " + ec.message();
+          error = "cannot create directory " + dest_path.string() + ": " + ec.message();
           failed = true;
           break;
         }
@@ -258,8 +287,8 @@ namespace {
       // Write file data
       std::ofstream out(dest_path, std::ios::binary);
       if (!out) {
-        error =
-            "cannot open for writing " + dest_path.string() + ": " + std::strerror(errno);
+        error  = "cannot open for writing " + dest_path.string() + ": " +
+                 std::strerror(errno);
         failed = true;
         break;
       }
@@ -269,7 +298,8 @@ namespace {
       while ((nread = archive_read_data(a, buf, sizeof(buf))) > 0) {
         out.write(buf, static_cast<std::streamsize>(nread));
         if (!out) {
-          error  = "write failed for " + dest_path.string() + ": " + std::strerror(errno);
+          error =
+              "write failed for " + dest_path.string() + ": " + std::strerror(errno);
           failed = true;
           break;
         }
@@ -288,6 +318,11 @@ namespace {
         break;
       }
       out.close();
+      if (!out) {
+        error  = "flush/close failed for " + dest_path.string();
+        failed = true;
+        break;
+      }
       report_progress();  // end of this file: keeps the bar moving on archives of many
                           // small files
 
@@ -300,9 +335,9 @@ namespace {
     // Loop ended not by reaching the end of the archive but on a header error
     // (corrupt/truncated archive) - report it instead of returning "success".
     if (!failed && r != ARCHIVE_EOF) {
-      error  = "archive header error in " + archive.string() + ": " +
-               archive_error_message(a) + " (errno " + std::to_string(archive_errno(a)) +
-               ")";
+      error = "archive header error in " + archive.string() + ": " +
+              archive_error_message(a) + " (errno " + std::to_string(archive_errno(a)) +
+              ")";
       failed = true;
     }
 
@@ -345,8 +380,8 @@ bool ArchiveExtractor::extract(const std::filesystem::path &archive,
   for (;;) {
     out_files.clear();
     std::string attempt_error;
-    const bool ok = extract_once(archive, dest_dir, out_files, attempt_error, on_progress,
-                                 session);
+    const bool ok =
+        extract_once(archive, dest_dir, out_files, attempt_error, on_progress, session);
     if (ok) {
       error.clear();
       return true;

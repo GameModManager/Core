@@ -77,7 +77,15 @@ std::filesystem::path LinuxPlatform::find_steam_root() const {
       home_path / ".local" / "share" / "Steam",
       home_path / ".steam" / "steam",
       home_path / ".steam" / "debian-installation",
+      home_path / ".var" / "app" / "com.valvesoftware.Steam" / ".local" / "share" /
+          "Steam",
+      home_path / "snap" / "steam" / "common" / ".local" / "share" / "Steam",
   };
+  if (const char *xdg = std::getenv("XDG_DATA_HOME"); xdg && xdg[0] != '\0') {
+    candidates.push_back(std::filesystem::path(xdg) / "Steam");
+  } else {
+    candidates.push_back(home_path / ".local" / "share" / "Steam");
+  }
 
   for (const auto &root : candidates) {
     auto vdf = root / "steamapps" / "libraryfolders.vdf";
@@ -149,6 +157,41 @@ std::vector<Platform::ProtonVersionInfo> LinuxPlatform::scan_proton_runners() co
         }
         current_tool.clear();
       }
+    }
+  }
+
+  // 3. Compatibility tools registered per user in compatibilitytools.d.
+  // Modern Steam/GE/UMU/CachyOS setups use this layout and do not place an
+  // entry in steamapps/compatibilitytool.vdf.
+  auto compat_dir = steam_root / "compatibilitytools.d";
+  std::error_code compat_ec;
+  if (std::filesystem::is_directory(compat_dir, compat_ec)) {
+    for (const auto &entry :
+         std::filesystem::directory_iterator(compat_dir, compat_ec)) {
+      if (!entry.is_directory())
+        continue;
+      const auto tool_vdf = entry.path() / "compatibilitytool.vdf";
+      if (!std::filesystem::exists(tool_vdf))
+        continue;
+      std::ifstream f(tool_vdf);
+      std::string display_name;
+      std::string line;
+      while (std::getline(f, line)) {
+        const auto start = line.find_first_not_of(" \t");
+        if (start == std::string::npos)
+          continue;
+        const auto trimmed = line.substr(start);
+        const auto key     = vdf_value_for_key(trimmed, "display_name");
+        if (!key.empty()) {
+          display_name = key;
+          break;
+        }
+      }
+      if (display_name.empty())
+        display_name = entry.path().filename().string();
+      const auto proton_bin = entry.path() / "proton";
+      if (std::filesystem::exists(proton_bin))
+        result.push_back({display_name, proton_bin});
     }
   }
 
@@ -246,8 +289,10 @@ std::string LinuxPlatform::read_steam_compat_tool(uint32_t appid) const {
     if (start != std::string::npos)
       trimmed = trimmed.substr(start);
 
-    // Look for "CompatToolOverrides"
-    if (trimmed.find("CompatToolOverrides") != std::string::npos) {
+    // New Steam layouts use CompatToolMapping; older layouts use
+    // CompatToolOverrides. Accept both.
+    if (trimmed.find("CompatToolOverrides") != std::string::npos ||
+        trimmed.find("CompatToolMapping") != std::string::npos) {
       in_compat_overrides = true;
       continue;
     }
@@ -281,6 +326,56 @@ LinuxPlatform::resolve_tool_dir(const std::string &tool_name) const {
   auto steam_root = find_steam_root();
   if (steam_root.empty())
     return {};
+
+  // compatibilitytools.d layout used by GE/CachyOS/UMU Proton installers.
+  auto compat_dir = steam_root / "compatibilitytools.d";
+  std::error_code ec;
+  if (std::filesystem::is_directory(compat_dir, ec)) {
+    auto norm = [](std::string value) {
+      std::string out;
+      for (char c : value) {
+        unsigned char uc = static_cast<unsigned char>(c);
+        if (std::isalnum(uc))
+          out.push_back(static_cast<char>(std::tolower(uc)));
+        else
+          out.push_back('-');
+      }
+      while (out.find("--") != std::string::npos) {
+        const auto pos = out.find("--");
+        out.replace(pos, 2, "-");
+      }
+      return out;
+    };
+    const std::string wanted = norm(tool_name);
+    for (const auto &entry : std::filesystem::directory_iterator(compat_dir, ec)) {
+      if (!entry.is_directory())
+        continue;
+      const std::string folder_name = entry.path().filename().string();
+      const std::string folder_norm = norm(folder_name);
+      std::string display_name;
+      std::ifstream f(entry.path() / "compatibilitytool.vdf");
+      std::string line;
+      while (std::getline(f, line)) {
+        const auto name = vdf_value_for_key(line, "display_name");
+        if (!name.empty()) {
+          display_name = name;
+          break;
+        }
+      }
+      const std::string display_norm = norm(display_name);
+      const bool cachyos_alias = (wanted.find("cachyos") != std::string::npos &&
+                                  (folder_norm.find("cachyos") != std::string::npos ||
+                                   display_norm.find("cachyos") != std::string::npos));
+      if (wanted == folder_norm || wanted == display_norm || cachyos_alias ||
+          (!wanted.empty() && folder_norm.find(wanted) != std::string::npos) ||
+          (!wanted.empty() && wanted.find(folder_norm) != std::string::npos) ||
+          (!wanted.empty() && display_norm.find(wanted) != std::string::npos) ||
+          (!wanted.empty() && wanted.find(display_norm) != std::string::npos)) {
+        if (std::filesystem::exists(entry.path() / "proton"))
+          return entry.path();
+      }
+    }
+  }
 
   auto vdf_path = steam_root / "steamapps" / "compatibilitytool.vdf";
   if (!std::filesystem::exists(vdf_path))
@@ -391,7 +486,9 @@ std::vector<std::filesystem::path> LinuxPlatform::steam_library_paths() const {
     while (std::getline(lf, line)) {
       auto val = vdf_value_for_key(line, "path");
       if (!val.empty()) {
-        paths.emplace_back(val);
+        std::error_code ec;
+        if (std::filesystem::is_directory(val, ec) && !ec)
+          paths.emplace_back(val);
       }
     }
   }
@@ -417,7 +514,7 @@ LinuxPlatform::prefix_user_dir(const std::filesystem::path &prefix) {
 
   // Proton prefixes use "steamuser" by default. Prefer it when present,
   // otherwise pick the first non-system user directory.
-  std::filesystem::path steamuser = users_dir / "steamuser";
+  const std::filesystem::path steamuser = users_dir / "steamuser";
   if (std::filesystem::is_directory(steamuser))
     return steamuser;
 
@@ -429,6 +526,7 @@ LinuxPlatform::prefix_user_dir(const std::filesystem::path &prefix) {
   };
 
   std::error_code ec;
+  std::filesystem::path fallback;
   for (const auto &entry : std::filesystem::directory_iterator(users_dir, ec)) {
     if (!entry.is_directory())
       continue;
@@ -437,10 +535,10 @@ LinuxPlatform::prefix_user_dir(const std::filesystem::path &prefix) {
       continue;
     if (name == "steamuser")
       return entry.path();
-    if (steamuser.empty())
-      steamuser = entry.path();
+    if (fallback.empty())
+      fallback = entry.path();
   }
-  return steamuser;
+  return fallback;
 }
 
 std::filesystem::path LinuxPlatform::game_documents_dir(uint32_t steam_appid) const {
@@ -820,12 +918,26 @@ namespace {
 static const char *NXM_DESKTOP_FILE = "gamemodmanager-nxm.desktop";
 static const char *NXM_DESKTOP_ID   = "gamemodmanager-nxm";
 
+static std::string handler_exec_command(const std::filesystem::path &exe,
+                                        const char *handler_arg) {
+  if (const char *appimage = std::getenv("APPIMAGE"); appimage && appimage[0]) {
+    return std::string("\"") + appimage + "\" " + handler_arg + " %u";
+  }
+  if (const char *flatpak = std::getenv("FLATPAK_ID"); flatpak && flatpak[0]) {
+    return std::string("flatpak run ") + flatpak + " " + handler_arg + " %u";
+  }
+  return "\"" + exe.string() + "\" " + handler_arg + " %u";
+}
+
 static std::filesystem::path nxm_desktop_path() {
   auto home = std::getenv("HOME");
   if (!home)
     return {};
-  return std::filesystem::path(home) / ".local" / "share" / "applications" /
-         NXM_DESKTOP_FILE;
+  const char *xdg = std::getenv("XDG_DATA_HOME");
+  auto data_dir   = (xdg && xdg[0] != '\0')
+                        ? std::filesystem::path(xdg)
+                        : std::filesystem::path(home) / ".local" / "share";
+  return data_dir / "applications" / NXM_DESKTOP_FILE;
 }
 
 bool LinuxPlatform::register_nxm_handler(const std::filesystem::path &exe_path) {
@@ -845,15 +957,13 @@ bool LinuxPlatform::register_nxm_handler(const std::filesystem::path &exe_path) 
   // NOT strip quotes, so a quoted path makes `xdg-mime query default` skip
   // this entry entirely and is_nxm_handler_registered() reports false even
   // when we are the default.
-  const std::string exe = exe_path.string();
-  const bool quote      = exe.find_first_of(" \t") != std::string::npos;
+  const std::string exec = handler_exec_command(exe_path, "--handle-nxm");
 
   f << "[Desktop Entry]\n"
     << "Type=Application\n"
     << "Name=GameModManager\n"
     << "Comment=Download Nexus Mods via nxm:// links\n"
-    << "Exec=" << (quote ? "\"" : "") << exe << (quote ? "\"" : "")
-    << " --handle-nxm %u\n"
+    << "Exec=" << exec << "\n"
     << "Terminal=false\n"
     << "MimeType=x-scheme-handler/nxm;\n"
     << "NoDisplay=true\n"
@@ -948,8 +1058,11 @@ static std::filesystem::path gmm_desktop_path() {
   auto home = std::getenv("HOME");
   if (!home)
     return {};
-  return std::filesystem::path(home) / ".local" / "share" / "applications" /
-         GMM_DESKTOP_FILE;
+  const char *xdg = std::getenv("XDG_DATA_HOME");
+  auto data_dir   = (xdg && xdg[0] != '\0')
+                        ? std::filesystem::path(xdg)
+                        : std::filesystem::path(home) / ".local" / "share";
+  return data_dir / "applications" / GMM_DESKTOP_FILE;
 }
 
 bool LinuxPlatform::register_gmm_handler(const std::filesystem::path &exe_path) {
@@ -966,15 +1079,13 @@ bool LinuxPlatform::register_gmm_handler(const std::filesystem::path &exe_path) 
 
   // Same quoting rule as register_nxm_handler: keep the path unquoted unless
   // it contains whitespace so xdg-mime can resolve this entry.
-  const std::string exe = exe_path.string();
-  const bool quote      = exe.find_first_of(" \t") != std::string::npos;
+  const std::string exec = handler_exec_command(exe_path, "--handle-gmm");
 
   f << "[Desktop Entry]\n"
     << "Type=Application\n"
     << "Name=GameModManager (gmm://)\n"
     << "Comment=Download mods via gmm:// links\n"
-    << "Exec=" << (quote ? "\"" : "") << exe << (quote ? "\"" : "")
-    << " --handle-gmm %u\n"
+    << "Exec=" << exec << "\n"
     << "Terminal=false\n"
     << "MimeType=x-scheme-handler/gmm;\n"
     << "NoDisplay=true\n"
@@ -1050,8 +1161,11 @@ static std::filesystem::path modl_desktop_path() {
   auto home = std::getenv("HOME");
   if (!home)
     return {};
-  return std::filesystem::path(home) / ".local" / "share" / "applications" /
-         MODL_DESKTOP_FILE;
+  const char *xdg = std::getenv("XDG_DATA_HOME");
+  auto data_dir   = (xdg && xdg[0] != '\0')
+                        ? std::filesystem::path(xdg)
+                        : std::filesystem::path(home) / ".local" / "share";
+  return data_dir / "applications" / MODL_DESKTOP_FILE;
 }
 
 bool LinuxPlatform::register_modl_handler(const std::filesystem::path &exe_path) {
@@ -1068,15 +1182,13 @@ bool LinuxPlatform::register_modl_handler(const std::filesystem::path &exe_path)
 
   // Same quoting rule as register_nxm_handler: only quote when the path
   // contains whitespace so xdg-mime can resolve this entry.
-  const std::string exe = exe_path.string();
-  const bool quote      = exe.find_first_of(" \t") != std::string::npos;
+  const std::string exec = handler_exec_command(exe_path, "--handle-modl");
 
   f << "[Desktop Entry]\n"
     << "Type=Application\n"
     << "Name=GameModManager (modl://)\n"
     << "Comment=Download mods via modl:// links (mod.pub and other sites)\n"
-    << "Exec=" << (quote ? "\"" : "") << exe << (quote ? "\"" : "")
-    << " --handle-modl %u\n"
+    << "Exec=" << exec << "\n"
     << "Terminal=false\n"
     << "MimeType=x-scheme-handler/modl;\n"
     << "NoDisplay=true\n"
@@ -1223,13 +1335,21 @@ std::string LinuxPlatform::current_protocol_handler(ProtocolHandler protocol) co
 
 // --- Free-function forms (see platform.h) ---
 
-std::string platform_id() { return LinuxPlatform().platform_name(); }
+std::string platform_id() {
+  return LinuxPlatform().platform_name();
+}
 
-std::filesystem::path find_steam_root() { return LinuxPlatform().find_steam_root(); }
+std::filesystem::path find_steam_root() {
+  return LinuxPlatform().find_steam_root();
+}
 
-std::filesystem::path default_cache_dir() { return LinuxPlatform().cache_dir(); }
+std::filesystem::path default_cache_dir() {
+  return LinuxPlatform().cache_dir();
+}
 
-std::filesystem::path find_wine() { return LinuxPlatform().find_wine(); }
+std::filesystem::path find_wine() {
+  return LinuxPlatform().find_wine();
+}
 
 bool register_protocol_handler(ProtocolHandler protocol,
                                const std::filesystem::path &exe_path) {
@@ -1498,10 +1618,10 @@ const char *dlerror_message() {
 }
 
 std::int64_t spawn_detached_process(const std::filesystem::path &executable,
-                                     const std::vector<std::string> &argv,
-                                     const std::filesystem::path &work_dir,
-                                     bool shell_fallback,
-                                     const std::filesystem::path &stderr_log_path) {
+                                    const std::vector<std::string> &argv,
+                                    const std::filesystem::path &work_dir,
+                                    bool shell_fallback,
+                                    const std::filesystem::path &stderr_log_path) {
   if (argv.empty() || executable.empty())
     return -1;
 

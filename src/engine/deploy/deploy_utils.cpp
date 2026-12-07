@@ -15,9 +15,15 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <exception>
+#include <mutex>
 #include <system_error>
 #include <thread>
 #include <unordered_set>
+#ifdef __linux__
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace engine {
 
@@ -84,6 +90,7 @@ namespace {
   struct ModSnapshot {
     std::string folder;
     bool root_override = false;
+    int priority       = 999999;
     std::vector<std::pair<std::filesystem::path, std::filesystem::path>> files;
   };
 
@@ -109,18 +116,34 @@ namespace {
     std::atomic<size_t> next{0};
     std::vector<std::thread> pool;
     pool.reserve(t);
-    for (unsigned int k = 0; k < t; ++k) {
-      pool.emplace_back([&fn, &next, n]() {
-        for (;;) {
-          size_t i = next.fetch_add(1, std::memory_order_relaxed);
-          if (i >= n)
-            break;
-          fn(i);
-        }
-      });
+    std::exception_ptr first_error;
+    std::mutex error_mutex;
+    try {
+      for (unsigned int k = 0; k < t; ++k) {
+        pool.emplace_back([&fn, &next, n, &first_error, &error_mutex]() {
+          for (;;) {
+            size_t i = next.fetch_add(1, std::memory_order_relaxed);
+            if (i >= n)
+              break;
+            try {
+              fn(i);
+            } catch (...) {
+              std::lock_guard<std::mutex> lock(error_mutex);
+              if (!first_error)
+                first_error = std::current_exception();
+              return;
+            }
+          }
+        });
+      }
+    } catch (...) {
+      first_error = std::current_exception();
     }
     for (auto &th : pool)
-      th.join();
+      if (th.joinable())
+        th.join();
+    if (first_error)
+      std::rethrow_exception(first_error);
   }
 
   // Persistent deploy ledger: target path -> source path of what's currently
@@ -133,19 +156,49 @@ namespace {
     return staging_dir / ".gmm_deploy_ledger";
   }
 
-  void save_ledger(const std::filesystem::path &ledger_file,
+  bool save_ledger(const std::filesystem::path &ledger_file,
                    const std::map<std::filesystem::path, std::filesystem::path> &m) {
     std::error_code ec;
     std::filesystem::path tmpp = ledger_file;
     tmpp += ".tmp";
     std::ofstream out(tmpp, std::ios::trunc);
     if (!out)
-      return;
+      return false;
     for (const auto &[t, s] : m)
       out << t.string() << '\t' << s.string() << '\n';
     out.flush();
+    if (!out)
+      return false;
     out.close();
+    if (!out.good())
+      return false;
+#ifdef __linux__
+    const int fd = ::open(tmpp.c_str(), O_RDONLY);
+    if (fd >= 0) {
+      if (::fsync(fd) != 0) {
+        ::close(fd);
+        return false;
+      }
+      ::close(fd);
+    } else {
+      return false;
+    }
+#endif
     std::filesystem::rename(tmpp, ledger_file, ec);
+    if (ec)
+      return false;
+#ifdef __linux__
+    const int dir_fd =
+        ::open(ledger_file.parent_path().c_str(), O_RDONLY | O_DIRECTORY);
+    if (dir_fd >= 0) {
+      if (::fsync(dir_fd) != 0) {
+        ::close(dir_fd);
+        return false;
+      }
+      ::close(dir_fd);
+    }
+#endif
+    return true;
   }
 
   // True when `p` is a strict descendant of `root` (same filesystem spelling).
@@ -162,30 +215,36 @@ namespace {
   // Targets the deploy already owns (present in old_ledger) are left alone: they
   // are mod artifacts, and a game overwrite of one (e.g. Pandora replacing a
   // deployed symlink with a generated .hkx) is derived data, not an original.
-  void backup_original(
+  bool backup_original(
       const std::filesystem::path &target, const std::filesystem::path &deploy_root,
       const std::filesystem::path &backup_root,
       const std::map<std::filesystem::path, std::filesystem::path> &old_ledger) {
     if (backup_root.empty() || is_within(target, backup_root))
-      return;
+      return true;
     std::error_code ec;
     if (!std::filesystem::exists(target, ec) || ec)
-      return;
+      return true;
     if (std::filesystem::is_symlink(target))
-      return;
+      return true;
     if (old_ledger.count(target))
-      return;
+      return true;
 
     const auto rel = target.lexically_relative(deploy_root);
     if (rel.empty())
-      return;
+      return false;
     const auto backup = backup_root / rel;
+    if (std::filesystem::exists(backup, ec) || ec)
+      return false;
     std::filesystem::create_directories(backup.parent_path(), ec);
+    if (ec)
+      return false;
     std::filesystem::rename(target, backup, ec);
     if (ec) {
       Logger::instance().error("deploy: failed to back up original " + target.string() +
                                " to " + backup.string() + ": " + ec.message());
+      return false;
     }
+    return true;
   }
 
   // Remove a deployed artifact (symlink or copied executable) and, when an
@@ -194,14 +253,31 @@ namespace {
   // remove_deployed_files. Returns false if any step failed.
   bool remove_and_restore(const std::filesystem::path &target,
                           const std::filesystem::path &deploy_root,
-                          const std::filesystem::path &backup_root) {
+                          const std::filesystem::path &backup_root,
+                          const std::filesystem::path &recorded_source = {}) {
     bool ok = true;
     std::error_code ec;
+    const auto rel =
+        target.lexically_normal().lexically_relative(deploy_root.lexically_normal());
+    if (rel.empty() || rel == "." || (rel.begin() != rel.end() && *rel.begin() == ".."))
+      return false;
     const auto st = std::filesystem::symlink_status(target, ec);
     if (ec) {
       ec.clear();
     } else if (st.type() != std::filesystem::file_type::not_found) {
-      std::filesystem::remove_all(target, ec);
+      if (std::filesystem::is_symlink(st) && !recorded_source.empty()) {
+        const auto actual_source = std::filesystem::read_symlink(target, ec);
+        if (ec ||
+            actual_source.lexically_normal() != recorded_source.lexically_normal()) {
+          Logger::instance().warn("deploy: refusing cleanup of changed target " +
+                                  target.string());
+          return false;
+        }
+      }
+      if (st.type() == std::filesystem::file_type::directory)
+        std::filesystem::remove_all(target, ec);
+      else
+        std::filesystem::remove(target, ec);
       if (ec) {
         Logger::instance().error("deploy: failed to remove " + target.string() + ": " +
                                  ec.message());
@@ -211,9 +287,6 @@ namespace {
     if (backup_root.empty() || is_within(target, backup_root))
       return ok;
 
-    const auto rel = target.lexically_relative(deploy_root);
-    if (rel.empty())
-      return ok;
     const auto backup = backup_root / rel;
     std::error_code rec;
     if (!std::filesystem::exists(backup, rec) || rec)
@@ -375,7 +448,10 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
   //     one meta.ini read per mod; cheap, single-threaded). ---------------
   std::vector<ModSnapshot> mods;
   for (const auto &entry : std::filesystem::directory_iterator(mods_dir, ec)) {
-    if (!entry.is_directory())
+    if (ec)
+      break;
+    std::error_code entry_ec;
+    if (!entry.is_directory(entry_ec) || entry_ec)
       continue;
 
     auto folder = entry.path().filename().string();
@@ -401,9 +477,7 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
     // staging root - the game root - instead of the data dir. A leading
     // Data/ folder inside such a mod lands in Data/ naturally.
     bool root_override = false;
-    // True when this folder is a mirror backup whose external source is
-    // still present (Workspace-0pi5): the backup stays out of the deploy.
-    bool mirror_backup_live = false;
+    int priority       = 999999;
     {
       std::error_code meta_ec;
       auto meta_ini = entry.path() / "meta.ini";
@@ -411,6 +485,8 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
         try {
           engine::ModMeta meta = engine::ModMeta::load_file(meta_ini);
           root_override        = meta.get("General", "rootOverride") == "1";
+          if (meta.priority() >= 0)
+            priority = meta.priority();
           // Hybrid games (Isaac-style, deploy_include_mod_id): mods deploy
           // into mods/<ModName>/, so a rootOverride flag would scatter a
           // managed (manually installed, workshop_id==0) mod's files into
@@ -425,21 +501,6 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
                 !meta.get("SteamWorkshop", "workshop_id").empty() ||
                 meta.get("GameModManager", "source_type") == "steam" ||
                 meta.get("GameModManager", "source_type") == "steam_workshop";
-            if (!is_workshop) {
-              // Fallback: folder name ending in _<digits> (Isaac workshop id).
-              const std::string &fn = folder;
-              auto us               = fn.rfind('_');
-              if (us != std::string::npos && us + 1 < fn.size()) {
-                bool all_digits = true;
-                for (size_t k = us + 1; k < fn.size(); ++k)
-                  if (!std::isdigit(static_cast<unsigned char>(fn[k]))) {
-                    all_digits = false;
-                    break;
-                  }
-                if (all_digits)
-                  is_workshop = true;
-              }
-            }
             if (!is_workshop)
               root_override = false;
           }
@@ -449,14 +510,15 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
         }
       }
     }
-    mods.push_back({folder, root_override, {}});
+    mods.push_back({folder, root_override, priority, {}});
   }
 
-  // Deterministic winner order: lexicographic folder order, LAST mod wins a
-  // contested target. The sequential version let directory_iterator order
-  // decide (arbitrary filesystem order); this fixes the seed of
-  // nondeterminism while keeping "later mod wins".
+  // Winner order follows the persisted mod-list priority (lower index = higher
+  // priority). Alphabetical folder name is the deterministic fallback only
+  // for mods with no valid priority.
   std::sort(mods.begin(), mods.end(), [](const ModSnapshot &a, const ModSnapshot &b) {
+    if (a.priority != b.priority)
+      return a.priority < b.priority;
     return a.folder < b.folder;
   });
 
@@ -527,6 +589,7 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
   };
 
   std::map<std::filesystem::path, std::filesystem::path> winners;  // target -> source
+  std::map<std::filesystem::path, int> winner_priorities;
 
   // One PathResolver per deploy root: its index is a cache derived from the
   // on-disk tree (the ledger stays the source of truth). CI games route
@@ -538,8 +601,14 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
   if (case_sensitive) {
     for (const auto &m : mods) {
       auto base = deploy_root_for(m);
-      for (const auto &[rel, source] : m.files)
-        winners[base / rel] = source;
+      for (const auto &[rel, source] : m.files) {
+        const auto target = base / rel;
+        auto it           = winner_priorities.find(target);
+        if (it == winner_priorities.end() || m.priority < it->second) {
+          winners[target]           = source;
+          winner_priorities[target] = m.priority;
+        }
+      }
     }
   } else {
     // Case-insensitive games: the resolver matches existing directory
@@ -571,11 +640,10 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
     // CI-equal filenames (0_Master.hxk vs 0_master.hxk) must collapse to
     // exactly ONE staged file, not land side-by-side. Fold the whole
     // target to a case-insensitive map key (PathResolver::normalize, the
-    // FULL variant: every component lowercased) so a collision erases the
-    // earlier-written on-disk target; the last mod in lexicographic folder
-    // order therefore wins the slot (matching the contested-target
-    // contract above) and its casing is what lands on disk.
+    // FULL variant: every component lowercased) so a collision keeps only
+    // the mod with the highest persisted list priority.
     std::map<std::string, std::filesystem::path> canonical;  // fold -> target
+    std::map<std::string, int> canonical_priority;
     for (const auto &m : mods) {
       auto base     = deploy_root_for(m);
       auto base_rel = base.lexically_relative(deploy_root);
@@ -584,10 +652,17 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
         const auto target     = resolver.resolve_dir(rel_against_root.string()) /
                                 std::filesystem::path(rel).filename();
         const std::string key = resolver.normalize(target.string());
-        if (auto it = canonical.find(key); it != canonical.end())
-          winners.erase(it->second);
-        canonical[key]  = target;
-        winners[target] = source;
+        auto existing         = canonical.find(key);
+        if (existing == canonical.end() || m.priority < canonical_priority[key]) {
+          if (existing != canonical.end()) {
+            winners.erase(existing->second);
+            winner_priorities.erase(existing->second);
+          }
+          canonical[key]            = target;
+          canonical_priority[key]   = m.priority;
+          winners[target]           = source;
+          winner_priorities[target] = m.priority;
+        }
       }
     }
   }
@@ -610,6 +685,17 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
         it != old_ledger.end() && it->second == source) {
       std::error_code stec;
       unchanged = std::filesystem::exists(target, stec) && !stec;
+      if (unchanged && is_executable_binary(source)) {
+        std::error_code src_ec, target_ec;
+        const auto src_stat    = std::filesystem::file_size(source, src_ec);
+        const auto target_stat = std::filesystem::file_size(target, target_ec);
+        const auto src_time    = std::filesystem::last_write_time(source, src_ec);
+        const auto target_time = std::filesystem::last_write_time(target, target_ec);
+        if (src_ec || target_ec)
+          unchanged = false;
+        else
+          unchanged = src_stat == target_stat && src_time == target_time;
+      }
     }
     if (!unchanged)
       work.push_back({target, source, false});
@@ -622,6 +708,8 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
 
   // --- Phase D: parallel link/unlink over the work list.
   int work_failed = 0;
+  std::map<std::filesystem::path, std::filesystem::path> failed_removals;
+  std::mutex failed_removals_mutex;
   if (!work.empty()) {
     std::atomic<int> done{0};
     std::atomic<int> failed{0};
@@ -634,12 +722,19 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
         // backup store, restore the original it displaced (a disabled
         // mod's file returns the game to its pre-deploy state instead
         // of leaving a hole).
-        ok = remove_and_restore(w.target, deploy_root, backup_root);
+        ok = remove_and_restore(w.target, deploy_root, backup_root,
+                                old_ledger.count(w.target) ? old_ledger.at(w.target)
+                                                           : w.source);
       } else {
         // Direct mode: park any real game file at the target before the
         // strategy overwrites it, so original files are never deleted.
-        backup_original(w.target, deploy_root, backup_root, old_ledger);
-        ok = strategy.deploy(w.source, w.target);
+        ok = backup_original(w.target, deploy_root, backup_root, old_ledger);
+        if (ok)
+          ok = strategy.deploy(w.source, w.target);
+      }
+      if (!ok && w.remove) {
+        std::lock_guard<std::mutex> lock(failed_removals_mutex);
+        failed_removals[w.target] = w.source;
       }
       if (!ok)
         failed.fetch_add(1, std::memory_order_relaxed);
@@ -653,7 +748,16 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
   }
 
   // --- Phase E: persist the ledger of what's now deployed.
-  save_ledger(ledger_file, winners);
+  auto ledger_to_save = winners;
+  for (const auto &[target, source] : failed_removals) {
+    if (auto it = old_ledger.find(target); it != old_ledger.end())
+      ledger_to_save[target] = it->second;
+  }
+  if (!save_ledger(ledger_file, ledger_to_save)) {
+    Logger::instance().error("deploy: failed to save deployment ledger " +
+                             ledger_file.string());
+    work_failed++;
+  }
 
   // --- Phase F: case-insensitive alias pass (overlay mode, Windows games
   // only). The overlay mount is case-sensitive, but the game resolves paths
@@ -716,18 +820,17 @@ bool remove_deployed_files(const path &game_dir, const path &backup_root,
     return true;
   }
 
-  std::vector<path> targets;
+  std::vector<std::pair<path, path>> targets;
   targets.reserve(ledger.size());
   for (const auto &[target, src] : ledger) {
-    (void)src;
-    targets.push_back(target);
+    targets.push_back({target, src});
   }
 
   std::atomic<int> done{0};
   std::atomic<int> failed{0};
   const int total = static_cast<int>(targets.size());
   run_parallel(targets.size(), num_threads, [&](size_t i) {
-    if (!remove_and_restore(targets[i], game_dir, backup_root))
+    if (!remove_and_restore(targets[i].first, game_dir, backup_root, targets[i].second))
       failed.fetch_add(1, std::memory_order_relaxed);
     int d = done.fetch_add(1, std::memory_order_relaxed) + 1;
     if (progress)

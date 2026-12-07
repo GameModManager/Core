@@ -715,7 +715,8 @@ void run_synthetic_fixture() {
   fs::create_directories(platform.local_appdata, ec);
 
   require(PluginDatabase::write_plugins_txt_for_launch(game, inst_root, "skyrim",
-                                                       489830, knowledge, &platform),
+                                                       489830, knowledge, &platform,
+                                                       PluginDatabase::kDefaultProfile),
           "launch write succeeds");
   const fs::path target =
       platform.local_appdata / "Skyrim Special Edition" / "Plugins.txt";
@@ -725,8 +726,9 @@ void run_synthetic_fixture() {
 
   // No localappdata_folder hook -> games without plugin support skip silently.
   engine::GameKnowledge no_plugins;
-  require(!PluginDatabase::write_plugins_txt_for_launch(game, inst_root, "isaac",
-                                                        250900, no_plugins, &platform),
+  require(!PluginDatabase::write_plugins_txt_for_launch(
+              game, inst_root, "isaac", 250900, no_plugins, &platform,
+              PluginDatabase::kDefaultProfile),
           "games without plugin support skip");
 
   // Band invariant: re-cased game-native ESMs stay force-loaded in the fixed

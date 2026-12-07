@@ -15,6 +15,7 @@
 #include <fstream>
 #include <map>
 #include <new>
+#include <set>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -75,13 +76,13 @@ namespace {
       uint32_t cp           = c;
       size_t extra          = 0;
       if (c >= 0xF0) {
-        cp   = c & 0x07u;
+        cp    = c & 0x07u;
         extra = 3;
       } else if (c >= 0xE0) {
-        cp   = c & 0x0Fu;
+        cp    = c & 0x0Fu;
         extra = 2;
       } else if (c >= 0xC0) {
-        cp   = c & 0x1Fu;
+        cp    = c & 0x1Fu;
         extra = 1;
       }
       ++i;
@@ -103,8 +104,8 @@ namespace {
   // library is done with them. The two callbacks 7-Zip genuinely owns - the
   // per-entry output stream and a multi-volume input stream - are separate
   // classes that do refcount properly.
-  template <class T> class ComHolder
-  {
+  template <class T>
+  class ComHolder {
   public:
     explicit ComHolder(T *p) : p_(p) {}
     ~ComHolder() { delete p_; }
@@ -125,8 +126,7 @@ namespace {
   // Two lifetimes, hence two classes: OwnedFileInStream is the archive this
   // function opened, which the holder destroys; FileInStream is the sibling
   // volume 7-Zip asks for, which 7-Zip releases and therefore has to refcount.
-  class FileInStreamBase : public IInStream, public CMyUnknownImp
-  {
+  class FileInStreamBase : public IInStream, public CMyUnknownImp {
   public:
     explicit FileInStreamBase(std::FILE *f) : file_(f) {}
     // The stream owns the handle it was handed, so the archive file is closed
@@ -170,8 +170,7 @@ namespace {
   };
 
   // The volume 7-Zip asked for by name. It took a reference and gives it back.
-  class FileInStream final : public FileInStreamBase
-  {
+  class FileInStream final : public FileInStreamBase {
   public:
     using FileInStreamBase::FileInStreamBase;
     Z7_COM_QI_BEGIN
@@ -185,15 +184,15 @@ namespace {
   // One output file. 7-Zip's GetStream hands back one of these per entry and
   // writes into it; the traversal guard runs before the file is created, so a
   // hostile entry name never reaches the filesystem.
-  class FileOutStream final : public ISequentialOutStream, public CMyUnknownImp
-  {
+  class FileOutStream final : public ISequentialOutStream, public CMyUnknownImp {
   public:
     // The one reference here is the one 7-Zip takes ownership of: it adopts
     // this stream from GetStream and releases it when the entry is written,
     // which is also what closes the handle in the destructor below.
     FileOutStream(std::FILE *f, int64_t &written, int64_t total,
-                  const ExtractProgressFn &on_progress)
-        : file_(f), written_(written), total_(total), on_progress_(on_progress) {
+                  const ExtractProgressFn &on_progress, bool &close_failed)
+        : file_(f), written_(written), total_(total), on_progress_(on_progress),
+          close_failed_(close_failed) {
       AddRef();
     }
 
@@ -201,10 +200,12 @@ namespace {
     // does not close its handle leaves a zero-length file on disk. 7-Zip
     // releases the stream once the entry is written, which lands here.
     ~FileOutStream() {
-      if (file_)
-        std::fclose(file_);
+      if (file_) {
+        if (std::fflush(file_) != 0 || std::fclose(file_) != 0)
+          close_failed_ = true;
+        file_ = nullptr;
+      }
     }
-
 
     Z7_COM_QI_BEGIN
     Z7_COM_QI_ENTRY_UNKNOWN(ISequentialOutStream)
@@ -242,13 +243,13 @@ namespace {
     int64_t &written_;
     int64_t total_;
     const ExtractProgressFn &on_progress_;
+    bool &close_failed_;
     int64_t last_reported_ = 0;
   };
 
   // The archive stream this function opened. Holder-owned, so its Release
   // balances the count 7-Zip hands out without ever destroying the object.
-  class OwnedFileInStream final : public FileInStreamBase
-  {
+  class OwnedFileInStream final : public FileInStreamBase {
   public:
     using FileInStreamBase::FileInStreamBase;
     Z7_COM_QI_BEGIN
@@ -270,8 +271,7 @@ namespace {
   class OpenCallback final : public IArchiveOpenCallback,
                              public IArchiveOpenVolumeCallback,
                              public ICryptoGetTextPassword,
-                             public CMyUnknownImp
-  {
+                             public CMyUnknownImp {
   public:
     OpenCallback(std::filesystem::path path,
                  const std::function<bool(const std::string &, std::string &)> &ask)
@@ -293,7 +293,9 @@ namespace {
     ULONG Release() noexcept override { return --_m_RefCount; }
 
     HRESULT SetTotal(const UInt64 *, const UInt64 *) noexcept override { return S_OK; }
-    HRESULT SetCompleted(const UInt64 *, const UInt64 *) noexcept override { return S_OK; }
+    HRESULT SetCompleted(const UInt64 *, const UInt64 *) noexcept override {
+      return S_OK;
+    }
 
     // A password was asked for and the user dismissed the prompt, or there was
     // no prompt to show. Returning E_ABORT is how a refusal reaches 7-Zip; the
@@ -308,7 +310,7 @@ namespace {
       if (!b)
         return E_OUTOFMEMORY;
       *password = b;
-      asked = true;
+      asked     = true;
       return S_OK;
     }
 
@@ -332,7 +334,7 @@ namespace {
       if (!name)
         return S_FALSE;
       const std::filesystem::path sibling = path_.parent_path() / to_utf8(name);
-      std::FILE *f = std::fopen(sibling.c_str(), "rb");
+      std::FILE *f                        = std::fopen(sibling.c_str(), "rb");
       if (!f)
         return S_FALSE;  // no such volume: S_FALSE is how the search stops
       FileInStream *stream = new (std::nothrow) FileInStream(f);
@@ -344,7 +346,7 @@ namespace {
       return S_OK;
     }
 
-    bool asked    = false;
+    bool asked   = false;
     bool refused = false;
 
   private:
@@ -357,17 +359,13 @@ namespace {
   // requested from here and not from the open callback.
   class ExtractCallback final : public IArchiveExtractCallback,
                                 public ICryptoGetTextPassword,
-                                public CMyUnknownImp
-  {
+                                public CMyUnknownImp {
   public:
     ExtractCallback(IInArchive *archive, const std::filesystem::path &dest,
                     const std::string &archive_name,
                     const std::function<bool(const std::string &, std::string &)> &ask,
                     const ExtractProgressFn &on_progress)
-        : archive_(archive),
-          dest_(dest),
-          archive_name_(archive_name),
-          ask_(ask),
+        : archive_(archive), dest_(dest), archive_name_(archive_name), ask_(ask),
           on_progress_(on_progress) {}
 
     Z7_COM_QI_BEGIN
@@ -428,18 +426,26 @@ namespace {
 
       const std::filesystem::path rel(name);
       if (rel.is_absolute() ||
-          std::any_of(rel.begin(), rel.end(), [](const auto &part) { return part == ".."; })) {
+          std::any_of(rel.begin(), rel.end(), [](const auto &part) {
+            return part == "..";
+          })) {
         set_error("archive entry has an unsafe path: " + name);
         return S_FALSE;
       }
 
       const bool is_dir = is_directory(index) || (!name.empty() && name.back() == '/');
       const std::filesystem::path dest_path = dest_ / rel;
+      const std::string key = engine::toLower(dest_path.lexically_normal().string());
+      if (!extracted_paths_.insert(key).second) {
+        set_error("archive contains duplicate or case-colliding entry: " + name);
+        return S_FALSE;
+      }
       if (is_dir) {
         std::error_code ec;
         std::filesystem::create_directories(dest_path, ec);
         if (ec) {
-          set_error("cannot create directory " + dest_path.string() + ": " + ec.message());
+          set_error("cannot create directory " + dest_path.string() + ": " +
+                    ec.message());
           return S_FALSE;
         }
         return S_OK;
@@ -448,8 +454,8 @@ namespace {
       std::error_code ec;
       std::filesystem::create_directories(dest_path.parent_path(), ec);
       if (ec) {
-        set_error("cannot create parent directory " + dest_path.parent_path().string() + ": " +
-                  ec.message());
+        set_error("cannot create parent directory " + dest_path.parent_path().string() +
+                  ": " + ec.message());
         return S_FALSE;
       }
 
@@ -458,7 +464,8 @@ namespace {
         set_error("cannot open for writing " + dest_path.string());
         return S_FALSE;
       }
-      FileOutStream *stream = new (std::nothrow) FileOutStream(f, bytes_written_, total_, on_progress_);
+      FileOutStream *stream = new (std::nothrow)
+          FileOutStream(f, bytes_written_, total_, on_progress_, close_failed_);
       if (!stream) {
         std::fclose(f);
         return E_OUTOFMEMORY;
@@ -482,7 +489,7 @@ namespace {
       if (!b)
         return E_OUTOFMEMORY;
       *password = b;
-      asked = true;
+      asked     = true;
       return S_OK;
     }
 
@@ -512,6 +519,7 @@ namespace {
     }
 
     const std::string &error() const { return error_; }
+    bool close_failed() const { return close_failed_; }
     void set_error(std::string e) {
       if (error_.empty())
         error_ = std::move(e);
@@ -523,7 +531,7 @@ namespace {
   private:
     bool is_directory(UInt32 index) const {
       PROPVARIANT pv;
-      pv.vt = VT_EMPTY;
+      pv.vt          = VT_EMPTY;
       const bool dir = SUCCEEDED(archive_->GetProperty(index, kpidIsDir, &pv)) &&
                        pv.vt == VT_BOOL && pv.boolVal == VARIANT_TRUE;
       VariantClear(&pv);
@@ -535,11 +543,13 @@ namespace {
     std::string archive_name_;
     const std::function<bool(const std::string &, std::string &)> &ask_;
     const ExtractProgressFn &on_progress_;
+    bool close_failed_     = false;
     int64_t bytes_written_ = 0;
     int64_t total_         = 0;
     std::string error_;
     std::map<UInt32, ExtractedFile> entries_;
     std::vector<std::filesystem::path> created_;
+    std::set<std::string> extracted_paths_;
   };
 
   // The declared total, summed from the entry headers the same way the
@@ -639,8 +649,8 @@ namespace {
   // routing decision and the handler lookup. RAR carries either generation's
   // signature in its first 8 bytes; 7z has a fixed 6-byte magic.
   struct Signature {
-    bool rar  = false;
-    bool rar5 = false;
+    bool rar     = false;
+    bool rar5    = false;
     bool seven_z = false;
   };
 
@@ -651,9 +661,10 @@ namespace {
       return sig;
     char magic[8] = {};
     f.read(magic, sizeof(magic));
-    const std::streamsize got = f.gcount();
-    static constexpr char kRar4[7] = {'R', 'a', 'r', '!', '\x1a', '\x07', '\x00'};
-    static constexpr char kRar5[8] = {'R', 'a', 'r', '!', '\x1a', '\x07', '\x01', '\x00'};
+    const std::streamsize got        = f.gcount();
+    static constexpr char kRar4[7]   = {'R', 'a', 'r', '!', '\x1a', '\x07', '\x00'};
+    static constexpr char kRar5[8]   = {'R',    'a',    'r',    '!',
+                                        '\x1a', '\x07', '\x01', '\x00'};
     static constexpr char kSevenZ[6] = {'7', 'z', '\xBC', '\xAF', '\x27', '\x1C'};
     if (got >= 7 && std::memcmp(magic, kRar4, 7) == 0)
       sig.rar = true;
@@ -693,12 +704,12 @@ std::string sevenzip_handler_for(const std::filesystem::path &archive) {
   return {};
 }
 
-bool extract_with_sevenzip(const std::filesystem::path &archive,
-                           const std::filesystem::path &dest_dir,
-                           std::vector<ExtractedFile> &out_files, std::string &error,
-                           const ExtractProgressFn &on_progress,
-                           const std::function<bool(const std::string &archive_name,
-                                                    std::string &passphrase)> &ask_password) {
+bool extract_with_sevenzip(
+    const std::filesystem::path &archive, const std::filesystem::path &dest_dir,
+    std::vector<ExtractedFile> &out_files, std::string &error,
+    const ExtractProgressFn &on_progress,
+    const std::function<bool(const std::string &archive_name, std::string &passphrase)>
+        &ask_password) {
   error.clear();
   out_files.clear();
 
@@ -715,7 +726,8 @@ bool extract_with_sevenzip(const std::filesystem::path &archive,
   }
 
   IInArchive *in_archive = nullptr;
-  if (FAILED(CreateObject(&clsid, &IID_IInArchive, reinterpret_cast<void **>(&in_archive))) ||
+  if (FAILED(CreateObject(&clsid, &IID_IInArchive,
+                          reinterpret_cast<void **>(&in_archive))) ||
       !in_archive) {
     error = "7-Zip could not create its " + handler_name + " reader";
     return false;
@@ -759,8 +771,15 @@ bool extract_with_sevenzip(const std::filesystem::path &archive,
     // successful install that installed nothing.
     in_archive->Close();
     in_archive->Release();
-    error = archive.filename().string() +
-            " contains no entries - it is empty or corrupt";
+    error =
+        archive.filename().string() + " contains no entries - it is empty or corrupt";
+    out_files.clear();
+    return false;
+  }
+  if (num_items > 100000) {
+    in_archive->Close();
+    in_archive->Release();
+    error = "archive contains too many entries";
     out_files.clear();
     return false;
   }
@@ -768,9 +787,16 @@ bool extract_with_sevenzip(const std::filesystem::path &archive,
   // Header walk for the progress total, the same shape as the libarchive
   // pre-pass: it costs one property read per entry and no data.
   const int64_t total = on_progress ? sum_entry_sizes(in_archive) : -1;
+  if (total > 100LL * 1024 * 1024 * 1024) {
+    in_archive->Close();
+    in_archive->Release();
+    error = "archive is too large to extract safely";
+    out_files.clear();
+    return false;
+  }
 
-  ComHolder<ExtractCallback> extract_cb(
-      new ExtractCallback(in_archive, dest_dir, archive_name, ask_password, on_progress));
+  ComHolder<ExtractCallback> extract_cb(new ExtractCallback(
+      in_archive, dest_dir, archive_name, ask_password, on_progress));
   extract_cb->set_total(total);
   hr = in_archive->Extract(nullptr, static_cast<UInt32>(-1), 0, extract_cb.get());
 
@@ -781,11 +807,13 @@ bool extract_with_sevenzip(const std::filesystem::path &archive,
   // from the caller's point of view: the entries written so far are removed and
   // the file list is dropped, so a failed extraction never leaves a partially
   // written mod behind or reports files that are not there.
-  if (!extract_cb->error().empty() ||
+  if (!extract_cb->error().empty() || extract_cb->close_failed() ||
       extract_cb->operation_result != NArchive::NExtract::NOperationResult::kOK ||
       extract_cb->refused || FAILED(hr)) {
     if (!extract_cb->error().empty())
       error = extract_cb->error();
+    else if (extract_cb->close_failed())
+      error = "7-Zip output flush/close failed";
     else if (extract_cb->refused)
       // The prompt was refused partway through, so the entries after it were
       // never written. Reported as a reason, and the caller turns it into a

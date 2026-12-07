@@ -122,26 +122,86 @@ static int is_under_game_dir(const char *path) {
   return c == '/' || c == '\0';
 }
 
-static char *rewrite_path(const char *path) {
-  if (!path || !gmm_game_dir || !is_under_game_dir(path))
+static char *normalize_absolute_path(const char *path) {
+  if (!path || path[0] != '/')
     return NULL;
-  const char *rel = path + gmm_game_dir_len;
+  char *resolved = realpath(path, NULL);
+  if (resolved)
+    return resolved;
+
+  size_t len = strlen(path);
+  char *out = (char *)malloc(len + 1);
+  if (!out)
+    return NULL;
+  size_t out_len = 0;
+  out[out_len++] = '/';
+  const char *p = path;
+  while (*p) {
+    while (*p == '/')
+      ++p;
+    if (!*p)
+      break;
+    const char *start = p;
+    while (*p && *p != '/')
+      ++p;
+    size_t comp_len = (size_t)(p - start);
+    if (comp_len == 1 && start[0] == '.')
+      continue;
+    if (comp_len == 2 && start[0] == '.' && start[1] == '.') {
+      while (out_len > 1) {
+        --out_len;
+        if (out[out_len] == '/')
+          break;
+      }
+      continue;
+    }
+    if (out_len > 1)
+      out[out_len++] = '/';
+    memcpy(out + out_len, start, comp_len);
+    out_len += comp_len;
+  }
+  if (out_len > 1 && out[out_len - 1] == '/')
+    --out_len;
+  out[out_len] = '\0';
+  return out;
+}
+
+static char *rewrite_path(const char *path) {
+  if (!path || !gmm_game_dir)
+    return NULL;
+  char *normalized = normalize_absolute_path(path);
+  if (!normalized)
+    return NULL;
+  if (!is_under_game_dir(normalized)) {
+    free(normalized);
+    return NULL;
+  }
+  const char *rel = normalized + gmm_game_dir_len;
   if (*rel == '/')
     rel++;
   size_t new_len = gmm_overwrite_dir_len + 1 + strlen(rel) + 1;
   char *newpath = (char *)malloc(new_len);
-  if (!newpath)
+  if (!newpath) {
+    free(normalized);
     return NULL;
+  }
   snprintf(newpath, new_len, "%s/%s", gmm_overwrite_dir, rel);
+  free(normalized);
   return newpath;
 }
 
 static char *resolve_under_game_dir(const char *path) {
-  size_t len = gmm_game_dir_len + 1 + strlen(path) + 1;
+  char cwd[4096];
+  if (path[0] == '/') {
+    return rewrite_path(path);
+  }
+  if (!getcwd(cwd, sizeof(cwd)))
+    return NULL;
+  size_t len = strlen(cwd) + 1 + strlen(path) + 1;
   char *full = (char *)malloc(len);
   if (!full)
     return NULL;
-  snprintf(full, len, "%s/%s", gmm_game_dir, path);
+  snprintf(full, len, "%s/%s", cwd, path);
   char *result = rewrite_path(full);
   free(full);
   return result;
@@ -160,6 +220,16 @@ static int ensure_parent_dir(const char *path) {
   if (!copy)
     return -1;
 
+  char *last = strrchr(copy, '/');
+  if (!last) {
+    free(copy);
+    return 0;
+  }
+  if (last == copy) {
+    free(copy);
+    return 0;
+  }
+  *last = '\0';
   char *p = copy + 1;
   while (*p) {
     if (*p == '/') {
@@ -170,7 +240,7 @@ static int ensure_parent_dir(const char *path) {
       }
       *p = '/';
     }
-    p++;
+    ++p;
   }
   if (real_mkdir(copy, 0755) != 0 && errno != EEXIST) {
     free(copy);
@@ -178,6 +248,47 @@ static int ensure_parent_dir(const char *path) {
   }
   free(copy);
   return 0;
+}
+
+static int copy_up(const char *source, const char *destination) {
+  if (!real_open)
+    real_open = (real_open_t)dlsym(RTLD_NEXT, "open");
+  if (ensure_parent_dir(destination) != 0)
+    return -1;
+  int src = real_open(source, O_RDONLY, 0);
+  if (src < 0)
+    return -1;
+  int dst = real_open(destination, O_WRONLY | O_CREAT | O_EXCL, 0644);
+  if (dst < 0) {
+    close(src);
+    if (errno == EEXIST)
+      return 0;
+    return -1;
+  }
+  char buffer[8192];
+  ssize_t count;
+  int result = 0;
+  while ((count = read(src, buffer, sizeof(buffer))) > 0) {
+    ssize_t written = 0;
+    while (written < count) {
+      ssize_t n = write(dst, buffer + written, (size_t)(count - written));
+      if (n <= 0) {
+        result = -1;
+        break;
+      }
+      written += n;
+    }
+    if (result != 0)
+      break;
+  }
+  if (count < 0)
+    result = -1;
+  close(src);
+  if (close(dst) != 0)
+    result = -1;
+  if (result != 0)
+    unlink(destination);
+  return result;
 }
 
 int open(const char *path, int flags, ...) {
@@ -194,6 +305,12 @@ int open(const char *path, int flags, ...) {
     int is_write = (flags & (O_CREAT | O_WRONLY | O_RDWR));
     if (is_write) {
       ensure_parent_dir(rw);
+      if (!(flags & O_TRUNC) && (flags & (O_WRONLY | O_RDWR))) {
+        struct stat st;
+        struct stat rwst;
+        if (stat(rw, &rwst) != 0 && stat(path, &st) == 0 && S_ISREG(st.st_mode))
+          copy_up(path, rw);
+      }
       int ret = real_open(rw, flags, mode);
       gmm_log("W %s -> %s (fd=%d)", path, rw, ret);
       free(rw);
@@ -237,6 +354,12 @@ int openat(int dirfd, const char *path, int flags, ...) {
     int is_write = (flags & (O_CREAT | O_WRONLY | O_RDWR));
     if (is_write) {
       ensure_parent_dir(rw);
+      if (!(flags & O_TRUNC) && (flags & (O_WRONLY | O_RDWR))) {
+        struct stat st;
+        struct stat rwst;
+        if (stat(rw, &rwst) != 0 && stat(path, &st) == 0 && S_ISREG(st.st_mode))
+          copy_up(path, rw);
+      }
       int ret = real_openat(AT_FDCWD, rw, flags, mode);
       gmm_log("W %s -> %s (fd=%d)", path, rw, ret);
       free(rw);

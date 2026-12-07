@@ -132,3 +132,58 @@ TEST_CASE("launch env points STEAM_COMPAT_DATA_PATH at secondary compatdata",
                         ("gmm_proton_prefix_" + std::to_string(::getpid()))) /
                            "secondary" / "steamapps" / "compatdata" / "377160");
 }
+
+TEST_CASE("compatibilitytools.d resolves a per-game Steam runner", "[engine]") {
+  const fs::path root =
+      fs::temp_directory_path() / ("gmm_compat_tools_" + std::to_string(::getpid()));
+  fs::remove_all(root);
+  const fs::path steam_root = root / ".local" / "share" / "Steam";
+  fs::create_directories(steam_root / "steamapps");
+  {
+    std::ofstream f(steam_root / "steamapps" / "libraryfolders.vdf");
+    f << "\"libraryfolders\"\n{\n";
+    f << "  \"0\"\n  {\n    \"path\"    \"" << steam_root.string() << "\"\n  }\n";
+    f << "}\n";
+  }
+  fs::create_directories(steam_root / "compatibilitytools.d" / "Proton-CachyOS Latest");
+  {
+    std::ofstream f(steam_root / "compatibilitytools.d" / "Proton-CachyOS Latest" /
+                    "compatibilitytool.vdf");
+    f << "\"compatibilitytools\"\n{\n"
+         "\"compat_tools\"\n{\n"
+         "\"Proton-CachyOS Latest\"\n{\n"
+         "\"display_name\" \"Proton-CachyOS Latest\"\n"
+         "\"install_path\" \".\"\n"
+         "}\n}\n}\n";
+  }
+  std::ofstream(steam_root / "compatibilitytools.d" / "Proton-CachyOS Latest" /
+                "proton");
+  {
+    fs::create_directories(steam_root / "config");
+    std::ofstream f(steam_root / "config" / "config.vdf");
+    f << "\"InstallConfigStore\"\n{\n"
+         "\"Software\"\n{\n"
+         "\"Valve\"\n{\n"
+         "\"Steam\"\n{\n"
+         "\"CompatToolMapping\"\n{\n"
+         "\"489830\"\n{\n"
+         "\"name\" \"proton-cachyos-slr\"\n"
+         "\"config\" \"\"\n"
+         "\"priority\" \"250\"\n"
+         "}\n}\n}\n}\n}\n}\n";
+  }
+  ::setenv("HOME", (root).c_str(), 1);
+  ::setenv("XDG_DATA_HOME", (root / ".local" / "share").c_str(), 1);
+
+  engine::LinuxPlatform platform;
+  REQUIRE(platform.find_steam_root() == steam_root);
+  REQUIRE(fs::is_directory(steam_root / "compatibilitytools.d"));
+  REQUIRE(fs::exists(steam_root / "compatibilitytools.d" / "Proton-CachyOS Latest" /
+                     "proton"));
+  const auto runners = platform.enumerate_proton_versions();
+  REQUIRE(!runners.empty());
+  REQUIRE(platform.find_proton_named("Proton-CachyOS Latest").filename() == "proton");
+  REQUIRE(platform.find_proton_for_game(489830) ==
+          steam_root / "compatibilitytools.d" / "Proton-CachyOS Latest" / "proton");
+  fs::remove_all(root);
+}

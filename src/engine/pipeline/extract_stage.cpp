@@ -53,10 +53,20 @@ bool ExtractStage::execute(Mod &mod, PipelineContext &ctx) {
           ? (archive_path.parent_path() / (archive_path.stem().string() + "_tmp"))
           : (ctx.mods_dir.parent_path() / ".gmm_install_tmp");
   std::error_code ec;
+  // Never reuse contents left by a crash or interrupted install.
+  if (std::filesystem::exists(staging_dir, ec))
+    std::filesystem::remove_all(staging_dir, ec);
+  if (ec) {
+    ctx.error_message = "cannot clear the staging directory " + staging_dir.string() +
+                        ": " + ec.message();
+    Logger::instance().error("ExtractStage: failed to clear staging dir " +
+                             staging_dir.string() + ": " + ec.message());
+    return false;
+  }
   std::filesystem::create_directories(staging_dir, ec);
   if (ec) {
-    ctx.error_message =
-        "cannot create the staging directory " + staging_dir.string() + ": " + ec.message();
+    ctx.error_message = "cannot create the staging directory " + staging_dir.string() +
+                        ": " + ec.message();
     Logger::instance().error("ExtractStage: failed to create staging dir " +
                              staging_dir.string() + ": " + ec.message());
     return false;
@@ -206,11 +216,23 @@ bool ExtractStage::execute(Mod &mod, PipelineContext &ctx) {
           auto prefix_dir = staging_dir / common_prefix;
           if (std::filesystem::exists(prefix_dir)) {
             std::error_code ec2;
+            bool move_failed = false;
             for (auto &entry : std::filesystem::directory_iterator(prefix_dir)) {
               auto dest = staging_dir / entry.path().filename();
               std::filesystem::rename(entry.path(), dest, ec2);
+              if (ec2) {
+                move_failed = true;
+                break;
+              }
             }
-            std::filesystem::remove_all(prefix_dir, ec2);
+            if (!move_failed)
+              std::filesystem::remove_all(prefix_dir, ec2);
+            if (move_failed || ec2) {
+              ctx.error_message = "could not flatten the extracted wrapper folder " +
+                                  prefix_dir.string();
+              Logger::instance().error(ctx.error_message);
+              return false;
+            }
           }
         }
       }

@@ -92,7 +92,20 @@ GameDetector::find_app_install(const std::filesystem::path &library_folder,
   if (!installdir || installdir->empty())
     return std::nullopt;
 
-  return library_folder / "common" / *installdir;
+  const auto install_path = library_folder / "common" / *installdir;
+  std::error_code ec;
+  if (!std::filesystem::is_directory(install_path, ec) || ec)
+    return std::nullopt;
+  if (auto state = parse_acf_value(content, "StateFlags"); state) {
+    try {
+      const unsigned long flags = std::stoul(*state);
+      if ((flags & 4u) == 0)
+        return std::nullopt;
+    } catch (...) {
+      return std::nullopt;
+    }
+  }
+  return install_path;
 }
 
 std::optional<std::string> GameDetector::parse_acf_value(const std::string &acf_content,

@@ -133,10 +133,33 @@ bool FomodConditionTester::testGameDependency(
   const auto gameVersion = mGameVersionProvider->game_version();
   Logger::instance().debug("Comparing condition version " + gameDependency.version +
                            " against " + gameVersion);
-  if (gameDependency.version <= gameVersion) {
-    Logger::instance().debug("Version matches!");
+  auto numeric_components = [](const std::string &v) {
+    std::vector<uint64_t> parts;
+    size_t pos = 0;
+    while (pos <= v.size()) {
+      size_t dot       = v.find('.', pos);
+      std::string part = v.substr(pos, dot == std::string::npos ? dot : dot - pos);
+      try {
+        parts.push_back(std::stoull(part));
+      } catch (...) {
+        parts.push_back(0);
+      }
+      if (dot == std::string::npos)
+        break;
+      pos = dot + 1;
+    }
+    return parts;
+  };
+  auto required      = numeric_components(gameDependency.version);
+  auto actual        = numeric_components(gameVersion);
+  const size_t count = std::max(required.size(), actual.size());
+  for (size_t i = 0; i < count; ++i) {
+    const uint64_t left  = i < required.size() ? required[i] : 0;
+    const uint64_t right = i < actual.size() ? actual[i] : 0;
+    if (left != right)
+      return left <= right;
   }
-  return gameDependency.version <= gameVersion;
+  return true;
 }
 
 FileDependencyTypeEnum

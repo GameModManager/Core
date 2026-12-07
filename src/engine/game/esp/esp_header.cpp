@@ -85,17 +85,6 @@ EspHeaderInfo read_esp_header(const std::filesystem::path &file_path) {
       while (!desc.empty() && desc.back() == '\0')
         desc.pop_back();
       info.description = std::move(desc);
-    } else if (std::strcmp(type, "DATA") == 0 && size >= 4) {
-      // Some tools write the ESL/ESH/localized bits in the TES4 DATA
-      // subrecord instead of the record header. OR them in so both
-      // conventions are accepted.
-      const uint32_t data_flags = le32(data.data() + pos);
-      if (data_flags & 0x0200u)
-        info.is_light = true;
-      if (data_flags & 0x0400u)
-        info.is_medium = true;
-      if (data_flags & 0x0080u)
-        info.localized = true;
     }
     pos += size;
   }

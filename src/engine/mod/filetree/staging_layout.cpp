@@ -159,15 +159,24 @@ normalize_staging_root(const std::filesystem::path &staging_root,
   // root, then drop the wrapper (MO2's install() detach+merge, on disk).
   for (const auto &wrapper_name : result.peel_chain) {
     const auto wrapper = staging_root / wrapper_name;
+    std::vector<std::filesystem::path> children;
     for (auto it = std::filesystem::directory_iterator(wrapper, ec);
          it != std::filesystem::directory_iterator(); it.increment(ec)) {
       if (ec)
         break;
-      std::filesystem::rename(it->path(), staging_root / it->path().filename(), ec);
-      if (ec)
-        break;
+      children.push_back(it->path());
     }
-    std::filesystem::remove_all(wrapper, ec);
+    bool move_failed = ec.value() != 0;
+    for (const auto &child : children) {
+      ec.clear();
+      std::filesystem::rename(child, staging_root / child.filename(), ec);
+      if (ec) {
+        move_failed = true;
+        break;
+      }
+    }
+    if (!move_failed)
+      std::filesystem::remove_all(wrapper, ec);
   }
 
   // Merge a DataText data dir (<root>/<data_folder_name>/* -> <root>).

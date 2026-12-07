@@ -7,9 +7,7 @@
 //      (the calls arrive from the worker threads, so their order is not part
 //      of the contract).
 //   2. A contested target (two enabled mods shipping the same relative path)
-//      is won deterministically by the LAST mod in lexicographic folder order
-//      (the sequential executor let directory_iterator order decide — arbitrary
-//      filesystem order).
+//      is won by the mod with the lowest persisted mod-list priority.
 //   3. Incremental redeploys stay O(Δ): an unchanged re-run touches zero files
 //      (ledger diff), and disabling a mod unlinks its now-stale staged files
 //      (re-pointing a contested target to its new winner).
@@ -126,19 +124,20 @@ TEST_CASE("deploy parallel", "[engine]") {
   check(!dones.empty() && dones.back() == 80, "progress completes at the total");
 
   // --- 2) Deterministic conflict winner: ModZ and ModA both ship
-  // conflict.txt; ModZ also ships a unique zonly.txt. Last lexicographic
-  // folder wins -> ModZ.
+  // conflict.txt; ModA has the lower priority and wins despite ModZ's folder name.
   write_file(mods / "ModZ" / "conflict.txt", "zzz");
   write_file(mods / "ModA" / "conflict.txt", "aaa");
   write_file(mods / "ModZ" / "zonly.txt", "x");
+  write_file(mods / "ModZ" / "meta.ini", "[GameModManager]\npriority=10\n");
+  write_file(mods / "ModA" / "meta.ini", "[GameModManager]\npriority=0\n");
   ok = engine::deploy_all_enabled_mods_parallel(mods, staging, "Data", false, "", true,
                                                 4);
   check(ok, "conflict redeploy succeeds");
   check(fs::is_symlink(staging / "Data" / "conflict.txt"), "contested target deployed");
   if (fs::is_symlink(staging / "Data" / "conflict.txt"))
     check(fs::read_symlink(staging / "Data" / "conflict.txt") ==
-              mods / "ModZ" / "conflict.txt",
-          "lexicographically-last mod wins the contested target");
+              mods / "ModA" / "conflict.txt",
+          "highest mod-list priority wins the contested target");
   check(fs::is_symlink(staging / "Data" / "zonly.txt"),
         "unique file of the winner deployed");
 
@@ -180,8 +179,8 @@ TEST_CASE("deploy parallel", "[engine]") {
   check(fs::is_symlink(staging / "Data" / "zonly.txt"), "re-enabled mod's file back");
   if (fs::is_symlink(staging / "Data" / "conflict.txt"))
     check(fs::read_symlink(staging / "Data" / "conflict.txt") ==
-              mods / "ModZ" / "conflict.txt",
-          "contested target won by the re-enabled mod again");
+              mods / "ModA" / "conflict.txt",
+          "contested target stays won by the higher-priority mod");
 
   // --- 4) Include-mod-id layout under parallelism: each mod gets its own
   // Data/<folder>/ subtree, so even contested paths coexist.
