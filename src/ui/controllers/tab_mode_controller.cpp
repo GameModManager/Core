@@ -210,7 +210,8 @@ void TabModeController::route_instance_options() {
   auto *content = new InstanceOptionsWidget(
       w_->platform_, w_->plugin_loader_, params.game_id, params.game_name,
       params.game_dir, params.steam_appid, params.instance_root, params.current_runner,
-      params.deploy_strategy, params.deploy_config, w_);
+      params.deploy_strategy, params.deploy_config,
+      params.selected_executable_is_windows, params.executable_environment, w_);
   // The deploy management section must flush the deferred disable queue before
   // Force re-deploy / Remove, exactly like the launch path does (the deploy
   // reads on-disk sentinels, so queued toggles must be applied first).

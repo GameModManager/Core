@@ -2003,6 +2003,11 @@ InstanceOptionsParams LaunchController::instance_options_params() const {
   p.deploy_config =
       engine::deploy_config_for(w_->current_instance_root_, w_->current_game_dir_,
                                 knowledge, w_->current_game_id_);
+  const auto current_entry = w_->right_panel_->exec_controls()->current_entry();
+  p.selected_executable_is_windows =
+      current_entry.path.endsWith(QStringLiteral(".exe"), Qt::CaseInsensitive);
+  for (const auto &value : current_entry.environment)
+    p.executable_environment.push_back(value.toStdString());
   p.valid = true;
   return p;
 }
@@ -2023,10 +2028,10 @@ void LaunchController::show_instance_options() {
   if (p.game_dir.empty())
     p = instance_options_params();  // re-read with the freshly picked dir
 
-  ui::InstanceOptionsDialog dlg(w_->platform_, w_->plugin_loader_, p.game_id,
-                                p.game_name, p.game_dir, p.steam_appid, p.instance_root,
-                                p.current_runner, p.deploy_strategy, p.deploy_config,
-                                w_);
+  ui::InstanceOptionsDialog dlg(
+      w_->platform_, w_->plugin_loader_, p.game_id, p.game_name, p.game_dir,
+      p.steam_appid, p.instance_root, p.current_runner, p.deploy_strategy,
+      p.deploy_config, p.selected_executable_is_windows, p.executable_environment, w_);
   // The deploy management section must flush the deferred disable queue before
   // Force re-deploy / Remove, exactly like the launch path does (the deploy
   // reads on-disk sentinels, so queued toggles must be applied first).

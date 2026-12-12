@@ -13,6 +13,7 @@
 
 #include "engine/log/logger.h"
 #include "engine/profile/safe_write_file.h"
+#include "engine/util/process_utils.h"
 #include "engine/util/fs_utils.h"
 #include "engine/deploy/launch/overlay_launcher.h"
 #include "platform/platform.h"
@@ -736,6 +737,37 @@ TEST_CASE("spawn_detached_process execs the executable, not argv[0]", "[platform
   REQUIRE(read_file(out).find("not-on-path-probe") != std::string::npos);
 
   fs::remove_all(dir);
+}
+
+TEST_CASE("internal environment overrides are restored for child processes",
+          "[platform][environment]") {
+  constexpr const char *name = "GMM_TEST_INTERNAL_ENVIRONMENT_OVERRIDE";
+  REQUIRE(std::getenv(name) == nullptr);
+  remember_process_env_var(name);
+  REQUIRE(set_process_env_var(name, "internal-only"));
+
+  const auto result = run_captured(
+      {"/bin/sh", "-c", "test -z \"${GMM_TEST_INTERNAL_ENVIRONMENT_OVERRIDE+x}\""});
+  REQUIRE(result.ok);
+  CHECK(result.exit_code == 0);
+
+  REQUIRE(unset_process_env_var(name));
+}
+
+TEST_CASE("AppImage runtime variables are removed from child environments",
+          "[platform][environment]") {
+  const auto &keys = appimage_environment_keys();
+  for (const auto &key : keys)
+    remember_process_env_var(key);
+  REQUIRE(set_process_env_var("APPIMAGE", "/tmp/GMM-test.AppImage"));
+  REQUIRE(set_process_env_var("APPDIR", "/tmp/.mount_GMM"));
+  for (const auto &key : keys)
+    REQUIRE(set_process_env_var(key, "test-value"));
+
+  sanitize_appimage_environment();
+  for (const auto &key : keys)
+    CHECK(std::getenv(key.c_str()) == nullptr);
+  restore_process_env_overrides();
 }
 
 #ifndef _WIN32

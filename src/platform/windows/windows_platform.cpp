@@ -623,6 +623,11 @@ bool set_process_env_var(const std::string &key, const std::string &value) {
   return ::SetEnvironmentVariableW(wkey.c_str(), wval.c_str()) != FALSE;
 }
 
+bool unset_process_env_var(const std::string &key) {
+  const std::wstring wkey(key.begin(), key.end());
+  return ::SetEnvironmentVariableW(wkey.c_str(), nullptr) != FALSE;
+}
+
 bool filesystem_is_case_insensitive() {
   return true;  // NTFS (and every other volume Windows mounts) folds case
 }

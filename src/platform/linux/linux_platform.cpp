@@ -1679,6 +1679,10 @@ bool set_process_env_var(const std::string &key, const std::string &value) {
   return ::setenv(key.c_str(), value.c_str(), 1) == 0;
 }
 
+bool unset_process_env_var(const std::string &key) {
+  return ::unsetenv(key.c_str()) == 0;
+}
+
 bool filesystem_is_case_insensitive() {
   // The build target is Linux; the filesystem could still be NTFS via ntfs-3g
   // or exFAT via a driver, so this is not a compile-time constant in

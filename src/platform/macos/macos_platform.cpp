@@ -659,6 +659,10 @@ bool set_process_env_var(const std::string &key, const std::string &value) {
   return ::setenv(key.c_str(), value.c_str(), 1) == 0;
 }
 
+bool unset_process_env_var(const std::string &key) {
+  return ::unsetenv(key.c_str()) == 0;
+}
+
 int open_truncated_write_fd(const std::string &path) {
   return ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
 }

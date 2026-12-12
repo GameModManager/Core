@@ -45,6 +45,8 @@ struct InstanceOptionsParams {
   std::string current_runner;
   std::string deploy_strategy;
   engine::DeployConfig deploy_config;
+  bool selected_executable_is_windows = false;
+  std::vector<std::string> executable_environment;
   // False when no instance is loaded (callers show the "no instance" info
   // box instead of constructing a panel).
   bool valid = false;

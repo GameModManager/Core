@@ -7,6 +7,8 @@
 #include <string>
 #include <vector>
 
+#include "platform/platform.h"
+
 #ifndef _WIN32
 #include <fcntl.h>
 #include <poll.h>
@@ -102,6 +104,8 @@ inline CapturedProcess run_captured(const std::vector<std::string> &args,
         // Intentionally ignored: keep the inherited directory.
       }
     }
+    restore_process_env_overrides();
+    sanitize_appimage_environment();
     for (const auto &var : options.env) {
       const auto eq = var.find('=');
       if (eq == std::string::npos || eq == 0)

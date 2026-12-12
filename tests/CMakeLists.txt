@@ -604,6 +604,13 @@ gmm_catch2_test(settings_experimental_tab_test
     LIBS gmm_ui
     PROPERTIES TIMEOUT 300)
 
+# Instance Options exposes the effective launch environment, including values
+# that GMM itself restores or filters before spawning child processes.
+gmm_catch2_test(instance_options_environment_test
+    ui/instance_options_environment_test.cpp
+    UI
+    LIBS gmm_ui)
+
 # Last-used directory per named file dialog (MO2 FileDialogMemory).
 
 

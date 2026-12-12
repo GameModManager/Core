@@ -11,13 +11,19 @@
 
 #include <QCheckBox>
 #include <QComboBox>
+#include <QApplication>
+#include <QAbstractItemView>
+#include <QClipboard>
 #include <QDialogButtonBox>
 #include <QFileInfo>
+#include <QHash>
+#include <QHeaderView>
 #include <QHBoxLayout>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMessageBox>
 #include <QMetaObject>
 #include <QPointer>
@@ -25,6 +31,9 @@
 #include <QProcessEnvironment>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QTableWidget>
+#include <QTableWidgetItem>
+#include <QTabWidget>
 #include <QSpinBox>
 #include <QStandardPaths>
 #include <QGroupBox>
@@ -32,6 +41,7 @@
 #include <QVBoxLayout>
 
 #include <cstdint>
+#include <set>
 #include <utility>
 
 namespace ui {
@@ -42,17 +52,25 @@ InstanceOptionsWidget::InstanceOptionsWidget(
     const std::filesystem::path &game_dir, uint32_t steam_appid,
     const std::filesystem::path &instance_root, const std::string &current_runner,
     const std::string &current_deploy_strategy,
-    const engine::DeployConfig &deploy_config, QWidget *parent)
+    const engine::DeployConfig &deploy_config, bool selected_executable_is_windows,
+    const std::vector<std::string> &executable_environment, QWidget *parent)
     : QWidget(parent), platform_(platform), plugin_loader_(plugin_loader),
       game_id_(game_id), game_display_name_(game_display_name), game_dir_(game_dir),
       steam_appid_(steam_appid), instance_root_(instance_root),
-      current_deploy_strategy_(current_deploy_strategy), deploy_config_(deploy_config) {
+      current_deploy_strategy_(current_deploy_strategy), deploy_config_(deploy_config),
+      selected_executable_is_windows_(selected_executable_is_windows),
+      executable_environment_(executable_environment) {
   setMinimumWidth(420);
 
-  auto *root = new QVBoxLayout(this);
+  auto *root         = new QVBoxLayout(this);
+  tabs_              = new QTabWidget(this);
+  auto *options_page = new QWidget(tabs_);
+  options_layout_    = new QVBoxLayout(options_page);
+  tabs_->addTab(options_page, tr("Options"));
+  root->addWidget(tabs_, 1);
 
   // --- Runtime Environment: runner selector (boxed) ---
-  auto *runtime_group  = new QGroupBox(tr("Runtime Environment"), this);
+  auto *runtime_group  = new QGroupBox(tr("Runtime Environment"), options_page);
   auto *runtime_layout = new QVBoxLayout(runtime_group);
   auto *runner_row     = new QHBoxLayout;
   runner_row->addWidget(new QLabel(tr("Runner:"), runtime_group));
@@ -64,16 +82,16 @@ InstanceOptionsWidget::InstanceOptionsWidget(
   runner_detail_->setWordWrap(true);
   runner_detail_->setTextFormat(Qt::PlainText);
   runtime_layout->addWidget(runner_detail_);
-  root->addWidget(runtime_group);
+  options_layout_->addWidget(runtime_group);
 
   connect(runner_combo_, &QComboBox::currentIndexChanged, this,
           &InstanceOptionsWidget::update_runner_detail);
 
   // --- Recommended packages (wine.json shipped with the game plugin) ---
-  auto *packages_group  = new QGroupBox(tr("Recommended Wine Packages"), this);
+  auto *packages_group  = new QGroupBox(tr("Recommended Wine Packages"), options_page);
   auto *packages_layout = new QVBoxLayout(packages_group);
   packages_layout_      = packages_layout;
-  root->addWidget(packages_group);
+  options_layout_->addWidget(packages_group);
 
   // Non-Steam games (steam_appid == 0) have no Proton prefix to configure:
   // the runner selector, the recommended packages and the Proton tweaks are
@@ -89,6 +107,7 @@ InstanceOptionsWidget::InstanceOptionsWidget(
 
   // --- Deploy management (symlink-deploy games only) ---
   build_deploy_management();
+  build_environment_tab();
 
   // --- Inline deploy-task progress (hidden while idle) ---
   // Replaces the modal QProgressDialog the popup used: the same widget works
@@ -115,6 +134,7 @@ InstanceOptionsWidget::InstanceOptionsWidget(
 
   refresh_runners();
   load_recommended_packages();
+  refresh_environment_view();
 }
 
 InstanceOptionsWidget::~InstanceOptionsWidget() {
@@ -194,6 +214,156 @@ void InstanceOptionsWidget::update_runner_detail() {
       resolved = QString::fromStdString(found.string());
   }
   runner_detail_->setText(tr("Resolves to: %1").arg(resolved));
+}
+
+void InstanceOptionsWidget::build_environment_tab() {
+  auto *page    = new QWidget(tabs_);
+  auto *layout  = new QVBoxLayout(page);
+  auto *details = new QLabel(
+      tr("Effective environment inherited by child processes, including the "
+         "selected executable's overrides and Proton defaults when applicable. "
+         "All values are shown in full and are not written to the log."),
+      page);
+  details->setWordWrap(true);
+  layout->addWidget(details);
+
+  auto *toolbar       = new QHBoxLayout;
+  environment_filter_ = new QLineEdit(page);
+  environment_filter_->setObjectName(QStringLiteral("instanceEnvironmentFilter"));
+  environment_filter_->setPlaceholderText(tr("Filter variables..."));
+  toolbar->addWidget(environment_filter_, 1);
+  auto *refresh = new QPushButton(tr("Refresh"), page);
+  auto *copy    = new QPushButton(tr("Copy all"), page);
+  toolbar->addWidget(refresh);
+  toolbar->addWidget(copy);
+  layout->addLayout(toolbar);
+
+  environment_table_ = new QTableWidget(page);
+  environment_table_->setObjectName(QStringLiteral("instanceEnvironmentTable"));
+  environment_table_->setColumnCount(3);
+  environment_table_->setHorizontalHeaderLabels(
+      {tr("Variable"), tr("Value"), tr("Source")});
+  environment_table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+  environment_table_->setSelectionBehavior(QAbstractItemView::SelectRows);
+  environment_table_->setSelectionMode(QAbstractItemView::ExtendedSelection);
+  environment_table_->setAlternatingRowColors(true);
+  environment_table_->verticalHeader()->hide();
+  environment_table_->horizontalHeader()->setSectionResizeMode(
+      0, QHeaderView::ResizeToContents);
+  environment_table_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+  environment_table_->horizontalHeader()->setSectionResizeMode(
+      2, QHeaderView::ResizeToContents);
+  layout->addWidget(environment_table_, 1);
+  tabs_->addTab(page, tr("Environment"));
+
+  connect(environment_filter_, &QLineEdit::textChanged, this,
+          &InstanceOptionsWidget::filter_environment_rows);
+  connect(refresh, &QPushButton::clicked, this,
+          &InstanceOptionsWidget::refresh_environment_view);
+  connect(copy, &QPushButton::clicked, this, [this]() {
+    QStringList lines{QStringLiteral("Variable\tValue\tSource")};
+    for (int row = 0; row < environment_table_->rowCount(); ++row) {
+      lines << QStringLiteral("%1\t%2\t%3")
+                   .arg(environment_table_->item(row, 0)->text(),
+                        environment_table_->item(row, 1)->text(),
+                        environment_table_->item(row, 2)->text());
+    }
+    QApplication::clipboard()->setText(lines.join(QLatin1Char('\n')));
+  });
+}
+
+void InstanceOptionsWidget::refresh_environment_view() {
+  if (!environment_table_)
+    return;
+
+  QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+  QHash<QString, QString> sources;
+  QHash<QString, QString> filtered_appimage_values;
+  for (const auto &[key, value] : engine::process_environment_overrides()) {
+    const QString name = QString::fromStdString(key);
+    if (value) {
+      environment.insert(name, QString::fromStdString(*value));
+      sources.insert(name, tr("Inherited"));
+    } else {
+      environment.remove(name);
+      sources.remove(name);
+    }
+  }
+
+  const bool appimage = environment.contains(QStringLiteral("APPIMAGE")) ||
+                        environment.contains(QStringLiteral("APPDIR"));
+  if (appimage) {
+    for (const auto &key : engine::appimage_environment_keys()) {
+      const QString name = QString::fromStdString(key);
+      if (environment.contains(name))
+        filtered_appimage_values.insert(name, environment.value(name));
+      environment.remove(name);
+      sources.remove(name);
+    }
+  }
+
+  std::set<std::string> executable_keys;
+  for (const auto &entry : executable_environment_) {
+    const auto eq = entry.find('=');
+    if (eq == std::string::npos || eq == 0)
+      continue;
+    const std::string key = entry.substr(0, eq);
+    executable_keys.insert(key);
+    const QString name = QString::fromStdString(key);
+    environment.insert(name, QString::fromStdString(entry.substr(eq + 1)));
+    sources.insert(name, tr("Executable override"));
+  }
+
+  if (selected_executable_is_windows_ && platform_ && steam_appid_ != 0) {
+    for (const auto &[key, value] : engine::ProtonRuntime::proton_environment_defaults(
+             platform_, game_dir_, steam_appid_)) {
+      if (executable_keys.find(key) != executable_keys.end())
+        continue;
+      const QString name = QString::fromStdString(key);
+      environment.insert(name, QString::fromStdString(value));
+      sources.insert(name, tr("Proton default"));
+    }
+  }
+
+  QStringList keys = environment.keys();
+  for (auto it = filtered_appimage_values.cbegin();
+       it != filtered_appimage_values.cend(); ++it) {
+    if (!environment.contains(it.key()))
+      keys.push_back(it.key());
+  }
+  keys.sort(Qt::CaseSensitive);
+  environment_table_->setRowCount(keys.size());
+  for (int row = 0; row < keys.size(); ++row) {
+    const QString &key = keys[row];
+    const bool filtered =
+        filtered_appimage_values.contains(key) && !environment.contains(key);
+    const QString value =
+        filtered ? filtered_appimage_values.value(key) : environment.value(key);
+    auto *name_item  = new QTableWidgetItem(key);
+    auto *value_item = new QTableWidgetItem(value);
+    auto *source_item =
+        new QTableWidgetItem(filtered ? tr("Removed by GMM (AppImage runtime)")
+                                      : sources.value(key, tr("Inherited")));
+    environment_table_->setItem(row, 0, name_item);
+    environment_table_->setItem(row, 1, value_item);
+    environment_table_->setItem(row, 2, source_item);
+  }
+  filter_environment_rows(environment_filter_ ? environment_filter_->text()
+                                              : QString());
+}
+
+void InstanceOptionsWidget::filter_environment_rows(const QString &filter) {
+  if (!environment_table_)
+    return;
+  const QString needle = filter.trimmed();
+  for (int row = 0; row < environment_table_->rowCount(); ++row) {
+    bool match = needle.isEmpty();
+    for (int col = 0; col < environment_table_->columnCount() && !match; ++col) {
+      const auto *item = environment_table_->item(row, col);
+      match            = item && item->text().contains(needle, Qt::CaseInsensitive);
+    }
+    environment_table_->setRowHidden(row, !match);
+  }
 }
 
 std::filesystem::path InstanceOptionsWidget::recommended_packages_path() const {
@@ -374,6 +544,18 @@ void InstanceOptionsWidget::install_packages(const QStringList &verbs) {
     proc.setProgram(tool);
     proc.setArguments(tool_args);
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    for (const auto &[key, value] : engine::process_environment_overrides()) {
+      const QString name = QString::fromStdString(key);
+      if (value)
+        env.insert(name, QString::fromStdString(*value));
+      else
+        env.remove(name);
+    }
+    if (env.contains(QStringLiteral("APPIMAGE")) ||
+        env.contains(QStringLiteral("APPDIR"))) {
+      for (const auto &key : engine::appimage_environment_keys())
+        env.remove(QString::fromStdString(key));
+    }
     if (!prefix_str.isEmpty())
       env.insert(QStringLiteral("WINEPREFIX"), prefix_str);
     if (!use_winetricks) {
@@ -435,8 +617,7 @@ void InstanceOptionsWidget::finish_install_packages(const QStringList &verbs, bo
 }
 
 void InstanceOptionsWidget::build_proton_tweaks() {
-  auto *root = qobject_cast<QVBoxLayout *>(this->layout());
-  if (!root)
+  if (!options_layout_)
     return;
 
   tweaks_group_ = new QGroupBox(tr("Proton Tweaks"), this);
@@ -474,7 +655,7 @@ void InstanceOptionsWidget::build_proton_tweaks() {
   tweaks_status_->setWordWrap(true);
   layout->addWidget(tweaks_status_);
 
-  root->addWidget(tweaks_group_);
+  options_layout_->addWidget(tweaks_group_);
 }
 
 void InstanceOptionsWidget::run_proton_tweaks() {
@@ -561,8 +742,7 @@ void InstanceOptionsWidget::finish_proton_tweaks(bool core, bool smooth, bool dp
 }
 
 void InstanceOptionsWidget::build_deploy_management() {
-  auto *root = qobject_cast<QVBoxLayout *>(this->layout());
-  if (!root)
+  if (!options_layout_)
     return;
 
   auto *group  = new QGroupBox(tr("Deploy Management"), this);
@@ -616,7 +796,7 @@ void InstanceOptionsWidget::build_deploy_management() {
   row->addWidget(remove_btn_);
   layout->addLayout(row);
 
-  root->addWidget(group);
+  options_layout_->addWidget(group);
 
   update_deploy_actions_enabled();
 }

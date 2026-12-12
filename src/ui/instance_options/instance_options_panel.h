@@ -6,6 +6,7 @@
 
 #include <filesystem>
 #include <string>
+#include <vector>
 
 namespace engine {
 class Platform;
@@ -36,6 +37,8 @@ public:
                         const std::string &current_runner,
                         const std::string &current_deploy_strategy,
                         const engine::DeployConfig &deploy_config,
+                        bool selected_executable_is_windows,
+                        const std::vector<std::string> &executable_environment,
                         QWidget *parent = nullptr);
 
   ~InstanceOptionsDialog() override;
