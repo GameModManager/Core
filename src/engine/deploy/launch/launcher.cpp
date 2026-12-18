@@ -394,8 +394,15 @@ static LaunchResult do_launch(const LaunchParams &params) {
           "Elevated launch (root): files written into the game directory by this "
           "process will be root-owned.");
     }
+    std::vector<std::pair<std::string, std::string>> elevation_env;
+    elevation_env.reserve(params.environment.size());
+    for (const auto &entry : params.environment) {
+      const auto eq = entry.find('=');
+      if (eq != std::string::npos && eq != 0)
+        elevation_env.emplace_back(entry.substr(0, eq), entry.substr(eq + 1));
+    }
     const auto plan = plan_elevation(params.elevation, exec_path, launch_args, work_dir,
-                                     params.environment);
+                                     elevation_env);
     if (!plan.supported || plan.argv.size() < 2) {
       Logger::instance().error(
           "Elevation unavailable: " +
