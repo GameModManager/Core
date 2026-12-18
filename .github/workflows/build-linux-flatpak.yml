@@ -1,0 +1,64 @@
+name: Linux Flatpak
+
+on:
+  workflow_dispatch:
+    inputs:
+      enable:
+        description: "Run this (currently disabled) build"
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      enable:
+        type: boolean
+        default: false
+
+jobs:
+  build:
+    # Disabled by default: enable by running this workflow manually with
+    # `enable` ticked (or by passing enable: true from a calling workflow).
+    if: ${{ inputs.enable }}
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:kde-6.8
+      options: --privileged
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Write manifest
+        run: |
+          cat > com.gamemodmanager.Core.yml <<'EOF'
+          app-id: com.gamemodmanager.Core
+          runtime: org.kde.Platform
+          runtime-version: '6.8'
+          sdk: org.kde.Sdk
+          command: gamemodmanager
+          finish-args:
+            - --share=network
+            - --share=ipc
+            - --socket=wayland
+            - --socket=fallback-x11
+            - --device=dri
+            - --filesystem=home
+          modules:
+            - name: gamemodmanager
+              buildsystem: cmake-ninja
+              config-opts:
+                - -DCMAKE_BUILD_TYPE=Release
+                - -DGMM_WITH_LOOT=OFF
+              build-commands:
+                - install -Dm755 gamemodmanager /app/bin/gamemodmanager
+                - mkdir -p /app/lib/gmm-plugins
+                - cp plugins/*.so /app/lib/gmm-plugins/ || true
+              sources:
+                - type: dir
+                  path: .
+          EOF
+
+      - uses: flatpak/flatpak-github-actions/flatpak-builder@v6
+        with:
+          bundle: GameModManager.flatpak
+          manifest-path: com.gamemodmanager.Core.yml
+          cache-key: flatpak-builder-${{ github.sha }}

@@ -1,0 +1,74 @@
+name: Linux AppImage
+
+on:
+  workflow_dispatch:
+    inputs:
+      enable:
+        description: "Run this (currently disabled) build"
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      enable:
+        type: boolean
+        default: false
+
+jobs:
+  build:
+    # Disabled by default: enable by running this workflow manually with
+    # `enable` ticked (or by passing enable: true from a calling workflow).
+    if: ${{ inputs.enable }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Checkout submodules at latest main
+        run: git submodule update --init --recursive --remote
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            qt6-base-dev qttools6-dev libkf6syntaxhighlighting-dev cmake g++ \
+            libzip-dev libsqlite3-dev libyaml-cpp-dev libcurl4-openssl-dev \
+            nlohmann-json3-dev libfuse2t64 libpython3-dev libxkbcommon-dev \
+            libarchive-dev qtkeychain-qt6-dev icoutils
+
+      - name: Configure and build
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
+          cmake --build build -j"$(nproc)" --target gamemodmanager
+
+      - name: Assemble AppDir
+        run: |
+          mkdir -p AppDir/usr/bin AppDir/usr/lib/gmm-plugins
+          cp build/gamemodmanager AppDir/usr/bin/
+          cp build/plugins/*.so AppDir/usr/lib/gmm-plugins/ 2>/dev/null || true
+          cp assets/GMM1.png AppDir/gamemodmanager.png
+          cat > AppDir/gamemodmanager.desktop <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=GameModManager
+          Exec=gamemodmanager
+          Icon=gamemodmanager
+          Categories=Game;Utility;
+          EOF
+
+      - name: Build AppImage (linuxdeploy)
+        env:
+          QMAKE: /usr/lib/qt6/bin/qmake6
+          NO_STRIP: "1"
+        run: |
+          base=https://github.com/linuxdeploy
+          curl -fsSL -o linuxdeploy "$base/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage"
+          curl -fsSL -o linuxdeploy-plugin-qt "$base/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-x86_64.AppImage"
+          chmod +x linuxdeploy linuxdeploy-plugin-qt
+          ./linuxdeploy --appimage-extract-and-run --appdir AppDir --plugin qt --output appimage
+          ls -la *.AppImage
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-appimage
+          path: "*.AppImage"
