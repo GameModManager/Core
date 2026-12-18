@@ -48,7 +48,7 @@ jobs:
         run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR"
 
       - name: Build
-        run: cmake --build build -j$(nproc) --target gamemodmanager
+        run: cmake --build build -j$(nproc) --target gamemodmanager -- -k
 
       - name: Collect artifacts
         run: |

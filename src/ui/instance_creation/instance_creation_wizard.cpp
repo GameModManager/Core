@@ -224,7 +224,7 @@ void InstanceCreationWizard::on_next() {
     if (std::find(existing.begin(), existing.end(), sanitized) != existing.end()) {
       QMessageBox::warning(
           this, tr("Error"),
-          tr("An instance named \"%1\" already exists.").arg(sanitized));
+          tr("An instance named \"%1\" already exists.").arg(QString::fromStdString(sanitized)));
       return;
     }
     // game dir
