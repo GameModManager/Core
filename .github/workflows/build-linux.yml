@@ -23,20 +23,29 @@ jobs:
       - name: Checkout submodules at latest main
         run: git submodule update --init --recursive --remote
 
+      # The code needs Qt >= 6.6 (QList::assign etc.); Ubuntu 24.04 ships 6.4,
+      # so Qt comes from the official binaries, the rest from apt.
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.*'
+          host: linux
+          arch: linux_gcc_64
+          cache: true
+
       - name: Install dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            qt6-base-dev qt6-tools-dev qt6-tools-dev-tools cmake g++ \
-            libzip-dev libsqlite3-dev libyaml-cpp-dev \
-            libcurl4-openssl-dev nlohmann-json3-dev \
-            libfuse3-dev libpython3-dev \
-            libxkbcommon-dev libarchive-dev libtomlplusplus-dev zlib1g-dev liblz4-dev pkg-config \
-            qtkeychain-qt6-dev \
-            icoutils
+            cmake g++ pkg-config libgl1-mesa-dev libxkbcommon-dev libxkbcommon-x11-0 \
+            libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
+            libxcb-render-util0 libxcb-xinerama0 libxcb-shape0 libxcb-xkb1 \
+            libzip-dev libsqlite3-dev libyaml-cpp-dev libcurl4-openssl-dev \
+            nlohmann-json3-dev libfuse3-dev libpython3-dev libarchive-dev \
+            libtomlplusplus-dev zlib1g-dev liblz4-dev icoutils
 
       - name: Configure
-        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR"
 
       - name: Build
         run: cmake --build build -j$(nproc) --target gamemodmanager
@@ -70,6 +79,15 @@ jobs:
           }
 
           BUNDLE_DEPS build/gamemodmanager
+
+          # Qt plugins (platform/theme/image formats...) must match the bundled
+          # Qt libraries, so ship them too and point QT_PLUGIN_PATH at them.
+          mkdir -p artifact/qt-plugins
+          for d in platforms platformthemes imageformats iconengines styles tls \
+                   xcbglintegrations platforminputcontexts; do
+            [ -d "$QT_ROOT_DIR/plugins/$d" ] && cp -r "$QT_ROOT_DIR/plugins/$d" artifact/qt-plugins/
+          done
+          for so in $(find artifact/qt-plugins -name '*.so'); do BUNDLE_DEPS "$so"; done
           for plugin in build/plugins/*.so; do
               [ -f "$plugin" ] && BUNDLE_DEPS "$plugin"
           done
@@ -79,6 +97,7 @@ jobs:
             '#!/bin/bash' \
             'DIR="$(cd "$(dirname "$0")" && pwd)"' \
             'export LD_LIBRARY_PATH="$DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"' \
+            'export QT_PLUGIN_PATH="$DIR/qt-plugins"' \
             'exec "$DIR/gamemodmanager" "$@"' \
             > artifact/gamemodmanager.sh
           chmod +x artifact/gamemodmanager.sh
