@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <functional>
 #include <string>
+#include <vector>
 
 class QComboBox;
 class QCheckBox;
@@ -18,6 +19,9 @@ class QProgressBar;
 class QPushButton;
 class QSpinBox;
 class QString;
+class QLineEdit;
+class QTabWidget;
+class QTableWidget;
 class QThread;
 class QVBoxLayout;
 
@@ -51,6 +55,10 @@ namespace ui {
 // Environment" group that is hidden for non-Steam games (steam_appid == 0),
 // which have no Proton prefix to configure.
 //
+// The Environment tab shows the complete effective child environment,
+// including inherited values, the selected executable's overrides, and
+// Proton defaults. Values are intentionally visible and are never logged.
+//
 // Extracted from InstanceOptionsDialog so the same content can be embedded
 // either in a popup QDialog (InstanceOptionsDialog) or as a tab page inside
 // MainTabContainer (Full UI tab mode). The widget never applies the runner
@@ -67,6 +75,8 @@ public:
                         const std::string &current_runner,
                         const std::string &current_deploy_strategy,
                         const engine::DeployConfig &deploy_config,
+                        bool selected_executable_is_windows,
+                        const std::vector<std::string> &executable_environment,
                         QWidget *parent = nullptr);
 
   ~InstanceOptionsWidget() override;
@@ -103,6 +113,9 @@ private:
   void finish_install_packages(const QStringList &verbs, bool ok, const QString &error);
   void build_deploy_management();
   void build_proton_tweaks();
+  void build_environment_tab();
+  void refresh_environment_view();
+  void filter_environment_rows(const QString &filter);
   void run_proton_tweaks();
   void finish_proton_tweaks(bool core, bool smooth, bool dpi, int dpi_value);
   void update_deploy_actions_enabled();
@@ -115,11 +128,17 @@ private:
   std::string game_id_;
   std::string game_display_name_;
   std::filesystem::path game_dir_;
-  uint32_t steam_appid_ = 0;
+  uint32_t steam_appid_                = 0;
+  bool selected_executable_is_windows_ = false;
   std::filesystem::path instance_root_;
   std::string current_deploy_strategy_;
   engine::DeployConfig deploy_config_;
+  std::vector<std::string> executable_environment_;
 
+  QTabWidget *tabs_                = nullptr;
+  QVBoxLayout *options_layout_     = nullptr;
+  QLineEdit *environment_filter_   = nullptr;
+  QTableWidget *environment_table_ = nullptr;
   QComboBox *runner_combo_         = nullptr;
   QLabel *runner_detail_           = nullptr;
   QPushButton *install_all_btn_    = nullptr;

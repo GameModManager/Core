@@ -15,9 +15,9 @@ namespace engine {
 // prompt) is resolved per platform. The persisted string stays "root" so a
 // config written by an earlier build keeps loading.
 enum class Elevation {
-  None,     // no wrapping (empty string)
-  Fakeroot, // fakeroot <exe> <args...> - unprivileged, fakes uid 0; a Linux tool
-  Root,     // the platform's own privilege prompt
+  None,      // no wrapping (empty string)
+  Fakeroot,  // fakeroot <exe> <args...> - unprivileged, fakes uid 0; a Linux tool
+  Root,      // the platform's own privilege prompt
 };
 
 // Maps the persisted string onto the enum. Anything unrecognised (including a
@@ -28,7 +28,7 @@ std::string elevation_to_string(Elevation elevation);
 
 enum class ElevationOutcome {
   Success,
-  Cancelled, // the OS prompt was dismissed - not a failure
+  Cancelled,  // the OS prompt was dismissed - not a failure
   Failed,
 };
 
@@ -46,9 +46,14 @@ struct ElevationPlan {
 // concatenated into a shell command string. The only platform that cannot avoid
 // a shell is macOS, where the OS privilege API takes a single script string -
 // there the values are handed to osascript's own argv and quoted by the OS.
-ElevationPlan plan_elevation(Elevation elevation,
-                             const std::filesystem::path &executable,
-                             const std::vector<std::string> &args);
+//
+// `cwd` and `environment`, when non-empty on Linux pkexec launches, are
+// forwarded explicitly because pkexec sanitises the environment and resets
+// the working directory to the target user's home.
+ElevationPlan plan_elevation(
+    Elevation elevation, const std::filesystem::path &executable,
+    const std::vector<std::string> &args, const std::filesystem::path &cwd = {},
+    const std::vector<std::pair<std::string, std::string>> &environment = {});
 
 // True when fakeroot is installed and executable. Scans PATH once and caches
 // the answer; the executables form is rebuilt many times per session, so this

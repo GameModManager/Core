@@ -11,7 +11,10 @@ namespace engine {
 // library that redirects file writes from game_dir to overwrite_dir.
 // Works on any filesystem - no kernel features required beyond a standard
 // Linux environment.  The intercept library is a small C .so that wraps
-// open/openat/creat/rename/unlink/mkdir/rmdir.
+// open/openat/creat (and 64-bit/stdio variants), stat/lstat/fstatat/statx,
+// access/faccessat, readlink/readlinkat, chmod/fchmodat, utimensat, rename,
+// unlink, mkdir, rmdir, truncate, symlink, link, mknod, and opendir (fallback
+// to overwrite for newly created dirs; does not merge directory streams).
 //
 // Trade-off vs OverlayFsLauncher:
 //   + Works on NTFS, btrfs-coexist, NFS, etc.  No kernel version req.

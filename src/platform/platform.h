@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -393,21 +394,89 @@ spawn_detached_process(const std::filesystem::path &executable,
                        const std::filesystem::path &work_dir, bool shell_fallback,
                        const std::filesystem::path &stderr_log_path = {});
 
+// Variant of spawn_detached_process that builds an explicit child environment
+// in the parent before fork() (no setenv in the child) and optionally uses a
+// double-fork so the intermediate child is reaped immediately (preventing
+// zombies when the caller does not waitpid on the returned PID).
+[[nodiscard]] std::int64_t spawn_detached_process_with_env(
+    const std::filesystem::path &executable, const std::vector<std::string> &argv,
+    const std::filesystem::path &work_dir,
+    const std::vector<std::pair<std::string, std::string>> &env_overrides,
+    bool sanitize_appimage_env = true, bool double_fork = false);
+
+// Guarded stack allocation for raw clone() children on Linux. `top` points to
+// the high end of the usable region (stack grows downward toward a PROT_NONE
+// guard page at `base`). Stubbed on non-Linux platforms.
+struct GuardedStack {
+  void *base             = nullptr;
+  void *top              = nullptr;
+  std::size_t total_size = 0;
+  [[nodiscard]] bool valid() const { return base != nullptr && top != nullptr; }
+};
+
+[[nodiscard]] GuardedStack allocate_guarded_stack(std::size_t usable_bytes);
+void free_guarded_stack(GuardedStack &stack) noexcept;
+
 // Set one variable in THIS process's environment, replacing whatever was there
 // (setenv(key, value, 1) / SetEnvironmentVariableW). Set per variable on
 // purpose: replacing the block wholesale would drop PATH, HOME and DISPLAY,
 // and a game launched without them does not start.
 //
-// The value reaches a child spawned afterwards: every spawn path in this
-// codebase starts the child from this process's environment (fork+exec, and
-// CreateProcessW with lpEnvironment == nullptr), so a variable set here is
-// inherited by the game, by Proton, and by anything they start.
+// The value reaches children spawned afterwards unless that launch path
+// explicitly restores or sanitizes the environment for the child.
 //
 // Not a Platform virtual: this is a libc call on POSIX and one Win32 call on
 // Windows, so it belongs with spawn_detached_process and load_shared_library as
 // a free function rather than as something every Platform has to implement.
 [[nodiscard]] bool set_process_env_var(const std::string &key,
                                        const std::string &value);
+[[nodiscard]] bool unset_process_env_var(const std::string &key);
+
+using ProcessEnvironmentOverrides = std::map<std::string, std::optional<std::string>>;
+
+// Preserve the host values of environment variables GMM temporarily changes
+// for its own UI, so child-launch paths can restore them before exec.
+inline ProcessEnvironmentOverrides &process_environment_overrides() {
+  static ProcessEnvironmentOverrides overrides;
+  return overrides;
+}
+
+inline void remember_process_env_var(const std::string &key) {
+  auto &overrides = process_environment_overrides();
+  if (overrides.find(key) != overrides.end())
+    return;
+  const char *value = std::getenv(key.c_str());
+  overrides.emplace(key, value ? std::optional<std::string>(value) : std::nullopt);
+}
+
+inline void restore_process_env_overrides() {
+  for (const auto &[key, value] : process_environment_overrides()) {
+    if (value)
+      (void)set_process_env_var(key, *value);
+    else
+      (void)unset_process_env_var(key);
+  }
+}
+
+inline const std::vector<std::string> &appimage_environment_keys() {
+  static const std::vector<std::string> keys = {
+      "APPDIR",          "APPIMAGE",       "ARGV0",      "OWD",
+      "LD_LIBRARY_PATH", "QT_PLUGIN_PATH", "PYTHONHOME", "PYTHONPATH"};
+  return keys;
+}
+
+inline bool has_appimage_environment() {
+  const char *appimage = std::getenv("APPIMAGE");
+  const char *appdir   = std::getenv("APPDIR");
+  return (appimage && appimage[0] != '\0') || (appdir && appdir[0] != '\0');
+}
+
+inline void sanitize_appimage_environment() {
+  if (!has_appimage_environment())
+    return;
+  for (const auto &key : appimage_environment_keys())
+    (void)unset_process_env_var(key);
+}
 
 // --- Shared libraries --------------------------------------------------------
 //

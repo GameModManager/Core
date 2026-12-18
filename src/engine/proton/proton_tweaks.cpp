@@ -63,7 +63,9 @@ namespace {
 
   // System wine binary lives in the platform layer - this module only gets a
   // prefix + appid, so it uses the free-function form.
-  fs::path find_wine_binary() { return engine::find_wine(); }
+  fs::path find_wine_binary() {
+    return engine::find_wine();
+  }
 
   struct SyncResult {
     bool started  = false;
@@ -80,6 +82,18 @@ namespace {
       return r;
     QProcess proc;
     auto env = QProcessEnvironment::systemEnvironment();
+    for (const auto &[key, value] : engine::process_environment_overrides()) {
+      const QString name = QString::fromStdString(key);
+      if (value)
+        env.insert(name, QString::fromStdString(*value));
+      else
+        env.remove(name);
+    }
+    if (env.contains(QStringLiteral("APPIMAGE")) ||
+        env.contains(QStringLiteral("APPDIR"))) {
+      for (const auto &key : engine::appimage_environment_keys())
+        env.remove(QString::fromStdString(key));
+    }
     env.insert("WINEPREFIX", QString::fromStdString(prefix.string()));
     env.insert("WINETRICKS_LATEST_VERSION_CHECK", "disabled");
     env.insert("WINEDEBUG", "-all");

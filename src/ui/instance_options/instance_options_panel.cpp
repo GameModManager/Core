@@ -12,7 +12,8 @@ InstanceOptionsDialog::InstanceOptionsDialog(
     const std::filesystem::path &game_dir, uint32_t steam_appid,
     const std::filesystem::path &instance_root, const std::string &current_runner,
     const std::string &current_deploy_strategy,
-    const engine::DeployConfig &deploy_config, QWidget *parent)
+    const engine::DeployConfig &deploy_config, bool selected_executable_is_windows,
+    const std::vector<std::string> &executable_environment, QWidget *parent)
     : QDialog(parent) {
   setWindowTitle(
       tr("Instance Options - %1").arg(QString::fromStdString(game_display_name)));
@@ -20,7 +21,8 @@ InstanceOptionsDialog::InstanceOptionsDialog(
   auto *layout = new QVBoxLayout(this);
   content_     = new InstanceOptionsWidget(
       platform, plugin_loader, game_id, game_display_name, game_dir, steam_appid,
-      instance_root, current_runner, current_deploy_strategy, deploy_config, this);
+      instance_root, current_runner, current_deploy_strategy, deploy_config,
+      selected_executable_is_windows, executable_environment, this);
   layout->addWidget(content_);
 
   // The content widget's Save/Close buttons drive the dialog result; the

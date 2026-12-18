@@ -26,9 +26,13 @@ namespace {
 }  // namespace
 
 void configure_chromium_flags() {
+  if (engine::platform_id() != "linux")
+    return;
+
   // Chromium switches. --disable-gpu drops the GPU process along with its own
   // Vulkan use. It is not what contains the crash below, but it is free for a
   // static BBCode fragment and it removes a whole process from the picture.
+  engine::remember_process_env_var("QTWEBENGINE_CHROMIUM_FLAGS");
   qputenv("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu");
 
   // Containment, Linux only: the Vulkan loader here is the one that loads
@@ -58,8 +62,8 @@ void configure_chromium_flags() {
   //
   // Runtime check, not Q_OS_LINUX: this runs before any Qt object exists, and
   // platform_id() is a Qt-free free function.
-  if (engine::platform_id() == "linux")
-    qputenv("VK_DRIVER_FILES", "/dev/null");
+  engine::remember_process_env_var("VK_DRIVER_FILES");
+  qputenv("VK_DRIVER_FILES", "/dev/null");
 }
 
 // Applied before any Qt object exists, and on every path that can build a

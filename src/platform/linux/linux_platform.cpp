@@ -12,6 +12,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -22,9 +23,13 @@
 
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+extern char **environ;
 
 namespace engine {
 
@@ -1553,7 +1558,7 @@ static std::filesystem::path find_in_path(const std::string &name) {
       continue;
     const auto candidate = std::filesystem::path(dir) / name;
     std::error_code ec;
-    if (std::filesystem::exists(candidate, ec) &&
+    if (std::filesystem::is_regular_file(candidate, ec) &&
         ::access(candidate.c_str(), X_OK) == 0)
       return candidate;
   }
@@ -1660,47 +1665,53 @@ std::int64_t spawn_detached_process(const std::filesystem::path &executable,
   if (argv.empty() || executable.empty())
     return -1;
 
-  // Both the argv array and the executable string are prepared BEFORE the
-  // fork, so no allocation happens in the child where it could deadlock
-  // against a malloc lock the parent happened to hold at fork time.
+  // Both the argv array, optional /bin/sh fallback argv, and the executable
+  // string are prepared BEFORE the fork, so no allocation happens in the child
+  // where it could deadlock against a malloc lock the parent held at fork time.
   std::vector<char *> args;
   args.reserve(argv.size() + 1);
   for (const auto &a : argv)
     args.push_back(const_cast<char *>(a.c_str()));
   args.push_back(nullptr);
+
+  std::vector<char *> sh_args;
+  if (shell_fallback) {
+    sh_args.reserve(args.size() + 2);
+    sh_args.push_back(const_cast<char *>("sh"));
+    for (std::size_t i = 0; args[i] != nullptr; ++i)
+      sh_args.push_back(args[i]);
+    sh_args.push_back(nullptr);
+  }
   const std::string exe(executable.string());
+  const std::string wdir(work_dir.string());
+  const std::string err_log(stderr_log_path.string());
 
   const pid_t pid = fork();
   if (pid < 0)
     return -1;
   if (pid == 0) {
-    // Child. From here: setsid, chdir, execv. Nothing allocates, nothing takes
-    // a lock.
+    // Child. Async-signal-safe calls only: setsid, chdir, open/dup2, exec.
     ::setsid();
-    if (!work_dir.empty())
-      ::chdir(work_dir.c_str());
-    // stdin from the null device so the child never inherits our terminal.
-    std::freopen("/dev/null", "r", stdin);
-    // Capture stderr to a file when requested (Proton launch path), so a
-    // failed launch leaves a trace instead of vanishing with the detached
-    // process.
-    if (!stderr_log_path.empty()) {
-      std::freopen(stderr_log_path.c_str(), "w", stderr);
+    if (!wdir.empty())
+      (void)::chdir(wdir.c_str());
+    const int devnull = ::open("/dev/null", O_RDONLY);
+    if (devnull >= 0) {
+      ::dup2(devnull, STDIN_FILENO);
+      ::close(devnull);
+    }
+    if (!err_log.empty()) {
+      const int errfd = ::open(err_log.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+      if (errfd >= 0) {
+        ::dup2(errfd, STDERR_FILENO);
+        ::close(errfd);
+      }
     }
     // execvp, not execv: a bare name is resolved through PATH the way the
     // native launcher always has, and a path containing a separator is exec'd
     // directly, which is what the Proton path needs.
     ::execvp(exe.c_str(), args.data());
-    if (shell_fallback) {
-      std::vector<char *> sh_args;
-      sh_args.reserve(args.size() + 2);
-      sh_args.push_back(const_cast<char *>("sh"));
-      sh_args.push_back(args[0]);
-      for (std::size_t i = 1; args[i] != nullptr; ++i)
-        sh_args.push_back(args[i]);
-      sh_args.push_back(nullptr);
+    if (shell_fallback)
       ::execv("/bin/sh", sh_args.data());
-    }
     ::_exit(1);
   }
   // Parent: return immediately. The child is fully detached and must never be
@@ -1708,10 +1719,188 @@ std::int64_t spawn_detached_process(const std::filesystem::path &executable,
   return static_cast<std::int64_t>(pid);
 }
 
+std::int64_t spawn_detached_process_with_env(
+    const std::filesystem::path &executable, const std::vector<std::string> &argv,
+    const std::filesystem::path &work_dir,
+    const std::vector<std::pair<std::string, std::string>> &env_overrides,
+    bool sanitize_appimage_env, bool double_fork) {
+  if (argv.empty() || executable.empty())
+    return -1;
+
+  std::filesystem::path resolved = executable;
+  if (resolved.string().find('/') == std::string::npos) {
+    resolved = find_in_path(resolved.string());
+    if (resolved.empty())
+      return -1;
+  }
+
+  std::vector<char *> args;
+  args.reserve(argv.size() + 1);
+  for (const auto &a : argv)
+    args.push_back(const_cast<char *>(a.c_str()));
+  args.push_back(nullptr);
+
+  // Build the complete child environment in the parent before fork().
+  std::vector<std::pair<std::string, std::string>> env_map;
+  auto set_env_kv = [&env_map](const std::string &k, const std::string &v) {
+    for (auto &kv : env_map) {
+      if (kv.first == k) {
+        kv.second = v;
+        return;
+      }
+    }
+    env_map.emplace_back(k, v);
+  };
+  auto unset_env_k = [&env_map](const std::string &k) {
+    env_map.erase(std::remove_if(env_map.begin(), env_map.end(),
+                                 [&k](const auto &kv) {
+                                   return kv.first == k;
+                                 }),
+                  env_map.end());
+  };
+
+  if (environ) {
+    for (char **ep = environ; *ep != nullptr; ++ep) {
+      const char *entry = *ep;
+      const char *eq    = std::strchr(entry, '=');
+      if (!eq || eq == entry)
+        continue;
+      env_map.emplace_back(std::string(entry, eq), std::string(eq + 1));
+    }
+  }
+
+  for (const auto &[key, orig] : process_environment_overrides()) {
+    if (orig)
+      set_env_kv(key, *orig);
+    else
+      unset_env_k(key);
+  }
+
+  if (sanitize_appimage_env && has_appimage_environment()) {
+    for (const auto &key : appimage_environment_keys())
+      unset_env_k(key);
+  }
+
+  for (const auto &[key, val] : env_overrides) {
+    if (!key.empty() && key.find('=') == std::string::npos)
+      set_env_kv(key, val);
+  }
+
+  std::vector<std::string> env_storage;
+  env_storage.reserve(env_map.size());
+  for (const auto &[k, v] : env_map)
+    env_storage.push_back(k + "=" + v);
+
+  std::vector<char *> envp;
+  envp.reserve(env_storage.size() + 1);
+  for (const auto &s : env_storage)
+    envp.push_back(const_cast<char *>(s.c_str()));
+  envp.push_back(nullptr);
+
+  const std::string exe(resolved.string());
+  const std::string wdir(work_dir.string());
+
+  auto exec_child = [&]() {
+    ::setsid();
+    if (!wdir.empty())
+      (void)::chdir(wdir.c_str());
+    const int devnull = ::open("/dev/null", O_RDONLY);
+    if (devnull >= 0) {
+      ::dup2(devnull, STDIN_FILENO);
+      ::close(devnull);
+    }
+    ::execve(exe.c_str(), args.data(), envp.data());
+    ::_exit(127);
+  };
+
+  if (!double_fork) {
+    const pid_t pid = ::fork();
+    if (pid < 0)
+      return -1;
+    if (pid == 0)
+      exec_child();
+    return static_cast<std::int64_t>(pid);
+  }
+
+  int pid_pipe[2] = {-1, -1};
+  if (::pipe2(pid_pipe, O_CLOEXEC) != 0)
+    return -1;
+
+  const pid_t child1 = ::fork();
+  if (child1 < 0) {
+    ::close(pid_pipe[0]);
+    ::close(pid_pipe[1]);
+    return -1;
+  }
+  if (child1 == 0) {
+    ::close(pid_pipe[0]);
+    ::setsid();
+    const pid_t child2 = ::fork();
+    if (child2 < 0) {
+      ::close(pid_pipe[1]);
+      ::_exit(1);
+    }
+    if (child2 == 0) {
+      ::close(pid_pipe[1]);
+      exec_child();
+    }
+    (void)::write(pid_pipe[1], &child2, sizeof(child2));
+    ::close(pid_pipe[1]);
+    ::_exit(0);
+  }
+
+  ::close(pid_pipe[1]);
+  pid_t grandchild_pid = -1;
+  const ssize_t got    = ::read(pid_pipe[0], &grandchild_pid, sizeof(grandchild_pid));
+  ::close(pid_pipe[0]);
+
+  int status = 0;
+  while (::waitpid(child1, &status, 0) < 0 && errno == EINTR) {
+  }
+
+  if (got != static_cast<ssize_t>(sizeof(grandchild_pid)) || grandchild_pid <= 0)
+    return -1;
+  return static_cast<std::int64_t>(grandchild_pid);
+}
+
+GuardedStack allocate_guarded_stack(std::size_t usable_bytes) {
+  if (usable_bytes == 0)
+    return {};
+  long page_sz                = ::sysconf(_SC_PAGESIZE);
+  const std::size_t page_size = page_sz > 0 ? static_cast<std::size_t>(page_sz) : 4096U;
+  const std::size_t rounded_usable =
+      ((usable_bytes + page_size - 1) / page_size) * page_size;
+  if (rounded_usable > SIZE_MAX - page_size)
+    return {};
+  const std::size_t total_size = page_size + rounded_usable;
+
+  void *mem = ::mmap(nullptr, total_size, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
+  if (mem == MAP_FAILED)
+    return {};
+
+  if (::mprotect(mem, page_size, PROT_NONE) != 0) {
+    ::munmap(mem, total_size);
+    return {};
+  }
+
+  return GuardedStack{mem, static_cast<char *>(mem) + total_size, total_size};
+}
+
+void free_guarded_stack(GuardedStack &stack) noexcept {
+  if (stack.base && stack.total_size > 0)
+    ::munmap(stack.base, stack.total_size);
+  stack = {};
+}
+
 bool set_process_env_var(const std::string &key, const std::string &value) {
   // overwrite = 1: the caller's value replaces the inherited one, which is the
   // whole point of an explicit launch override.
   return ::setenv(key.c_str(), value.c_str(), 1) == 0;
+}
+
+bool unset_process_env_var(const std::string &key) {
+  return ::unsetenv(key.c_str()) == 0;
 }
 
 bool filesystem_is_case_insensitive() {

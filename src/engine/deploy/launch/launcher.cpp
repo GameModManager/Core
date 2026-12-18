@@ -389,7 +389,13 @@ static LaunchResult do_launch(const LaunchParams &params) {
           "\"Run as\" for this entry.");
       return {};
     }
-    const auto plan = plan_elevation(params.elevation, exec_path, launch_args);
+    if (params.elevation == Elevation::Root) {
+      Logger::instance().warn(
+          "Elevated launch (root): files written into the game directory by this "
+          "process will be root-owned.");
+    }
+    const auto plan = plan_elevation(params.elevation, exec_path, launch_args, work_dir,
+                                     params.environment);
     if (!plan.supported || plan.argv.size() < 2) {
       Logger::instance().error(
           "Elevation unavailable: " +
@@ -410,28 +416,18 @@ static LaunchResult do_launch(const LaunchParams &params) {
   auto capture_dir = params.output_capture_dir.empty() ? params.overwrite_dir
                                                        : params.output_capture_dir;
 
+  // Restore process variables GMM temporarily changed for its own Chromium
+  // WebEngine before constructing the game's environment. This runs in the
+  // game-launch child on Linux, so GMM keeps the settings needed by its own UI.
+  restore_process_env_overrides();
+  sanitize_appimage_environment();
+
   // Per-executable environment overrides. Set in this (already-forked
   // game-launch) process; the OverlayFS child, Proton, and the game inherit
   // them via fork/exec. Explicit overrides take precedence over inherited
   // values (overwrite=1), which is what lets WINEDEBUG=+file and
   // friends reach the tool while leaving everything else untouched.
   apply_launch_env(params.environment);
-
-  // Ensure SDL applications inherit a usable display backend. Explicit
-  // user/instance SDL_VIDEODRIVER values win; only fill an unset value.
-  if (!std::getenv("SDL_VIDEODRIVER")) {
-    const char *session_type = std::getenv("XDG_SESSION_TYPE");
-    const char *wayland      = std::getenv("WAYLAND_DISPLAY");
-    const char *display      = std::getenv("DISPLAY");
-    if (wayland && wayland[0] != '\0' && session_type &&
-        std::string(session_type) == "wayland") {
-      // Xalia/SDL3 is most reliable in this Wine/Wayland setup through
-      // Xwayland. DISPLAY=:0 is already inherited by the launch.
-      (void)set_process_env_var("SDL_VIDEODRIVER", "x11");
-    } else if (display && display[0] != '\0') {
-      (void)set_process_env_var("SDL_VIDEODRIVER", "x11");
-    }
-  }
 
   // Proton's STEAM_COMPAT_* defaults go in HERE, once, rather than from inside
   // the branches below. Applied after apply_launch_env they overwrote a value
