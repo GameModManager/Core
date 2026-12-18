@@ -1,5 +1,7 @@
 #pragma once
 
+#include "engine/deploy/launch/launcher.h"
+
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -8,6 +10,7 @@
 namespace engine {
 class GameKnowledge;
 class Platform;
+struct LaunchParams;
 struct LaunchPrepRequest;
 }  // namespace engine
 
@@ -27,6 +30,8 @@ public:
     // Settings::local_saves() toggle (default off). Wired through the shared
     // prepare_launch_params path so both CLI and GUI agree.
     bool local_saves_enabled = false;
+    // --profile overrides the instance.toml active profile for plugins.txt.
+    std::string profile;
     // Explicit per-launch overrides from CLI flags (--args/--env/--cwd).
     // Each *_set flag records whether the flag was passed: an explicit flag
     // always wins over the instance.toml executables entry for that field
@@ -42,8 +47,29 @@ public:
     bool cwd_set = false;
   };
 
+  // A launch that has already been prepared and spawned. Kept by the popup
+  // mode so it can monitor the PID and still run the post-exit capture.
+  struct StartedLaunch {
+    int64_t pid = -1;
+    std::string cgroup_path;
+    engine::LaunchParams params;
+    std::filesystem::file_time_type launch_time;
+    bool case_insensitive = false;
+  };
+
   explicit HeadlessLauncher(const Config &config, engine::Platform *platform = nullptr);
   int run();
+
+  // Spawn phase: same shared prep as the GUI Run path. pid <= 0 on failure.
+  StartedLaunch start();
+  // Post-exit phase: cgroup cleanup, delayed-write grace and overwrite capture.
+  int finish(const StartedLaunch &started);
+
+  // Non-blocking waitpid wrapper for UI callers, so OS headers stay out of
+  // app/ and cli/. Returns true once the process has been reaped.
+  static bool poll_for_exit(int64_t pid, int &status);
+  // Best-effort SIGTERM for a launched PID (used by the popup Kill button).
+  static void kill_process(int64_t pid);
 
 private:
   Config config_;

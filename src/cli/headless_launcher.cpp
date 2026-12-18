@@ -8,10 +8,12 @@
 #include "engine/game/registry/game_knowledge.h"
 #include "engine/profile/profile.h"
 
+#include <cerrno>
 #include <chrono>
 #include <filesystem>
 #include <thread>
 #ifndef _WIN32
+#include <signal.h>
 #include <unistd.h>
 #include <sys/wait.h>
 #endif
@@ -174,7 +176,30 @@ engine::LaunchPrepRequest build_launch_request(const HeadlessLauncher::Config &c
   return req;
 }
 
-int HeadlessLauncher::run() {
+bool HeadlessLauncher::poll_for_exit(int64_t pid, int &status) {
+#ifndef _WIN32
+  if (pid <= 0)
+    return true;
+  const pid_t r = waitpid(static_cast<pid_t>(pid), &status, WNOHANG);
+  return r == static_cast<pid_t>(pid) || (r < 0 && errno == ECHILD);
+#else
+  (void)pid;
+  (void)status;
+  return true;  // Windows launch path is not wired yet
+#endif
+}
+
+void HeadlessLauncher::kill_process(int64_t pid) {
+#ifndef _WIN32
+  if (pid > 0)
+    ::kill(static_cast<pid_t>(pid), SIGTERM);
+#else
+  (void)pid;
+#endif
+}
+
+HeadlessLauncher::StartedLaunch HeadlessLauncher::start() {
+  StartedLaunch started;
   engine::Logger::instance().enable_console();
   engine::Logger::instance().debug("GameModManager - headless launch");
   engine::Logger::instance().debug("  game_dir: " + config_.game_dir.string());
@@ -225,44 +250,50 @@ int HeadlessLauncher::run() {
   // plugin support (no localappdata_folder hook).
   std::string active_profile = engine::PluginDb::Database::kDefaultProfile;
   engine::Instance inst      = engine::Instance::from_root(config_.instance_root);
-  if (inst.read_toml() && !inst.info().active_profile.empty())
+  if (!config_.profile.empty())
+    active_profile = config_.profile;
+  else if (inst.read_toml() && !inst.info().active_profile.empty())
     active_profile = inst.info().active_profile;
   engine::PluginDb::Database::write_plugins_txt_for_launch(
       config_.game_dir, config_.instance_root, config_.game_id, config_.steam_appid,
       config_.knowledge ? *config_.knowledge : engine::GameKnowledge(), platform_,
       active_profile);
 
-  auto launch_time = fs::file_time_type::clock::now();
-  auto result      = engine::launch_game(lparams);
+  started.launch_time = fs::file_time_type::clock::now();
+  auto result         = engine::launch_game(lparams);
 
   if (result.pid <= 0) {
     engine::Logger::instance().error("Headless: failed to launch game");
-    return 3;
+    return started;
   }
 
+  started.pid         = result.pid;
+  started.cgroup_path = result.cgroup_path;
+  started.params      = std::move(lparams);
+  started.case_insensitive =
+      config_.knowledge &&
+      config_.knowledge->get(config_.game_id, "case_sensitive", "true") == "false";
+
   engine::Logger::instance().info(
-      "Headless: game launched (pid=" + std::to_string(result.pid) +
-      "). Waiting for exit...");
+      "Headless: game launched (pid=" + std::to_string(result.pid) + ")");
+  return started;
+}
 
-#ifndef _WIN32
-  int status  = 0;
-  pid_t child = static_cast<pid_t>(result.pid);
-  pid_t ret;
-  do {
-    ret = waitpid(child, &status, 0);
-  } while (ret == -1 && errno == EINTR);
-
-  // Remove the launch cgroup now that every process has exited
-  // (best-effort; empty cgroup v2 dirs otherwise accumulate).
-  engine::cgroup_remove({result.cgroup_path});
-#else
-  // Windows: waitpid not available. The Windows launch path (Workspace-3br4)
-  // will provide WaitForSingleObject-based waiting. For now, just sleep
-  // briefly since the Windows launch stub returns pid=-1 (handled above).
+int HeadlessLauncher::finish(const StartedLaunch &started) {
   int status = 0;
-  pid_t ret  = 0;
+#ifndef _WIN32
+  int ret = 0;
+  if (started.pid > 0) {
+    do {
+      ret = waitpid(static_cast<pid_t>(started.pid), &status, 0);
+    } while (ret == -1 && errno == EINTR);
+  }
+  // Remove the launch cgroup now that every process has exited (best-effort;
+  // empty cgroup v2 dirs otherwise accumulate).
+  engine::cgroup_remove({started.cgroup_path});
+#else
+  int ret = 0;
   (void)status;
-  (void)ret;
 #endif
 
   engine::Logger::instance().info(
@@ -274,12 +305,9 @@ int HeadlessLauncher::run() {
   // fallback needs the harvest. Direct-symlink games write straight into
   // game_dir and must NOT be harvested - capture would move the game's own
   // files out of game_dir into Overwrite.
-  if (lparams.use_overlay) {
-    bool case_insensitive =
-        config_.knowledge &&
-        config_.knowledge->get(config_.game_id, "case_sensitive", "true") == "false";
-    engine::capture_overwrite(config_.game_dir, lparams.overwrite_dir, launch_time,
-                              case_insensitive);
+  if (started.params.use_overlay) {
+    engine::capture_overwrite(config_.game_dir, started.params.overwrite_dir,
+                              started.launch_time, started.case_insensitive);
   }
 
   engine::Logger::instance().debug("Headless: done");
@@ -288,6 +316,13 @@ int HeadlessLauncher::run() {
 #else
   return 0;
 #endif
+}
+
+int HeadlessLauncher::run() {
+  const auto started = start();
+  if (started.pid <= 0)
+    return 3;
+  return finish(started);
 }
 
 }  // namespace cli

@@ -1587,10 +1587,19 @@ void LaunchController::add_shortcut_to_desktop() {
       work_dir = wd;
   }
 
-  // Effective Exec command: quoted exe path + the entry's args (Issue #34).
-  auto exec_qstr = quote_for_desktop(QString::fromStdString(exec_path.string()));
-  if (!entry.arguments.isEmpty())
-    exec_qstr += " " + entry.arguments;
+  // Route the shortcut through GMM instead of executing the binary. The raw
+  // Exec= line bypassed deployment, Proton env and the overlay entirely, so
+  // an OverlayFS install could never work from a desktop shortcut.
+  if (w_->current_instance_root_.empty()) {
+    QMessageBox::warning(w_, tr("Shortcut"), tr("No instance selected."));
+    return;
+  }
+  auto instance_name =
+      QString::fromStdString(w_->current_instance_root_.filename().string());
+  auto exec_qstr = quote_for_desktop(QString::fromStdString(
+                       QCoreApplication::applicationFilePath().toStdString())) +
+                   " --cli --launcher --instance " + quote_for_desktop(instance_name) +
+                   " --exe " + quote_for_desktop(entry.path);
 
   // Per-entry filename (title or exe basename), never silently overwriting an
   // existing shortcut.
@@ -1608,23 +1617,8 @@ void LaunchController::add_shortcut_to_desktop() {
     ++suffix;
   }
 
-  // Environment variables cannot be expressed in a .desktop Exec= line: when
-  // the entry sets any, generate a wrapper script that exports them and execs
-  // the real command. The wrapper lives under the instance cache (survives
-  // restarts; the shortcut is explicit, so a deleted instance breaking it is
-  // acceptable and visible).
-  auto exec_line = exec_qstr;
-  QString wrapper_script;
-  if (!entry.environment.isEmpty()) {
-    wrapper_script = write_desktop_wrapper(entry, exec_path, work_dir, base_name);
-    if (wrapper_script.isEmpty()) {
-      QMessageBox::warning(w_, tr("Shortcut"),
-                           tr("Failed to create the environment wrapper script."));
-      return;
-    }
-    exec_line = quote_for_desktop(wrapper_script);
-  }
   // Escape % for the .desktop Exec line (field-code expansion).
+  auto exec_line = exec_qstr;
   exec_line.replace("%", "%%");
 
   QFile f(desktop_file);
@@ -1659,9 +1653,6 @@ void LaunchController::add_shortcut_to_desktop() {
 
   engine::Logger::instance().debug("Created desktop shortcut: " +
                                    desktop_file.toStdString());
-  if (!wrapper_script.isEmpty())
-    engine::Logger::instance().debug("Desktop wrapper script: " +
-                                     wrapper_script.toStdString());
   QMessageBox::information(w_, tr("Shortcut"),
                            tr("Desktop shortcut created:\n%1").arg(desktop_file));
 }
