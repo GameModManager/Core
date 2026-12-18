@@ -13,7 +13,7 @@ InstallProgressDialog::InstallProgressDialog(QWidget *parent) : QDialog(parent) 
   // the worker's queued progress signals and the interactive install
   // dialogs' marshaled calls still reach this thread. Not exec()-modal: the
   // dialog is shown non-blockingly from MainWindow.
-  setWindowModality(Qt::ApplicationModal);
+  setWindowModality(Qt::WindowModal);
   setWindowFlag(Qt::WindowContextHelpButtonHint, false);
   setFixedWidth(420);
 

@@ -975,6 +975,10 @@ void DownloadsController::query_download_info(const std::string &id,
 void DownloadsController::update_install_progress(const std::string &mod_id,
                                                   int percent,
                                                   const std::string &status) {
+  // An interactive prompt (FOMOD wizard, overwrite, ...) is open: updates
+  // queued before it appeared must not re-show the popup over it.
+  if (install_prompt_depth_.load() > 0)
+    return;
   // A new install resets the popup (title, bar) and (re)arms the deferred
   // show. Subsequent updates for the same install just refresh it.
   if (mod_id != w_->active_install_progress_id_) {
@@ -1008,6 +1012,11 @@ void DownloadsController::update_install_progress(const std::string &mod_id,
 }
 
 void DownloadsController::hide_install_progress() {
+  if (QThread::currentThread() != thread()) {
+    QMetaObject::invokeMethod(
+        this, [this]() { hide_install_progress(); }, Qt::BlockingQueuedConnection);
+    return;
+  }
   w_->active_install_progress_id_.clear();
   if (w_->install_progress_show_timer_)
     w_->install_progress_show_timer_->stop();
