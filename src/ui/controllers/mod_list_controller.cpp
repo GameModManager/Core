@@ -2228,10 +2228,31 @@ void ModListController::add_installed_mod(const std::string &folder_name) {
       // merely starts enabled in the model flips back on the next refresh
       // unless the profile and the on-disk sentinel agree. A reinstall into an
       // existing folder takes the other branch and keeps its state.
+      //
+      // set_mod_enabled() only edits entries the profile already knows, and a
+      // fresh install is not one of them yet: converge the profile with the
+      // model first (MO2 refreshModStatus appends unlisted mods as DISABLED),
+      // flush any pending writer batch, then set the chosen default.
+      if (w_->active_profile_) {
+        w_->active_profile_->write_modlist_now();
+        std::vector<std::string> known_mods;
+        std::vector<std::string> foreign_mods;
+        for (const auto &m : w_->mod_model_->mods()) {
+          if (m.is_separator || m.is_overwrite || m.is_merged)
+            continue;
+          known_mods.push_back(m.id.toStdString());
+          if (m.is_game_native)
+            foreign_mods.push_back(m.id.toStdString());
+        }
+        w_->active_profile_->refresh_mod_status(known_mods, foreign_mods);
+      }
+
       const bool enable = Settings::instance().enable_mods_on_install();
       if (mod.enabled != enable)
         w_->mod_model_->set_mod_enabled(id, enable);
       sync_mod_enable_state(id, enable);
+      if (w_->active_profile_)
+        w_->active_profile_->write_modlist_now();
     }
     // Persist the freshly assigned priority (MO2 bottom-of-band) and
     // separator ids, mirroring the full-load tail.
