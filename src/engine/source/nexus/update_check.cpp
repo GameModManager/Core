@@ -12,7 +12,9 @@
 #include <cctype>
 #include <cstdio>
 #include <ctime>
+#include <mutex>
 #include <set>
+#include <unordered_map>
 
 namespace engine::Source::Nexus::UpdateCheck {
 
@@ -433,6 +435,59 @@ std::string lookup_installed_version(const std::string &nexus_domain,
   if (!parse_files(reply.body, file_id, available, newest, installed))
     return {};
   return installed;
+}
+
+namespace {
+  std::mutex g_file_name_mutex;
+  std::unordered_map<std::string, std::string> g_file_name_cache;
+}  // namespace
+
+std::string lookup_file_name(const std::string &nexus_domain, const std::string &mod_id,
+                             const std::string &api_key, long long file_id) {
+  if (nexus_domain.empty() || mod_id.empty() || api_key.empty() || file_id <= 0)
+    return {};
+
+  const std::string cache_key =
+      nexus_domain + "/" + mod_id + "/" + std::to_string(file_id);
+  {
+    std::lock_guard<std::mutex> lock(g_file_name_mutex);
+    const auto it = g_file_name_cache.find(cache_key);
+    if (it != g_file_name_cache.end())
+      return it->second;
+  }
+
+  // The NXM link names the mod and file but not the human-readable title.
+  // One files.json per mod answers that, and is cached for the session so a
+  // re-clicked link or a second file from the same mod spends no request.
+  const std::string url = "https://api.nexusmods.com/v1/games/" + nexus_domain +
+                          "/mods/" + mod_id + "/files.json";
+  const auto reply      = nexus_get(url, api_key);
+  std::string name;
+  if (reply.ok) {
+    try {
+      const auto j                   = nlohmann::json::parse(reply.body);
+      const nlohmann::json *files_at = nullptr;
+      if (j.is_object() && j.contains("files") && j["files"].is_array())
+        files_at = &j["files"];
+      else if (j.is_object() && j.contains("data") && j["data"].is_object() &&
+               j["data"].contains("files") && j["data"]["files"].is_array())
+        files_at = &j["data"]["files"];
+      if (files_at != nullptr) {
+        for (const auto &f : *files_at) {
+          if (!f.is_object() || f.value("file_id", 0LL) != file_id)
+            continue;
+          name = string_field(f, "name");
+          break;
+        }
+      }
+    } catch (const std::exception &) {
+      name.clear();
+    }
+  }
+
+  std::lock_guard<std::mutex> lock(g_file_name_mutex);
+  g_file_name_cache[cache_key] = name;
+  return name;
 }
 
 Md5QueryOutcome query_file_by_md5(const std::string &nexus_domain,
