@@ -905,6 +905,7 @@ void LaunchController::on_launch_params_prepared(engine::LaunchParams lparams) {
 
   w_->overlay_launched_    = lresult.overlay_launched;
   w_->running_process_pid_ = lresult.pid;
+  w_->running_root_wait_status_ = -1;
   w_->cgroup_path_         = lresult.cgroup_path;
 
   // P1.3 event bus: mirror MO2 onAboutToRun - emitted only once the launch
@@ -1090,10 +1091,11 @@ void LaunchController::check_running_process() {
   // / kill(-pgid,0) considers zombie processes "alive" (they still have
   // a task_struct entry), which would gate cleanup and cause a permanent
   // zombie.  Early-reaping prevents that.
-  int reap_status;
+  int reap_status = 0;
   pid_t early_reaped =
       waitpid(static_cast<pid_t>(w_->running_process_pid_), &reap_status, WNOHANG);
   if (early_reaped > 0) {
+    w_->running_root_wait_status_ = reap_status;
     engine::Logger::instance().debug("Watchdog: early-reaped child PID " +
                                      std::to_string(early_reaped));
   }
@@ -1135,6 +1137,7 @@ void LaunchController::check_running_process() {
   // above but a second waitpid on the same PID is harmless (returns ECHILD).
   pid_t reap_result = waitpid(static_cast<pid_t>(pgid), &reap_status, WNOHANG);
   if (reap_result == pgid) {
+    w_->running_root_wait_status_ = reap_status;
     engine::Logger::instance().debug("Watchdog: reaped child PID " +
                                      std::to_string(pgid));
   } else if (reap_result < 0 && errno != ECHILD) {
@@ -1152,7 +1155,10 @@ void LaunchController::check_running_process() {
     w_->process_watch_timer_->stop();
   // Surface the real failure to the user-visible log.
   {
-    int code = WIFEXITED(reap_status) ? WEXITSTATUS(reap_status) : -1;
+    // The root was usually reaped on an earlier tick (the status is kept in
+    // running_root_wait_status_); the second waitpid above only returns ECHILD.
+    const int ws = w_->running_root_wait_status_;
+    int code     = ws < 0 ? -1 : (WIFEXITED(ws) ? WEXITSTATUS(ws) : 128 + WTERMSIG(ws));
     std::string tail;
     std::filesystem::path chosen;
     std::filesystem::file_time_type chosen_mtime{};
