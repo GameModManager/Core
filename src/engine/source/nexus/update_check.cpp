@@ -708,13 +708,20 @@ Report run(const std::string &nexus_domain, const std::string &api_key,
                    "this mod's meta.ini records no Nexus file id to compare against");
       continue;
     }
-    const bool visible = update_visible(state.state == Verdict::Update, newest_version,
-                                        mod.ignored_version);
+    // A higher file id carrying the same version string is a re-upload of what
+    // is already installed. The Version cell and the "Newest version" tooltip
+    // both name this version, so a badge here would contradict the row. The
+    // page-scrape sources settle the same case in compare_page_update's first
+    // rung; Nexus had no equivalent.
+    const bool same_version =
+        !installed_version.empty() && installed_version == newest_version;
+    const bool has_update = state.state == Verdict::Update && !same_version;
+    const bool visible =
+        update_visible(has_update, newest_version, mod.ignored_version);
 
     auto meta = ModMeta::load(mods_dir, mod.folder);
     meta.set(kSecNexus, kKeyLastQuery, utc_iso8601(now));
-    meta.set(kSecGeneral, kKeyUpdate,
-             state.state == Verdict::Update ? "true" : "false");
+    meta.set(kSecGeneral, kKeyUpdate, has_update ? "true" : "false");
     if (!newest_version.empty())
       meta.set(kSecGeneral, kKeyNewest, newest_version);
     // The INSTALLED version, from the same response. The Version column reads
