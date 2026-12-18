@@ -82,6 +82,10 @@ public:
     // to a `proton` script). Empty = automatic (Steam per-game override, then
     // latest installed Proton). Persisted to instance.toml.
     std::string proton_runner;
+    // Instance-wide environment overrides ("KEY=VALUE"), applied to every
+    // executable launched from this instance. Per-executable entries for the
+    // same key win. Persisted to instance.toml.
+    std::vector<std::string> environment;
     // Per-instance deploy strategy override ("symlink" | "overlayfs"). Empty
     // = the game plugin's "deploy_strategy" knowledge default. Persisted to
     // instance.toml; wins over the knowledge key when set.

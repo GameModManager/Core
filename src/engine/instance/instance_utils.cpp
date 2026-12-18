@@ -759,6 +759,30 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
   Instance inst = Instance::from_root(req.instance_root);
   if (inst.read_toml()) {
     params.proton_runner = inst.info().proton_runner;
+
+    // Instance-wide environment applies to every executable. Per-executable
+    // entries win on a per-key basis: add the instance entries that were not
+    // overridden first, then the executable's own list last so apply_launch_env
+    // (which uses overwrite=1) ends with the user's choice.
+    if (!inst.info().environment.empty()) {
+      std::unordered_set<std::string> overridden;
+      for (const auto &entry : req.environment) {
+        const auto eq = entry.find('=');
+        if (eq != std::string::npos && eq != 0)
+          overridden.insert(entry.substr(0, eq));
+      }
+      std::vector<std::string> merged;
+      merged.reserve(inst.info().environment.size() + req.environment.size());
+      for (const auto &entry : inst.info().environment) {
+        const auto eq = entry.find('=');
+        if (eq == std::string::npos || eq == 0 || overridden.count(entry.substr(0, eq)))
+          continue;
+        merged.push_back(entry);
+      }
+      for (const auto &entry : req.environment)
+        merged.push_back(entry);
+      params.environment = std::move(merged);
+    }
   }
 
   // Validate inputs
