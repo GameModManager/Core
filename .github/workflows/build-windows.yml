@@ -1,11 +1,23 @@
-name: Build Windows
+name: Windows Binary
 
 on:
   workflow_dispatch:
+    inputs:
+      enable:
+        description: "Run this (currently disabled) build"
+        type: boolean
+        default: false
   workflow_call:
+    inputs:
+      enable:
+        type: boolean
+        default: false
 
 jobs:
   build:
+    # Disabled by default: enable by running this workflow manually with
+    # `enable` ticked (or by passing enable: true from a calling workflow).
+    if: ${{ inputs.enable }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4

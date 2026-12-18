@@ -398,6 +398,9 @@ private:
   // paused download can be resumed with its original ?do=download URL.
   std::unordered_map<std::string, std::string> url_downloads_;
   int64_t running_process_pid_ = -1;
+  // wait() status of the launched root process, set by whichever watchdog
+  // tick reaps it; -1 while it has not been reaped.
+  int running_root_wait_status_ = -1;
   QTimer *process_watch_timer_ = nullptr;
   bool overlay_launched_       = false;
   std::string

@@ -737,27 +737,22 @@ void DownloadsTab::update_progress(const std::string &id, int64_t downloaded,
   }
   entry.progress_bar->setValue(pct);
 
+  // The bar shows only the completed percentage (or the downloaded size when
+  // the total is unknown). Speed lives in the Size column; the estimate is in
+  // the tooltip, dropped when it cannot be made so a just-started row does
+  // not claim "~0s".
+  entry.progress_bar->setFormat(total > 0 ? QStringLiteral("%p%")
+                                          : format_size(downloaded));
+  QString tip;
   if (shown_speed > 0.0) {
-    QString speed_str = format_size(static_cast<int64_t>(shown_speed)) + "/s";
+    tip = format_size(static_cast<int64_t>(shown_speed)) + "/s";
     if (total > 0) {
-      // MO2 renders "%p% - speed - ~remaining"
-      // (downloadmanager.cpp:1747-1750). The estimate is dropped when it
-      // cannot be made, so a just-started row does not claim "~0s".
-      QString format    = "%p% - " + speed_str;
       const QString eta = format_remaining_time(total - downloaded, shown_speed);
       if (!eta.isEmpty())
-        format += " - ~" + eta;
-      entry.progress_bar->setFormat(format);
-    } else {
-      entry.progress_bar->setFormat(format_size(downloaded) + " - " + speed_str);
-    }
-  } else {
-    if (total > 0) {
-      entry.progress_bar->setFormat("%p%");
-    } else {
-      entry.progress_bar->setFormat(format_size(downloaded));
+        tip += " - ~" + eta;
     }
   }
+  entry.progress_bar->setToolTip(tip);
 }
 
 void DownloadsTab::replace_bar_with_label(const std::string &id, const QString &text,

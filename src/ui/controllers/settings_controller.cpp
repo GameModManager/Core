@@ -354,8 +354,8 @@ void SettingsController::set_game_info(const std::string &game_id,
       // The user dialog supersedes the progress popup (MO2 does the
       // same: the progress dialog is only visible while it can show
       // progress, not while a decision is pending).
-      w_->downloads_->hide_install_progress();
-      return ui::ask_overwrite(QString::fromStdString(mod_name), w_);
+      return w_->downloads_->run_install_prompt(
+          [&] { return ui::ask_overwrite(QString::fromStdString(mod_name), w_); });
     };
 
     // A FOMOD archive opens the install wizard. It drives the
@@ -366,7 +366,7 @@ void SettingsController::set_game_info(const std::string &game_id,
         [this](const std::shared_ptr<engine::FomodViewModel> &view_model,
                const std::filesystem::path &content_root,
                const std::string &suggested_name, const std::string &previous_choices) {
-          w_->downloads_->hide_install_progress();
+          return w_->downloads_->run_install_prompt([&] {
           auto &s = Settings::instance();
           // FOMOD wizard behavior comes from the FomodInstaller plugin's
           // declared settings (register_settings_tab), which render inline
@@ -388,6 +388,7 @@ void SettingsController::set_game_info(const std::string &game_id,
           }
           return ui::ask_fomod(view_model, content_root, suggested_name,
                                previous_choices, always_restore, show_images, w_);
+          });
         };
 
     // Non-FOMOD installs confirm the mod name before copying (MO2's
@@ -397,8 +398,8 @@ void SettingsController::set_game_info(const std::string &game_id,
     // Canceling aborts the install.
     ctx.name_query_cb = [this](const std::string &suggested_name,
                                const std::string &archive_filename) {
-      w_->downloads_->hide_install_progress();
-      return ui::ask_install_name(suggested_name, archive_filename, w_);
+      return w_->downloads_->run_install_prompt(
+          [&] { return ui::ask_install_name(suggested_name, archive_filename, w_); });
     };
 
     // An encrypted archive asks for its password. ask_password marshals the
@@ -408,13 +409,14 @@ void SettingsController::set_game_info(const std::string &game_id,
     // stored.
     ctx.passphrase_query_cb = [this](const std::string &archive_name,
                                      std::string &passphrase) {
-      w_->downloads_->hide_install_progress();
-      QString entered;
-      if (!ui::ask_password(QString::fromStdString(archive_name), entered, w_))
-        return false;
-      passphrase = entered.toStdString();
-      entered.clear();
-      return true;
+      return w_->downloads_->run_install_prompt([&] {
+        QString entered;
+        if (!ui::ask_password(QString::fromStdString(archive_name), entered, w_))
+          return false;
+        passphrase = entered.toStdString();
+        entered.clear();
+        return true;
+      });
     };
 
     // A wrong-layout archive asks which subtree maps onto the game's data
@@ -430,9 +432,10 @@ void SettingsController::set_game_info(const std::string &game_id,
                            layout_checker](const std::filesystem::path &content_root,
                                            const std::string &data_prefix,
                                            const std::string &archive_name) {
-      w_->downloads_->hide_install_progress();
-      return ui::ask_layout(content_root, data_prefix, archive_name, layout_checker,
-                            w_);
+      return w_->downloads_->run_install_prompt([&] {
+        return ui::ask_layout(content_root, data_prefix, archive_name, layout_checker,
+                              w_);
+      });
     };
 
     // Set up deploy strategy. The effective strategy (per-instance

@@ -1,0 +1,59 @@
+name: macOS Binary
+
+on:
+  workflow_dispatch:
+    inputs:
+      enable:
+        description: "Run this (currently disabled) build"
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      enable:
+        type: boolean
+        default: false
+
+jobs:
+  build:
+    # Disabled by default: enable by running this workflow manually with
+    # `enable` ticked (or by passing enable: true from a calling workflow).
+    if: ${{ inputs.enable }}
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Checkout submodules at latest main
+        run: git submodule update --init --recursive --remote
+
+      - name: Install dependencies
+        run: |
+          brew update
+          brew install qt@6 cmake pkg-config libzip yaml-cpp curl nlohmann-json \
+            libarchive sqlite python@3.12 qtkeychain
+
+      - name: Configure
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$(brew --prefix qt@6);$(brew --prefix)" \
+            -DGMM_WITH_LOOT=OFF
+
+      - name: Build
+        run: cmake --build build -j"$(sysctl -n hw.ncpu)" --target gamemodmanager
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p artifact
+          cp -R build/gamemodmanager* artifact/ 2>/dev/null || true
+          mkdir -p artifact/plugins
+          cp build/plugins/*.dylib artifact/plugins/ 2>/dev/null || true
+          if [ -d artifact/gamemodmanager.app ]; then
+            "$(brew --prefix qt@6)/bin/macdeployqt" artifact/gamemodmanager.app
+          fi
+          tar -C artifact -czf GameModManager-macos-arm64.tar.gz .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-build
+          path: GameModManager-macos-arm64.tar.gz

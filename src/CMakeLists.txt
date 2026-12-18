@@ -77,10 +77,14 @@ set(TS_FILES
     ${PROJECT_SOURCE_DIR}/i18n/de_DE.ts
     ${PROJECT_SOURCE_DIR}/i18n/ro_RO.ts
 )
-qt_add_lupdate(gamemodmanager
-    TS_FILES ${TS_FILES}
-    SOURCE_TARGETS gamemodmanager
-)
+# Qt < 6.7 already registers <target>_lupdate from qt_add_translations, so the
+# explicit call would redefine it ("target already exists").
+if(Qt6_VERSION VERSION_GREATER_EQUAL 6.7)
+    qt_add_lupdate(gamemodmanager
+        TS_FILES ${TS_FILES}
+        SOURCE_TARGETS gamemodmanager
+    )
+endif()
 qt_add_translations(gamemodmanager
     TS_FILES ${TS_FILES}
     RESOURCE_PREFIX /i18n

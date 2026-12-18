@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <QObject>
 #include <QString>
 #include <QStringList>
@@ -114,12 +115,30 @@ public slots:
                            const std::string &domain);
   void update_install_progress(const std::string &mod_id, int percent,
                                const std::string &status);
+  // Hides the "Installing..." popup. Safe from any thread: off the GUI
+  // thread it blocks until the GUI thread has done the hide.
   void hide_install_progress();
   void handle_nxm_download(const engine::Uri::NxmLink &link);
   void handle_modl_download(const engine::Uri::ModlLink &link);
   void start_loverslab_download(const std::string &url);
 
+public:  // (templates cannot live in a slots section: moc rejects them)
+  // Runs an interactive install prompt (overwrite / FOMOD / name / password /
+  // layout). The progress popup is hidden first and stays hidden - queued
+  // progress updates cannot re-show it on top of the prompt - until `fn`
+  // returns. Called from the pipeline worker thread.
+  template <class F> auto run_install_prompt(F &&fn) {
+    install_prompt_depth_.fetch_add(1);
+    hide_install_progress();
+    struct Done {
+      std::atomic<int> &d;
+      ~Done() { d.fetch_sub(1); }
+    } done{install_prompt_depth_};
+    return fn();
+  }
+
 private:
+  std::atomic<int> install_prompt_depth_{0};
   // Rebuild the in-memory resume links (nxm/modl/URL) from the restored
   // rows' persisted identity, so a download paused before a restart can
   // actually be resumed after it. Called from wire_downloads_tab() after the

@@ -1,54 +1,30 @@
 name: Release
 
+# Only the Linux binary is active for now; the other platform builds are
+# disabled (see build-*.yml) and are not part of the release.
 on:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
 
 jobs:
   linux:
     uses: ./.github/workflows/build-linux.yml
 
-  windows:
-    uses: ./.github/workflows/build-windows.yml
-
-  assemble:
-    needs: [linux, windows]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: linux-build
-          path: linux-artifact/
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: windows-build
-          path: windows-artifact/
-
-      - name: Assemble portable distribution
-        run: |
-          chmod +x packaging/assemble_portable.sh
-          packaging/assemble_portable.sh linux-artifact/ windows-artifact/ GameModManager-Portable
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: portable-distribution
-          path: GameModManager-Portable/
-
   release:
-    needs: [assemble]
+    needs: [linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: portable-distribution
+          name: linux-build
           path: release-artifact/
 
       - uses: softprops/action-gh-release@v2
         with:
-          files: release-artifact/**
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          tag_name: ${{ inputs.tag }}
+          files: release-artifact/*
