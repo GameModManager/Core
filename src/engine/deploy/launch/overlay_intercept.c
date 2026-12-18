@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "engine/util/debug_env.h"
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -23,17 +24,21 @@ static size_t gmm_overwrite_dir_len = 0;
 static void gmm_log(const char *fmt, ...) {
   if (!gmm_debug)
     return;
+  int saved_errno = errno;
   va_list ap;
   va_start(ap, fmt);
   fprintf(stderr, "[GMM] ");
   vfprintf(stderr, fmt, ap);
   fprintf(stderr, "\n");
   va_end(ap);
+  errno = saved_errno;
 }
 
 typedef int (*real_open_t)(const char *, int, mode_t);
 typedef int (*real_openat_t)(int, const char *, int, mode_t);
 typedef int (*real_creat_t)(const char *, mode_t);
+typedef FILE *(*real_fopen_t)(const char *, const char *);
+typedef FILE *(*real_freopen_t)(const char *, const char *, FILE *);
 typedef int (*real_rename_t)(const char *, const char *);
 typedef int (*real_renameat_t)(int, const char *, int, const char *);
 typedef int (*real_unlink_t)(const char *);
@@ -42,16 +47,39 @@ typedef int (*real_mkdir_t)(const char *, mode_t);
 typedef int (*real_mkdirat_t)(int, const char *, mode_t);
 typedef int (*real_rmdir_t)(const char *);
 typedef int (*real_truncate_t)(const char *, off_t);
+typedef int (*real_truncate64_t)(const char *, off64_t);
 typedef int (*real_symlink_t)(const char *, const char *);
 typedef int (*real_symlinkat_t)(const char *, int, const char *);
 typedef int (*real_link_t)(const char *, const char *);
 typedef int (*real_linkat_t)(int, const char *, int, const char *, int);
 typedef int (*real_mknod_t)(const char *, mode_t, dev_t);
 typedef int (*real_mknodat_t)(int, const char *, mode_t, dev_t);
+typedef int (*real_stat_t)(const char *, struct stat *);
+typedef int (*real_stat64_t)(const char *, struct stat64 *);
+typedef int (*real_fstatat_t)(int, const char *, struct stat *, int);
+typedef int (*real_fstatat64_t)(int, const char *, struct stat64 *, int);
+typedef int (*real_statx_t)(int, const char *, int, unsigned int,
+                            struct statx *);
+typedef int (*real_access_t)(const char *, int);
+typedef int (*real_faccessat_t)(int, const char *, int, int);
+typedef ssize_t (*real_readlink_t)(const char *, char *, size_t);
+typedef ssize_t (*real_readlinkat_t)(int, const char *, char *, size_t);
+typedef int (*real_chmod_t)(const char *, mode_t);
+typedef int (*real_fchmodat_t)(int, const char *, mode_t, int);
+typedef int (*real_utimensat_t)(int, const char *, const struct timespec[2],
+                                int);
+typedef DIR *(*real_opendir_t)(const char *);
 
 static real_open_t real_open = NULL;
+static real_open_t real_open64 = NULL;
 static real_openat_t real_openat = NULL;
+static real_openat_t real_openat64 = NULL;
 static real_creat_t real_creat = NULL;
+static real_creat_t real_creat64 = NULL;
+static real_fopen_t real_fopen = NULL;
+static real_fopen_t real_fopen64 = NULL;
+static real_freopen_t real_freopen = NULL;
+static real_freopen_t real_freopen64 = NULL;
 static real_rename_t real_rename = NULL;
 static real_renameat_t real_renameat = NULL;
 static real_unlink_t real_unlink = NULL;
@@ -60,12 +88,28 @@ static real_mkdir_t real_mkdir = NULL;
 static real_mkdirat_t real_mkdirat = NULL;
 static real_rmdir_t real_rmdir = NULL;
 static real_truncate_t real_truncate = NULL;
+static real_truncate64_t real_truncate64 = NULL;
 static real_symlink_t real_symlink = NULL;
 static real_symlinkat_t real_symlinkat = NULL;
 static real_link_t real_link = NULL;
 static real_linkat_t real_linkat = NULL;
 static real_mknod_t real_mknod = NULL;
 static real_mknodat_t real_mknodat = NULL;
+static real_stat_t real_stat = NULL;
+static real_stat_t real_lstat = NULL;
+static real_stat64_t real_stat64 = NULL;
+static real_stat64_t real_lstat64 = NULL;
+static real_fstatat_t real_fstatat = NULL;
+static real_fstatat64_t real_fstatat64 = NULL;
+static real_statx_t real_statx = NULL;
+static real_access_t real_access = NULL;
+static real_faccessat_t real_faccessat = NULL;
+static real_readlink_t real_readlink = NULL;
+static real_readlinkat_t real_readlinkat = NULL;
+static real_chmod_t real_chmod = NULL;
+static real_fchmodat_t real_fchmodat = NULL;
+static real_utimensat_t real_utimensat = NULL;
+static real_opendir_t real_opendir = NULL;
 
 __attribute__((constructor)) void gmm_overlay_init(void) {
   const char *game = getenv("GMM_GAME_DIR");
@@ -125,7 +169,9 @@ static int is_under_game_dir(const char *path) {
 static char *normalize_absolute_path(const char *path) {
   if (!path || path[0] != '/')
     return NULL;
+  gmm_recursing++;
   char *resolved = realpath(path, NULL);
+  gmm_recursing--;
   if (resolved)
     return resolved;
 
@@ -208,9 +254,14 @@ static char *resolve_under_game_dir(const char *path) {
 }
 
 static char *intercept_path(const char *path) {
-  if (gmm_recursing || !gmm_game_dir)
+  if (gmm_recursing || !gmm_game_dir || !path || path[0] == '\0')
     return NULL;
   return path[0] == '/' ? rewrite_path(path) : resolve_under_game_dir(path);
+}
+
+static void ensure_real_stat(void) {
+  if (!real_stat)
+    real_stat = (real_stat_t)dlsym(RTLD_NEXT, "stat");
 }
 
 static int ensure_parent_dir(const char *path) {
@@ -221,20 +272,18 @@ static int ensure_parent_dir(const char *path) {
     return -1;
 
   char *last = strrchr(copy, '/');
-  if (!last) {
-    free(copy);
-    return 0;
-  }
-  if (last == copy) {
+  if (!last || last == copy) {
     free(copy);
     return 0;
   }
   *last = '\0';
+  gmm_recursing++;
   char *p = copy + 1;
   while (*p) {
     if (*p == '/') {
       *p = '\0';
       if (real_mkdir(copy, 0755) != 0 && errno != EEXIST) {
+        gmm_recursing--;
         free(copy);
         return -1;
       }
@@ -243,9 +292,11 @@ static int ensure_parent_dir(const char *path) {
     ++p;
   }
   if (real_mkdir(copy, 0755) != 0 && errno != EEXIST) {
+    gmm_recursing--;
     free(copy);
     return -1;
   }
+  gmm_recursing--;
   free(copy);
   return 0;
 }
@@ -253,14 +304,20 @@ static int ensure_parent_dir(const char *path) {
 static int copy_up(const char *source, const char *destination) {
   if (!real_open)
     real_open = (real_open_t)dlsym(RTLD_NEXT, "open");
+  if (!real_unlink)
+    real_unlink = (real_unlink_t)dlsym(RTLD_NEXT, "unlink");
   if (ensure_parent_dir(destination) != 0)
     return -1;
+  gmm_recursing++;
   int src = real_open(source, O_RDONLY, 0);
-  if (src < 0)
+  if (src < 0) {
+    gmm_recursing--;
     return -1;
+  }
   int dst = real_open(destination, O_WRONLY | O_CREAT | O_EXCL, 0644);
   if (dst < 0) {
     close(src);
+    gmm_recursing--;
     if (errno == EEXIST)
       return 0;
     return -1;
@@ -287,8 +344,67 @@ static int copy_up(const char *source, const char *destination) {
   if (close(dst) != 0)
     result = -1;
   if (result != 0)
-    unlink(destination);
+    real_unlink(destination);
+  gmm_recursing--;
   return result;
+}
+
+static void copy_up_if_regular(const char *orig_path, const char *rw_path) {
+  ensure_real_stat();
+  gmm_recursing++;
+  struct stat st;
+  struct stat rwst;
+  if (real_stat(rw_path, &rwst) != 0 && errno == ENOENT &&
+      real_stat(orig_path, &st) == 0 && S_ISREG(st.st_mode)) {
+    copy_up(orig_path, rw_path);
+  }
+  gmm_recursing--;
+}
+
+static int handle_open_common(real_open_t open_fn, real_openat_t openat_fn,
+                              int use_at, int dirfd, const char *path,
+                              int flags, mode_t mode) {
+  char *rw = intercept_path(path);
+  if (!rw) {
+    return use_at ? openat_fn(dirfd, path, flags, mode)
+                  : open_fn(path, flags, mode);
+  }
+
+  int is_write = (flags & (O_CREAT | O_WRONLY | O_RDWR));
+  if (is_write) {
+    ensure_parent_dir(rw);
+    if (!(flags & O_TRUNC) && (flags & (O_WRONLY | O_RDWR)))
+      copy_up_if_regular(path, rw);
+    gmm_recursing++;
+    int ret = use_at ? openat_fn(AT_FDCWD, rw, flags, mode)
+                     : open_fn(rw, flags, mode);
+    gmm_recursing--;
+    gmm_log("W %s -> %s (fd=%d)", path, rw, ret);
+    free(rw);
+    return ret;
+  }
+
+  /* Read-only: try overwrite first; only fall back to original on ENOENT. */
+  gmm_recursing++;
+  int ret =
+      use_at ? openat_fn(AT_FDCWD, rw, flags, mode) : open_fn(rw, flags, mode);
+  gmm_recursing--;
+  int saved = errno;
+  free(rw);
+  if (ret >= 0) {
+    gmm_log("R %s -> overwrite (fd=%d)", path, ret);
+    return ret;
+  }
+  if (saved != ENOENT) {
+    errno = saved;
+    return -1;
+  }
+  gmm_recursing++;
+  ret = use_at ? openat_fn(AT_FDCWD, path, flags, mode)
+               : open_fn(path, flags, mode);
+  gmm_recursing--;
+  gmm_log("R %s -> original (fd=%d)", path, ret);
+  return ret;
 }
 
 int open(const char *path, int flags, ...) {
@@ -300,48 +416,14 @@ int open(const char *path, int flags, ...) {
   mode_t mode = (flags & O_CREAT) ? (mode_t)va_arg(ap, int) : 0;
   va_end(ap);
 
-  char *rw = intercept_path(path);
-  if (rw) {
-    int is_write = (flags & (O_CREAT | O_WRONLY | O_RDWR));
-    if (is_write) {
-      ensure_parent_dir(rw);
-      if (!(flags & O_TRUNC) && (flags & (O_WRONLY | O_RDWR))) {
-        struct stat st;
-        struct stat rwst;
-        if (stat(rw, &rwst) != 0 && stat(path, &st) == 0 && S_ISREG(st.st_mode))
-          copy_up(path, rw);
-      }
-      int ret = real_open(rw, flags, mode);
-      gmm_log("W %s -> %s (fd=%d)", path, rw, ret);
-      free(rw);
-      return ret;
-    }
-    // Read-only: try overwrite first, fall back to original path
-    int ret = real_open(rw, flags, mode);
-    int saved = errno;
-    free(rw);
-    if (ret >= 0) {
-      gmm_log("R %s -> overwrite (fd=%d)", path, ret);
-      return ret;
-    }
-    // Not in overwrite - fall back to original
-    errno = saved != ENOENT ? saved : 0;
-    ret = real_open(path, flags, mode);
-    gmm_log("R %s -> original (fd=%d)", path, ret);
-    return ret;
-  }
-  return real_open(path, flags, mode);
+  return handle_open_common(real_open, NULL, 0, AT_FDCWD, path, flags, mode);
 }
 
-int openat(int dirfd, const char *path, int flags, ...) {
-  if (!real_openat)
-    real_openat = (real_openat_t)dlsym(RTLD_NEXT, "openat");
-  if (dirfd != AT_FDCWD) {
-    va_list ap;
-    va_start(ap, flags);
-    mode_t mode = (flags & O_CREAT) ? (mode_t)va_arg(ap, int) : 0;
-    va_end(ap);
-    return real_openat(dirfd, path, flags, mode);
+int open64(const char *path, int flags, ...) {
+  if (!real_open64) {
+    real_open64 = (real_open_t)dlsym(RTLD_NEXT, "open64");
+    if (!real_open64)
+      real_open64 = (real_open_t)dlsym(RTLD_NEXT, "open");
   }
 
   va_list ap;
@@ -349,36 +431,40 @@ int openat(int dirfd, const char *path, int flags, ...) {
   mode_t mode = (flags & O_CREAT) ? (mode_t)va_arg(ap, int) : 0;
   va_end(ap);
 
-  char *rw = intercept_path(path);
-  if (rw) {
-    int is_write = (flags & (O_CREAT | O_WRONLY | O_RDWR));
-    if (is_write) {
-      ensure_parent_dir(rw);
-      if (!(flags & O_TRUNC) && (flags & (O_WRONLY | O_RDWR))) {
-        struct stat st;
-        struct stat rwst;
-        if (stat(rw, &rwst) != 0 && stat(path, &st) == 0 && S_ISREG(st.st_mode))
-          copy_up(path, rw);
-      }
-      int ret = real_openat(AT_FDCWD, rw, flags, mode);
-      gmm_log("W %s -> %s (fd=%d)", path, rw, ret);
-      free(rw);
-      return ret;
-    }
-    // Read-only: try overwrite first, fall back to original path
-    int ret = real_openat(AT_FDCWD, rw, flags, mode);
-    int saved = errno;
-    free(rw);
-    if (ret >= 0) {
-      gmm_log("R %s -> overwrite (fd=%d)", path, ret);
-      return ret;
-    }
-    errno = saved != ENOENT ? saved : 0;
-    ret = real_openat(AT_FDCWD, path, flags, mode);
-    gmm_log("R %s -> original (fd=%d)", path, ret);
-    return ret;
+  return handle_open_common(real_open64, NULL, 0, AT_FDCWD, path, flags, mode);
+}
+
+int openat(int dirfd, const char *path, int flags, ...) {
+  if (!real_openat)
+    real_openat = (real_openat_t)dlsym(RTLD_NEXT, "openat");
+
+  va_list ap;
+  va_start(ap, flags);
+  mode_t mode = (flags & O_CREAT) ? (mode_t)va_arg(ap, int) : 0;
+  va_end(ap);
+
+  if (dirfd != AT_FDCWD)
+    return real_openat(dirfd, path, flags, mode);
+
+  return handle_open_common(NULL, real_openat, 1, dirfd, path, flags, mode);
+}
+
+int openat64(int dirfd, const char *path, int flags, ...) {
+  if (!real_openat64) {
+    real_openat64 = (real_openat_t)dlsym(RTLD_NEXT, "openat64");
+    if (!real_openat64)
+      real_openat64 = (real_openat_t)dlsym(RTLD_NEXT, "openat");
   }
-  return real_openat(AT_FDCWD, path, flags, mode);
+
+  va_list ap;
+  va_start(ap, flags);
+  mode_t mode = (flags & O_CREAT) ? (mode_t)va_arg(ap, int) : 0;
+  va_end(ap);
+
+  if (dirfd != AT_FDCWD)
+    return real_openat64(dirfd, path, flags, mode);
+
+  return handle_open_common(NULL, real_openat64, 1, dirfd, path, flags, mode);
 }
 
 int creat(const char *path, mode_t mode) {
@@ -387,12 +473,132 @@ int creat(const char *path, mode_t mode) {
   char *rw = intercept_path(path);
   if (rw) {
     ensure_parent_dir(rw);
+    gmm_recursing++;
     int ret = real_creat(rw, mode);
+    gmm_recursing--;
     gmm_log("creat %s -> %s (fd=%d)", path, rw, ret);
     free(rw);
     return ret;
   }
   return real_creat(path, mode);
+}
+
+int creat64(const char *path, mode_t mode) {
+  if (!real_creat64) {
+    real_creat64 = (real_creat_t)dlsym(RTLD_NEXT, "creat64");
+    if (!real_creat64)
+      real_creat64 = (real_creat_t)dlsym(RTLD_NEXT, "creat");
+  }
+  char *rw = intercept_path(path);
+  if (rw) {
+    ensure_parent_dir(rw);
+    gmm_recursing++;
+    int ret = real_creat64(rw, mode);
+    gmm_recursing--;
+    gmm_log("creat64 %s -> %s (fd=%d)", path, rw, ret);
+    free(rw);
+    return ret;
+  }
+  return real_creat64(path, mode);
+}
+
+static int fopen_mode_is_write(const char *mode, int *needs_copy_up) {
+  *needs_copy_up = 0;
+  if (!mode)
+    return 0;
+  int has_r = 0;
+  int has_w = 0;
+  int has_a = 0;
+  int has_plus = 0;
+  for (const char *p = mode; *p; ++p) {
+    if (*p == 'r')
+      has_r = 1;
+    else if (*p == 'w')
+      has_w = 1;
+    else if (*p == 'a')
+      has_a = 1;
+    else if (*p == '+')
+      has_plus = 1;
+  }
+  if (has_w || has_a || has_plus) {
+    if (has_a || (has_r && has_plus))
+      *needs_copy_up = 1;
+    return 1;
+  }
+  return 0;
+}
+
+static FILE *handle_fopen_common(real_fopen_t fopen_fn,
+                                 real_freopen_t freopen_fn, const char *path,
+                                 const char *mode, FILE *stream) {
+  char *rw = intercept_path(path);
+  if (!rw)
+    return stream ? freopen_fn(path, mode, stream) : fopen_fn(path, mode);
+
+  int needs_copy_up = 0;
+  if (fopen_mode_is_write(mode, &needs_copy_up)) {
+    ensure_parent_dir(rw);
+    if (needs_copy_up)
+      copy_up_if_regular(path, rw);
+    gmm_recursing++;
+    FILE *ret = stream ? freopen_fn(rw, mode, stream) : fopen_fn(rw, mode);
+    gmm_recursing--;
+    gmm_log("fopen(W) %s -> %s (%p)", path, rw, (void *)ret);
+    free(rw);
+    return ret;
+  }
+
+  gmm_recursing++;
+  FILE *ret = stream ? freopen_fn(rw, mode, stream) : fopen_fn(rw, mode);
+  gmm_recursing--;
+  int saved = errno;
+  free(rw);
+  if (ret) {
+    gmm_log("fopen(R) %s -> overwrite (%p)", path, (void *)ret);
+    return ret;
+  }
+  if (saved != ENOENT) {
+    errno = saved;
+    return NULL;
+  }
+  gmm_recursing++;
+  ret = stream ? freopen_fn(path, mode, stream) : fopen_fn(path, mode);
+  gmm_recursing--;
+  return ret;
+}
+
+FILE *fopen(const char *path, const char *mode) {
+  if (!real_fopen)
+    real_fopen = (real_fopen_t)dlsym(RTLD_NEXT, "fopen");
+  return handle_fopen_common(real_fopen, NULL, path, mode, NULL);
+}
+
+FILE *fopen64(const char *path, const char *mode) {
+  if (!real_fopen64) {
+    real_fopen64 = (real_fopen_t)dlsym(RTLD_NEXT, "fopen64");
+    if (!real_fopen64)
+      real_fopen64 = (real_fopen_t)dlsym(RTLD_NEXT, "fopen");
+  }
+  return handle_fopen_common(real_fopen64, NULL, path, mode, NULL);
+}
+
+FILE *freopen(const char *path, const char *mode, FILE *stream) {
+  if (!real_freopen)
+    real_freopen = (real_freopen_t)dlsym(RTLD_NEXT, "freopen");
+  if (!path)
+    return real_freopen(path, mode, stream);
+  return handle_fopen_common(NULL, real_freopen, path, mode, stream);
+}
+
+FILE *freopen64(const char *path, const char *mode, FILE *stream) {
+  if (!real_freopen64) {
+    real_freopen64 = (real_freopen_t)dlsym(RTLD_NEXT, "freopen64");
+    if (!real_freopen64)
+      real_freopen64 = (real_freopen_t)dlsym(RTLD_NEXT, "freopen");
+  }
+  if (!path)
+    return real_freopen64(path, mode, stream);
+  return handle_fopen_common(NULL, real_freopen64, path, mode, stream);
 }
 
 int rename(const char *oldpath, const char *newpath) {
@@ -510,12 +716,34 @@ int truncate(const char *path, off_t length) {
     real_truncate = (real_truncate_t)dlsym(RTLD_NEXT, "truncate");
   char *rw = intercept_path(path);
   if (rw) {
+    copy_up_if_regular(path, rw);
+    gmm_recursing++;
     int ret = real_truncate(rw, length);
+    gmm_recursing--;
     gmm_log("truncate %s -> %s (ret=%d)", path, rw, ret);
     free(rw);
     return ret;
   }
   return real_truncate(path, length);
+}
+
+int truncate64(const char *path, off64_t length) {
+  if (!real_truncate64) {
+    real_truncate64 = (real_truncate64_t)dlsym(RTLD_NEXT, "truncate64");
+    if (!real_truncate64)
+      return truncate(path, (off_t)length);
+  }
+  char *rw = intercept_path(path);
+  if (rw) {
+    copy_up_if_regular(path, rw);
+    gmm_recursing++;
+    int ret = real_truncate64(rw, length);
+    gmm_recursing--;
+    gmm_log("truncate64 %s -> %s (ret=%d)", path, rw, ret);
+    free(rw);
+    return ret;
+  }
+  return real_truncate64(path, length);
 }
 
 int symlink(const char *target, const char *linkpath) {
@@ -607,4 +835,315 @@ int mknodat(int dirfd, const char *path, mode_t mode, dev_t dev) {
     return ret;
   }
   return real_mknodat(AT_FDCWD, path, mode, dev);
+}
+
+int stat(const char *path, struct stat *buf) {
+  ensure_real_stat();
+  char *rw = intercept_path(path);
+  if (!rw)
+    return real_stat(path, buf);
+  gmm_recursing++;
+  int ret = real_stat(rw, buf);
+  gmm_recursing--;
+  int saved = errno;
+  free(rw);
+  if (ret == 0 || saved != ENOENT) {
+    errno = ret == 0 ? 0 : saved;
+    return ret;
+  }
+  gmm_recursing++;
+  ret = real_stat(path, buf);
+  gmm_recursing--;
+  return ret;
+}
+
+int lstat(const char *path, struct stat *buf) {
+  if (!real_lstat)
+    real_lstat = (real_stat_t)dlsym(RTLD_NEXT, "lstat");
+  char *rw = intercept_path(path);
+  if (!rw)
+    return real_lstat(path, buf);
+  gmm_recursing++;
+  int ret = real_lstat(rw, buf);
+  gmm_recursing--;
+  int saved = errno;
+  free(rw);
+  if (ret == 0 || saved != ENOENT) {
+    errno = ret == 0 ? 0 : saved;
+    return ret;
+  }
+  gmm_recursing++;
+  ret = real_lstat(path, buf);
+  gmm_recursing--;
+  return ret;
+}
+
+int stat64(const char *path, struct stat64 *buf) {
+  if (!real_stat64)
+    real_stat64 = (real_stat64_t)dlsym(RTLD_NEXT, "stat64");
+  char *rw = intercept_path(path);
+  if (!rw)
+    return real_stat64(path, buf);
+  gmm_recursing++;
+  int ret = real_stat64(rw, buf);
+  gmm_recursing--;
+  int saved = errno;
+  free(rw);
+  if (ret == 0 || saved != ENOENT) {
+    errno = ret == 0 ? 0 : saved;
+    return ret;
+  }
+  gmm_recursing++;
+  ret = real_stat64(path, buf);
+  gmm_recursing--;
+  return ret;
+}
+
+int lstat64(const char *path, struct stat64 *buf) {
+  if (!real_lstat64)
+    real_lstat64 = (real_stat64_t)dlsym(RTLD_NEXT, "lstat64");
+  char *rw = intercept_path(path);
+  if (!rw)
+    return real_lstat64(path, buf);
+  gmm_recursing++;
+  int ret = real_lstat64(rw, buf);
+  gmm_recursing--;
+  int saved = errno;
+  free(rw);
+  if (ret == 0 || saved != ENOENT) {
+    errno = ret == 0 ? 0 : saved;
+    return ret;
+  }
+  gmm_recursing++;
+  ret = real_lstat64(path, buf);
+  gmm_recursing--;
+  return ret;
+}
+
+int fstatat(int dirfd, const char *path, struct stat *buf, int flags) {
+  if (!real_fstatat)
+    real_fstatat = (real_fstatat_t)dlsym(RTLD_NEXT, "fstatat");
+  if (dirfd != AT_FDCWD || (flags & AT_EMPTY_PATH))
+    return real_fstatat(dirfd, path, buf, flags);
+  char *rw = intercept_path(path);
+  if (!rw)
+    return real_fstatat(dirfd, path, buf, flags);
+  gmm_recursing++;
+  int ret = real_fstatat(AT_FDCWD, rw, buf, flags);
+  gmm_recursing--;
+  int saved = errno;
+  free(rw);
+  if (ret == 0 || saved != ENOENT) {
+    errno = ret == 0 ? 0 : saved;
+    return ret;
+  }
+  gmm_recursing++;
+  ret = real_fstatat(AT_FDCWD, path, buf, flags);
+  gmm_recursing--;
+  return ret;
+}
+
+int fstatat64(int dirfd, const char *path, struct stat64 *buf, int flags) {
+  if (!real_fstatat64)
+    real_fstatat64 = (real_fstatat64_t)dlsym(RTLD_NEXT, "fstatat64");
+  if (dirfd != AT_FDCWD || (flags & AT_EMPTY_PATH))
+    return real_fstatat64(dirfd, path, buf, flags);
+  char *rw = intercept_path(path);
+  if (!rw)
+    return real_fstatat64(dirfd, path, buf, flags);
+  gmm_recursing++;
+  int ret = real_fstatat64(AT_FDCWD, rw, buf, flags);
+  gmm_recursing--;
+  int saved = errno;
+  free(rw);
+  if (ret == 0 || saved != ENOENT) {
+    errno = ret == 0 ? 0 : saved;
+    return ret;
+  }
+  gmm_recursing++;
+  ret = real_fstatat64(AT_FDCWD, path, buf, flags);
+  gmm_recursing--;
+  return ret;
+}
+
+int statx(int dirfd, const char *path, int flags, unsigned int mask,
+          struct statx *buf) {
+  if (!real_statx)
+    real_statx = (real_statx_t)dlsym(RTLD_NEXT, "statx");
+  if (dirfd != AT_FDCWD || (flags & AT_EMPTY_PATH))
+    return real_statx(dirfd, path, flags, mask, buf);
+  char *rw = intercept_path(path);
+  if (!rw)
+    return real_statx(dirfd, path, flags, mask, buf);
+  gmm_recursing++;
+  int ret = real_statx(AT_FDCWD, rw, flags, mask, buf);
+  gmm_recursing--;
+  int saved = errno;
+  free(rw);
+  if (ret == 0 || saved != ENOENT) {
+    errno = ret == 0 ? 0 : saved;
+    return ret;
+  }
+  gmm_recursing++;
+  ret = real_statx(AT_FDCWD, path, flags, mask, buf);
+  gmm_recursing--;
+  return ret;
+}
+
+int access(const char *path, int mode) {
+  if (!real_access)
+    real_access = (real_access_t)dlsym(RTLD_NEXT, "access");
+  char *rw = intercept_path(path);
+  if (!rw)
+    return real_access(path, mode);
+  gmm_recursing++;
+  int ret = real_access(rw, mode);
+  gmm_recursing--;
+  int saved = errno;
+  free(rw);
+  if (ret == 0 || saved != ENOENT) {
+    errno = ret == 0 ? 0 : saved;
+    return ret;
+  }
+  gmm_recursing++;
+  ret = real_access(path, mode);
+  gmm_recursing--;
+  return ret;
+}
+
+int faccessat(int dirfd, const char *path, int mode, int flags) {
+  if (!real_faccessat)
+    real_faccessat = (real_faccessat_t)dlsym(RTLD_NEXT, "faccessat");
+  if (dirfd != AT_FDCWD)
+    return real_faccessat(dirfd, path, mode, flags);
+  char *rw = intercept_path(path);
+  if (!rw)
+    return real_faccessat(dirfd, path, mode, flags);
+  gmm_recursing++;
+  int ret = real_faccessat(AT_FDCWD, rw, mode, flags);
+  gmm_recursing--;
+  int saved = errno;
+  free(rw);
+  if (ret == 0 || saved != ENOENT) {
+    errno = ret == 0 ? 0 : saved;
+    return ret;
+  }
+  gmm_recursing++;
+  ret = real_faccessat(AT_FDCWD, path, mode, flags);
+  gmm_recursing--;
+  return ret;
+}
+
+ssize_t readlink(const char *path, char *buf, size_t bufsiz) {
+  if (!real_readlink)
+    real_readlink = (real_readlink_t)dlsym(RTLD_NEXT, "readlink");
+  char *rw = intercept_path(path);
+  if (!rw)
+    return real_readlink(path, buf, bufsiz);
+  gmm_recursing++;
+  ssize_t ret = real_readlink(rw, buf, bufsiz);
+  gmm_recursing--;
+  int saved = errno;
+  free(rw);
+  if (ret >= 0 || saved != ENOENT) {
+    errno = ret >= 0 ? 0 : saved;
+    return ret;
+  }
+  gmm_recursing++;
+  ret = real_readlink(path, buf, bufsiz);
+  gmm_recursing--;
+  return ret;
+}
+
+ssize_t readlinkat(int dirfd, const char *path, char *buf, size_t bufsiz) {
+  if (!real_readlinkat)
+    real_readlinkat = (real_readlinkat_t)dlsym(RTLD_NEXT, "readlinkat");
+  if (dirfd != AT_FDCWD)
+    return real_readlinkat(dirfd, path, buf, bufsiz);
+  char *rw = intercept_path(path);
+  if (!rw)
+    return real_readlinkat(dirfd, path, buf, bufsiz);
+  gmm_recursing++;
+  ssize_t ret = real_readlinkat(AT_FDCWD, rw, buf, bufsiz);
+  gmm_recursing--;
+  int saved = errno;
+  free(rw);
+  if (ret >= 0 || saved != ENOENT) {
+    errno = ret >= 0 ? 0 : saved;
+    return ret;
+  }
+  gmm_recursing++;
+  ret = real_readlinkat(AT_FDCWD, path, buf, bufsiz);
+  gmm_recursing--;
+  return ret;
+}
+
+int chmod(const char *path, mode_t mode) {
+  if (!real_chmod)
+    real_chmod = (real_chmod_t)dlsym(RTLD_NEXT, "chmod");
+  char *rw = intercept_path(path);
+  if (!rw)
+    return real_chmod(path, mode);
+  copy_up_if_regular(path, rw);
+  gmm_recursing++;
+  int ret = real_chmod(rw, mode);
+  gmm_recursing--;
+  free(rw);
+  return ret;
+}
+
+int fchmodat(int dirfd, const char *path, mode_t mode, int flags) {
+  if (!real_fchmodat)
+    real_fchmodat = (real_fchmodat_t)dlsym(RTLD_NEXT, "fchmodat");
+  if (dirfd != AT_FDCWD)
+    return real_fchmodat(dirfd, path, mode, flags);
+  char *rw = intercept_path(path);
+  if (!rw)
+    return real_fchmodat(dirfd, path, mode, flags);
+  copy_up_if_regular(path, rw);
+  gmm_recursing++;
+  int ret = real_fchmodat(AT_FDCWD, rw, mode, flags);
+  gmm_recursing--;
+  free(rw);
+  return ret;
+}
+
+int utimensat(int dirfd, const char *path, const struct timespec times[2],
+              int flags) {
+  if (!real_utimensat)
+    real_utimensat = (real_utimensat_t)dlsym(RTLD_NEXT, "utimensat");
+  if (dirfd != AT_FDCWD || !path)
+    return real_utimensat(dirfd, path, times, flags);
+  char *rw = intercept_path(path);
+  if (!rw)
+    return real_utimensat(dirfd, path, times, flags);
+  copy_up_if_regular(path, rw);
+  gmm_recursing++;
+  int ret = real_utimensat(AT_FDCWD, rw, times, flags);
+  gmm_recursing--;
+  free(rw);
+  return ret;
+}
+
+/* Note: opendir does not merge directory streams across game_dir and
+ * overwrite_dir; when a directory exists only in overwrite_dir (newly created
+ * by the child), we fall back to overwrite_dir on ENOENT from game_dir. */
+DIR *opendir(const char *path) {
+  if (!real_opendir)
+    real_opendir = (real_opendir_t)dlsym(RTLD_NEXT, "opendir");
+  char *rw = intercept_path(path);
+  if (!rw)
+    return real_opendir(path);
+  gmm_recursing++;
+  DIR *d = real_opendir(path);
+  gmm_recursing--;
+  if (d || errno != ENOENT) {
+    free(rw);
+    return d;
+  }
+  gmm_recursing++;
+  d = real_opendir(rw);
+  gmm_recursing--;
+  free(rw);
+  return d;
 }

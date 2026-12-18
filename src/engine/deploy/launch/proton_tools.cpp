@@ -7,14 +7,8 @@
 #include <filesystem>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
-
-#ifndef _WIN32
-#include <unistd.h>
-
-#ifndef _WIN32  // POSIX-only - guarded for MSVC compatibility
-
-#endif
 
 namespace fs = std::filesystem;
 
@@ -29,53 +23,38 @@ namespace {
     std::istringstream ss(path_env);
     std::string token;
     while (std::getline(ss, token, ':')) {
-      auto candidate = fs::path(token) / name;
-      if (fs::exists(candidate))
+      if (token.empty())
+        continue;
+      const fs::path dir_path(token);
+      if (!dir_path.is_absolute())
+        continue;
+      auto candidate = dir_path / name;
+      std::error_code ec;
+      if (fs::is_regular_file(candidate, ec) && path_is_executable(candidate))
         return candidate;
     }
     return {};
   }
 
-  // Detach a child that execs `argv`. stdin from /dev/null, own session so it
-  // survives our exit. Returns the child PID or -1 on fork failure.
-  int64_t spawn_detached(std::vector<std::string> &args,
+  // Detach a child that execs `args[0]` with an explicit child environment
+  // built in the parent and double-forked so the intermediate child is reaped
+  // immediately (preventing zombies). Returns the grandchild PID or -1.
+  int64_t spawn_detached(const std::vector<std::string> &args,
                          const std::vector<std::string> &environment = {}) {
     if (args.empty())
       return -1;
 
-    std::vector<char *> argv;
-    argv.reserve(args.size() + 1);
-    for (auto &arg : args)
-      argv.push_back(arg.data());
-    argv.push_back(nullptr);
+    std::vector<std::pair<std::string, std::string>> env_pairs;
+    env_pairs.reserve(environment.size());
+    for (const auto &entry : environment) {
+      const auto eq = entry.find('=');
+      if (eq != std::string::npos && eq != 0)
+        env_pairs.emplace_back(entry.substr(0, eq), entry.substr(eq + 1));
+    }
 
-#ifdef _WIN32
-    std::string cmd;
-    for (const auto &a : args) {
-      if (!cmd.empty())
-        cmd += " ";
-      cmd += "\"" + a + "\"";
-    }
-    cmd += " &";
-    return std::system(cmd.c_str()) == 0 ? 0 : -1;
-#else
-    pid_t pid = fork();
-    if (pid == 0) {
-      setsid();
-      if (freopen("/dev/null", "r", stdin)) {
-      }
-      restore_process_env_overrides();
-      sanitize_appimage_environment();
-      for (const auto &entry : environment) {
-        const auto eq = entry.find('=');
-        if (eq != std::string::npos && eq != 0)
-          setenv(entry.substr(0, eq).c_str(), entry.substr(eq + 1).c_str(), 1);
-      }
-      execvp(argv[0], argv.data());
-      _exit(1);
-    }
-    return pid > 0 ? static_cast<int64_t>(pid) : -1;
-#endif
+    return spawn_detached_process_with_env(args[0], args, {}, env_pairs,
+                                           /*sanitize_appimage_env=*/true,
+                                           /*double_fork=*/true);
   }
 
   // WINEPREFIX for a game's prefix: <steam>/steamapps/compatdata/<appid>/pfx.
@@ -185,7 +164,8 @@ int64_t run_proton_tool(const ProtonToolRequest &request,
 int64_t run_proton_exe(const ProtonToolRequest &request,
                        const std::filesystem::path &exe,
                        const std::vector<std::string> &args) {
-  if (exe.empty() || !fs::exists(exe))
+  std::error_code ec;
+  if (exe.empty() || !fs::exists(exe, ec))
     return -1;
 
   // 1. protontricks can launch any exe in the game's prefix.
@@ -243,5 +223,3 @@ int64_t run_proton_exe(const ProtonToolRequest &request,
 }
 
 }  // namespace engine
-
-#endif  // !_WIN32

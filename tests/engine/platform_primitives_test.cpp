@@ -15,6 +15,7 @@
 #include "engine/profile/safe_write_file.h"
 #include "engine/util/process_utils.h"
 #include "engine/util/fs_utils.h"
+#include "engine/deploy/launch/elevation.h"
 #include "engine/deploy/launch/overlay_launcher.h"
 #include "platform/platform.h"
 
@@ -777,5 +778,96 @@ TEST_CASE("overlay support probe mounts a throwaway overlay", "[platform][overla
   fs::create_directories(upper);
   REQUIRE(OverlayFsLauncher::is_supported(upper));
   fs::remove_all(upper);
+}
+
+TEST_CASE("allocate_guarded_stack allocates usable downward stack and frees cleanly",
+          "[platform][stack]") {
+  GuardedStack stack = allocate_guarded_stack(256U * 1024U);
+  REQUIRE(stack.valid());
+  REQUIRE(stack.total_size >= 256U * 1024U);
+  // Touch the top of the usable stack region (below stack.top) to verify R/W access.
+  volatile char *probe = static_cast<volatile char *>(stack.top) - 64;
+  *probe               = 42;
+  CHECK(*probe == 42);
+  free_guarded_stack(stack);
+  CHECK(!stack.valid());
+  CHECK(stack.total_size == 0);
+}
+
+TEST_CASE("OverlayFsLauncher rejects missing extra_lowerdirs before clone",
+          "[platform][overlay]") {
+  const auto base = fs::temp_directory_path() / "gmm_ovl_missing_layer_test";
+  fs::remove_all(base);
+  const auto game  = base / "game";
+  const auto upper = base / "overwrite";
+  fs::create_directories(game);
+  fs::create_directories(upper);
+  const auto exe = game / "dummy.sh";
+  {
+    std::ofstream ofs(exe);
+    ofs << "#!/bin/sh\nexit 0\n";
+  }
+
+  const auto missing_layer = base / "does_not_exist";
+  const int64_t pid = OverlayFsLauncher::launch(exe, game, upper, {}, {missing_layer});
+  CHECK(pid == -1);
+  fs::remove_all(base);
+}
+
+TEST_CASE("plan_elevation forwards cwd and environment variables under pkexec",
+          "[platform][elevation]") {
+  set_privilege_helper_probe([] {
+    return true;
+  });
+  const auto plan =
+      plan_elevation(Elevation::Root, "/opt/game/tool", {"--flag", "a b"},
+                     "/opt/game/work", {{"WINEDEBUG", "+file"}, {"FOO", "bar=baz"}});
+  set_privilege_helper_probe({});
+
+  REQUIRE(plan.supported);
+  REQUIRE(plan.argv.size() >= 10);
+  CHECK(fs::path(plan.argv[0]).filename() == "pkexec");
+  CHECK(fs::path(plan.argv[1]).filename() == "env");
+  CHECK(plan.argv[2] == "WINEDEBUG=+file");
+  CHECK(plan.argv[3] == "FOO=bar=baz");
+  CHECK(plan.argv[4] == "/bin/sh");
+  CHECK(plan.argv[5] == "-c");
+  CHECK(plan.argv[7] == "_");
+  CHECK(plan.argv[8] == "/opt/game/work");
+  CHECK(plan.argv[9] == "/opt/game/tool");
+  CHECK(plan.argv[10] == "--flag");
+  CHECK(plan.argv[11] == "a b");
+}
+
+TEST_CASE("spawn_detached_process_with_env isolates env from parent and double-forks",
+          "[platform][process]") {
+  const auto out = fs::temp_directory_path() / "gmm_spawn_env_probe.txt";
+  fs::remove(out);
+
+  const std::string cmd =
+      "printf '%s' \"$GMM_TEST_CHILD_ENV\" > \"" + out.string() + "\"";
+  const int64_t pid = spawn_detached_process_with_env(
+      "/bin/sh", {"sh", "-c", cmd}, {}, {{"GMM_TEST_CHILD_ENV", "isolated-ok"}},
+      /*sanitize_appimage_env=*/true, /*double_fork=*/true);
+  REQUIRE(pid > 0);
+  // Parent process environment must remain untouched.
+  CHECK(std::getenv("GMM_TEST_CHILD_ENV") == nullptr);
+
+  for (int i = 0; i < 100; ++i) {
+    if (fs::exists(out)) {
+      std::ifstream ifs(out);
+      std::string content;
+      std::getline(ifs, content);
+      if (content == "isolated-ok")
+        break;
+    }
+    usleep(10000);
+  }
+  REQUIRE(fs::exists(out));
+  std::ifstream ifs(out);
+  std::string content;
+  std::getline(ifs, content);
+  CHECK(content == "isolated-ok");
+  fs::remove(out);
 }
 #endif

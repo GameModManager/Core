@@ -394,6 +394,29 @@ spawn_detached_process(const std::filesystem::path &executable,
                        const std::filesystem::path &work_dir, bool shell_fallback,
                        const std::filesystem::path &stderr_log_path = {});
 
+// Variant of spawn_detached_process that builds an explicit child environment
+// in the parent before fork() (no setenv in the child) and optionally uses a
+// double-fork so the intermediate child is reaped immediately (preventing
+// zombies when the caller does not waitpid on the returned PID).
+[[nodiscard]] std::int64_t spawn_detached_process_with_env(
+    const std::filesystem::path &executable, const std::vector<std::string> &argv,
+    const std::filesystem::path &work_dir,
+    const std::vector<std::pair<std::string, std::string>> &env_overrides,
+    bool sanitize_appimage_env = true, bool double_fork = false);
+
+// Guarded stack allocation for raw clone() children on Linux. `top` points to
+// the high end of the usable region (stack grows downward toward a PROT_NONE
+// guard page at `base`). Stubbed on non-Linux platforms.
+struct GuardedStack {
+  void *base             = nullptr;
+  void *top              = nullptr;
+  std::size_t total_size = 0;
+  [[nodiscard]] bool valid() const { return base != nullptr && top != nullptr; }
+};
+
+[[nodiscard]] GuardedStack allocate_guarded_stack(std::size_t usable_bytes);
+void free_guarded_stack(GuardedStack &stack) noexcept;
+
 // Set one variable in THIS process's environment, replacing whatever was there
 // (setenv(key, value, 1) / SetEnvironmentVariableW). Set per variable on
 // purpose: replacing the block wholesale would drop PATH, HOME and DISPLAY,

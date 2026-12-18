@@ -381,8 +381,7 @@ namespace Executables {
     // happen, so the reason is part of the control's tooltip.
     const bool fakeroot_ok = engine::fakeroot_available();
     if (!fakeroot_ok) {
-      if (auto *model =
-              qobject_cast<QStandardItemModel *>(elevation_combo_->model())) {
+      if (auto *model = qobject_cast<QStandardItemModel *>(elevation_combo_->model())) {
         if (auto *item = model->item(elevation_combo_->findData(QVariant("fakeroot"))))
           item->setEnabled(false);
       }
@@ -399,7 +398,8 @@ namespace Executables {
            "launch itself, so the password is never seen by GameModManager.\n\n"
            "Discouraged - the game already runs inside an unprivileged user "
            "namespace and normally cannot damage the rest of the system, and Linux "
-           "and macOS rarely need root at all. For a tool that only has to look "
+           "and macOS rarely need root at all. Files written while running as root "
+           "in direct-deploy mode will be root-owned. For a tool that only has to look "
            "like root (installer, package manager, archiver), prefer fakeroot: it "
            "needs no password and raises no prompt.\n\n%1")
             .arg(missing_note));

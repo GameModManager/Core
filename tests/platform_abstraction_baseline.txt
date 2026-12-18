@@ -1,6 +1,9 @@
 cli/headless_launcher.cpp	include:sys/wait.h	1
 cli/headless_launcher.cpp	include:unistd.h	1
 cli/headless_launcher.cpp	osbranch	4
+engine/deploy/deploy_utils.cpp	include:fcntl.h	1
+engine/deploy/deploy_utils.cpp	include:unistd.h	1
+engine/deploy/deploy_utils.cpp	osbranch	3
 engine/deploy/launch/launcher.cpp	include:dirent.h	1
 engine/deploy/launch/launcher.cpp	include:sys/prctl.h	1
 engine/deploy/launch/launcher.cpp	include:sys/wait.h	1
@@ -8,6 +11,7 @@ engine/deploy/launch/launcher.cpp	include:unistd.h	1
 engine/deploy/launch/launcher.cpp	osbranch	6
 engine/deploy/launch/launcher.cpp	pathlit:/proc/	3
 engine/deploy/launch/launcher.cpp	pathlit:/sys/fs/cgroup	3
+engine/deploy/launch/overlay_intercept.c	include:dirent.h	1
 engine/deploy/launch/overlay_intercept.c	include:dlfcn.h	1
 engine/deploy/launch/overlay_intercept.c	include:fcntl.h	1
 engine/deploy/launch/overlay_intercept.c	include:sys/stat.h	1
@@ -21,14 +25,12 @@ engine/deploy/launch/overlay_launcher.cpp	include:sys/wait.h	1
 engine/deploy/launch/overlay_launcher.cpp	include:sys/xattr.h	1
 engine/deploy/launch/overlay_launcher.cpp	include:unistd.h	1
 engine/deploy/launch/overlay_launcher.cpp	osbranch	2
-engine/deploy/launch/overlay_launcher.cpp	pathlit:/proc/	13
+engine/deploy/launch/overlay_launcher.cpp	pathlit:/proc/	15
 engine/deploy/launch/preload_interceptor.cpp	include:fcntl.h	1
 engine/deploy/launch/preload_interceptor.cpp	include:sys/wait.h	1
 engine/deploy/launch/preload_interceptor.cpp	include:unistd.h	1
 engine/deploy/launch/preload_interceptor.cpp	osbranch	2
 engine/deploy/launch/preload_interceptor.cpp	pathlit:/proc/	2
-engine/deploy/launch/proton_tools.cpp	include:unistd.h	1
-engine/deploy/launch/proton_tools.cpp	osbranch	3
 engine/log/crash_handler.cpp	include:dbghelp.h	1
 engine/log/crash_handler.cpp	include:execinfo.h	1
 engine/log/crash_handler.cpp	include:fcntl.h	1
@@ -41,7 +43,12 @@ engine/log/crash_handler.cpp	osbranch	7
 engine/log/crash_handler.cpp	pathlit:/proc/	1
 engine/modpack/gmmpack/executable_pipeline.cpp	osbranch	1
 engine/plugin_host/plugin_loader.cpp	osbranch	1
+engine/profile/safe_write_file.cpp	include:fcntl.h	1
+engine/profile/safe_write_file.cpp	include:unistd.h	1
+engine/profile/safe_write_file.cpp	osbranch	2
 engine/proton/proton_tweaks.cpp	osbranch	7
+engine/update/appimage_updater.cpp	include:sys/stat.h	1
+engine/update/appimage_updater.cpp	include:unistd.h	1
 engine/update/appimage_updater.cpp	osbranch	1
 engine/update/install_method.cpp	pathlit:/Applications	1
 engine/update/macos_self_updater.cpp	osbranch	1

@@ -389,7 +389,13 @@ static LaunchResult do_launch(const LaunchParams &params) {
           "\"Run as\" for this entry.");
       return {};
     }
-    const auto plan = plan_elevation(params.elevation, exec_path, launch_args);
+    if (params.elevation == Elevation::Root) {
+      Logger::instance().warn(
+          "Elevated launch (root): files written into the game directory by this "
+          "process will be root-owned.");
+    }
+    const auto plan = plan_elevation(params.elevation, exec_path, launch_args, work_dir,
+                                     params.environment);
     if (!plan.supported || plan.argv.size() < 2) {
       Logger::instance().error(
           "Elevation unavailable: " +

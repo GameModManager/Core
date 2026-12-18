@@ -2,10 +2,13 @@
 
 #include "platform/windows/windows_platform.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
 #include <cstdio>
+#include <cstring>
+#include <cwchar>
 #include <string>
 #include <vector>
 
@@ -24,6 +27,19 @@ namespace engine {
 // --- Helper: expand environment variables ---
 
 namespace {
+
+  std::wstring utf8_to_wide(const std::string &s) {
+    if (s.empty())
+      return {};
+    const int need = MultiByteToWideChar(CP_UTF8, 0, s.c_str(),
+                                         static_cast<int>(s.size()), nullptr, 0);
+    if (need <= 0)
+      return {};
+    std::wstring out(static_cast<std::size_t>(need), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), out.data(),
+                        need);
+    return out;
+  }
 
   // Quote one argument per the CommandLineToArgvW rules, which is what
   // CreateProcessW parses the command line with. A backslash is only special
@@ -204,10 +220,11 @@ bool WindowsPlatform::launch_executable(const std::filesystem::path &executable,
   if (!std::filesystem::exists(executable))
     return false;
 
-  // Build command line
-  std::wstring cmd = L"\"" + executable.wstring() + L"\"";
+  // Build command line using UTF-8 -> wide conversion and proper quoting.
+  std::wstring cmd = QuoteForWindows(executable.wstring());
   for (const auto &arg : args) {
-    cmd += L" \"" + std::wstring(arg.begin(), arg.end()) + L"\"";
+    cmd.push_back(L' ');
+    cmd += QuoteForWindows(utf8_to_wide(arg));
   }
 
   STARTUPINFOW si        = {};
@@ -503,13 +520,21 @@ std::string WindowsPlatform::current_protocol_handler(ProtocolHandler protocol) 
 
 // --- Free-function forms (see platform.h) ---
 
-std::string platform_id() { return WindowsPlatform().platform_name(); }
+std::string platform_id() {
+  return WindowsPlatform().platform_name();
+}
 
-std::filesystem::path find_steam_root() { return WindowsPlatform().find_steam_root(); }
+std::filesystem::path find_steam_root() {
+  return WindowsPlatform().find_steam_root();
+}
 
-std::filesystem::path default_cache_dir() { return WindowsPlatform().cache_dir(); }
+std::filesystem::path default_cache_dir() {
+  return WindowsPlatform().cache_dir();
+}
 
-std::filesystem::path find_wine() { return WindowsPlatform().find_wine(); }
+std::filesystem::path find_wine() {
+  return WindowsPlatform().find_wine();
+}
 
 bool register_protocol_handler(ProtocolHandler protocol,
                                const std::filesystem::path &exe_path) {
@@ -618,13 +643,13 @@ bool set_process_env_var(const std::string &key, const std::string &value) {
   // an explicit block for CreateProcessW is not needed and would be the wrong
   // shape anyway - it would have to carry every inherited variable or the game
   // loses PATH.
-  const std::wstring wkey(key.begin(), key.end());
-  const std::wstring wval(value.begin(), value.end());
+  const std::wstring wkey = utf8_to_wide(key);
+  const std::wstring wval = utf8_to_wide(value);
   return ::SetEnvironmentVariableW(wkey.c_str(), wval.c_str()) != FALSE;
 }
 
 bool unset_process_env_var(const std::string &key) {
-  const std::wstring wkey(key.begin(), key.end());
+  const std::wstring wkey = utf8_to_wide(key);
   return ::SetEnvironmentVariableW(wkey.c_str(), nullptr) != FALSE;
 }
 
@@ -784,19 +809,19 @@ void unload_shared_library(void *handle) noexcept {
 }
 
 std::int64_t spawn_detached_process(const std::filesystem::path &executable,
-                                     const std::vector<std::string> &argv,
-                                     const std::filesystem::path &work_dir,
-                                     bool /*shell_fallback*/,
-                                     const std::filesystem::path &stderr_log_path) {
+                                    const std::vector<std::string> &argv,
+                                    const std::filesystem::path &work_dir,
+                                    bool /*shell_fallback*/,
+                                    const std::filesystem::path &stderr_log_path) {
   if (argv.empty() || executable.empty())
     return -1;
 
   // argv[0] is passed through verbatim and is not necessarily the executable,
   // so the command line starts from argv rather than from `executable`.
-  std::wstring cmd = QuoteForWindows(std::wstring(argv[0].begin(), argv[0].end()));
+  std::wstring cmd = QuoteForWindows(utf8_to_wide(argv[0]));
   for (std::size_t i = 1; i < argv.size(); ++i) {
     cmd.push_back(L' ');
-    cmd += QuoteForWindows(std::wstring(argv[i].begin(), argv[i].end()));
+    cmd += QuoteForWindows(utf8_to_wide(argv[i]));
   }
   const std::wstring exe(executable.wstring());
 
@@ -822,8 +847,8 @@ std::int64_t spawn_detached_process(const std::filesystem::path &executable,
   // CREATE_NEW_PROCESS_GROUP so Ctrl-C in our terminal does not reach it. The
   // command line is mutable, so cmd.data() is handed over as-is.
   if (!CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, TRUE,
-                       DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP, nullptr, cwd, &si,
-                       &pi))
+                      DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP, nullptr, cwd, &si,
+                      &pi))
     return -1;
 
   if (stderr_handle && stderr_handle != INVALID_HANDLE_VALUE)
@@ -835,6 +860,100 @@ std::int64_t spawn_detached_process(const std::filesystem::path &executable,
   // would leak one handle per launch.
   CloseHandle(pi.hProcess);
   return pid;
+}
+
+std::int64_t spawn_detached_process_with_env(
+    const std::filesystem::path &executable, const std::vector<std::string> &argv,
+    const std::filesystem::path &work_dir,
+    const std::vector<std::pair<std::string, std::string>> &env_overrides,
+    bool /*sanitize_appimage_env*/, bool /*double_fork*/) {
+  if (argv.empty() || executable.empty())
+    return -1;
+  if (env_overrides.empty() && process_environment_overrides().empty())
+    return spawn_detached_process(executable, argv, work_dir, false);
+
+  std::vector<std::pair<std::wstring, std::wstring>> env_map;
+  auto set_env_kv = [&env_map](const std::wstring &k, const std::wstring &v) {
+    for (auto &kv : env_map) {
+      if (_wcsicmp(kv.first.c_str(), k.c_str()) == 0) {
+        kv.second = v;
+        return;
+      }
+    }
+    env_map.emplace_back(k, v);
+  };
+  auto unset_env_k = [&env_map](const std::wstring &k) {
+    env_map.erase(std::remove_if(env_map.begin(), env_map.end(),
+                                 [&k](const auto &kv) {
+                                   return _wcsicmp(kv.first.c_str(), k.c_str()) == 0;
+                                 }),
+                  env_map.end());
+  };
+
+  if (wchar_t *raw = GetEnvironmentStringsW()) {
+    for (const wchar_t *p = raw; *p != L'\0'; p += wcslen(p) + 1) {
+      if (*p == L'=')
+        continue;
+      const wchar_t *eq = wcschr(p, L'=');
+      if (!eq || eq == p)
+        continue;
+      env_map.emplace_back(std::wstring(p, eq), std::wstring(eq + 1));
+    }
+    FreeEnvironmentStringsW(raw);
+  }
+  for (const auto &[key, orig] : process_environment_overrides()) {
+    if (orig)
+      set_env_kv(utf8_to_wide(key), utf8_to_wide(*orig));
+    else
+      unset_env_k(utf8_to_wide(key));
+  }
+  for (const auto &[key, val] : env_overrides) {
+    if (!key.empty() && key.find('=') == std::string::npos)
+      set_env_kv(utf8_to_wide(key), utf8_to_wide(val));
+  }
+
+  std::sort(env_map.begin(), env_map.end(), [](const auto &a, const auto &b) {
+    return _wcsicmp(a.first.c_str(), b.first.c_str()) < 0;
+  });
+  std::wstring env_block;
+  for (const auto &[k, v] : env_map) {
+    env_block += k;
+    env_block.push_back(L'=');
+    env_block += v;
+    env_block.push_back(L'\0');
+  }
+  env_block.push_back(L'\0');
+
+  std::wstring cmd = QuoteForWindows(utf8_to_wide(argv[0]));
+  for (std::size_t i = 1; i < argv.size(); ++i) {
+    cmd.push_back(L' ');
+    cmd += QuoteForWindows(utf8_to_wide(argv[i]));
+  }
+  const std::wstring exe(executable.wstring());
+  const std::wstring wdir(work_dir.wstring());
+  const wchar_t *cwd = wdir.empty() ? nullptr : wdir.c_str();
+
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  PROCESS_INFORMATION pi{};
+  if (!CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE,
+                      DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP |
+                          CREATE_UNICODE_ENVIRONMENT,
+                      env_block.data(), cwd, &si, &pi)) {
+    return -1;
+  }
+  CloseHandle(pi.hThread);
+  const auto pid = static_cast<std::int64_t>(pi.dwProcessId);
+  CloseHandle(pi.hProcess);
+  return pid;
+}
+
+GuardedStack allocate_guarded_stack(std::size_t /*usable_bytes*/) {
+  return {};
+}
+
+void free_guarded_stack(GuardedStack &stack) noexcept {
+  stack = {};
 }
 
 const char *dlerror_message() {

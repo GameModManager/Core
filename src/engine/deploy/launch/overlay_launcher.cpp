@@ -279,9 +279,20 @@ int64_t OverlayFsLauncher::launch(
                              executable.string());
     return -1;
   }
-  if (!std::filesystem::exists(game_dir)) {
-    Logger::instance().error("Overlay: game_dir not found: " + game_dir.string());
-    return -1;
+  {
+    std::error_code dir_ec;
+    if (!std::filesystem::is_directory(game_dir, dir_ec)) {
+      Logger::instance().error("Overlay: game_dir not found: " + game_dir.string());
+      return -1;
+    }
+    for (const auto &d : extra_lowerdirs) {
+      if (!std::filesystem::is_directory(d, dir_ec) ||
+          ::access(d.c_str(), R_OK | X_OK) != 0) {
+        Logger::instance().error("Overlay: extra lowerdir missing or unreadable: " +
+                                 d.string());
+        return -1;
+      }
+    }
   }
 
   std::error_code ec;
@@ -294,10 +305,35 @@ int64_t OverlayFsLauncher::launch(
 
   auto work_dir = upper_dir.parent_path() / ".gmm_overlay_work";
   std::filesystem::create_directories(work_dir, ec);
+  if (ec) {
+    Logger::instance().error("Overlay: failed to create work_dir " + work_dir.string() +
+                             ": " + ec.message());
+    return -1;
+  }
   auto mount_point = work_dir / "mount";
   std::filesystem::create_directories(mount_point, ec);
+  if (ec) {
+    Logger::instance().error("Overlay: failed to create mount_point " +
+                             mount_point.string() + ": " + ec.message());
+    return -1;
+  }
   auto overlay_work = work_dir / "overlay_work";
   std::filesystem::create_directories(overlay_work, ec);
+  if (ec) {
+    Logger::instance().error("Overlay: failed to create overlay_work " +
+                             overlay_work.string() + ": " + ec.message());
+    return -1;
+  }
+  std::filesystem::path orig_dir;
+  if (!extra_lowerdirs.empty()) {
+    orig_dir = work_dir / "orig_game";
+    std::filesystem::create_directories(orig_dir, ec);
+    if (ec) {
+      Logger::instance().error("Overlay: failed to create orig_game dir " +
+                               orig_dir.string() + ": " + ec.message());
+      return -1;
+    }
+  }
 
   Logger::instance().debug("Overlay: work_dir=" + work_dir.string() +
                            " mount_point=" + mount_point.string());
@@ -323,33 +359,81 @@ int64_t OverlayFsLauncher::launch(
     }
   }
 
-  // Collect paths + outer UID/GID into a struct for the clone child.
+  // Collect paths, mount strings, argv and outer UID/GID in the parent BEFORE
+  // clone() so the clone child runs zero heap allocations, locks, or locale-
+  // dependent libc calls in a multithreaded Qt process.
   // UID/GID MUST be captured before clone() - calling getuid() inside the
   // new user namespace returns 65534 (nobody) because no mapping exists yet.
-  uid_t outer_uid = getuid();
-  gid_t outer_gid = getgid();
+  const uid_t outer_uid         = getuid();
+  const gid_t outer_gid         = getgid();
+  const std::string uid_map_str = "0 " + std::to_string(outer_uid) + " 1";
+  const std::string gid_map_str = "0 " + std::to_string(outer_gid) + " 1";
 
-  struct CloneArgs {
-    const std::filesystem::path executable;
-    const std::filesystem::path game_dir;
-    const std::filesystem::path mount_point;
-    const std::filesystem::path overlay_work;
-    const std::filesystem::path upper_dir;
-    std::vector<std::string> exec_args;
-    std::vector<std::filesystem::path> extra_lowerdirs;
-    std::filesystem::path bind_mount_source;
-    std::filesystem::path bind_mount_target;
-    std::filesystem::path cwd;  // empty = chdir(game_dir)
-    int stderr_fd;
-    uid_t outer_uid;
-    gid_t outer_gid;
+  auto escape_overlay_value = [](const std::string &value) {
+    std::string escaped;
+    escaped.reserve(value.size());
+    for (char c : value) {
+      if (c == '\\' || c == ':' || c == ',')
+        escaped.push_back('\\');
+      escaped.push_back(c);
+    }
+    return escaped;
   };
+
+  std::string lowerdir_str;
+  if (!extra_lowerdirs.empty()) {
+    for (size_t i = 0; i < extra_lowerdirs.size(); ++i) {
+      if (i > 0)
+        lowerdir_str += ":";
+      lowerdir_str += escape_overlay_value(extra_lowerdirs[i].string());
+    }
+    lowerdir_str += ":" + escape_overlay_value(orig_dir.string());
+  } else {
+    lowerdir_str = escape_overlay_value(game_dir.string());
+  }
+  const std::string overlay_data_str =
+      "lowerdir=" + lowerdir_str +
+      ",upperdir=" + escape_overlay_value(upper_dir.string()) +
+      ",workdir=" + escape_overlay_value(overlay_work.string()) + ",userxattr";
+
+  const std::string executable_str  = executable.string();
+  const std::string game_dir_str    = game_dir.string();
+  const std::string mount_point_str = mount_point.string();
+  const std::string orig_dir_str    = orig_dir.string();
+  const std::string bind_src_str    = bind_mount_source.string();
+  const std::string bind_tgt_str    = bind_mount_target.string();
+  const std::string cwd_str         = cwd.empty() ? game_dir_str : cwd.string();
+  const bool debug_enabled          = gmm_debug_enabled();
+  const bool is_wrapper             = !args.empty() && args.front() == executable_str;
+
+  std::vector<std::string> exec_args_storage;
+  if (is_wrapper) {
+    exec_args_storage = args;
+  } else {
+    exec_args_storage.reserve(args.size() + 1);
+    exec_args_storage.push_back(executable_str);
+    exec_args_storage.insert(exec_args_storage.end(), args.begin(), args.end());
+  }
+  std::vector<char *> exec_argv;
+  exec_argv.reserve(exec_args_storage.size() + 1);
+  for (const auto &s : exec_args_storage)
+    exec_argv.push_back(const_cast<char *>(s.c_str()));
+  exec_argv.push_back(nullptr);
+
+  std::vector<char *> sh_argv;
+  if (!is_wrapper) {
+    sh_argv.reserve(exec_args_storage.size() + 2);
+    sh_argv.push_back(const_cast<char *>("sh"));
+    for (const auto &s : exec_args_storage)
+      sh_argv.push_back(const_cast<char *>(s.c_str()));
+    sh_argv.push_back(nullptr);
+  }
 
   // Open the stderr log file in the PARENT's namespace (before clone), so
   // the child inherits the fd and can dup2 it regardless of mount namespace.
   // GMM-owned artifacts go into the instance cache, never into Overwrite.
   int stderr_fd = -1;
-  if (!args.empty() && !gmm_debug_enabled()) {
+  if (is_wrapper && !debug_enabled) {
     auto cache_dir = upper_dir.parent_path() / "cache";
     std::error_code log_ec;
     std::filesystem::create_directories(cache_dir, log_ec);
@@ -357,33 +441,92 @@ int64_t OverlayFsLauncher::launch(
     stderr_fd     = open(log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
   }
 
-  CloneArgs ca{executable,        game_dir, mount_point,     overlay_work,
-               upper_dir,         args,     extra_lowerdirs, bind_mount_source,
-               bind_mount_target, cwd,      stderr_fd,       outer_uid,
-               outer_gid};
-  constexpr size_t STACK_SIZE = 16384;
+  struct CloneArgs {
+    const char *game_dir;
+    const char *mount_point;
+    const char *orig_dir;
+    const char *overlay_data;
+    const char *bind_mount_source;
+    const char *bind_mount_target;
+    const char *cwd;
+    const char *uid_map;
+    size_t uid_map_len;
+    const char *gid_map;
+    size_t gid_map_len;
+    char *const *exec_argv;
+    char *const *sh_argv;
+    int stderr_fd;
+    bool has_extra_lowerdirs;
+    bool debug_enabled;
+    bool is_wrapper;
+  };
+
+  CloneArgs ca{game_dir_str.c_str(),
+               mount_point_str.c_str(),
+               orig_dir_str.c_str(),
+               overlay_data_str.c_str(),
+               bind_src_str.c_str(),
+               bind_tgt_str.c_str(),
+               cwd_str.c_str(),
+               uid_map_str.c_str(),
+               uid_map_str.size(),
+               gid_map_str.c_str(),
+               gid_map_str.size(),
+               exec_argv.data(),
+               sh_argv.empty() ? nullptr : sh_argv.data(),
+               stderr_fd,
+               !extra_lowerdirs.empty(),
+               debug_enabled,
+               is_wrapper};
+  constexpr size_t STACK_SIZE = 256U * 1024U;
 
   // Clone into new user + mount namespace.
   // With CLONE_NEWUSER the child starts with the parent's UID in the new
   // namespace, and IS the namespace owner, so it can write its own uid_map.
   // CLONE_VFORK blocks the parent until the child execs or exits - after
-  // clone() returns the child's stack is no longer live, so we can free it
+  // clone() returns the child's stack is no longer live, so we can unmap it
   // immediately (no waiting needed).
-  auto *stack = new (std::nothrow) char[STACK_SIZE];
-  if (!stack) {
-    Logger::instance().error("Overlay: failed to allocate child stack");
+  GuardedStack stack = allocate_guarded_stack(STACK_SIZE);
+  if (!stack.valid()) {
+    if (stderr_fd >= 0)
+      close(stderr_fd);
+    Logger::instance().error("Overlay: failed to allocate guarded child stack");
     return -1;
   }
 
   pid_t pid = clone(
       [](void *arg) -> int {
-        auto *ca = static_cast<const CloneArgs *>(arg);
+        auto *ca       = static_cast<const CloneArgs *>(arg);
+        auto write_str = [](const char *s) {
+          if (!s)
+            return;
+          size_t n = 0;
+          while (s[n] != '\0')
+            ++n;
+          (void)write(STDERR_FILENO, s, n);
+        };
+        auto write_err = [&write_str](const char *prefix, int err) {
+          write_str(prefix);
+          char buf[24];
+          size_t pos     = sizeof(buf);
+          unsigned int u = err >= 0 ? static_cast<unsigned int>(err) : 0U;
+          if (err < 0) {
+            write_str("-");
+            u = static_cast<unsigned int>(-(err + 1)) + 1U;
+          }
+          do {
+            buf[--pos] = static_cast<char>('0' + (u % 10U));
+            u /= 10U;
+          } while (u > 0U && pos > 0U);
+          (void)write(STDERR_FILENO, buf + pos, sizeof(buf) - pos);
+          write_str("\n");
+        };
 
         // ---- In new user + mount namespace ----
         // Map only our real UID/GID into the namespace (single-line map, so we keep
         // ns-owner capabilities for mount() but present the real uid to children).
         // Presenting uid 0 would trip root checks in games' launchers (e.g. Steam's
-        // bin_steam.sh refuses when `id -u == 0`), so map uid → same uid.
+        // bin_steam.sh refuses when `id -u == 0`), so map uid -> same uid.
         int fd = open("/proc/self/setgroups", O_WRONLY);
         if (fd >= 0) {
           if (write(fd, "deny", 4) < 0) {
@@ -393,22 +536,19 @@ int64_t OverlayFsLauncher::launch(
           close(fd);
         }
 
-        char map[64];
-        int len = snprintf(map, sizeof(map), "0 %u 1", ca->outer_uid);
-        fd      = open("/proc/self/uid_map", O_WRONLY);
+        fd = open("/proc/self/uid_map", O_WRONLY);
         if (fd < 0)
           _exit(6);
-        if (write(fd, map, (size_t)len) < 0) {
+        if (write(fd, ca->uid_map, ca->uid_map_len) < 0) {
           close(fd);
           _exit(13);
         }
         close(fd);
 
-        len = snprintf(map, sizeof(map), "0 %u 1", ca->outer_gid);
-        fd  = open("/proc/self/gid_map", O_WRONLY);
+        fd = open("/proc/self/gid_map", O_WRONLY);
         if (fd < 0)
           _exit(7);
-        if (write(fd, map, (size_t)len) < 0) {
+        if (write(fd, ca->gid_map, ca->gid_map_len) < 0) {
           close(fd);
           _exit(14);
         }
@@ -416,99 +556,27 @@ int64_t OverlayFsLauncher::launch(
 
         // We retain full ns-owner capabilities - mount overlay
         if (mount("none", "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0) {
-          const char *e = strerror(errno);
-          (void)write(STDERR_FILENO, "Overlay: mount(MS_PRIVATE) failed: ", 36);
-          (void)write(STDERR_FILENO, e, strlen(e));
-          (void)write(STDERR_FILENO, "\n", 1);
+          write_err("Overlay: mount(MS_PRIVATE) failed, errno=", errno);
           _exit(8);
         }
 
-        std::string lowerdir_str;
-        std::string orig_dir;
-
-        auto escape_overlay_value = [](const std::string &value) {
-          std::string escaped;
-          escaped.reserve(value.size());
-          for (char c : value) {
-            if (c == '\\' || c == ':' || c == ',')
-              escaped.push_back('\\');
-            escaped.push_back(c);
+        if (ca->has_extra_lowerdirs) {
+          if (mount(ca->game_dir, ca->orig_dir, "", MS_BIND, NULL) != 0) {
+            write_err("Overlay: mount(bind orig game_dir) failed, errno=", errno);
+            _exit(16);
           }
-          return escaped;
-        };
-
-        if (!ca->extra_lowerdirs.empty()) {
-          // Validate each extra_lowerdir before attempting overlay setup
-          std::vector<std::string> valid;
-          for (const auto &p : ca->extra_lowerdirs) {
-            auto s = p.string();
-            if (access(s.c_str(), R_OK) == 0) {
-              valid.push_back(std::move(s));
-            } else {
-              (void)write(STDERR_FILENO, "Overlay: warning: skipping extra_lowerdir ",
-                          42);
-              (void)write(STDERR_FILENO, s.c_str(), s.size());
-              (void)write(STDERR_FILENO, "\n", 1);
-            }
-          }
-
-          if (!valid.empty()) {
-            // Preserve original game_dir by bind-mounting it to a temp location
-            std::string tmpl_str =
-                (std::filesystem::temp_directory_path() / "gmm_orig_XXXXXX").string();
-            char tmpl[PATH_MAX];
-            std::strncpy(tmpl, tmpl_str.c_str(), sizeof(tmpl) - 1);
-            tmpl[sizeof(tmpl) - 1] = '\0';
-            if (!mkdtemp(tmpl))
-              _exit(15);
-            orig_dir = tmpl;
-            if (mount(ca->game_dir.c_str(), orig_dir.c_str(), "", MS_BIND, NULL) != 0) {
-              const char *e = strerror(errno);
-              (void)write(STDERR_FILENO,
-                          "Overlay: mount(bind orig game_dir) failed: ", 44);
-              (void)write(STDERR_FILENO, e, strlen(e));
-              (void)write(STDERR_FILENO, "\n", 1);
-              _exit(16);
-            }
-
-            // Build lowerdir: valid extra layers first, then original game_dir as
-            // bottom
-            for (size_t i = 0; i < valid.size(); ++i) {
-              if (i > 0)
-                lowerdir_str += ":";
-              lowerdir_str += escape_overlay_value(valid[i]);
-            }
-            lowerdir_str += ":" + escape_overlay_value(orig_dir);
-          } else {
-            lowerdir_str = escape_overlay_value(ca->game_dir.string());
-          }
-        } else {
-          lowerdir_str = escape_overlay_value(ca->game_dir.string());
         }
-        std::string data =
-            "lowerdir=" + lowerdir_str +
-            ",upperdir=" + escape_overlay_value(ca->upper_dir.string()) +
-            ",workdir=" + escape_overlay_value(ca->overlay_work.string()) +
-            ",userxattr";
 
-        if (mount("overlay", ca->mount_point.c_str(), "overlay", 0, data.c_str()) !=
-            0) {
-          const char *e = strerror(errno);
-          (void)write(STDERR_FILENO, "Overlay: mount(overlay) failed, data=", 38);
-          (void)write(STDERR_FILENO, data.c_str(), data.size());
-          (void)write(STDERR_FILENO, " errno=", 7);
-          (void)write(STDERR_FILENO, e, strlen(e));
-          (void)write(STDERR_FILENO, "\n", 1);
+        if (mount("overlay", ca->mount_point, "overlay", 0, ca->overlay_data) != 0) {
+          write_str("Overlay: mount(overlay) failed, data=");
+          write_str(ca->overlay_data);
+          write_err(" errno=", errno);
           _exit(9);
         }
 
-        if (mount(ca->mount_point.c_str(), ca->game_dir.c_str(), "", MS_BIND, NULL) !=
-            0) {
-          const char *e = strerror(errno);
-          (void)write(STDERR_FILENO,
-                      "Overlay: mount(bind overlay mount over game_dir) failed: ", 58);
-          (void)write(STDERR_FILENO, e, strlen(e));
-          (void)write(STDERR_FILENO, "\n", 1);
+        if (mount(ca->mount_point, ca->game_dir, "", MS_BIND, NULL) != 0) {
+          write_err("Overlay: mount(bind overlay mount over game_dir) failed, errno=",
+                    errno);
           _exit(10);
         }
 
@@ -517,23 +585,16 @@ int64_t OverlayFsLauncher::launch(
         // to the target land in the source. Best-effort - a missing source or a
         // mount failure logs to stderr but does not abort the launch (the game
         // runs with plain (non-local) saves in that case).
-        if (!ca->bind_mount_source.empty() && !ca->bind_mount_target.empty()) {
-          if (access(ca->bind_mount_source.c_str(), R_OK | W_OK) == 0) {
-            if (mount(ca->bind_mount_source.c_str(), ca->bind_mount_target.c_str(), "",
-                      MS_BIND, NULL) != 0) {
-              const char *e = strerror(errno);
-              (void)write(STDERR_FILENO,
-                          "Overlay: bind mount (local saves) failed: ", 42);
-              (void)write(STDERR_FILENO, e, strlen(e));
-              (void)write(STDERR_FILENO, "\n", 1);
+        if (ca->bind_mount_source[0] != '\0' && ca->bind_mount_target[0] != '\0') {
+          if (access(ca->bind_mount_source, R_OK | W_OK) == 0) {
+            if (mount(ca->bind_mount_source, ca->bind_mount_target, "", MS_BIND,
+                      NULL) != 0) {
+              write_err("Overlay: bind mount (local saves) failed, errno=", errno);
             } else {
-              (void)write(STDERR_FILENO,
-                          "Overlay: bind mount (local saves) installed\n", 43);
+              write_str("Overlay: bind mount (local saves) installed\n");
             }
           } else {
-            (void)write(STDERR_FILENO,
-                        "Overlay: bind mount (local saves) source missing, skipping\n",
-                        60);
+            write_str("Overlay: bind mount (local saves) source missing, skipping\n");
           }
         }
 
@@ -543,43 +604,40 @@ int64_t OverlayFsLauncher::launch(
         if (devnull >= 0) {
           dup2(devnull, STDIN_FILENO);
           dup2(devnull, STDOUT_FILENO);
-          if (!gmm_debug_enabled()) {
+          if (!ca->debug_enabled) {
             if (ca->stderr_fd >= 0) {
               // Use the fd opened by parent (survives namespace isolation)
               dup2(ca->stderr_fd, STDERR_FILENO);
               close(ca->stderr_fd);
-            } else if (ca->exec_args.empty()) {
+            } else if (!ca->is_wrapper) {
               // Native binary, no stderr needed
               dup2(devnull, STDERR_FILENO);
             }
           }
           close(devnull);
+        } else if (ca->stderr_fd >= 0) {
+          close(ca->stderr_fd);
         }
 
         // Per-executable working directory (cwd, empty = game_dir). The
         // overlay mount is already in place at this point, so a cwd inside
         // the game dir resolves to the merged view.
-        (void)chdir(ca->cwd.empty() ? ca->game_dir.c_str() : ca->cwd.c_str());
+        (void)chdir(ca->cwd);
 
-        if (!ca->exec_args.empty()) {
-          std::vector<char *> argv;
-          for (const auto &s : ca->exec_args)
-            argv.push_back(const_cast<char *>(s.c_str()));
-          argv.push_back(nullptr);
-          execv(argv[0], argv.data());
-        } else {
-          char *argv[] = {const_cast<char *>(ca->executable.c_str()), nullptr};
-          execv(argv[0], argv);
-        }
+        execv(ca->exec_argv[0], ca->exec_argv);
 
-        execl("/bin/sh", "sh", ca->executable.c_str(), nullptr);
+        if (!ca->is_wrapper && ca->sh_argv)
+          execv("/bin/sh", ca->sh_argv);
         _exit(11);
       },
-      stack + STACK_SIZE, CLONE_VFORK | CLONE_NEWUSER | CLONE_NEWNS | SIGCHLD, &ca);
+      stack.top, CLONE_VFORK | CLONE_NEWUSER | CLONE_NEWNS | SIGCHLD, &ca);
+
+  if (stderr_fd >= 0)
+    close(stderr_fd);
 
   if (pid < 0) {
     int saved_errno = errno;
-    delete[] stack;
+    free_guarded_stack(stack);
     Logger::instance().error("Overlay: clone() failed: " +
                              std::string(strerror(saved_errno)));
     return -1;
@@ -591,7 +649,7 @@ int64_t OverlayFsLauncher::launch(
   pid_t result = waitpid(pid, &status, WNOHANG);
   if (result == pid) {
     // Child exited during setup (before exec)
-    delete[] stack;
+    free_guarded_stack(stack);
     int code = -1;
     std::string reason;
     if (WIFEXITED(status)) {
@@ -648,9 +706,9 @@ int64_t OverlayFsLauncher::launch(
   // above races past CLONE_VFORK while the child is still inside execv(),
   // so a process that fails within the first ~2 seconds looks like
   // "success" to the WNOHANG check.
-  if (!args.empty()) {
+  if (is_wrapper) {
     Logger::instance().debug("Overlay: child PID " + std::to_string(pid) +
-                             " exec'd (with args), entering 2s grace poll");
+                             " exec'd (wrapper), entering 2s grace poll");
     for (int i = 0; i < 20; i++) {
       usleep(100000);  // 100ms
       result = waitpid(pid, &status, WNOHANG);
@@ -685,13 +743,13 @@ int64_t OverlayFsLauncher::launch(
             "Overlay: child PID " + std::to_string(pid) + " " + reason +
             " during grace window" +
             (stderr_tail.empty() ? std::string() : (" - " + stderr_tail)));
-        delete[] stack;
+        free_guarded_stack(stack);
         return -1;
       }
       if (result < 0) {
         Logger::instance().error("Overlay: waitpid error during grace poll: " +
                                  std::string(strerror(errno)));
-        delete[] stack;
+        free_guarded_stack(stack);
         return -1;
       }
     }
@@ -699,11 +757,11 @@ int64_t OverlayFsLauncher::launch(
                              " survived 2s grace poll - truly running");
   } else {
     Logger::instance().debug("Overlay: child PID " + std::to_string(pid) +
-                             " exec'd (no args), no grace poll needed");
+                             " exec'd (native), no grace poll needed");
   }
 
   // Child is still running (exec'd successfully) - stack no longer in use
-  delete[] stack;
+  free_guarded_stack(stack);
   Logger::instance().debug("Overlay: child PID " + std::to_string(pid) + " running");
   return static_cast<int64_t>(pid);
 }

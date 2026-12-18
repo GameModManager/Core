@@ -18,9 +18,11 @@ public:
               const std::filesystem::path &cwd     = {}) override;
   bool is_available() const override;
   std::string name() const override { return "wine"; }
+  int64_t last_pid() const override { return last_pid_; }
 
 private:
   std::filesystem::path find_wine_binary() const;
+  int64_t last_pid_ = -1;
 };
 
 }  // namespace engine

@@ -15,32 +15,34 @@ std::filesystem::path WineRuntime::find_wine_binary() const {
   // locations - belongs to the platform layer.
   if (const auto *wine_env = std::getenv("WINE"); wine_env && wine_env[0] != '\0') {
     const auto override_path = std::filesystem::path(wine_env);
-    if (std::filesystem::exists(override_path))
+    std::error_code ec;
+    if (std::filesystem::exists(override_path, ec))
       return override_path;
   }
   return engine::find_wine();
 }
 
 bool WineRuntime::launch(const std::filesystem::path &executable,
-                         const std::filesystem::path & /*game_dir*/,
+                         const std::filesystem::path &game_dir,
                          uint32_t /*steam_appid*/, const std::vector<std::string> &args,
                          const std::filesystem::path &cwd) {
   auto wine = find_wine_binary();
   if (wine.empty())
     return false;
-  if (!std::filesystem::exists(executable))
+  std::error_code ec;
+  if (!std::filesystem::exists(executable, ec))
     return false;
 
-  // Standalone Wine path (not used by the engine launch flow, which prefers
-  // Proton for .exe launches). Best-effort args/cwd support via the shell.
-  std::string cmd;
-  if (!cwd.empty())
-    cmd = "cd \"" + cwd.string() + "\" && ";
-  cmd += "\"" + wine.string() + "\" \"" + executable.string() + "\"";
+  std::vector<std::string> argv;
+  argv.reserve(args.size() + 2);
+  argv.push_back(wine.filename().string());
+  argv.push_back(executable.string());
   for (const auto &a : args)
-    cmd += " \"" + a + "\"";
-  cmd += " &";
-  return std::system(cmd.c_str()) == 0;
+    argv.push_back(a);
+
+  const auto work_dir = cwd.empty() ? game_dir : cwd;
+  last_pid_ = spawn_detached_process(wine, argv, work_dir, /*shell_fallback=*/false);
+  return last_pid_ > 0;
 }
 
 bool WineRuntime::is_available() const {
