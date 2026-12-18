@@ -1651,10 +1651,8 @@ void LaunchController::add_shortcut_to_desktop() {
                                           QFile::ExeGroup | QFile::ReadOther |
                                           QFile::ExeOther);
 
-  engine::Logger::instance().debug("Created desktop shortcut: " +
-                                   desktop_file.toStdString());
-  QMessageBox::information(w_, tr("Shortcut"),
-                           tr("Desktop shortcut created:\n%1").arg(desktop_file));
+  engine::Logger::instance().info("Desktop shortcut created: " +
+                                  desktop_file.toStdString());
 }
 
 QString LaunchController::write_desktop_wrapper(const Executables::Entry &entry,
