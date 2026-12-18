@@ -760,19 +760,48 @@ namespace {
     return true;
   }
 
-  void write_mimeapps_groups(const std::filesystem::path &path,
-                             const std::vector<MimeGroup> &groups) {
+  // Replaces `path` all-or-nothing: temp sibling, fsync, rename. A symlinked
+  // target (dotfile managers) is resolved first so the link survives.
+  bool atomic_write_text(const std::filesystem::path &path, const std::string &text) {
+    namespace fs = std::filesystem;
     std::error_code ec;
-    std::filesystem::create_directories(path.parent_path(), ec);
-    std::ofstream f(path);
+    fs::path target = path;
+    if (fs::is_symlink(target, ec)) {
+      auto resolved = fs::weakly_canonical(target, ec);
+      if (!ec)
+        target = resolved;
+    }
+    fs::create_directories(target.parent_path(), ec);
+    fs::path tmp = target;
+    tmp += ".gmm_tmp." + std::to_string(static_cast<long>(::getpid()));
+    FILE *f = std::fopen(tmp.c_str(), "wb");
     if (!f)
-      return;
+      return false;
+    bool ok = text.empty() || std::fwrite(text.data(), 1, text.size(), f) == text.size();
+    ok      = (std::fflush(f) == 0) && ok;
+    ok      = (::fsync(::fileno(f)) == 0) && ok;
+    ok      = (std::fclose(f) == 0) && ok;
+    if (ok)
+      fs::rename(tmp, target, ec);
+    if (!ok || ec) {
+      fs::remove(tmp, ec);
+      return false;
+    }
+    return true;
+  }
+
+  // Written atomically (temp file + rename) so a crash or full disk can never
+  // leave a truncated mimeapps.list that wipes the user's other associations.
+  bool write_mimeapps_groups(const std::filesystem::path &path,
+                             const std::vector<MimeGroup> &groups) {
+    std::ostringstream out;
     for (const auto &[name, entries] : groups) {
-      f << '[' << name << "]\n";
+      out << '[' << name << "]\n";
       for (const auto &e : entries) {
-        f << e.key << '=' << e.value << '\n';
+        out << e.key << '=' << e.value << '\n';
       }
     }
+    return atomic_write_text(path, out.str());
   }
 
   void set_entry(std::vector<MimeEntry> &entries, const std::string &key,
@@ -800,7 +829,13 @@ namespace {
   void set_mimeapps_scheme(const std::filesystem::path &path, const std::string &scheme,
                            const std::string &desktop_id, bool desktop_specific) {
     std::vector<MimeGroup> groups;
-    read_mimeapps_groups(path, groups);
+    // An existing file that cannot be read must be left alone: continuing with
+    // empty groups would overwrite it with only our entry.
+    std::error_code exists_ec;
+    if (!read_mimeapps_groups(path, groups) &&
+        std::filesystem::exists(path, exists_ec)) {
+      return;
+    }
 
     bool found_defaults = false;
     for (auto &[name, entries] : groups) {
