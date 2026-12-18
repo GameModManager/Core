@@ -355,7 +355,7 @@ void ModActions::priority_move_selected(int step) {
   if (sel.isEmpty())
     return;
 
-  int r            = to_source_row_cb_ ? to_source_row_cb_(sel.first()) : sel.first().row();
+  int r = to_source_row_cb_ ? to_source_row_cb_(sel.first()) : sel.first().row();
   const auto &mods = w_->mod_model_->mods();
   if (r < 0 || r >= mods.size())
     return;
@@ -373,10 +373,19 @@ void ModActions::priority_move_selected(int step) {
 }
 
 void ModActions::toggle_selected_mods(bool enabled) {
-  auto sel = w_->mod_view_->selectionModel()->selectedRows();
+  // Map every selection to a source row before mutating: setData emits
+  // mod_list_changed, whose handlers can invalidate the sort proxy and leave
+  // the plain QModelIndex values in sel dangling on the next iteration.
+  const auto sel = w_->mod_view_->selectionModel()->selectedRows();
+  QList<int> rows;
+  rows.reserve(sel.size());
   for (const auto &idx : sel) {
-    int r = to_source_row_cb_ ? to_source_row_cb_(idx) : idx.row();
-    if (r < 0 || r >= w_->mod_model_->mods().size())
+    const int r = to_source_row_cb_ ? to_source_row_cb_(idx) : idx.row();
+    if (r >= 0)
+      rows.push_back(r);
+  }
+  for (int r : rows) {
+    if (r >= w_->mod_model_->mods().size())
       continue;
     const auto &entry = w_->mod_model_->mods()[r];
     if (entry.is_separator || entry.is_overwrite || entry.is_game_native)
@@ -821,7 +830,7 @@ void ModActions::rename_mod_inline(int row) {
   const auto &mod = w_->mod_model_->mods()[row];
   if (mod.is_overwrite || mod.is_merged || mod.is_game_native)
     return;
-  QModelIndex src_idx = w_->mod_model_->index(row, ModList::Name);
+  QModelIndex src_idx  = w_->mod_model_->index(row, ModList::Name);
   QModelIndex view_idx = src_idx;
   if (w_->sort_proxy_)
     view_idx = w_->sort_proxy_->mapFromSource(src_idx);
@@ -1016,7 +1025,8 @@ void ModActions::select_color_for_selected() {
   if (sel.isEmpty())
     return;
 
-  const int first_row = to_source_row_cb_ ? to_source_row_cb_(sel.first()) : sel.first().row();
+  const int first_row =
+      to_source_row_cb_ ? to_source_row_cb_(sel.first()) : sel.first().row();
   const auto &ref = w_->mod_model_->mods()[first_row];
   QColor current;
   if (ref.is_separator && !ref.separator_color.isEmpty())
