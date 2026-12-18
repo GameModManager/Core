@@ -412,11 +412,10 @@ bool Provider::download_from_url(const std::string &download_url, PipelineContex
                                  const std::filesystem::path &dest_path,
                                  const std::string &server_name) {
   // The Nexus signed URL carries key= - redact before it reaches the log file.
-  Logger::instance().debug(
-      "[NexusProvider] download_from_url: url=" +
-      network::redaction::redact_url(download_url) + " dest=" + dest_path.string() +
-      " server=" + server_name +
-      " resume_from=" + std::to_string(ctx.download_resume_from));
+  Logger::instance().debug("[NexusProvider] download_from_url: url=" +
+                           network::redaction::redact_url(download_url) +
+                           " dest=" + dest_path.string() + " server=" + server_name +
+                           " resume_from=" + std::to_string(ctx.download_resume_from));
   long dl_code = 0;
 
   engine::download::Progress dp;
@@ -552,7 +551,7 @@ SourceRateLimit Provider::rate_limit_readout() const {
     return out;
   }
   out.readout =
-      std::to_string(rl.hourly_remaining) + "/" + std::to_string(rl.daily_remaining);
+      std::to_string(rl.hourly_remaining) + "/" + std::to_string(rl.hourly_limit);
   return out;
 }
 
@@ -610,7 +609,9 @@ DownloadInfoResult Provider::query_info(const DownloadInfoQuery &query) const {
 // Provider::check_updates (the mod-update sweep, MO2 ModInfo::checkAllForUpdate)
 // ---------------------------------------------------------------------------
 
-bool Provider::can_check_updates() const { return true; }
+bool Provider::can_check_updates() const {
+  return true;
+}
 
 SourceUpdateReport Provider::check_updates(const UpdateSweepContext &ctx) const {
   // Pure delegation: the bulk updated.json request, the per-mod files.json
@@ -619,8 +620,8 @@ SourceUpdateReport Provider::check_updates(const UpdateSweepContext &ctx) const 
   // aggregates across sources - the per-source detail the generic report
   // drops (rate_limited, requests, checked, the per-mod unreachable list)
   // already travels inside `message`.
-  const auto report =
-      UpdateCheck::run(ctx.game_domain, ctx.credential, ctx.mods_dir, ctx.now, ctx.force);
+  const auto report = UpdateCheck::run(ctx.game_domain, ctx.credential, ctx.mods_dir,
+                                       ctx.now, ctx.force);
   SourceUpdateReport out;
   out.ok      = report.ok;
   out.message = report.message;

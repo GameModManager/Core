@@ -7,6 +7,7 @@
 #include <nlohmann/json.hpp>
 
 #include <cctype>
+#include <cstdio>
 #include <string>
 
 namespace engine::Source::Nexus::Account {
@@ -14,10 +15,43 @@ namespace engine::Source::Nexus::Account {
 namespace {
   constexpr const char *kValidateUrl =
       "https://api.nexusmods.com/v1/users/validate.json";
+
+  // Days since 1970-01-01 for a proleptic Gregorian date. Pure arithmetic:
+  // no local timezone and no OS-specific time API (the project keeps those
+  // behind src/platform/), so the same instant is read on every platform.
+  int64_t days_from_civil(int year, int month, int day) {
+    year -= month <= 2;
+    const int64_t era  = (year >= 0 ? year : year - 399) / 400;
+    const unsigned yoe = static_cast<unsigned>(year - era * 400);
+    const unsigned doy =
+        static_cast<unsigned>((153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1);
+    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + static_cast<int64_t>(doe) - 719468;
+  }
+
+  // Nexus states resets as ISO instants, e.g. "2019-02-01T12:00:00+00:00"
+  // or "2019-02-02 00:00:00 +0000", never as Unix seconds. Reading only the
+  // leading digits used to store "2026", so the counter could never reset.
+  int64_t parse_reset_time(const std::string &value) {
+    int y = 0, mo = 0, d = 0, h = 0, mi = 0, s = 0;
+    char sep1 = 0, sep2 = 0, sep3 = 0;
+    if (std::sscanf(value.c_str(), "%d-%d-%d%c%d%c%d%c%d", &y, &mo, &d, &sep1, &h,
+                    &sep2, &mi, &sep3, &s) != 9)
+      return 0;
+    int64_t out            = days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + s;
+    const std::size_t plus = value.find('+');
+    if (plus != std::string::npos) {
+      int oh = 0, om = 0;
+      if (std::sscanf(value.c_str() + plus + 1, "%d:%d", &oh, &om) == 2 ||
+          std::sscanf(value.c_str() + plus + 1, "%2d%2d", &oh, &om) == 2)
+        out -= oh * 3600 + om * 60;
+    }
+    return out;
+  }
 }  // namespace
 
 void parse_rate_limits(const std::string &headers) {
-  auto find_header = [&](const std::string &name) -> int64_t {
+  auto find_header_text = [&](const std::string &name) -> std::string {
     auto pos = headers.find(name + ": ");
     if (pos == std::string::npos) {
       // try lowercase
@@ -26,17 +60,33 @@ void parse_rate_limits(const std::string &headers) {
         c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
       pos = headers.find(lower + ": ");
       if (pos == std::string::npos)
-        return -1;
+        return {};
     }
     pos = headers.find(':', pos) + 1;
-    while (pos < headers.size() && headers[pos] == ' ')
+    while (pos < headers.size() && (headers[pos] == ' ' || headers[pos] == '\t'))
       ++pos;
-    int64_t val = 0;
-    while (pos < headers.size() && headers[pos] >= '0' && headers[pos] <= '9') {
-      val = val * 10 + (headers[pos] - '0');
-      ++pos;
+    auto end      = headers.find('\r', pos);
+    const auto lf = headers.find('\n', pos);
+    if (end == std::string::npos || (lf != std::string::npos && lf < end))
+      end = lf;
+    if (end == std::string::npos)
+      end = headers.size();
+    return headers.substr(pos, end - pos);
+  };
+  auto find_header = [&](const std::string &name) -> int64_t {
+    const std::string value = find_header_text(name);
+    int64_t val             = 0;
+    std::size_t i           = 0;
+    while (i < value.size() && value[i] >= '0' && value[i] <= '9') {
+      val = val * 10 + (value[i] - '0');
+      ++i;
     }
-    return val;
+    return i == 0 ? -1 : val;
+  };
+  auto pick_text = [&](const std::string &primary,
+                       const std::string &fallback) -> std::string {
+    const std::string value = find_header_text(primary);
+    return value.empty() ? find_header_text(fallback) : value;
   };
 
   // Nexus reports two budgets, each with its own reset (MO2
@@ -51,11 +101,13 @@ void parse_rate_limits(const std::string &headers) {
   int64_t daily_limit = pick("x-rl-authenticated-daily-limit", "x-rl-daily-limit");
   int64_t daily_remaining =
       pick("x-rl-authenticated-daily-remaining", "x-rl-daily-remaining");
-  int64_t daily_reset  = pick("x-rl-authenticated-daily-reset", "x-rl-daily-reset");
+  int64_t daily_reset =
+      parse_reset_time(pick_text("x-rl-authenticated-daily-reset", "x-rl-daily-reset"));
   int64_t hourly_limit = pick("x-rl-authenticated-hourly-limit", "x-rl-hourly-limit");
   int64_t hourly_remaining =
       pick("x-rl-authenticated-hourly-remaining", "x-rl-hourly-remaining");
-  int64_t hourly_reset = pick("x-rl-authenticated-hourly-reset", "x-rl-hourly-reset");
+  int64_t hourly_reset = parse_reset_time(
+      pick_text("x-rl-authenticated-hourly-reset", "x-rl-hourly-reset"));
 
   if (daily_limit > 0 || hourly_limit > 0) {
     Auth::instance().update_rate_limit(static_cast<int>(hourly_limit),
