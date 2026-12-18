@@ -881,11 +881,12 @@ void DownloadsTab::mark_uninstalled(const std::string &archive_filename) {
       continue;
 
     entry.state = DownloadState::Uninstalled;
-    // MO2's status colour for STATE_UNINSTALLED is dark yellow
+    // MO2's status colour for STATE_UNINSTALLED is Qt::darkYellow
     // (downloadlist.cpp:209-210), against READY's dark green. The archive is
     // still on disk and still re-installable, so the colour has to say "there
     // is something here" and not "there is an update".
-    replace_bar_with_label(id, state_label(entry.state), QColor(), QColor("#FFC107"));
+    replace_bar_with_label(id, state_label(entry.state), QColor(),
+                           QColor(Qt::darkYellow));
     if (entry.total_size > 0)
       entry.size_item->setText(format_size(entry.total_size));
     engine::Logger::instance().debug(
@@ -1681,11 +1682,11 @@ void DownloadsTab::add_context_menu_actions(QMenu &menu, const std::string &id) 
   // the source's own call (can_query_info): the panel dispatches on the
   // Source cell and hides the action when the source has no reliable match
   // path for what the row carries.
-  const bool can_query_state =
-      !entry.file_path.empty() && std::filesystem::exists(entry.file_path) &&
-      (entry.state == DownloadState::Complete ||
-       entry.state == DownloadState::Installed ||
-       entry.state == DownloadState::Uninstalled);
+  const bool can_query_state = !entry.file_path.empty() &&
+                               std::filesystem::exists(entry.file_path) &&
+                               (entry.state == DownloadState::Complete ||
+                                entry.state == DownloadState::Installed ||
+                                entry.state == DownloadState::Uninstalled);
   std::string query_source;
   if (can_query_state) {
     const QString source_text =
@@ -2272,7 +2273,7 @@ std::vector<DownloadMeta> DownloadsTab::to_metas() const {
     meta.archive = entry.file_path;
     meta.id      = id;
     meta.name = entry.name_item ? entry.name_item->text().toStdString() : std::string{};
-    meta.version       = entry.version;
+    meta.version = entry.version;
     meta.source =
         entry.source_item ? entry.source_item->text().toStdString() : std::string{};
     meta.page_url      = entry.page_url;

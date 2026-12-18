@@ -1,4 +1,6 @@
 #include "ui/controllers/mod_actions.h"
+#include "ui/controllers/downloads_controller.h"
+#include "ui/panels/downloads_tab.h"
 #include "ui/widgets/mod_list_sort_proxy.h"
 #include "engine/backup/backup_service.h"
 #include "engine/instance/instance_utils.h"
@@ -11,6 +13,7 @@
 #include "ui/main_window/main_window.h"
 #include "ui/settings/settings.h"
 #include "ui/widgets/error_popup.h"
+#include "ui/widgets/right_panel.h"
 #include "ui/widgets/list_dialog.h"
 #include "ui/widgets/mod_list_model.h"
 #include "ui/widgets/mod_table_view.h"
@@ -168,6 +171,14 @@ void ModActions::remove_selected_mods() {
     if (entry.is_overwrite)
       continue;
 
+    // Read the source archive before remove_sidecar() deletes the meta.ini
+    // that names it. MO2's MainWindow::modRemoved marks that download as
+    // Uninstalled; without this the row keeps claiming the mod is installed.
+    auto meta           = engine::ModMeta::load(mods_dir, entry.id.toStdString());
+    std::string archive = meta.get("General", "installationFile");
+    if (archive.empty())
+      archive = meta.get("General", "installationfile");
+
     // The mods dir is INSTANCE-owned (Workspace-tnj): physical removal needs
     // mods_dir_path(), not the game dir.
     if (!mods_subpath.empty() && !w_->mods_dir_path().empty()) {
@@ -182,6 +193,15 @@ void ModActions::remove_selected_mods() {
     // model detach and rewritten by sync_mod_ui_state() via mod_list_changed.
     remove_sidecar(mods_dir, entry.id);
     w_->mod_model_->remove_mod(entry.id);
+
+    if (!archive.empty() && w_->right_panel_) {
+      auto *dt = w_->right_panel_->downloads_tab();
+      if (dt) {
+        dt->mark_uninstalled(archive);
+        if (w_->downloads_)
+          w_->downloads_->save_download_manifest();
+      }
+    }
   }
 }
 
