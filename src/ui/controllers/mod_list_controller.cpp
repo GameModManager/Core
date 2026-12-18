@@ -2222,6 +2222,16 @@ void ModListController::add_installed_mod(const std::string &folder_name) {
         w_->mod_model_->set_no_metadata(id, true);
       if (!mod.enabled)
         w_->mod_model_->toggle_mod(id);
+
+      // Persist the install-time default immediately. apply_profile_mod_states()
+      // appends every mod missing from modlist.txt as DISABLED, so a row that
+      // merely starts enabled in the model flips back on the next refresh
+      // unless the profile and the on-disk sentinel agree. A reinstall into an
+      // existing folder takes the other branch and keeps its state.
+      const bool enable = Settings::instance().enable_mods_on_install();
+      if (mod.enabled != enable)
+        w_->mod_model_->set_mod_enabled(id, enable);
+      sync_mod_enable_state(id, enable);
     }
     // Persist the freshly assigned priority (MO2 bottom-of-band) and
     // separator ids, mirroring the full-load tail.

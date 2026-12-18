@@ -199,6 +199,14 @@ void Settings::set_check_update_after_mod_install(bool on) {
   settings_.setValue(kCheckUpdateAfterModInstallKey, on);
 }
 
+bool Settings::enable_mods_on_install() const {
+  return settings_.value("interface/enable_mods_on_install", true).toBool();
+}
+
+void Settings::set_enable_mods_on_install(bool on) {
+  settings_.setValue("interface/enable_mods_on_install", on);
+}
+
 bool Settings::hide_api_counter() const {
   return settings_.value("interface/hide_api_counter", false).toBool();
 }
