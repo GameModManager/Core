@@ -72,7 +72,7 @@ check_deps() {
         echo "  On Debian/Ubuntu install the CI package set:" >&2
         echo "    sudo apt-get install -y qt6-base-dev qt6-tools-dev qt6-tools-dev-tools \\" >&2
         echo "      cmake g++ libzip-dev libsqlite3-dev libyaml-cpp-dev libcurl4-openssl-dev \\" >&2
-        echo "      nlohmann-json3-dev libfuse3-dev libpython3-dev libxkbcommon-dev libarchive-dev icoutils" >&2
+        echo "      nlohmann-json3-dev libfuse3-dev libpython3-dev libxkbcommon-dev libarchive-dev libtomlplusplus-dev zlib1g-dev liblz4-dev icoutils" >&2
         echo "  (re-run with --skip-check to bypass)" >&2
         exit 1
     fi
