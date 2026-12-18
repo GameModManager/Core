@@ -118,6 +118,11 @@ public slots:
   // Hides the "Installing..." popup. Safe from any thread: off the GUI
   // thread it blocks until the GUI thread has done the hide.
   void hide_install_progress();
+  void handle_nxm_download(const engine::Uri::NxmLink &link);
+  void handle_modl_download(const engine::Uri::ModlLink &link);
+  void start_loverslab_download(const std::string &url);
+
+public:  // (templates cannot live in a slots section: moc rejects them)
   // Runs an interactive install prompt (overwrite / FOMOD / name / password /
   // layout). The progress popup is hidden first and stays hidden - queued
   // progress updates cannot re-show it on top of the prompt - until `fn`
@@ -131,9 +136,6 @@ public slots:
     } done{install_prompt_depth_};
     return fn();
   }
-  void handle_nxm_download(const engine::Uri::NxmLink &link);
-  void handle_modl_download(const engine::Uri::ModlLink &link);
-  void start_loverslab_download(const std::string &url);
 
 private:
   std::atomic<int> install_prompt_depth_{0};
