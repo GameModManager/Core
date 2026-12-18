@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
@@ -27,7 +27,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            qt6-base-dev qttools6-dev libkf6syntaxhighlighting-dev cmake g++ \
+            qt6-base-dev qt6-tools-dev qt6-tools-dev-tools cmake g++ \
             libzip-dev libsqlite3-dev libyaml-cpp-dev \
             libcurl4-openssl-dev nlohmann-json3-dev \
             libfuse3-dev libpython3-dev \

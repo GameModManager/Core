@@ -18,7 +18,7 @@ jobs:
     # Disabled by default: enable by running this workflow manually with
     # `enable` ticked (or by passing enable: true from a calling workflow).
     if: ${{ inputs.enable }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
@@ -31,7 +31,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            qt6-base-dev qttools6-dev libkf6syntaxhighlighting-dev cmake g++ \
+            qt6-base-dev qt6-tools-dev qt6-tools-dev-tools cmake g++ \
             libzip-dev libsqlite3-dev libyaml-cpp-dev libcurl4-openssl-dev \
             nlohmann-json3-dev libfuse2t64 libpython3-dev libxkbcommon-dev \
             libarchive-dev qtkeychain-qt6-dev icoutils
