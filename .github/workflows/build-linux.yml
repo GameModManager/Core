@@ -31,6 +31,7 @@ jobs:
           version: '6.8.*'
           host: linux
           arch: linux_gcc_64
+          modules: 'qtmultimedia'
           cache: true
 
       - name: Install dependencies
@@ -40,6 +41,7 @@ jobs:
             cmake g++ pkg-config libgl1-mesa-dev libxkbcommon-dev libxkbcommon-x11-0 \
             libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
             libxcb-render-util0 libxcb-xinerama0 libxcb-shape0 libxcb-xkb1 \
+            libpulse-dev libasound2-dev libglib2.0-dev \
             libzip-dev libsqlite3-dev libyaml-cpp-dev libcurl4-openssl-dev \
             nlohmann-json3-dev libfuse3-dev libpython3-dev libarchive-dev \
             libtomlplusplus-dev zlib1g-dev liblz4-dev icoutils
@@ -84,7 +86,7 @@ jobs:
           # Qt libraries, so ship them too and point QT_PLUGIN_PATH at them.
           mkdir -p artifact/qt-plugins
           for d in platforms platformthemes imageformats iconengines styles tls \
-                   xcbglintegrations platforminputcontexts; do
+                   xcbglintegrations platforminputcontexts multimedia; do
             [ -d "$QT_ROOT_DIR/plugins/$d" ] && cp -r "$QT_ROOT_DIR/plugins/$d" artifact/qt-plugins/
           done
           for so in $(find artifact/qt-plugins -name '*.so'); do BUNDLE_DEPS "$so"; done
