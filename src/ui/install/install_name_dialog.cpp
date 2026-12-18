@@ -21,8 +21,10 @@ namespace {
   bool is_metadata_token(const QString &token) {
     static const QRegularExpression date(QStringLiteral("^\\d{4}-\\d{2}-\\d{2}"));
     static const QRegularExpression id(QStringLiteral("^\\d{5,}$"));
+    // Dotted (1.1, 1.7.104.0), hyphenated (v0-5-0-0) and prerelease
+    // (0.5.0.0-beta) forms all name a release, not the mod itself.
     static const QRegularExpression version(
-        QStringLiteral("^v?\\d+(?:\\.\\d+)+[A-Za-z]?$"));
+        QStringLiteral("^v?\\d+(?:[.-]\\d+)+(?:[A-Za-z]|[-+][A-Za-z0-9.-]+)?$"));
     static const QRegularExpression alnum(QStringLiteral("^[A-Za-z0-9]+$"));
     static const QRegularExpression letter(QStringLiteral("[A-Za-z]"));
     static const QRegularExpression digit(QStringLiteral("\\d"));
