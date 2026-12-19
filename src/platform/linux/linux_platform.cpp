@@ -23,6 +23,7 @@
 
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -782,10 +783,11 @@ namespace {
     FILE *f = std::fopen(tmp.c_str(), "wb");
     if (!f)
       return false;
-    bool ok = text.empty() || std::fwrite(text.data(), 1, text.size(), f) == text.size();
-    ok      = (std::fflush(f) == 0) && ok;
-    ok      = (::fsync(::fileno(f)) == 0) && ok;
-    ok      = (std::fclose(f) == 0) && ok;
+    bool ok =
+        text.empty() || std::fwrite(text.data(), 1, text.size(), f) == text.size();
+    ok = (std::fflush(f) == 0) && ok;
+    ok = (::fsync(::fileno(f)) == 0) && ok;
+    ok = (std::fclose(f) == 0) && ok;
     if (ok)
       fs::rename(tmp, target, ec);
     if (!ok || ec) {
@@ -1655,6 +1657,18 @@ void unload_shared_library(void *handle) noexcept {
 const char *dlerror_message() {
   const char *msg = ::dlerror();
   return msg ? msg : "";
+}
+
+bool poll_process_exit(std::int64_t pid, int &status) {
+  if (pid <= 0)
+    return true;
+  const pid_t r = ::waitpid(static_cast<pid_t>(pid), &status, WNOHANG);
+  return r == static_cast<pid_t>(pid) || (r < 0 && errno == ECHILD);
+}
+
+void terminate_process(std::int64_t pid) {
+  if (pid > 0)
+    ::kill(static_cast<pid_t>(pid), SIGTERM);
 }
 
 std::int64_t spawn_detached_process(const std::filesystem::path &executable,

@@ -808,6 +808,16 @@ void unload_shared_library(void *handle) noexcept {
     FreeLibrary(static_cast<HMODULE>(handle));
 }
 
+bool poll_process_exit(std::int64_t pid, int &status) {
+  (void)pid;
+  (void)status;
+  return true;  // Windows launch path is not wired yet
+}
+
+void terminate_process(std::int64_t pid) {
+  (void)pid;
+}
+
 std::int64_t spawn_detached_process(const std::filesystem::path &executable,
                                     const std::vector<std::string> &argv,
                                     const std::filesystem::path &work_dir,

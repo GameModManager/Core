@@ -394,6 +394,12 @@ spawn_detached_process(const std::filesystem::path &executable,
                        const std::filesystem::path &work_dir, bool shell_fallback,
                        const std::filesystem::path &stderr_log_path = {});
 
+// Non-blocking reap check for a detached child: true once it has exited and
+// been reaped, with its wait status in `status`. Terminate asks a child to
+// stop. Both live here so callers outside src/platform/ carry no OS headers.
+[[nodiscard]] bool poll_process_exit(std::int64_t pid, int &status);
+void terminate_process(std::int64_t pid);
+
 // Variant of spawn_detached_process that builds an explicit child environment
 // in the parent before fork() (no setenv in the child) and optionally uses a
 // double-fork so the intermediate child is reaped immediately (preventing

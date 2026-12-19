@@ -7,13 +7,13 @@
 #include "engine/game/esp/plugin_database.h"
 #include "engine/game/registry/game_knowledge.h"
 #include "engine/profile/profile.h"
+#include "platform/platform.h"
 
 #include <cerrno>
 #include <chrono>
 #include <filesystem>
 #include <thread>
 #ifndef _WIN32
-#include <signal.h>
 #include <unistd.h>
 #include <sys/wait.h>
 #endif
@@ -177,25 +177,11 @@ engine::LaunchPrepRequest build_launch_request(const HeadlessLauncher::Config &c
 }
 
 bool HeadlessLauncher::poll_for_exit(int64_t pid, int &status) {
-#ifndef _WIN32
-  if (pid <= 0)
-    return true;
-  const pid_t r = waitpid(static_cast<pid_t>(pid), &status, WNOHANG);
-  return r == static_cast<pid_t>(pid) || (r < 0 && errno == ECHILD);
-#else
-  (void)pid;
-  (void)status;
-  return true;  // Windows launch path is not wired yet
-#endif
+  return engine::poll_process_exit(pid, status);
 }
 
 void HeadlessLauncher::kill_process(int64_t pid) {
-#ifndef _WIN32
-  if (pid > 0)
-    ::kill(static_cast<pid_t>(pid), SIGTERM);
-#else
-  (void)pid;
-#endif
+  engine::terminate_process(pid);
 }
 
 HeadlessLauncher::StartedLaunch HeadlessLauncher::start() {
