@@ -311,15 +311,7 @@ public:
   // skips it when the saved flags are the user's own (a saved blob records
   // visibility, not the choice behind it, so the header separately flags
   // whether its toggle menu was ever used).
-  enum Column {
-    Name,
-    Source,
-    Status,
-    Size,
-    Filetime,
-    NexusId,
-    ColumnCount
-  };
+  enum Column { Name, Source, Status, Size, Filetime, NexusId, ColumnCount };
 
   // Per-column header label, empty for an out-of-range index.
   [[nodiscard]] static QString column_name(int column);
@@ -517,8 +509,7 @@ signals:
   // controller falls back to the current game's domain).
   void query_info_requested(const std::string &id,
                             const std::filesystem::path &file_path,
-                            const std::string &source_type,
-                            const std::string &page_url,
+                            const std::string &source_type, const std::string &page_url,
                             const std::string &domain);
 
 private slots:
@@ -568,7 +559,12 @@ private:
     // / DownloadManager::isHidden, downloadmanager.cpp:1523-1529). Persisted
     // in the manifest, so a row the user hid stays hidden across restarts and
     // "Un-Hide All..." can bring it back.
-    bool hidden                     = false;
+    bool hidden = false;
+    // Whether this row has (or must acquire) a .meta sidecar. A file found by
+    // a plain directory scan has none and must stay that way: MO2 shows such
+    // archives without writing state for them. Only a real state change - a
+    // completed download, install/uninstall, Query Info, hide - sets it.
+    bool has_meta                   = false;
     QTableWidgetItem *name_item     = nullptr;
     QTableWidgetItem *source_item   = nullptr;
     QTableWidgetItem *size_item     = nullptr;

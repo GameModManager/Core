@@ -195,13 +195,28 @@ namespace {
   // linear scan made the full rebuild O(n^2). item_index_ is kept in sync by
   // every caller.
   QTreeWidgetItem *ensure_indexed_child(QTreeWidgetItem *parent, const QString &name,
+                                        const QString &proposed,
                                         const QString &full_path, bool is_dir,
-                                        QHash<QString, QTreeWidgetItem *> &index) {
-    auto it = index.constFind(full_path);
-    if (it != index.constEnd())
+                                        QHash<QString, QTreeWidgetItem *> &index,
+                                        QHash<QString, QString> &names,
+                                        QSet<QString> &conflicts) {
+    const QString want = proposed.isEmpty() ? name : proposed;
+    auto it            = index.constFind(full_path);
+    if (it != index.constEnd()) {
+      // One CI path is one node. The first on-disk spelling is kept; a second
+      // different one (Sounds vs sounds vs SOUNDS) means the name is ambiguous,
+      // so fall back to the canonical lowercased key for everyone.
+      const auto known = names.constFind(full_path);
+      if (known != names.constEnd() && known.value() != want &&
+          !conflicts.contains(full_path)) {
+        conflicts.insert(full_path);
+        (*it)->setText(0, name);
+      }
       return *it;
+    }
     auto *item = new QTreeWidgetItem(parent);
-    item->setText(0, name);
+    item->setText(0, conflicts.contains(full_path) ? name : want);
+    names.insert(full_path, want);
     if (is_dir)
       item->setIcon(0, folder_icon());
     index.insert(full_path, item);
@@ -212,21 +227,27 @@ namespace {
   // overwritten in place (provider counts, winner, sizes) so callers never
   // recreate items - this is what keeps the install path incremental.
   void upsert_data_row(QTreeWidget *tree, const DataTabRow &row,
-                       QHash<QString, QTreeWidgetItem *> &index) {
+                       QHash<QString, QTreeWidgetItem *> &index,
+                       QHash<QString, QString> &names, QSet<QString> &conflicts) {
     const QColor dim =
         QApplication::palette().color(QPalette::Disabled, QPalette::Text);
-    auto parts   = row.path.split('/');
-    auto *parent = tree->invisibleRootItem();
+    auto parts        = row.path.split('/');
+    auto casing_parts = row.casing_path.split('/');
+    auto *parent      = tree->invisibleRootItem();
     QString parent_path;
     for (int i = 0; i < parts.size() - 1; ++i) {
       if (!parent_path.isEmpty())
         parent_path += '/';
       parent_path += parts[i];
-      parent = ensure_indexed_child(parent, parts[i], parent_path, true, index);
+      const QString proposed = i < casing_parts.size() ? casing_parts[i] : QString();
+      parent = ensure_indexed_child(parent, parts[i], proposed, parent_path, true,
+                                    index, names, conflicts);
     }
 
-    auto *file_item =
-        ensure_indexed_child(parent, parts.last(), row.path, false, index);
+    const QString file_proposed =
+        casing_parts.size() == parts.size() ? casing_parts.last() : QString();
+    auto *file_item = ensure_indexed_child(parent, parts.last(), file_proposed,
+                                           row.path, false, index, names, conflicts);
 
     // A hidden copy whose display name is already owned by a visible (or
     // earlier hidden) row stays invisible - the visible copy wins.
@@ -395,6 +416,8 @@ void DataTab::clear_content() {
   pending_pos_ = 0;
   tree_->clear();
   item_index_.clear();
+  path_display_names_.clear();
+  path_casing_conflicts_.clear();
   applied_rows_.clear();
   dirty_ = true;  // next show/refresh repopulates
 }
@@ -752,9 +775,11 @@ void DataTab::apply_build_result(DataTabBuildResult result) {
         }
       }
       for (const auto *row : added)
-        upsert_data_row(tree_, *row, item_index_);
+        upsert_data_row(tree_, *row, item_index_, path_display_names_,
+                        path_casing_conflicts_);
       for (const auto *row : changed)
-        upsert_data_row(tree_, *row, item_index_);
+        upsert_data_row(tree_, *row, item_index_, path_display_names_,
+                        path_casing_conflicts_);
       // Winner-only deltas (reorder) keep path order, so no re-sort is
       // needed; structural deltas re-sort once (pointer moves, no item
       // recreation).
@@ -776,6 +801,8 @@ void DataTab::apply_build_result(DataTabBuildResult result) {
   tree_->setUpdatesEnabled(false);
   tree_->clear();
   item_index_.clear();
+  path_display_names_.clear();
+  path_casing_conflicts_.clear();
 
   // Scope navigation row: ".." climbs from the data dir to the game root,
   // the data-dir folder climbs back down. Inserted before the rows; the
@@ -821,7 +848,8 @@ void DataTab::apply_chunk_step() {
   tree_->setUpdatesEnabled(false);
   int n = 0;
   while (pending_pos_ < pending_rows_.size() && n < kChunk) {
-    upsert_data_row(tree_, pending_rows_[pending_pos_], item_index_);
+    upsert_data_row(tree_, pending_rows_[pending_pos_], item_index_,
+                    path_display_names_, path_casing_conflicts_);
     ++pending_pos_;
     ++n;
   }
@@ -906,7 +934,7 @@ void DataTab::apply_mod(
                                    conflict_reversed, mods_dir, game_mods_dir,
                                    cls.space, deploy_prefix, deploy_include_mod_id,
                                    root_mods),
-                    item_index_);
+                    item_index_, path_display_names_, path_casing_conflicts_);
   }
 
   if (any) {

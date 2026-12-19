@@ -148,6 +148,15 @@ std::string lookup_installed_version(const std::string &nexus_domain,
                                      const std::string &mod_id,
                                      const std::string &api_key, long long file_id);
 
+// Human-readable file name for a queued download. The NXM link carries only
+// mod/file ids, so this asks files.json once per (game, mod, file) for the
+// session and caches the answer. Empty when there is no key, the request
+// failed, or Nexus does not state a name - callers keep the placeholder.
+[[nodiscard]] std::string lookup_file_name(const std::string &nexus_domain,
+                                           const std::string &mod_id,
+                                           const std::string &api_key,
+                                           long long file_id);
+
 // ---------------------------------------------------------------------------
 // Query Info (MO2 DownloadManager::queryInfoMd5 -> nxmFileInfoFromMd5Available)
 // ---------------------------------------------------------------------------
@@ -156,12 +165,12 @@ std::string lookup_installed_version(const std::string &nexus_domain,
 // belong to. MO2 reads the same two sub-objects ("mod", "file_details") at
 // downloadmanager.cpp:2269-2292.
 struct Md5Candidate {
-  long long mod_id   = 0;  // mod.mod_id
-  long long file_id  = 0;  // file_details.file_id
-  std::string name;        // file_details.name - the file's display name
-  std::string file_name;   // file_details.file_name - archive name, extension included
-  std::string version;     // file_details.version, falling back to mod_version
-  int category_id = 0;     // file_details.category_id (6 = REMOVED, 7 = ARCHIVED)
+  long long mod_id  = 0;  // mod.mod_id
+  long long file_id = 0;  // file_details.file_id
+  std::string name;       // file_details.name - the file's display name
+  std::string file_name;  // file_details.file_name - archive name, extension included
+  std::string version;    // file_details.version, falling back to mod_version
+  int category_id = 0;    // file_details.category_id (6 = REMOVED, 7 = ARCHIVED)
 };
 
 // The outcome of one Query Info lookup. NotFound and Ambiguous are RESULTS
@@ -190,8 +199,7 @@ enum class Md5QueryOutcome {
 Md5QueryOutcome query_file_by_md5(const std::string &nexus_domain,
                                   const std::string &api_key,
                                   const std::string &md5_hex,
-                                  const std::string &local_filename,
-                                  Md5Candidate &out);
+                                  const std::string &local_filename, Md5Candidate &out);
 
 // MO2 ModInfoRegular::ignoreUpdate / ::updateAvailable (modinforegular.cpp:
 // 330-338, :665-672): the ignore records the version the user turned away

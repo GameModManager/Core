@@ -39,10 +39,11 @@ constexpr const char *kGameRootNativeId = "__game_root__";
 
 // One row of the merged file tree (display path -> winner/size/providers).
 struct DataTabRow {
-  QString path;       // display path (hidden suffix stripped)
-  QString vfs_path;   // game-dir-relative merged path (Add as Executable)
-  QString real_path;  // on-disk path of the winning copy
-  QString origin_id;  // winner mod id
+  QString path;         // CI-normalized display path (hidden suffix stripped)
+  QString casing_path;  // same shape as path, but the winner's real on-disk casing
+  QString vfs_path;     // game-dir-relative merged path (Add as Executable)
+  QString real_path;    // on-disk path of the winning copy
+  QString origin_id;    // winner mod id
   QString source;
   qint64 size   = -1;
   int providers = 0;

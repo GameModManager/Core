@@ -284,6 +284,14 @@ bool Instance::write_toml() const {
   };
 
   assign_str_or_erase("proton_runner", info_.proton_runner);
+  if (info_.environment.empty()) {
+    tbl->erase("environment");
+  } else {
+    toml::array env;
+    for (const auto &entry : info_.environment)
+      env.push_back(entry);
+    tbl->insert_or_assign("environment", std::move(env));
+  }
   assign_str_or_erase("deploy_strategy", info_.deploy_strategy);
   assign_str_or_erase("active_profile", info_.active_profile);
   assign_str_or_erase("game_variant", info_.game_variant);
@@ -398,6 +406,13 @@ bool Instance::read_toml() {
   }
   if (auto v = (*tbl)["proton_runner"].value<std::string>()) {
     info_.proton_runner = *v;
+  }
+  if (const toml::array *env = (*tbl)["environment"].as_array()) {
+    info_.environment.clear();
+    for (const auto &node : *env) {
+      if (auto v = node.value<std::string>())
+        info_.environment.push_back(*v);
+    }
   }
   if (auto v = (*tbl)["deploy_strategy"].value<std::string>()) {
     info_.deploy_strategy = *v;

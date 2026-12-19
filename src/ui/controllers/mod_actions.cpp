@@ -1,4 +1,6 @@
 #include "ui/controllers/mod_actions.h"
+#include "ui/controllers/downloads_controller.h"
+#include "ui/panels/downloads_tab.h"
 #include "ui/widgets/mod_list_sort_proxy.h"
 #include "engine/backup/backup_service.h"
 #include "engine/instance/instance_utils.h"
@@ -11,6 +13,7 @@
 #include "ui/main_window/main_window.h"
 #include "ui/settings/settings.h"
 #include "ui/widgets/error_popup.h"
+#include "ui/widgets/right_panel.h"
 #include "ui/widgets/list_dialog.h"
 #include "ui/widgets/mod_list_model.h"
 #include "ui/widgets/mod_table_view.h"
@@ -172,6 +175,14 @@ void ModActions::remove_selected_mods() {
   }
 
   for (const QString &id : ids) {
+    // Read the source archive before remove_sidecar() deletes the meta.ini
+    // that names it. MO2's MainWindow::modRemoved marks that download as
+    // Uninstalled; without this the row keeps claiming the mod is installed.
+    auto meta           = engine::ModMeta::load(mods_dir, id.toStdString());
+    std::string archive = meta.get("General", "installationFile");
+    if (archive.empty())
+      archive = meta.get("General", "installationfile");
+
     // The mods dir is INSTANCE-owned (Workspace-tnj): physical removal needs
     // mods_dir_path(), not the game dir. The folder is mods_dir/<id> for every
     // game. A failed removal keeps the row (the mod is still on disk).
@@ -190,6 +201,15 @@ void ModActions::remove_selected_mods() {
     // model detach and rewritten by sync_mod_ui_state() via mod_list_changed.
     remove_sidecar(mods_dir, id);
     w_->mod_model_->remove_mod(id);
+
+    if (!archive.empty() && w_->right_panel_) {
+      auto *dt = w_->right_panel_->downloads_tab();
+      if (dt) {
+        dt->mark_uninstalled(archive);
+        if (w_->downloads_)
+          w_->downloads_->save_download_manifest();
+      }
+    }
   }
 }
 
@@ -363,7 +383,7 @@ void ModActions::priority_move_selected(int step) {
   if (sel.isEmpty())
     return;
 
-  int r            = to_source_row_cb_ ? to_source_row_cb_(sel.first()) : sel.first().row();
+  int r = to_source_row_cb_ ? to_source_row_cb_(sel.first()) : sel.first().row();
   const auto &mods = w_->mod_model_->mods();
   if (r < 0 || r >= mods.size())
     return;
@@ -381,10 +401,19 @@ void ModActions::priority_move_selected(int step) {
 }
 
 void ModActions::toggle_selected_mods(bool enabled) {
-  auto sel = w_->mod_view_->selectionModel()->selectedRows();
+  // Map every selection to a source row before mutating: setData emits
+  // mod_list_changed, whose handlers can invalidate the sort proxy and leave
+  // the plain QModelIndex values in sel dangling on the next iteration.
+  const auto sel = w_->mod_view_->selectionModel()->selectedRows();
+  QList<int> rows;
+  rows.reserve(sel.size());
   for (const auto &idx : sel) {
-    int r = to_source_row_cb_ ? to_source_row_cb_(idx) : idx.row();
-    if (r < 0 || r >= w_->mod_model_->mods().size())
+    const int r = to_source_row_cb_ ? to_source_row_cb_(idx) : idx.row();
+    if (r >= 0)
+      rows.push_back(r);
+  }
+  for (int r : rows) {
+    if (r >= w_->mod_model_->mods().size())
       continue;
     const auto &entry = w_->mod_model_->mods()[r];
     if (entry.is_separator || entry.is_overwrite || entry.is_game_native)
@@ -829,7 +858,7 @@ void ModActions::rename_mod_inline(int row) {
   const auto &mod = w_->mod_model_->mods()[row];
   if (mod.is_overwrite || mod.is_merged || mod.is_game_native)
     return;
-  QModelIndex src_idx = w_->mod_model_->index(row, ModList::Name);
+  QModelIndex src_idx  = w_->mod_model_->index(row, ModList::Name);
   QModelIndex view_idx = src_idx;
   if (w_->sort_proxy_)
     view_idx = w_->sort_proxy_->mapFromSource(src_idx);
@@ -1024,7 +1053,8 @@ void ModActions::select_color_for_selected() {
   if (sel.isEmpty())
     return;
 
-  const int first_row = to_source_row_cb_ ? to_source_row_cb_(sel.first()) : sel.first().row();
+  const int first_row =
+      to_source_row_cb_ ? to_source_row_cb_(sel.first()) : sel.first().row();
   const auto &ref = w_->mod_model_->mods()[first_row];
   QColor current;
   if (ref.is_separator && !ref.separator_color.isEmpty())

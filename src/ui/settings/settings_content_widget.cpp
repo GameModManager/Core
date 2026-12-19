@@ -671,12 +671,19 @@ QWidget *SettingsContentWidget::build_modlist_tab() {
          "whether a newer version of that mod has been published. This is a "
          "mod update check, not an application update check; updating "
          "GameModManager itself is on the General tab."));
+  auto *enable_on_install_box = new QCheckBox(tr("Enable mods on install"), page);
+  enable_on_install_box->setChecked(s.enable_mods_on_install());
+  enable_on_install_box->setToolTip(
+      tr("Whether a newly installed mod is enabled or disabled. Only affects "
+         "new installs; updating or reinstalling a mod keeps its current "
+         "state."));
 
   layout->addWidget(foreign_box);
   layout->addWidget(save_filters_box);
   layout->addWidget(hover_box);
   layout->addWidget(sep_scrollbar_box);
   layout->addWidget(check_update_box);
+  layout->addWidget(enable_on_install_box);
 
   connect(foreign_box, &QCheckBox::toggled, this, [&s](bool on) {
     s.set_display_foreign(on);
@@ -692,6 +699,9 @@ QWidget *SettingsContentWidget::build_modlist_tab() {
   });
   connect(check_update_box, &QCheckBox::toggled, this, [&s](bool on) {
     s.set_check_update_after_mod_install(on);
+  });
+  connect(enable_on_install_box, &QCheckBox::toggled, this, [&s](bool on) {
+    s.set_enable_mods_on_install(on);
   });
 
   // Collapsible Separators box (mirrors MO2 settingsdialog.ui

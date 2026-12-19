@@ -13,6 +13,40 @@
 
 namespace ui {
 
+namespace {
+
+  // Trailing chunks that describe a particular release, not the mod itself.
+  // Kept deliberately conservative: a bare "4" (Fallout 4) or "SE" is part of
+  // the name, while "1.1", a long numeric id, an ISO date and a hash are not.
+  bool is_metadata_token(const QString &token) {
+    static const QRegularExpression date(QStringLiteral("^\\d{4}-\\d{2}-\\d{2}"));
+    static const QRegularExpression id(QStringLiteral("^\\d{5,}$"));
+    // Dotted (1.1, 1.7.104.0), hyphenated (v0-5-0-0) and prerelease
+    // (0.5.0.0-beta) forms all name a release, not the mod itself.
+    static const QRegularExpression version(
+        QStringLiteral("^v?\\d+(?:[.-]\\d+)+(?:[A-Za-z]|[-+][A-Za-z0-9.-]+)?$"));
+    static const QRegularExpression alnum(QStringLiteral("^[A-Za-z0-9]+$"));
+    static const QRegularExpression letter(QStringLiteral("[A-Za-z]"));
+    static const QRegularExpression digit(QStringLiteral("\\d"));
+    if (date.match(token).hasMatch() || id.match(token).hasMatch() ||
+        version.match(token).hasMatch())
+      return true;
+    return token.size() >= 8 && alnum.match(token).hasMatch() &&
+           letter.match(token).hasMatch() && digit.match(token).hasMatch();
+  }
+
+  QString mod_name_only(const QString &name) {
+    QStringList parts = name.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+    while (!parts.isEmpty() && is_metadata_token(parts.last()))
+      parts.removeLast();
+    const QString out = parts.join(QLatin1Char(' '));
+    // An all-metadata string has no useful shorter form.
+    static const QRegularExpression letter(QStringLiteral("[A-Za-z]"));
+    return letter.match(out).hasMatch() ? out : name.trimmed();
+  }
+
+}  // namespace
+
 QStringList InstallNameDialog::candidates(const QString &suggested_name,
                                           const QString &archive_filename) {
   QStringList names;
@@ -24,7 +58,12 @@ QStringList InstallNameDialog::candidates(const QString &suggested_name,
   // 1. Best guess: the Nexus display name (or whatever the caller resolved).
   push_unique(suggested_name.trimmed());
 
-  // 2. Archive-name best effort: strip the extension, drop the trailing
+  // 2. The plain mod name, without a trailing version/id/date/hash. This is
+  //    how most real mod lists label an install, and it stays adaptive: a
+  //    bare number that is part of a title is never mistaken for a version.
+  push_unique(mod_name_only(suggested_name.trimmed()));
+
+  // 3. Archive-name best effort: strip the extension, drop the trailing
   //    Nexus download block ("-38604-5-2SE-1604800124"), turn '_' into
   //    spaces so "SkyUI_5_2_SE.zip" becomes the usable "SkyUI 5 2 SE".
   if (!archive_filename.isEmpty()) {
@@ -40,7 +79,12 @@ QStringList InstallNameDialog::candidates(const QString &suggested_name,
     QString cleaned = stem.replace('_', ' ').simplified();
     push_unique(cleaned);
 
-    // 3. The full archive filename is always offered as a fallback.
+    // 4. The same archive name without its release metadata. Nexus-style
+    //    suffixes can be space-separated, which the hyphen-only strip above
+    //    does not catch, so this also covers that shape.
+    push_unique(mod_name_only(cleaned));
+
+    // 5. The full archive filename is always offered as a fallback.
     push_unique(archive_filename);
   }
 

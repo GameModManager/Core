@@ -34,6 +34,7 @@
 #include <QTreeWidget>
 #include <QVBoxLayout>
 #include <QWidget>
+#include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <cstdlib>
@@ -105,6 +106,67 @@ namespace {
     engine::Logger::instance().warn("Watchdog: supervisor " + std::to_string(pid) +
                                     " not reaped after 2s (stray child?)");
     return -1;
+  }
+
+  int exit_code_from_status(int status) {
+    if (WIFEXITED(status))
+      return WEXITSTATUS(status);
+    if (WIFSIGNALED(status))
+      return 128 + WTERMSIG(status);
+    return -1;
+  }
+
+  bool contains_ci(const std::string &text, const std::string &needle) {
+    return std::search(text.begin(), text.end(), needle.begin(), needle.end(),
+                       [](char a, char b) {
+                         return std::tolower(static_cast<unsigned char>(a)) ==
+                                std::tolower(static_cast<unsigned char>(b));
+                       }) != text.end();
+  }
+
+  // Emit the captured game stderr as ordinary log messages, each with the
+  // severity its own text declares, instead of flattening it into one error.
+  void log_game_session_end(int code, const std::filesystem::path &cache_dir,
+                            std::filesystem::file_time_type launch_time) {
+    auto &log = engine::Logger::instance();
+    if (code == 0)
+      log.info("game exited code 0");
+    else if (code < 0)
+      log.warn("game exit status unavailable");
+    else
+      log.error("game exited code " + std::to_string(code));
+
+    std::filesystem::path chosen;
+    std::filesystem::file_time_type chosen_mtime{};
+    for (const char *name : {".gmm_overlay_stderr.log", ".gmm_proton_stderr.log"}) {
+      auto p = cache_dir / name;
+      std::error_code lec;
+      if (!std::filesystem::exists(p, lec))
+        continue;
+      auto mt = std::filesystem::last_write_time(p, lec);
+      if (lec || mt < launch_time)
+        continue;
+      if (chosen.empty() || mt > chosen_mtime) {
+        chosen       = p;
+        chosen_mtime = mt;
+      }
+    }
+    if (chosen.empty())
+      return;
+
+    std::ifstream f(chosen);
+    std::string line;
+    while (std::getline(f, line)) {
+      if (line.empty())
+        continue;
+      const std::string msg = "[game] " + line;
+      if (contains_ci(line, "error") || contains_ci(line, "fatal"))
+        log.error(msg);
+      else if (contains_ci(line, "warn"))
+        log.warn(msg);
+      else
+        log.info(msg);
+    }
   }
 
 }  // anonymous namespace
@@ -903,10 +965,10 @@ void LaunchController::on_launch_params_prepared(engine::LaunchParams lparams) {
                       ? "Launched via OverlayFS / LD_PRELOAD overlay"
                       : "Launched via Native/Proton runtime");
 
-  w_->overlay_launched_    = lresult.overlay_launched;
-  w_->running_process_pid_ = lresult.pid;
+  w_->overlay_launched_         = lresult.overlay_launched;
+  w_->running_process_pid_      = lresult.pid;
   w_->running_root_wait_status_ = -1;
-  w_->cgroup_path_         = lresult.cgroup_path;
+  w_->cgroup_path_              = lresult.cgroup_path;
 
   // P1.3 event bus: mirror MO2 onAboutToRun - emitted only once the launch
   // actually succeeded (a PID exists) so a failed launch is not reported.
@@ -1001,12 +1063,19 @@ void LaunchController::check_running_process() {
       // as "reparented" forever, leaving the lock overlay up with zero
       // processes.  Same rule as the PGID zombie-gate war story:
       // waitpid(WNOHANG) before trusting kill() liveness.
-      bool supervisor_gone = false;
+      bool supervisor_gone   = false;
+      int supervisor_status  = -1;
+      bool supervisor_reaped = false;
       if (w_->running_process_pid_ > 0) {
         int st;
         pid_t r = waitpid(static_cast<pid_t>(w_->running_process_pid_), &st, WNOHANG);
-        supervisor_gone = (r == static_cast<pid_t>(w_->running_process_pid_)) ||
-                          (r < 0 && errno == ECHILD);
+        if (r == static_cast<pid_t>(w_->running_process_pid_)) {
+          supervisor_gone   = true;
+          supervisor_status = st;
+          supervisor_reaped = true;
+        } else if (r < 0 && errno == ECHILD) {
+          supervisor_gone = true;
+        }
       }
       if (!supervisor_gone && w_->running_process_pid_ > 0 &&
           (kill(static_cast<pid_t>(w_->running_process_pid_), 0) == 0 ||
@@ -1019,44 +1088,11 @@ void LaunchController::check_running_process() {
         return;
       }
       engine::Logger::instance().debug("Watchdog: cgroup empty, game fully exited");
-      int supervisor_exit =
-          reap_supervisor(static_cast<pid_t>(w_->running_process_pid_));
-      // Surface the real failure to the user-visible log. Read both the
-      // overlay and proton stderr captures; only files written this run
-      // (mtime >= launch start) are surfaced, so a stale traceback from a
-      // previous run can never masquerade as this run's error. Newest wins.
-      {
-        std::string tail;
-        std::filesystem::path chosen;
-        std::filesystem::file_time_type chosen_mtime{};
-        for (const char *name : {".gmm_overlay_stderr.log", ".gmm_proton_stderr.log"}) {
-          auto p = w_->cache_dir_path() / name;
-          std::error_code lec;
-          if (!std::filesystem::exists(p, lec))
-            continue;
-          auto mt = std::filesystem::last_write_time(p, lec);
-          if (lec || mt < w_->launch_time_)
-            continue;
-          if (chosen.empty() || mt > chosen_mtime) {
-            chosen       = p;
-            chosen_mtime = mt;
-          }
-        }
-        if (!chosen.empty()) {
-          std::ifstream f(chosen);
-          std::string content((std::istreambuf_iterator<char>(f)),
-                              std::istreambuf_iterator<char>());
-          if (content.size() > 500)
-            tail = content.substr(content.size() - 500);
-          else
-            tail = content;
-          for (char &c : tail)
-            if (c == '\n' || c == '\r')
-              c = ' ';
-        }
-        engine::Logger::instance().error("game exited code " +
-                                         std::to_string(supervisor_exit) + ": " + tail);
-      }
+      const int supervisor_exit =
+          supervisor_reaped
+              ? exit_code_from_status(supervisor_status)
+              : reap_supervisor(static_cast<pid_t>(w_->running_process_pid_));
+      log_game_session_end(supervisor_exit, w_->cache_dir_path(), w_->launch_time_);
       w_->queue_->flush_pending_changes();
       hide_game_lock_overlay();
       trace.end_stage("launch", true, "Game exited");
@@ -1153,43 +1189,11 @@ void LaunchController::check_running_process() {
   w_->cgroup_path_.clear();
   if (w_->process_watch_timer_)
     w_->process_watch_timer_->stop();
-  // Surface the real failure to the user-visible log.
-  {
-    // The root was usually reaped on an earlier tick (the status is kept in
-    // running_root_wait_status_); the second waitpid above only returns ECHILD.
-    const int ws = w_->running_root_wait_status_;
-    int code     = ws < 0 ? -1 : (WIFEXITED(ws) ? WEXITSTATUS(ws) : 128 + WTERMSIG(ws));
-    std::string tail;
-    std::filesystem::path chosen;
-    std::filesystem::file_time_type chosen_mtime{};
-    for (const char *name : {".gmm_overlay_stderr.log", ".gmm_proton_stderr.log"}) {
-      auto p = w_->cache_dir_path() / name;
-      std::error_code lec;
-      if (!std::filesystem::exists(p, lec))
-        continue;
-      auto mt = std::filesystem::last_write_time(p, lec);
-      if (lec || mt < w_->launch_time_)
-        continue;
-      if (chosen.empty() || mt > chosen_mtime) {
-        chosen       = p;
-        chosen_mtime = mt;
-      }
-    }
-    if (!chosen.empty()) {
-      std::ifstream f(chosen);
-      std::string content((std::istreambuf_iterator<char>(f)),
-                          std::istreambuf_iterator<char>());
-      if (content.size() > 500)
-        tail = content.substr(content.size() - 500);
-      else
-        tail = content;
-      for (char &c : tail)
-        if (c == '\n' || c == '\r')
-          c = ' ';
-    }
-    engine::Logger::instance().error("game exited code " + std::to_string(code) + ": " +
-                                     tail);
-  }
+  // The root was usually reaped on an earlier tick (the status is kept in
+  // running_root_wait_status_); the second waitpid above only returns ECHILD.
+  const int ws   = w_->running_root_wait_status_;
+  const int code = ws < 0 ? -1 : exit_code_from_status(ws);
+  log_game_session_end(code, w_->cache_dir_path(), w_->launch_time_);
   // P1.3 event bus: mirror MO2 onFinishedRun (fallback PGID path).
   engine::EventBus::instance().dispatch(
       engine::events::kGameFinished,
@@ -1583,10 +1587,19 @@ void LaunchController::add_shortcut_to_desktop() {
       work_dir = wd;
   }
 
-  // Effective Exec command: quoted exe path + the entry's args (Issue #34).
-  auto exec_qstr = quote_for_desktop(QString::fromStdString(exec_path.string()));
-  if (!entry.arguments.isEmpty())
-    exec_qstr += " " + entry.arguments;
+  // Route the shortcut through GMM instead of executing the binary. The raw
+  // Exec= line bypassed deployment, Proton env and the overlay entirely, so
+  // an OverlayFS install could never work from a desktop shortcut.
+  if (w_->current_instance_root_.empty()) {
+    QMessageBox::warning(w_, tr("Shortcut"), tr("No instance selected."));
+    return;
+  }
+  auto instance_name =
+      QString::fromStdString(w_->current_instance_root_.filename().string());
+  auto exec_qstr = quote_for_desktop(QString::fromStdString(
+                       QCoreApplication::applicationFilePath().toStdString())) +
+                   " --cli --launcher --instance " + quote_for_desktop(instance_name) +
+                   " --exe " + quote_for_desktop(entry.path);
 
   // Per-entry filename (title or exe basename), never silently overwriting an
   // existing shortcut.
@@ -1604,23 +1617,8 @@ void LaunchController::add_shortcut_to_desktop() {
     ++suffix;
   }
 
-  // Environment variables cannot be expressed in a .desktop Exec= line: when
-  // the entry sets any, generate a wrapper script that exports them and execs
-  // the real command. The wrapper lives under the instance cache (survives
-  // restarts; the shortcut is explicit, so a deleted instance breaking it is
-  // acceptable and visible).
-  auto exec_line = exec_qstr;
-  QString wrapper_script;
-  if (!entry.environment.isEmpty()) {
-    wrapper_script = write_desktop_wrapper(entry, exec_path, work_dir, base_name);
-    if (wrapper_script.isEmpty()) {
-      QMessageBox::warning(w_, tr("Shortcut"),
-                           tr("Failed to create the environment wrapper script."));
-      return;
-    }
-    exec_line = quote_for_desktop(wrapper_script);
-  }
   // Escape % for the .desktop Exec line (field-code expansion).
+  auto exec_line = exec_qstr;
   exec_line.replace("%", "%%");
 
   QFile f(desktop_file);
@@ -1653,13 +1651,8 @@ void LaunchController::add_shortcut_to_desktop() {
                                           QFile::ExeGroup | QFile::ReadOther |
                                           QFile::ExeOther);
 
-  engine::Logger::instance().debug("Created desktop shortcut: " +
-                                   desktop_file.toStdString());
-  if (!wrapper_script.isEmpty())
-    engine::Logger::instance().debug("Desktop wrapper script: " +
-                                     wrapper_script.toStdString());
-  QMessageBox::information(w_, tr("Shortcut"),
-                           tr("Desktop shortcut created:\n%1").arg(desktop_file));
+  engine::Logger::instance().info("Desktop shortcut created: " +
+                                  desktop_file.toStdString());
 }
 
 QString LaunchController::write_desktop_wrapper(const Executables::Entry &entry,

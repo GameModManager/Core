@@ -163,6 +163,16 @@ RateLimitInfo Auth::get_rate_limit() const {
   if (info.daily_reset == 0)
     info.daily_reset = j.value("reset", int64_t{0});
 
+  // The file is a snapshot from the last response. Nexus refills both
+  // budgets on the clock, so with no new request a depleted counter would
+  // sit there forever. Recompute from the reset instants locally: no extra
+  // API call and no write to the persisted snapshot.
+  const int64_t now = std::time(nullptr);
+  if (info.hourly_reset > 0 && now >= info.hourly_reset)
+    info.hourly_remaining = info.hourly_limit;
+  if (info.daily_reset > 0 && now >= info.daily_reset)
+    info.daily_remaining = info.daily_limit;
+
   return info;
 }
 

@@ -9,7 +9,9 @@ namespace cli {
 struct ParsedArgs {
   bool show_help    = false;
   bool show_version = false;
-  bool headless     = false;
+  bool cli          = false;  // --cli/-c: CLI interaction mode (no main window)
+  bool launcher     = false;  // --launcher: add the small PID/kill popup in CLI mode
+  bool headless     = false;  // legacy --launch alias for plain CLI mode
   bool list_games   = false;
   bool handle_nxm   = false;
   bool handle_gmm   = false;

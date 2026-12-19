@@ -146,7 +146,7 @@ QIcon extractExeIcon(const QString &exePath,
         } else {
           QIcon ico(outIco);
           if (ico.isNull()) {
-            log.warn("wrestool produced ico but QIcon failed to load: " + exe_std);
+            log.debug("wrestool produced ico but QIcon failed to load: " + exe_std);
           } else {
             log.debug("Icon extracted via wrestool: " + exe_std);
             if (!icon_cache_dir.empty()) {

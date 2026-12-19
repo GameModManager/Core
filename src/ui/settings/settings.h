@@ -319,6 +319,9 @@ public:
   // to retire.
   bool check_update_after_mod_install() const;
   void set_check_update_after_mod_install(bool on);
+  // New installs start enabled by default; updates keep their existing state.
+  bool enable_mods_on_install() const;
+  void set_enable_mods_on_install(bool on);
   bool hide_api_counter() const;
   void set_hide_api_counter(bool on);
   bool show_change_game_confirmation() const;

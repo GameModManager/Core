@@ -783,6 +783,7 @@ void DownloadsTab::mark_complete(const std::string &id, bool success) {
 
   const auto prev_state = entry.state;
   entry.state           = success ? DownloadState::Complete : DownloadState::Failed;
+  entry.has_meta        = true;  // the completed transfer owns a state sidecar
   if (success) {
     // Done: normal background, green "Install" text.
     replace_bar_with_label(id, state_label(entry.state), QColor(), QColor("#4CAF50"));
@@ -829,7 +830,8 @@ void DownloadsTab::mark_installed(const std::string &id,
   if (entry.row < 0)
     return;
 
-  entry.state = DownloadState::Installed;
+  entry.has_meta = true;
+  entry.state    = DownloadState::Installed;
   replace_bar_with_label(target, tr("Installed"), QColor(), QColor());
 
   // Which row absorbed the mark, and how it was found. "The archive" is the
@@ -880,12 +882,14 @@ void DownloadsTab::mark_uninstalled(const std::string &archive_filename) {
     if (entry.file_path.filename() != wanted)
       continue;
 
-    entry.state = DownloadState::Uninstalled;
-    // MO2's status colour for STATE_UNINSTALLED is dark yellow
+    entry.state    = DownloadState::Uninstalled;
+    entry.has_meta = true;
+    // MO2's status colour for STATE_UNINSTALLED is Qt::darkYellow
     // (downloadlist.cpp:209-210), against READY's dark green. The archive is
     // still on disk and still re-installable, so the colour has to say "there
     // is something here" and not "there is an update".
-    replace_bar_with_label(id, state_label(entry.state), QColor(), QColor("#FFC107"));
+    replace_bar_with_label(id, state_label(entry.state), QColor(),
+                           QColor(Qt::darkYellow));
     if (entry.total_size > 0)
       entry.size_item->setText(format_size(entry.total_size));
     engine::Logger::instance().debug(
@@ -1036,6 +1040,7 @@ void DownloadsTab::apply_query_info(const std::string &id,
   auto &entry = entry_for(id);
   if (entry.row < 0)
     return;
+  entry.has_meta = true;  // Query Info is an explicit ask to persist identity
   // Nexus identity - the only source whose answer carries ids to write back.
   if (result.mod_id > 0)
     entry.parent_mod_id = std::to_string(result.mod_id);
@@ -1494,7 +1499,8 @@ void DownloadsTab::hide_batch(DownloadBatch batch, bool unhide) {
     const bool want = !unhide;
     if (it->second.hidden == want)
       continue;
-    it->second.hidden = want;
+    it->second.hidden   = want;
+    it->second.has_meta = true;  // a hide decision is persisted state
     ++changed;
   }
   if (changed == 0)
@@ -1681,11 +1687,11 @@ void DownloadsTab::add_context_menu_actions(QMenu &menu, const std::string &id) 
   // the source's own call (can_query_info): the panel dispatches on the
   // Source cell and hides the action when the source has no reliable match
   // path for what the row carries.
-  const bool can_query_state =
-      !entry.file_path.empty() && std::filesystem::exists(entry.file_path) &&
-      (entry.state == DownloadState::Complete ||
-       entry.state == DownloadState::Installed ||
-       entry.state == DownloadState::Uninstalled);
+  const bool can_query_state = !entry.file_path.empty() &&
+                               std::filesystem::exists(entry.file_path) &&
+                               (entry.state == DownloadState::Complete ||
+                                entry.state == DownloadState::Installed ||
+                                entry.state == DownloadState::Uninstalled);
   std::string query_source;
   if (can_query_state) {
     const QString source_text =
@@ -2201,7 +2207,17 @@ bool write_download_metas(const std::vector<DownloadMeta> &metas,
                           const std::filesystem::path &downloads_dir) {
   bool all_ok = true;
   for (const auto &meta : metas) {
-    if (!write_download_meta(meta, download_meta_path(meta, downloads_dir))) {
+    const auto path = download_meta_path(meta, downloads_dir);
+    // A failed or cancelled transfer stays on screen for THIS session only.
+    // Its meta is a stale claim that the archive was ever usable, so writing
+    // it would resurrect the row on the next launch with no bytes behind it.
+    // Remove any meta a previous build left behind instead.
+    if (meta.state == DownloadState::Failed || meta.state == DownloadState::Cancelled) {
+      std::error_code remove_ec;
+      std::filesystem::remove(path, remove_ec);
+      continue;
+    }
+    if (!write_download_meta(meta, path)) {
       engine::Logger::instance().warn("downloads: could not write meta for '" +
                                       meta.id + "'");
       all_ok = false;
@@ -2268,11 +2284,17 @@ std::vector<DownloadMeta> DownloadsTab::to_metas() const {
   std::vector<DownloadMeta> metas;
   metas.reserve(downloads_.size());
   for (const auto &[id, entry] : downloads_) {
+    // A file the directory scan found without a meta stays meta-less until a
+    // real state change (download, install, Query Info, hide) claims one.
+    // Writing metas for every scanned row is what made a plain folder refresh
+    // regenerate (and then sweep) sidecars the user had just deleted.
+    if (!entry.has_meta)
+      continue;
     DownloadMeta meta;
     meta.archive = entry.file_path;
     meta.id      = id;
     meta.name = entry.name_item ? entry.name_item->text().toStdString() : std::string{};
-    meta.version       = entry.version;
+    meta.version = entry.version;
     meta.source =
         entry.source_item ? entry.source_item->text().toStdString() : std::string{};
     meta.page_url      = entry.page_url;
@@ -2386,9 +2408,42 @@ void DownloadsTab::deserialize(const std::string &json,
           "' (modl/direct label without source attribution -> Manual)");
     }
 
-    // Skip if already loaded
-    if (downloads_.count(id))
-      continue;
+    // A failed NXM attempt and the archive it eventually installed share the
+    // same "<mod>-<file>" id. The failed placeholder (no bytes on disk) must
+    // not shadow the real installed meta read later from the same directory:
+    // that is what leaves an installed mod reading "Install" in green. Prefer
+    // the entry that actually owns a finished archive.
+    if (downloads_.count(id)) {
+      auto &existing = downloads_.at(id);
+      const bool existing_placeholder =
+          existing.state == DownloadState::Failed &&
+          (existing.file_path.empty() ||
+           !archive_is_complete(existing.file_path, existing.total_size));
+      const bool incoming_finished =
+          !file_path.empty() &&
+          (state == DownloadState::Complete || state == DownloadState::Installed ||
+           state == DownloadState::Uninstalled);
+      if (!existing_placeholder || !incoming_finished)
+        continue;
+      // Drop the placeholder without emitting entry_removed: we are rebuilding
+      // the table from metas and a signal here would re-enter the manifest save
+      // before every row has been restored.
+      DownloadMeta stale;
+      stale.archive      = existing.file_path;
+      stale.partial_file = existing.partial_path.empty()
+                               ? std::string{}
+                               : existing.partial_path.filename().string();
+      stale.id           = id;
+      std::error_code stale_ec;
+      std::filesystem::remove(download_meta_path(stale, downloads_dir), stale_ec);
+      const int stale_row = existing.row;
+      table_->removeRow(stale_row);
+      for (auto &[eid, e] : downloads_) {
+        if (e.row > stale_row)
+          --e.row;
+      }
+      downloads_.erase(id);
+    }
 
     // A persisted Downloading state describes a transfer that lived in the
     // previous process and died with it (a crash, not a deliberate pause -
@@ -2462,6 +2517,7 @@ void DownloadsTab::deserialize(const std::string &json,
     entry.page_url      = page_url;
     entry.direct_url    = direct_url;
     entry.hidden        = obj["hidden"].toBool();
+    entry.has_meta      = true;  // restored from a meta; keep persisting it
 
     table_->insertRow(entry.row);
 

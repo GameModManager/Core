@@ -1,15 +1,21 @@
 #include "app/core.h"
 
 #include <QCommandLineParser>
+#include <QDialog>
 #include <QDir>
+#include <QEventLoop>
+#include <QHBoxLayout>
 #include <QIcon>
+#include <QLabel>
 #include <QMessageLogContext>
+#include <QPushButton>
 #include <QStackedWidget>
 #include <QThread>
 #include <QStyle>
 #include <QStyleFactory>
 #include <QTimer>
 #include <QTranslator>
+#include <QVBoxLayout>
 
 #include <cstdio>
 #include <cstdlib>
@@ -20,6 +26,7 @@
 #include <vector>
 
 #include "cli/headless_launcher.h"
+#include "engine/deploy/launch/launcher.h"
 #include "engine/instance/instance.h"
 #include "engine/instance/instance_utils.h"
 #include "engine/instance/masterlist_fetch.h"
@@ -121,6 +128,77 @@ fs::path resolve_startup_instance_root(const cli::ParsedArgs &args) {
     return {};
   return root;
 }
+
+// Small monitoring window used by `gmm -c --launcher`. It does not open the
+// main window: the launch itself is the same HeadlessLauncher path, the popup
+// only shows the PID and lets the user kill the game or hide the window while
+// it keeps running.
+class LauncherPopup final : public QDialog {
+public:
+  LauncherPopup(cli::HeadlessLauncher &launcher, const QString &title,
+                QWidget *parent = nullptr)
+      : QDialog(parent), launcher_(launcher) {
+    setWindowTitle(QObject::tr("Game running"));
+    setMinimumWidth(320);
+    auto *layout = new QVBoxLayout(this);
+    label_       = new QLabel(title, this);
+    status_      = new QLabel(this);
+    layout->addWidget(label_);
+    layout->addWidget(status_);
+    auto *buttons = new QHBoxLayout();
+    auto *kill    = new QPushButton(QObject::tr("Kill game"), this);
+    auto *close   = new QPushButton(QObject::tr("Close"), this);
+    buttons->addWidget(kill);
+    buttons->addWidget(close);
+    layout->addLayout(buttons);
+    QObject::connect(kill, &QPushButton::clicked, this, [this]() {
+      kill_game();
+    });
+    QObject::connect(close, &QPushButton::clicked, this, [this]() {
+      hide();
+    });
+  }
+
+  int exec_launch() {
+    const auto started = launcher_.start();
+    if (started.pid <= 0)
+      return 3;
+    started_ = started;
+    status_->setText(QObject::tr("PID: %1").arg(started.pid));
+    show();
+
+    QEventLoop loop;
+    QTimer timer;
+    QObject::connect(&timer, &QTimer::timeout, this, [&]() {
+      int status = 0;
+      if (cli::HeadlessLauncher::poll_for_exit(started_.pid, status)) {
+        timer.stop();
+        exit_code_ = launcher_.finish(started_);
+        loop.quit();
+      }
+    });
+    timer.start(500);
+    loop.exec();
+    return exit_code_;
+  }
+
+private:
+  void kill_game() {
+    if (started_.pid <= 0)
+      return;
+    if (!started_.cgroup_path.empty())
+      engine::cgroup_kill({started_.cgroup_path});
+    else
+      cli::HeadlessLauncher::kill_process(started_.pid);
+    status_->setText(QObject::tr("PID: %1 (stopping)").arg(started_.pid));
+  }
+
+  cli::HeadlessLauncher &launcher_;
+  cli::HeadlessLauncher::StartedLaunch started_;
+  QLabel *label_  = nullptr;
+  QLabel *status_ = nullptr;
+  int exit_code_  = 0;
+};
 
 }  // namespace
 
@@ -434,8 +512,8 @@ int Application::run() {
   }
 
   // -- Headless launch mode ---------------------------------------------
-  if (args.headless) {
-    // --launch and --handle-* are mutually exclusive: the launcher path
+  if (args.cli) {
+    // --launch/--cli and --handle-* are mutually exclusive: the launcher path
     // never initiates a download, so silently dropping the URL would be
     // a footgun. Reject the combination up front.
     if (args.handle_nxm || args.handle_gmm || args.handle_modl) {
@@ -516,6 +594,7 @@ int Application::run() {
     cfg.is_windows_exe = is_windows_exe;
     cfg.knowledge      = &plugin_loader_->knowledge();
     cfg.game_id        = inst.info().game_id;
+    cfg.profile        = args.profile_name.toStdString();
 
     // Headless launch overrides (--args/--env/--cwd): explicit flags ride on
     // the Config and win over the instance.toml executables entry per field
@@ -538,7 +617,14 @@ int Application::run() {
     }
 
     cli::HeadlessLauncher launcher(cfg, platform_.get());
-    int exit_code = launcher.run();
+    int exit_code = 0;
+    if (args.launcher) {
+      LauncherPopup popup(launcher,
+                          QString::fromStdString(exec_path.filename().string()));
+      exit_code = popup.exec_launch();
+    } else {
+      exit_code = launcher.run();
+    }
     engine::Logger::instance().debug("Headless: exit code " +
                                      std::to_string(exit_code));
     return exit_code;

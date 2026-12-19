@@ -100,46 +100,47 @@ void DownloadsController::setup_pipeline() {
 
   // Download finished (download-only, MO2 model): the row becomes Complete
   // with a real file path; installation is a separate user-triggered step.
-  connect(w_->pipeline_thread_->worker(), &PipelineWorker::download_complete, this,
-          [this](const std::string &id, bool success, const std::string &archive_path,
-                 const std::string &name) {
-            auto *dt = w_->right_panel_->downloads_tab();
-            if (dt) {
-              if (!archive_path.empty())
-                dt->set_file_path(id, archive_path);
-              // Replace the "Mod #<id> - file <id>" placeholder with the real
-              // name the provider resolved (empty = nothing available).
-              if (!name.empty())
-                dt->rename_download(id, name);
-              dt->mark_complete(id, success);
-            }
-            // What the transfer was called. Falls back to the row key, which
-            // is what the row still shows when the provider resolved no name.
-            const std::string label = name.empty() ? id : name;
-            engine::EventBus::instance().dispatch(
-                success ? engine::events::kDownloadComplete
-                        : engine::events::kDownloadFailed,
-                engine::json_obj({{"id", id}, {"name", label}}));
-            // MO2 shows a tray notification on completion and on failure
-            // (downloadmanager.cpp:1825, :2405). There is no tray on this
-            // platform, so the status bar is the surface - the same one every
-            // other transient message uses, and the one the
-            // "Show download notifications" setting has always claimed to
-            // control.
-            if (Settings::instance().show_download_notifications()) {
-              if (success) {
-                w_->on_notification(tr("Download complete"),
-                                    tr("%1 is ready to be installed.")
-                                        .arg(QString::fromStdString(label)));
-              } else {
-                w_->on_notification(tr("Download failed"),
-                                    tr("%1 failed to download.")
-                                        .arg(QString::fromStdString(label)));
-              }
-            }
-            // Persist download state
-            save_download_manifest();
-          });
+  connect(
+      w_->pipeline_thread_->worker(), &PipelineWorker::download_complete, this,
+      [this](const std::string &id, bool success, const std::string &archive_path,
+             const std::string &name) {
+        auto *dt = w_->right_panel_->downloads_tab();
+        if (dt) {
+          if (!archive_path.empty())
+            dt->set_file_path(id, archive_path);
+          // Replace the "Mod #<id> - file <id>" placeholder with the real
+          // name the provider resolved (empty = nothing available).
+          if (!name.empty())
+            dt->rename_download(id, name);
+          dt->mark_complete(id, success);
+        }
+        // What the transfer was called. Falls back to the row key, which
+        // is what the row still shows when the provider resolved no name.
+        const std::string label = name.empty() ? id : name;
+        engine::EventBus::instance().dispatch(
+            success ? engine::events::kDownloadComplete
+                    : engine::events::kDownloadFailed,
+            engine::json_obj({{"id", id}, {"name", label}}));
+        // MO2 shows a tray notification on completion and on failure
+        // (downloadmanager.cpp:1825, :2405). There is no tray on this
+        // platform, so the status bar is the surface - the same one every
+        // other transient message uses, and the one the
+        // "Show download notifications" setting has always claimed to
+        // control.
+        if (Settings::instance().show_download_notifications()) {
+          if (success) {
+            w_->on_notification(
+                tr("Download complete"),
+                tr("%1 is ready to be installed.").arg(QString::fromStdString(label)));
+          } else {
+            w_->on_notification(
+                tr("Download failed"),
+                tr("%1 failed to download.").arg(QString::fromStdString(label)));
+          }
+        }
+        // Persist download state
+        save_download_manifest();
+      });
 
   // Download metadata resolved by the provider right before the bytes flow:
   // replace the "Mod #<id> - file <id>" / "LoversLab file <id>" placeholder
@@ -590,14 +591,13 @@ void DownloadsController::wire_downloads_tab() {
     // first would strand it in a fake Downloading state: nothing gets queued,
     // the context menu then offers Pause instead of Resume, and
     // has_active_download() wedges scan_downloads_dir() for the session.
-    auto it_nxm = w_->nxm_links_.find(id);
+    auto it_nxm  = w_->nxm_links_.find(id);
     auto it_modl = w_->modl_links_.find(id);
-    auto it_url = w_->url_downloads_.find(id);
+    auto it_url  = w_->url_downloads_.find(id);
     if (it_nxm == w_->nxm_links_.end() && it_modl == w_->modl_links_.end() &&
         it_url == w_->url_downloads_.end()) {
-      engine::Logger::instance().warn(
-          "[Downloads] Resume ignored for '" + id +
-          "': no NXM/modl/URL link known this session");
+      engine::Logger::instance().warn("[Downloads] Resume ignored for '" + id +
+                                      "': no NXM/modl/URL link known this session");
       // The row offers Resume and says Paused, so a refusal the user cannot
       // see leaves a control that appears to do nothing. Say why, and say
       // what does work.
@@ -889,8 +889,7 @@ void DownloadsController::query_download_info(const std::string &id,
   // above. The row is updated on the GUI thread when the answer lands.
   // The provider pointer is stable: the registry owns its providers for the
   // process lifetime and nothing unregisters them.
-  QThread::create([this, id, file_path, provider, source_type, page_url,
-                   game_domain] {
+  QThread::create([this, id, file_path, provider, source_type, page_url, game_domain] {
     // MO2 hashes in 10 MiB steps behind a progress dialog
     // (downloadmanager.cpp:1206-1230); the step size only matters for its
     // progress bar, so a plain chunked read does the same job without one.
@@ -932,11 +931,10 @@ void DownloadsController::query_download_info(const std::string &id,
             tab->apply_query_info(id, source_type, result);
             save_download_manifest();
             const std::string label = result.name.empty() ? id : result.name;
-            w_->on_notification(
-                tr("Metadata updated"),
-                tr("%1 is now identified on %2.")
-                    .arg(QString::fromStdString(label),
-                         QString::fromStdString(source_display)));
+            w_->on_notification(tr("Metadata updated"),
+                                tr("%1 is now identified on %2.")
+                                    .arg(QString::fromStdString(label),
+                                         QString::fromStdString(source_display)));
             break;
           }
           case Outcome::NotFound:
@@ -1014,7 +1012,11 @@ void DownloadsController::update_install_progress(const std::string &mod_id,
 void DownloadsController::hide_install_progress() {
   if (QThread::currentThread() != thread()) {
     QMetaObject::invokeMethod(
-        this, [this]() { hide_install_progress(); }, Qt::BlockingQueuedConnection);
+        this,
+        [this]() {
+          hide_install_progress();
+        },
+        Qt::BlockingQueuedConnection);
     return;
   }
   w_->active_install_progress_id_.clear();
@@ -1061,10 +1063,9 @@ void DownloadsController::handle_nxm_download(const engine::Uri::NxmLink &link) 
     engine::Logger::instance().warn(
         "[NXM-Download] Rejected a link with no file id for domain '" +
         link.nexus_domain + "': " + log_url);
-    QMessageBox::information(
-        w_, tr("NXM Download"),
-        tr("That Nexus link does not point at a single file.\n\n"
-           "Download each file from the mod page instead."));
+    QMessageBox::information(w_, tr("NXM Download"),
+                             tr("That Nexus link does not point at a single file.\n\n"
+                                "Download each file from the mod page instead."));
     return;
   }
 
@@ -1195,6 +1196,32 @@ void DownloadsController::handle_nxm_download(const engine::Uri::NxmLink &link) 
     engine::Logger::instance().debug(std::string("[NXM-Download] ") +
                                      (added_row ? "Added" : "Reused") +
                                      " download entry in DownloadsTab: " + key);
+
+    // A queued download has no archive on disk yet, so Query Info (which
+    // hashes the bytes) cannot answer. Resolve the human-readable file name
+    // from the mod/file ids the NXM link already carries and replace the
+    // placeholder while the row waits. Cached per session in the lookup.
+    const std::string api_key = engine::Source::Nexus::Auth::instance().get_api_key();
+    if (!api_key.empty()) {
+      QThread::create([this, key, domain = link.nexus_domain, mod_id,
+                       file_id = link.file_id, api_key] {
+        const std::string name = engine::Source::Nexus::UpdateCheck::lookup_file_name(
+            domain, mod_id, api_key, file_id);
+        if (name.empty())
+          return;
+        QMetaObject::invokeMethod(
+            w_,
+            [this, key, name] {
+              auto *tab =
+                  w_->right_panel_ ? w_->right_panel_->downloads_tab() : nullptr;
+              if (!tab)
+                return;
+              tab->rename_download(key, name);
+              save_download_manifest();
+            },
+            Qt::QueuedConnection);
+      })->start();
+    }
   } else {
     engine::Logger::instance().warn(
         "[NXM-Download] DownloadsTab not available, cannot add entry");
@@ -1217,8 +1244,8 @@ void DownloadsController::handle_nxm_download(const engine::Uri::NxmLink &link) 
   // already exist, and only then is blocks_refetch the right question. See
   // DownloadsTab::blocks_refetch for what a second transfer costs.
   if (dt && !added_row && dt->blocks_refetch(key)) {
-    engine::Logger::instance().debug(
-        "[NXM-Download] '" + key + "' is already queued or on disk; not re-fetching");
+    engine::Logger::instance().debug("[NXM-Download] '" + key +
+                                     "' is already queued or on disk; not re-fetching");
     return;
   }
   // Re-assert Downloading. On a fresh row that only rebuilds the progress bar
@@ -1358,8 +1385,8 @@ void DownloadsController::handle_modl_download(const engine::Uri::ModlLink &link
   // or already on disk must not be fetched a second time. A row this call just
   // added is neither - it has no worker and no bytes yet.
   if (dt && !added_row && dt->blocks_refetch(key)) {
-    engine::Logger::instance().debug(
-        "[modl] '" + key + "' is already queued or on disk; not re-fetching");
+    engine::Logger::instance().debug("[modl] '" + key +
+                                     "' is already queued or on disk; not re-fetching");
     return;
   }
   if (dt)
@@ -1444,8 +1471,8 @@ void DownloadsController::start_loverslab_download(const std::string &url) {
   // or already on disk must not be fetched a second time. A row this call just
   // added is neither - it has no worker and no bytes yet.
   if (dt && !added_row && dt->blocks_refetch(key)) {
-    engine::Logger::instance().debug(
-        "[LoversLab] '" + key + "' is already queued or on disk; not re-fetching");
+    engine::Logger::instance().debug("[LoversLab] '" + key +
+                                     "' is already queued or on disk; not re-fetching");
     return;
   }
   if (dt)

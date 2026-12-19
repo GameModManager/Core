@@ -5,6 +5,7 @@
 #include "engine/mod/filetree/file_tree.h"
 
 #include <QHash>
+#include <QSet>
 #include <QPoint>
 #include <QVector>
 #include <QWidget>
@@ -256,6 +257,11 @@ private:
   // Display-path -> item index, kept in sync with tree_ so ensure_child is
   // O(1) instead of the linear child scan (the 11k-file O(n^2) rebuild cost).
   QHash<QString, QTreeWidgetItem *> item_index_;
+  // First on-disk casing seen for each CI-normalized display path, and the
+  // paths where a second, differently-cased spelling was found. A lone casing
+  // is used verbatim; a conflict falls back to the canonical (lowercased) key.
+  QHash<QString, QString> path_display_names_;
+  QSet<QString> path_casing_conflicts_;
 
   DataTabBuildThread *build_thread_ = nullptr;
   QTreeWidget *tree_                = nullptr;

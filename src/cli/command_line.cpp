@@ -14,6 +14,15 @@ CommandLine::CommandLine(int /*argc*/, char ** /*argv*/) {
   parser_.addOption(helpOpt);
   parser_.addOption(helpShort);
 
+  QCommandLineOption cliOpt({"c", "cli"},
+                            "CLI interaction mode (no main window); with --exe "
+                            "it launches directly");
+  parser_.addOption(cliOpt);
+  QCommandLineOption launcherOpt(
+      "launcher",
+      "In CLI mode, show a small popup with the game PID and a Kill button");
+  parser_.addOption(launcherOpt);
+
   // MO2 CommandLine global options (commandline.cpp:317-329). -i and -p are
   // the short halves of --instance and --profile, so each pair is ONE option.
   QCommandLineOption multipleOpt("multiple",
@@ -67,8 +76,13 @@ CommandLine::CommandLine(int /*argc*/, char ** /*argv*/) {
 bool CommandLine::parse() {
   parser_.process(*QCoreApplication::instance());
 
-  args_.show_help   = parser_.isSet("help") || parser_.isSet("h");
-  args_.headless    = parser_.isSet("launch");
+  args_.show_help = parser_.isSet("help") || parser_.isSet("h");
+  // --launch is kept as a legacy alias for plain CLI mode; --launcher adds
+  // the small monitoring popup on top of it.
+  args_.launcher = parser_.isSet("launcher");
+  args_.cli = parser_.isSet("cli") || parser_.isSet("c") || parser_.isSet("launch") ||
+              args_.launcher;
+  args_.headless    = args_.cli;
   args_.list_games  = parser_.isSet("list-games");
   args_.multiple    = parser_.isSet("multiple");
   args_.pick        = parser_.isSet("pick");
@@ -178,8 +192,14 @@ bool CommandLine::parse() {
             D);
     fprintf(stdout, "  %s--logs%s             Duplicate the log stream to stdout\n", O,
             D);
-    fprintf(stdout, "  %s--launch%s            Launch game directly (headless)\n", O,
-            D);
+    fprintf(stdout,
+            "  %s-c%s, %s--cli%s         CLI interaction mode (no main window)\n", G, D,
+            O, D);
+    fprintf(stdout,
+            "  %s--launcher%s          In CLI mode, show a small popup with the game "
+            "PID and Kill\n",
+            O, D);
+    fprintf(stdout, "  %s--launch%s            Legacy alias for --cli\n", O, D);
     fprintf(stdout,
             "  %s--list-games%s        Supported games per source, as JSON on "
             "stdout\n",

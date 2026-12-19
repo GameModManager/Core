@@ -360,8 +360,8 @@ namespace Source {
       }
 
       if (decision.action == OverwriteAction::Replace) {
-        Logger::instance().warn("InstallStage: replacing existing mod folder " +
-                                dest_dir.string());
+        Logger::instance().debug("InstallStage: replacing existing mod folder " +
+                                 dest_dir.string());
         capture_replaced_state(dest_dir);
         replace_staging =
             dest_dir.parent_path() / (dest_dir.filename().string() + ".gmm_new");
