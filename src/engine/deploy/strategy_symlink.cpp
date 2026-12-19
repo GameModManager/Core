@@ -13,9 +13,17 @@ bool Symlink::deploy(const std::filesystem::path &source,
   const std::filesystem::path merged =
       case_sensitive_ ? target : engine::resolve_deploy_target_ci(target);
 
-  // Remove existing symlink/file at target
-  if (std::filesystem::exists(merged) || std::filesystem::is_symlink(merged)) {
-    std::filesystem::remove_all(merged, ec);
+  // Replace an existing symlink or regular file at the target. A real
+  // DIRECTORY is never removed here (the old remove_all() would delete a whole
+  // game/user folder because a mod ships a file with the same name); the caller
+  // backs up originals first, and a directory in the way is a conflict.
+  const auto st = std::filesystem::symlink_status(merged, ec);
+  if (std::filesystem::is_directory(st))
+    return false;
+  if (std::filesystem::exists(st)) {
+    std::filesystem::remove(merged, ec);
+    if (ec)
+      return false;
   }
 
   // Create parent directories
