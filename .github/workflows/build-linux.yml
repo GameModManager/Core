@@ -50,7 +50,7 @@ jobs:
         run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR"
 
       - name: Build
-        run: cmake --build build -j$(nproc) --target gamemodmanager -- -k
+        run: cmake --build build -j$(nproc) -- -k   # app + plugins + intercept libs
 
       # Layout, bundling and launcher live in the Packaging repo (packaging/).
       - name: Assemble portable layout
