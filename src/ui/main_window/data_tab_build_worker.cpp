@@ -39,6 +39,53 @@ resolve_mod_file(const std::string &mod_id, const std::string &rel_path,
   return {};
 }
 
+// Recover the on-disk spelling from the winning physical file. Registry keys
+// are CI-normalized, so the lowercased display path is not a path that exists
+// on a case-sensitive game dir - an executable added from the Data tab would
+// point at a lowercase file that is not there. The relative path under the
+// mod folder carries the real capitalization; strip the deploy-prefix segment
+// the same way classify_registry_path does for the display path.
+static std::string actual_deploy_path(const std::filesystem::path &file,
+                                      const std::filesystem::path &mods_dir,
+                                      const std::filesystem::path &game_mods_dir,
+                                      const std::string &mod_id,
+                                      const std::string &deploy_prefix,
+                                      engine::DeploySpace space) {
+  if (file.empty() || mod_id.empty())
+    return {};
+  std::error_code ec;
+  std::vector<std::filesystem::path> bases;
+  if (!mods_dir.empty())
+    bases.push_back(mods_dir / mod_id);
+  if (!game_mods_dir.empty())
+    bases.push_back(game_mods_dir / mod_id);
+  for (const auto &base : bases) {
+    auto rel = std::filesystem::relative(file, base, ec);
+    if (ec || rel.empty() || *rel.begin() == "..")
+      continue;
+    std::string s = rel.generic_string();
+    if (space == engine::DeploySpace::Data && !deploy_prefix.empty()) {
+      const auto slash        = s.find('/');
+      const std::string first = slash == std::string::npos ? s : s.substr(0, slash);
+      bool same               = first.size() == deploy_prefix.size();
+      if (same) {
+        for (std::size_t i = 0; i < first.size(); ++i) {
+          if (std::tolower(static_cast<unsigned char>(first[i])) !=
+              std::tolower(static_cast<unsigned char>(deploy_prefix[i]))) {
+            same = false;
+            break;
+          }
+        }
+      }
+      if (same)
+        s = slash == std::string::npos ? std::string() : s.substr(slash + 1);
+    }
+    if (!s.empty())
+      return s;
+  }
+  return {};
+}
+
 DataTabRow build_data_row(const std::string &key_path, const std::string &display_path,
                           const std::vector<std::pair<std::string, int>> &owners,
                           const std::unordered_map<std::string, QString> &display_names,
@@ -104,6 +151,26 @@ DataTabRow build_data_row(const std::string &key_path, const std::string &displa
     auto sz       = std::filesystem::file_size(winner_real, ec);
     if (!ec)
       row.size = static_cast<qint64>(sz);
+  }
+
+  // Prefer the real on-disk spelling for the displayed name AND the merged
+  // path handed to Add-as-Executable. The registry key is CI-normalized, so
+  // using it made a deployed "Pandora Behaviour Engine+.exe" show and launch
+  // as "pandora behaviour engine+.exe", which does not exist. Fall back to
+  // the normalized display path when no physical winner can be resolved.
+  const std::string actual = actual_deploy_path(winner_real, mods_dir, game_mods_dir,
+                                                winner->first, deploy_prefix, space);
+  if (!actual.empty()) {
+    QString actual_q = QString::fromStdString(actual);
+    if (row.hidden) {
+      const auto gmm = std::string(engine::kGmmHiddenSuffix);
+      const auto mo2 = std::string(engine::kMo2HiddenSuffix);
+      if (actual_q.endsWith(QString::fromStdString(gmm)))
+        actual_q.chop(static_cast<int>(gmm.size()));
+      else if (actual_q.endsWith(QString::fromStdString(mo2)))
+        actual_q.chop(static_cast<int>(mo2.size()));
+    }
+    row.path = actual_q;
   }
 
   // Merged (game-dir-relative) path the launch overlay resolves: for Data
