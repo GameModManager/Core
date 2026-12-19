@@ -2202,7 +2202,17 @@ bool write_download_metas(const std::vector<DownloadMeta> &metas,
                           const std::filesystem::path &downloads_dir) {
   bool all_ok = true;
   for (const auto &meta : metas) {
-    if (!write_download_meta(meta, download_meta_path(meta, downloads_dir))) {
+    const auto path = download_meta_path(meta, downloads_dir);
+    // A failed or cancelled transfer stays on screen for THIS session only.
+    // Its meta is a stale claim that the archive was ever usable, so writing
+    // it would resurrect the row on the next launch with no bytes behind it.
+    // Remove any meta a previous build left behind instead.
+    if (meta.state == DownloadState::Failed || meta.state == DownloadState::Cancelled) {
+      std::error_code remove_ec;
+      std::filesystem::remove(path, remove_ec);
+      continue;
+    }
+    if (!write_download_meta(meta, path)) {
       engine::Logger::instance().warn("downloads: could not write meta for '" +
                                       meta.id + "'");
       all_ok = false;
@@ -2387,9 +2397,42 @@ void DownloadsTab::deserialize(const std::string &json,
           "' (modl/direct label without source attribution -> Manual)");
     }
 
-    // Skip if already loaded
-    if (downloads_.count(id))
-      continue;
+    // A failed NXM attempt and the archive it eventually installed share the
+    // same "<mod>-<file>" id. The failed placeholder (no bytes on disk) must
+    // not shadow the real installed meta read later from the same directory:
+    // that is what leaves an installed mod reading "Install" in green. Prefer
+    // the entry that actually owns a finished archive.
+    if (downloads_.count(id)) {
+      auto &existing = downloads_.at(id);
+      const bool existing_placeholder =
+          existing.state == DownloadState::Failed &&
+          (existing.file_path.empty() ||
+           !archive_is_complete(existing.file_path, existing.total_size));
+      const bool incoming_finished =
+          !file_path.empty() &&
+          (state == DownloadState::Complete || state == DownloadState::Installed ||
+           state == DownloadState::Uninstalled);
+      if (!existing_placeholder || !incoming_finished)
+        continue;
+      // Drop the placeholder without emitting entry_removed: we are rebuilding
+      // the table from metas and a signal here would re-enter the manifest save
+      // before every row has been restored.
+      DownloadMeta stale;
+      stale.archive      = existing.file_path;
+      stale.partial_file = existing.partial_path.empty()
+                               ? std::string{}
+                               : existing.partial_path.filename().string();
+      stale.id           = id;
+      std::error_code stale_ec;
+      std::filesystem::remove(download_meta_path(stale, downloads_dir), stale_ec);
+      const int stale_row = existing.row;
+      table_->removeRow(stale_row);
+      for (auto &[eid, e] : downloads_) {
+        if (e.row > stale_row)
+          --e.row;
+      }
+      downloads_.erase(id);
+    }
 
     // A persisted Downloading state describes a transfer that lived in the
     // previous process and died with it (a crash, not a deliberate pause -
