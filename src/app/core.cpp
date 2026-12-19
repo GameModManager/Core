@@ -5,6 +5,7 @@
 #include <QIcon>
 #include <QMessageLogContext>
 #include <QStackedWidget>
+#include <QThread>
 #include <QStyle>
 #include <QStyleFactory>
 #include <QTimer>
@@ -692,6 +693,26 @@ int Application::run() {
   // tryAcquire() is a no-op once locked). URL launches acquire it here,
   // after forwarding was attempted and no running instance took the URL.
   if (!instance_guard.tryAcquire(0)) {
+    // The other instance takes the lock early but only starts listening for
+    // URLs once its main window is built (seconds on a cold start). A link
+    // that arrives in that window used to be dropped silently with exit 0, so
+    // keep retrying the hand-off for a bounded time before giving up.
+    if (!pending_url_.empty()) {
+      const QString url = QString::fromStdString(pending_url_);
+      for (int attempt = 0; attempt < 120; ++attempt) {  // 120 x 250 ms = 30 s
+        if (engine::send_url_to_running_instance(url)) {
+          engine::Logger::instance().info(
+              "Download URL forwarded to running instance (after " +
+              std::to_string(attempt) + " retries)");
+          return 0;
+        }
+        QThread::msleep(250);
+      }
+      engine::Logger::instance().error(
+          "Another instance holds the lock but never accepted the URL: " + pending_url_);
+      fprintf(stderr, "GameModManager: running instance did not accept the link\n");
+      return 1;
+    }
     instance_guard.requestFocus();
     engine::Logger::instance().info("Another instance running - requesting focus");
     return 0;
