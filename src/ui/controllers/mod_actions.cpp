@@ -158,11 +158,12 @@ void ModActions::remove_selected_mods() {
   if (dlg.exec() != QMessageBox::Yes)
     return;
 
-  auto mods_subpath =
-      w_->knowledge_ ? w_->knowledge_->get(w_->current_game_id_, "mods_subpath", "")
-                     : std::string();
   auto mods_dir = w_->mods_dir_path();
 
+  // Collect the ids BEFORE removing anything: remove_mod() shifts the model
+  // rows, so the selection's row indices are stale after the first removal
+  // and the following iterations would remove the wrong mods.
+  QStringList ids;
   for (const auto &idx : sel) {
     int r = to_source_row_cb_ ? to_source_row_cb_(idx) : idx.row();
     if (r < 0 || r >= w_->mod_model_->mods().size())
@@ -170,29 +171,36 @@ void ModActions::remove_selected_mods() {
     const auto &entry = w_->mod_model_->mods()[r];
     if (entry.is_overwrite)
       continue;
+    ids.append(entry.id);
+  }
 
+  for (const QString &id : ids) {
     // Read the source archive before remove_sidecar() deletes the meta.ini
     // that names it. MO2's MainWindow::modRemoved marks that download as
     // Uninstalled; without this the row keeps claiming the mod is installed.
-    auto meta           = engine::ModMeta::load(mods_dir, entry.id.toStdString());
+    auto meta           = engine::ModMeta::load(mods_dir, id.toStdString());
     std::string archive = meta.get("General", "installationFile");
     if (archive.empty())
       archive = meta.get("General", "installationfile");
 
     // The mods dir is INSTANCE-owned (Workspace-tnj): physical removal needs
-    // mods_dir_path(), not the game dir.
-    if (!mods_subpath.empty() && !w_->mods_dir_path().empty()) {
-      auto mod_folder = w_->mods_dir_path() / entry.id.toStdString();
-      if (!engine::remove_path(mod_folder)) {
+    // mods_dir_path(), not the game dir. The folder is mods_dir/<id> for every
+    // game. A failed removal keeps the row (the mod is still on disk).
+    if (!mods_dir.empty()) {
+      auto mod_folder = mods_dir / id.toStdString();
+      std::error_code exists_ec;
+      if (std::filesystem::exists(mod_folder, exists_ec) &&
+          !engine::remove_path(mod_folder)) {
         engine::Logger::instance().error("Failed to move mod folder to trash: " +
                                          mod_folder.string());
+        continue;
       }
     }
     // Delete cleanup: drop the mod's in-folder meta.ini so a removed mod
     // leaves no orphaned metadata. Children's parent_id is cleared by the
     // model detach and rewritten by sync_mod_ui_state() via mod_list_changed.
-    remove_sidecar(mods_dir, entry.id);
-    w_->mod_model_->remove_mod(entry.id);
+    remove_sidecar(mods_dir, id);
+    w_->mod_model_->remove_mod(id);
 
     if (!archive.empty() && w_->right_panel_) {
       auto *dt = w_->right_panel_->downloads_tab();

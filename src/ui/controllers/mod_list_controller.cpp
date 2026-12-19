@@ -3373,15 +3373,22 @@ ui::ModInfoData ModListController::build_mod_info_data(const ModEntry &mod) {
   data.refresh_conflicts = [this]() {
     recompute_conflicts();
   };
-  data.delete_mod = [this, mod_id = mod.id, mods_subpath]() -> bool {
+  data.delete_mod = [this, mod_id = mod.id]() -> bool {
     // The mods dir is INSTANCE-owned (Workspace-tnj): physical removal needs
-    // mods_dir_path(), not the game dir.
-    if (!mods_subpath.empty() && !w_->mods_dir_path().empty()) {
-      auto mod_folder = w_->mods_dir_path() / mod_id.toStdString();
-      if (!engine::remove_path(mod_folder)) {
-        engine::Logger::instance().error("Failed to move mod folder to trash: " +
-                                         mod_folder.string());
-      }
+    // mods_dir_path(), not the game dir. The folder is mods_dir_path()/<id>
+    // for every game (no mods_subpath condition).
+    if (w_->mods_dir_path().empty()) {
+      engine::Logger::instance().error("Cannot delete mod: no mods directory");
+      return false;
+    }
+    auto mod_folder = w_->mods_dir_path() / mod_id.toStdString();
+    std::error_code exists_ec;
+    if (std::filesystem::exists(mod_folder, exists_ec) &&
+        !engine::remove_path(mod_folder)) {
+      // Keep the row and do not notify plugins: the mod is still on disk.
+      engine::Logger::instance().error("Failed to move mod folder to trash: " +
+                                       mod_folder.string());
+      return false;
     }
     w_->mod_model_->remove_mod(mod_id);
     // P1.3 event bus: mirror MO2 onModRemoved.
