@@ -153,11 +153,12 @@ DataTabRow build_data_row(const std::string &key_path, const std::string &displa
       row.size = static_cast<qint64>(sz);
   }
 
-  // Prefer the real on-disk spelling for the displayed name AND the merged
-  // path handed to Add-as-Executable. The registry key is CI-normalized, so
-  // using it made a deployed "Pandora Behaviour Engine+.exe" show and launch
-  // as "pandora behaviour engine+.exe", which does not exist. Fall back to
-  // the normalized display path when no physical winner can be resolved.
+  // Keep the CI-normalized path for DISPLAY: case variants of one folder
+  // (sounds / Sounds / SOUNDS) must stay a single node on Linux too. Carry the
+  // winner's real on-disk spelling separately for path resolution and for the
+  // Add-as-Executable merged path, which is used against a case-sensitive
+  // filesystem. Fall back to the normalized path when there is no winner.
+  row.casing_path          = row.path;
   const std::string actual = actual_deploy_path(winner_real, mods_dir, game_mods_dir,
                                                 winner->first, deploy_prefix, space);
   if (!actual.empty()) {
@@ -170,7 +171,7 @@ DataTabRow build_data_row(const std::string &key_path, const std::string &displa
       else if (actual_q.endsWith(QString::fromStdString(mo2)))
         actual_q.chop(static_cast<int>(mo2.size()));
     }
-    row.path = actual_q;
+    row.casing_path = actual_q;
   }
 
   // Merged (game-dir-relative) path the launch overlay resolves: for Data
@@ -189,7 +190,7 @@ DataTabRow build_data_row(const std::string &key_path, const std::string &displa
       merged += row.origin_id;
     }
   }
-  row.vfs_path = merged.isEmpty() ? row.path : merged + "/" + row.path;
+  row.vfs_path = merged.isEmpty() ? row.casing_path : merged + "/" + row.casing_path;
   return row;
 }
 
