@@ -30,6 +30,11 @@ class ModActions {
 public:
   explicit ModActions(MainWindow *w);
 
+  // The ids of the selected mod rows, resolved ONCE through the sort proxy.
+  // Selection actions must work on these ids, never on QModelIndex values or
+  // source rows: both go stale as soon as the first mutation changes the model.
+  [[nodiscard]] QStringList selected_mod_ids() const;
+
   // Every removal of a mod goes through the store (see mod_store.h).
   void set_mod_store(ModStore *store) { store_ = store; }
 

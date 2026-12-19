@@ -472,6 +472,19 @@ public:
   QStringList existing_separator_names() const;
 
   [[nodiscard]] const QVector<ModEntry> &mods() const { return mods_; }
+  // Row of the mod with this id, or -1. Ids are the identity of a mod; rows
+  // shift whenever the list changes, so never keep a row across a mutation.
+  [[nodiscard]] int row_of(const QString &id) const {
+    for (int i = 0; i < mods_.size(); ++i)
+      if (mods_[i].id == id)
+        return i;
+    return -1;
+  }
+  // The mod with this id, or nullptr. Valid only until the next mutation.
+  [[nodiscard]] const ModEntry *find_mod(const QString &id) const {
+    const int r = row_of(id);
+    return r < 0 ? nullptr : &mods_[r];
+  }
   [[nodiscard]] QStringList enabled_mod_ids() const;
   [[nodiscard]] int priority_of(const QString &id) const;
   // Rows whose persisted priority may have diverged from their row index

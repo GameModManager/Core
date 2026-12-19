@@ -90,6 +90,18 @@ namespace {
 
 ModActions::ModActions(MainWindow *w) : w_(w) {}
 
+QStringList ModActions::selected_mod_ids() const {
+  QStringList ids;
+  const auto sel = w_->mod_view_->selectionModel()->selectedRows();
+  ids.reserve(sel.size());
+  for (const auto &idx : sel) {
+    const int r = to_source_row_cb_ ? to_source_row_cb_(idx) : idx.row();
+    if (r >= 0 && r < w_->mod_model_->mods().size())
+      ids.append(w_->mod_model_->mods()[r].id);
+  }
+  return ids;
+}
+
 void ModActions::set_sync_mod_enable_state(
     std::function<void(const QString &, bool)> cb) {
   sync_mod_enable_state_cb_ = std::move(cb);
@@ -144,15 +156,7 @@ void ModActions::remove_selected_mods() {
   if (dlg.exec() != QMessageBox::Yes)
     return;
 
-  // Resolve the selection to ids once, before anything changes: row indices
-  // go stale as soon as the first mod is removed.
-  QStringList ids;
-  for (const auto &idx : sel) {
-    int r = to_source_row_cb_ ? to_source_row_cb_(idx) : idx.row();
-    if (r < 0 || r >= w_->mod_model_->mods().size())
-      continue;
-    ids.append(w_->mod_model_->mods()[r].id);
-  }
+  const QStringList ids = selected_mod_ids();
 
   const auto result = store_->remove(ids);
   if (!result.all_ok()) {
@@ -329,13 +333,13 @@ void ModActions::send_to_last_conflict(const QString &id) {
 }
 
 void ModActions::priority_move_selected(int step) {
-  auto sel = w_->mod_view_->selectionModel()->selectedRows();
-  if (sel.isEmpty())
+  const QStringList ids = selected_mod_ids();
+  if (ids.isEmpty())
     return;
 
-  int r = to_source_row_cb_ ? to_source_row_cb_(sel.first()) : sel.first().row();
+  const int r      = w_->mod_model_->row_of(ids.first());
   const auto &mods = w_->mod_model_->mods();
-  if (r < 0 || r >= mods.size())
+  if (r < 0)
     return;
   const auto &e = mods[r];
   if (e.is_separator || e.is_overwrite || e.is_merged)
@@ -351,32 +355,22 @@ void ModActions::priority_move_selected(int step) {
 }
 
 void ModActions::toggle_selected_mods(bool enabled) {
-  // Map every selection to a source row before mutating: setData emits
-  // mod_list_changed, whose handlers can invalidate the sort proxy and leave
-  // the plain QModelIndex values in sel dangling on the next iteration.
-  const auto sel = w_->mod_view_->selectionModel()->selectedRows();
-  QList<int> rows;
-  rows.reserve(sel.size());
-  for (const auto &idx : sel) {
-    const int r = to_source_row_cb_ ? to_source_row_cb_(idx) : idx.row();
-    if (r >= 0)
-      rows.push_back(r);
-  }
-  for (int r : rows) {
-    if (r >= w_->mod_model_->mods().size())
+  // Ids, not rows: setData emits mod_list_changed, whose handlers can
+  // invalidate the sort proxy and shift rows under a half-finished loop.
+  for (const QString &id : selected_mod_ids()) {
+    const int r = w_->mod_model_->row_of(id);
+    if (r < 0)
       continue;
     const auto &entry = w_->mod_model_->mods()[r];
     if (entry.is_separator || entry.is_overwrite || entry.is_game_native)
       continue;
-
-    // Check if state would actually change
     if (entry.enabled == enabled)
       continue;
 
     w_->mod_model_->setData(w_->mod_model_->index(r, ModList::Name),
                             enabled ? Qt::Checked : Qt::Unchecked, Qt::CheckStateRole);
     if (sync_mod_enable_state_cb_)
-      sync_mod_enable_state_cb_(entry.id, enabled);
+      sync_mod_enable_state_cb_(id, enabled);
   }
 }
 
@@ -984,16 +978,16 @@ void ModActions::delete_separator(int row) {
 }
 
 void ModActions::select_color_for_selected() {
-  auto sel = w_->mod_view_->selectionModel()->selectedRows();
-  if (sel.isEmpty())
+  const QStringList ids = selected_mod_ids();
+  if (ids.isEmpty())
     return;
 
-  const int first_row =
-      to_source_row_cb_ ? to_source_row_cb_(sel.first()) : sel.first().row();
-  const auto &ref = w_->mod_model_->mods()[first_row];
+  const auto *ref = w_->mod_model_->find_mod(ids.first());
+  if (!ref)
+    return;
   QColor current;
-  if (ref.is_separator && !ref.separator_color.isEmpty())
-    current = QColor(ref.separator_color);
+  if (ref->is_separator && !ref->separator_color.isEmpty())
+    current = QColor(ref->separator_color);
 
   // MO2 setColor (modlistviewactions.cpp:1195-1224): standalone color dialog
   // with alpha; prefills the current color or the remembered previous one.
@@ -1014,32 +1008,26 @@ void ModActions::select_color_for_selected() {
   Settings::instance().set_previous_separator_color(color);
   const QString hex = color.name(QColor::HexArgb);
 
-  for (const auto &idx : sel) {
-    int row = to_source_row_cb_ ? to_source_row_cb_(idx) : idx.row();
-    if (row < 0 || row >= w_->mod_model_->mods().size())
+  for (const QString &id : ids) {
+    const auto *mod = w_->mod_model_->find_mod(id);
+    if (!mod || !mod->is_separator)
       continue;
-    const auto &mod = w_->mod_model_->mods()[row];
-    if (!mod.is_separator)
-      continue;
-    write_separator_color_file(w_->mods_dir_path() / mod.id.toStdString(), hex);
-    w_->mod_model_->set_mod_color(mod.id, color);
+    write_separator_color_file(w_->mods_dir_path() / id.toStdString(), hex);
+    w_->mod_model_->set_mod_color(id, color);
   }
 }
 
 void ModActions::reset_color_for_selected() {
-  auto sel = w_->mod_view_->selectionModel()->selectedRows();
-  if (sel.isEmpty())
+  const QStringList ids = selected_mod_ids();
+  if (ids.isEmpty())
     return;
 
-  for (const auto &idx : sel) {
-    int row = to_source_row_cb_ ? to_source_row_cb_(idx) : idx.row();
-    if (row < 0 || row >= w_->mod_model_->mods().size())
+  for (const QString &id : ids) {
+    const auto *mod = w_->mod_model_->find_mod(id);
+    if (!mod || !mod->is_separator)
       continue;
-    const auto &mod = w_->mod_model_->mods()[row];
-    if (!mod.is_separator)
-      continue;
-    write_separator_color_file(w_->mods_dir_path() / mod.id.toStdString(), QString());
-    w_->mod_model_->clear_mod_color(mod.id);
+    write_separator_color_file(w_->mods_dir_path() / id.toStdString(), QString());
+    w_->mod_model_->clear_mod_color(id);
   }
   Settings::instance().remove_previous_separator_color();
 }
@@ -1285,19 +1273,17 @@ void ModActions::unmirror_mod(const QString &mod_id) {
 }
 
 void ModActions::mirror_selected_mods() {
-  auto sel  = w_->mod_view_->selectionModel()->selectedRows();
   int total = 0;
   int done  = 0;
-  for (const auto &idx : sel) {
-    int r = to_source_row_cb_ ? to_source_row_cb_(idx) : idx.row();
-    if (r < 0 || r >= w_->mod_model_->mods().size())
+  for (const QString &id : selected_mod_ids()) {
+    const auto *entry = w_->mod_model_->find_mod(id);
+    if (!entry)
       continue;
-    const auto &entry = w_->mod_model_->mods()[r];
-    if (entry.is_separator || entry.is_overwrite || entry.is_merged ||
-        entry.is_game_native || entry.is_mirrored)
+    if (entry->is_separator || entry->is_overwrite || entry->is_merged ||
+        entry->is_game_native || entry->is_mirrored)
       continue;
     ++total;
-    if (mirror_single(entry.id) != MirrorResult::Failed)
+    if (mirror_single(id) != MirrorResult::Failed)
       ++done;
   }
   if (total == 0)
@@ -1311,18 +1297,14 @@ void ModActions::mirror_selected_mods() {
 }
 
 void ModActions::unmirror_selected_mods() {
-  auto sel  = w_->mod_view_->selectionModel()->selectedRows();
   int total = 0;
   int done  = 0;
-  for (const auto &idx : sel) {
-    int r = to_source_row_cb_ ? to_source_row_cb_(idx) : idx.row();
-    if (r < 0 || r >= w_->mod_model_->mods().size())
-      continue;
-    const auto &entry = w_->mod_model_->mods()[r];
-    if (!entry.is_mirrored)
+  for (const QString &id : selected_mod_ids()) {
+    const auto *entry = w_->mod_model_->find_mod(id);
+    if (!entry || !entry->is_mirrored)
       continue;
     ++total;
-    if (unmirror_single(entry.id) != MirrorResult::Failed)
+    if (unmirror_single(id) != MirrorResult::Failed)
       ++done;
   }
   if (total == 0)
