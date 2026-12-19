@@ -1,11 +1,9 @@
 name: Linux Binary
 
-# The only active build: runs on every push to main, on demand, and when
-# another workflow calls it. The other platform builds are disabled until
+# The only active build. Manual only (Actions tab -> Run workflow) or called
+# from another workflow: it does NOT run on push, a build takes ~7 minutes. The other platform builds are disabled until
 # their `enable` input is switched on (see build-*.yml).
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
   workflow_call:
 
