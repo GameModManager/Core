@@ -28,6 +28,7 @@ set(UI_SOURCES
     controllers/downloads_controller.cpp
     controllers/mod_list_controller.cpp
     controllers/mod_actions.cpp
+    controllers/mod_store.cpp
     controllers/backup_actions.cpp
     controllers/mod_context_menu.cpp
     controllers/settings_controller.cpp

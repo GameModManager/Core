@@ -379,10 +379,6 @@ void ModInfoDialog::on_delete_mod() {
   if (current_mod_data_.delete_mod()) {
     persist_geometry();
     accept();  // the mod list refresh invalidates the data we hold
-  } else {
-    QMessageBox::warning(this, tr("Delete Mod"),
-                         tr("The mod could not be deleted. Its folder is still on disk "
-                            "and the mod stays in the list. See the log for details."));
   }
 }
 

@@ -13,6 +13,7 @@
 
 #include "engine/source/nexus/update_check.h"
 #include "ui/controllers/mod_actions.h"
+#include "ui/controllers/mod_store.h"
 #include "ui/controllers/backup_actions.h"
 #include "ui/controllers/mod_context_menu.h"
 #include "ui/main_window/main_window.h"
@@ -260,6 +261,7 @@ private:
   MainWindow *w_ = nullptr;
 
   // Extracted sub-controllers for mod actions and context menu.
+  std::unique_ptr<ModStore> mod_store_;
   std::unique_ptr<ModActions> mod_actions_;
   std::unique_ptr<ModContextMenu> mod_context_menu_;
   // Backup / restore points for the load order and the mod list

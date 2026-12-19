@@ -11,6 +11,7 @@ namespace ui {
 
 class MainWindow;
 class TaskDialog;
+class ModStore;
 struct ModEntry;
 
 // Testable seam for the Remove Mods confirmation (Workspace-52hc): fills a
@@ -28,6 +29,9 @@ void configure_remove_mods_dialog(TaskDialog &dlg, const QStringList &mod_names)
 class ModActions {
 public:
   explicit ModActions(MainWindow *w);
+
+  // Every removal of a mod goes through the store (see mod_store.h).
+  void set_mod_store(ModStore *store) { store_ = store; }
 
   // Set callbacks for cross-controller operations that remain in
   // ModListController.
@@ -126,6 +130,7 @@ private:
   void set_action_status(const QString &text);
 
   MainWindow *w_ = nullptr;
+  ModStore *store_ = nullptr;
 
   // Callbacks for cross-controller operations.
   std::function<void(const QString &, bool)> sync_mod_enable_state_cb_;

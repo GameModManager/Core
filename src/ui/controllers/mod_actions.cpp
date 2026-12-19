@@ -1,5 +1,6 @@
 #include "ui/controllers/mod_actions.h"
 #include "ui/controllers/downloads_controller.h"
+#include "ui/controllers/mod_store.h"
 #include "ui/panels/downloads_tab.h"
 #include "ui/widgets/mod_list_sort_proxy.h"
 #include "engine/backup/backup_service.h"
@@ -85,21 +86,6 @@ namespace {
     return out.good();
   }
 
-  // Remove the mod's in-folder meta.ini (delete cleanup). Logs on failure;
-  // never silently swallows a filesystem error.
-  void remove_sidecar(const std::filesystem::path &mods_dir, const QString &id) {
-    if (mods_dir.empty())
-      return;
-    auto path = mods_dir / id.toStdString() / "meta.ini";
-    std::error_code ec;
-    if (std::filesystem::exists(path, ec)) {
-      std::filesystem::remove(path, ec);
-      if (ec)
-        engine::Logger::instance().warn("remove_sidecar: failed to remove " +
-                                        path.string());
-    }
-  }
-
 }  // namespace
 
 ModActions::ModActions(MainWindow *w) : w_(w) {}
@@ -158,58 +144,22 @@ void ModActions::remove_selected_mods() {
   if (dlg.exec() != QMessageBox::Yes)
     return;
 
-  auto mods_dir = w_->mods_dir_path();
-
-  // Collect the ids BEFORE removing anything: remove_mod() shifts the model
-  // rows, so the selection's row indices are stale after the first removal
-  // and the following iterations would remove the wrong mods.
+  // Resolve the selection to ids once, before anything changes: row indices
+  // go stale as soon as the first mod is removed.
   QStringList ids;
   for (const auto &idx : sel) {
     int r = to_source_row_cb_ ? to_source_row_cb_(idx) : idx.row();
     if (r < 0 || r >= w_->mod_model_->mods().size())
       continue;
-    const auto &entry = w_->mod_model_->mods()[r];
-    if (entry.is_overwrite)
-      continue;
-    ids.append(entry.id);
+    ids.append(w_->mod_model_->mods()[r].id);
   }
 
-  for (const QString &id : ids) {
-    // Read the source archive before remove_sidecar() deletes the meta.ini
-    // that names it. MO2's MainWindow::modRemoved marks that download as
-    // Uninstalled; without this the row keeps claiming the mod is installed.
-    auto meta           = engine::ModMeta::load(mods_dir, id.toStdString());
-    std::string archive = meta.get("General", "installationFile");
-    if (archive.empty())
-      archive = meta.get("General", "installationfile");
-
-    // The mods dir is INSTANCE-owned (Workspace-tnj): physical removal needs
-    // mods_dir_path(), not the game dir. The folder is mods_dir/<id> for every
-    // game. A failed removal keeps the row (the mod is still on disk).
-    if (!mods_dir.empty()) {
-      auto mod_folder = mods_dir / id.toStdString();
-      std::error_code exists_ec;
-      if (std::filesystem::exists(mod_folder, exists_ec) &&
-          !engine::remove_path(mod_folder)) {
-        engine::Logger::instance().error("Failed to move mod folder to trash: " +
-                                         mod_folder.string());
-        continue;
-      }
-    }
-    // Delete cleanup: drop the mod's in-folder meta.ini so a removed mod
-    // leaves no orphaned metadata. Children's parent_id is cleared by the
-    // model detach and rewritten by sync_mod_ui_state() via mod_list_changed.
-    remove_sidecar(mods_dir, id);
-    w_->mod_model_->remove_mod(id);
-
-    if (!archive.empty() && w_->right_panel_) {
-      auto *dt = w_->right_panel_->downloads_tab();
-      if (dt) {
-        dt->mark_uninstalled(archive);
-        if (w_->downloads_)
-          w_->downloads_->save_download_manifest();
-      }
-    }
+  const auto result = store_->remove(ids);
+  if (!result.all_ok()) {
+    QStringList lines;
+    for (const auto &f : result.failed)
+      lines << f.reason;
+    QMessageBox::warning(w_, QObject::tr("Remove Mods"), lines.join("\n\n"));
   }
 }
 
@@ -1026,26 +976,11 @@ void ModActions::delete_separator(int row) {
     return;
 
   // Separators are pure UI/model constructs (+ an optional folder in the
-  // instance mods dir), so deletion must proceed even without a game dir
-  // (Workspace-tnj) - only knowledge/game_id gate the disk access below.
-  if (!w_->knowledge_ || w_->current_game_id_.empty())
-    return;
-
-  auto mods_subpath = w_->knowledge_->get(w_->current_game_id_, "mods_subpath", "");
-  if (!mods_subpath.empty() && !w_->mods_dir_path().empty()) {
-    auto sep_folder = w_->mods_dir_path() / mod.id.toStdString();
-    if (!engine::remove_path(sep_folder)) {
-      engine::Logger::instance().error("Failed to move separator folder to trash: " +
-                                       sep_folder.string());
-    }
-  }
-
-  // Delete cleanup: drop the mod's in-folder meta.ini. Children of the
-  // separator are detached by the model (parent_id cleared) and their
-  // in-folder metas rewritten by sync_mod_ui_state() via mod_list_changed.
-  remove_sidecar(w_->mods_dir_path(), mod.id);
-  w_->mod_model_->remove_mod(mod.id);
-  engine::Logger::instance().debug("Separator deleted: " + mod.name.toStdString());
+  // instance mods dir); the store removes both. Children are detached by the
+  // model and their metas rewritten by sync_mod_ui_state() via mod_list_changed.
+  const auto result = store_->remove({mod.id});
+  if (!result.all_ok())
+    QMessageBox::warning(w_, QObject::tr("Delete Separator"), result.failed.first().reason);
 }
 
 void ModActions::select_color_for_selected() {

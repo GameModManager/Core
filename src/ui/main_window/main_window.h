@@ -90,6 +90,7 @@ class SettingsController;
 class DownloadsController;
 class TabModeController;
 class ModActions;
+class ModStore;
 class ModContextMenu;
 class BackupActions;
 
@@ -671,6 +672,7 @@ private:
   friend class DownloadsController;
   friend class TabModeController;
   friend class ModActions;
+  friend class ModStore;
   friend class ModContextMenu;
   friend class BackupActions;
 

@@ -205,18 +205,6 @@ namespace {
     return out;
   }
 
-  // Remove the mod's in-folder meta.ini (delete cleanup). Logs on failure;
-  // never silently swallows a filesystem error.
-  void remove_sidecar(const std::filesystem::path &mods_dir, const QString &id) {
-    if (mods_dir.empty())
-      return;
-    auto sidecar = mods_dir / id.toStdString() / "meta.ini";
-    std::error_code ec;
-    if (std::filesystem::exists(sidecar, ec) && !std::filesystem::remove(sidecar, ec)) {
-      engine::Logger::instance().error("Failed to remove sidecar: " + sidecar.string());
-    }
-  }
-
   std::vector<QStringList> parse_csv(const QByteArray &data) {
     std::vector<QStringList> rows;
     const QString text = QString::fromUtf8(data);
@@ -291,7 +279,9 @@ namespace {
 ModListController::ModListController(MainWindow *w, QObject *parent)
     : QObject(parent), w_(w) {
   // Initialize the extracted sub-controllers.
+  mod_store_   = std::make_unique<ModStore>(w);
   mod_actions_ = std::make_unique<ModActions>(w);
+  mod_actions_->set_mod_store(mod_store_.get());
   mod_actions_->set_sync_mod_enable_state([this](const QString &mod_id, bool enabled) {
     sync_mod_enable_state(mod_id, enabled);
   });
@@ -3374,27 +3364,10 @@ ui::ModInfoData ModListController::build_mod_info_data(const ModEntry &mod) {
     recompute_conflicts();
   };
   data.delete_mod = [this, mod_id = mod.id]() -> bool {
-    // The mods dir is INSTANCE-owned (Workspace-tnj): physical removal needs
-    // mods_dir_path(), not the game dir. The folder is mods_dir_path()/<id>
-    // for every game (no mods_subpath condition).
-    if (w_->mods_dir_path().empty()) {
-      engine::Logger::instance().error("Cannot delete mod: no mods directory");
-      return false;
-    }
-    auto mod_folder = w_->mods_dir_path() / mod_id.toStdString();
-    std::error_code exists_ec;
-    if (std::filesystem::exists(mod_folder, exists_ec) &&
-        !engine::remove_path(mod_folder)) {
-      // Keep the row and do not notify plugins: the mod is still on disk.
-      engine::Logger::instance().error("Failed to move mod folder to trash: " +
-                                       mod_folder.string());
-      return false;
-    }
-    w_->mod_model_->remove_mod(mod_id);
-    // P1.3 event bus: mirror MO2 onModRemoved.
-    engine::EventBus::instance().dispatch(
-        engine::events::kModRemoved, engine::json_obj({{"mod", mod_id.toStdString()}}));
-    return true;
+    const auto result = mod_store_->remove({mod_id});
+    if (!result.all_ok())
+      QMessageBox::warning(w_, QObject::tr("Delete Mod"), result.failed.first().reason);
+    return result.all_ok();
   };
 
   // Live Nexus lookup for the Nexus tab's Refresh button. The source id
