@@ -1,3 +1,4 @@
+#include "engine/deploy/deploy_ledger.h"
 #include "engine/deploy/deploy_utils.h"
 #include "engine/log/logger.h"
 #include "engine/util/fs_utils.h"
@@ -15,6 +16,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <set>
 #include <exception>
 #include <mutex>
 #include <system_error>
@@ -70,17 +72,7 @@ bool is_executable_binary(const std::filesystem::path &path) {
 // across sessions are detected. Round-trips byte-exactly on Linux.
 std::map<std::filesystem::path, std::filesystem::path>
 load_deploy_ledger(const std::filesystem::path &ledger_file) {
-  std::map<std::filesystem::path, std::filesystem::path> m;
-  std::ifstream in(ledger_file);
-  std::string line;
-  while (std::getline(in, line)) {
-    auto tab = line.find('\t');
-    if (tab == std::string::npos)
-      continue;
-    m.emplace(std::filesystem::path(line.substr(0, tab)),
-              std::filesystem::path(line.substr(tab + 1)));
-  }
-  return m;
+  return DeployLedger::load(ledger_file).sources();
 }
 
 namespace {
@@ -156,51 +148,6 @@ namespace {
     return staging_dir / ".gmm_deploy_ledger";
   }
 
-  bool save_ledger(const std::filesystem::path &ledger_file,
-                   const std::map<std::filesystem::path, std::filesystem::path> &m) {
-    std::error_code ec;
-    std::filesystem::path tmpp = ledger_file;
-    tmpp += ".tmp";
-    std::ofstream out(tmpp, std::ios::trunc);
-    if (!out)
-      return false;
-    for (const auto &[t, s] : m)
-      out << t.string() << '\t' << s.string() << '\n';
-    out.flush();
-    if (!out)
-      return false;
-    out.close();
-    if (!out.good())
-      return false;
-#ifdef __linux__
-    const int fd = ::open(tmpp.c_str(), O_RDONLY);
-    if (fd >= 0) {
-      if (::fsync(fd) != 0) {
-        ::close(fd);
-        return false;
-      }
-      ::close(fd);
-    } else {
-      return false;
-    }
-#endif
-    std::filesystem::rename(tmpp, ledger_file, ec);
-    if (ec)
-      return false;
-#ifdef __linux__
-    const int dir_fd =
-        ::open(ledger_file.parent_path().c_str(), O_RDONLY | O_DIRECTORY);
-    if (dir_fd >= 0) {
-      if (::fsync(dir_fd) != 0) {
-        ::close(dir_fd);
-        return false;
-      }
-      ::close(dir_fd);
-    }
-#endif
-    return true;
-  }
-
   // True when `p` is a strict descendant of `root` (same filesystem spelling).
   // Guards the backup store against backing up into itself when a root-override
   // mod ships a path that happens to collide with the Original_Files folder.
@@ -254,30 +201,25 @@ namespace {
   bool remove_and_restore(const std::filesystem::path &target,
                           const std::filesystem::path &deploy_root,
                           const std::filesystem::path &backup_root,
-                          const std::filesystem::path &recorded_source = {}) {
+                          const LedgerEntry *recorded = nullptr) {
     bool ok = true;
     std::error_code ec;
     const auto rel =
         target.lexically_normal().lexically_relative(deploy_root.lexically_normal());
     if (rel.empty() || rel == "." || (rel.begin() != rel.end() && *rel.begin() == ".."))
       return false;
-    const auto st = std::filesystem::symlink_status(target, ec);
-    if (ec) {
-      ec.clear();
-    } else if (st.type() != std::filesystem::file_type::not_found) {
-      if (std::filesystem::is_symlink(st) && !recorded_source.empty()) {
-        const auto actual_source = std::filesystem::read_symlink(target, ec);
-        if (ec ||
-            actual_source.lexically_normal() != recorded_source.lexically_normal()) {
-          Logger::instance().warn("deploy: refusing cleanup of changed target " +
-                                  target.string());
-          return false;
-        }
-      }
-      if (st.type() == std::filesystem::file_type::directory)
-        std::filesystem::remove_all(target, ec);
-      else
-        std::filesystem::remove(target, ec);
+    // Only remove what the ledger says we deployed and that is still exactly
+    // that. A target a user, a game update or another tool replaced since is
+    // left alone, and a directory is never removed.
+    const auto state = recorded ? DeployLedger::state_of(target, *recorded)
+                                : TargetState::Ours;
+    if (state == TargetState::Changed) {
+      Logger::instance().warn("deploy: refusing cleanup of changed target " +
+                              target.string());
+      return false;
+    }
+    if (state == TargetState::Ours) {
+      std::filesystem::remove(target, ec);
       if (ec) {
         Logger::instance().error("deploy: failed to remove " + target.string() + ": " +
                                  ec.message());
@@ -678,7 +620,8 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
     bool remove;
   };
   std::vector<WorkItem> work;
-  auto old_ledger = load_deploy_ledger(ledger_file);
+  const DeployLedger old_full = DeployLedger::load(ledger_file);
+  const auto old_ledger       = old_full.sources();
   for (const auto &[target, source] : winners) {
     bool unchanged = false;
     if (auto it = old_ledger.find(target);
@@ -722,9 +665,10 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
         // backup store, restore the original it displaced (a disabled
         // mod's file returns the game to its pre-deploy state instead
         // of leaving a hole).
-        ok = remove_and_restore(w.target, deploy_root, backup_root,
-                                old_ledger.count(w.target) ? old_ledger.at(w.target)
-                                                           : w.source);
+        const auto old_it = old_full.entries.find(w.target);
+        ok                = remove_and_restore(
+            w.target, deploy_root, backup_root,
+            old_it != old_full.entries.end() ? &old_it->second : nullptr);
       } else {
         // Direct mode: park any real game file at the target before the
         // strategy overwrites it, so original files are never deleted.
@@ -747,13 +691,39 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
     progress(0, 0);
   }
 
-  // --- Phase E: persist the ledger of what's now deployed.
-  auto ledger_to_save = winners;
-  for (const auto &[target, source] : failed_removals) {
-    if (auto it = old_ledger.find(target); it != old_ledger.end())
-      ledger_to_save[target] = it->second;
+  // --- Phase E: persist the ledger of what's now deployed. Entries the deploy
+  // did not touch this run keep their recorded entry (so a copy that changed
+  // on disk stays recognisable as changed); entries it just created are
+  // described from what is on disk now.
+  std::set<std::filesystem::path> touched;
+  for (const auto &w : work)
+    if (!w.remove)
+      touched.insert(w.target);
+  DeployLedger new_ledger;
+  for (const auto &[target, source] : winners) {
+    const auto old_it = old_full.entries.find(target);
+    if (old_it != old_full.entries.end() && old_it->second.source == source &&
+        !touched.count(target)) {
+      LedgerEntry e = old_it->second;
+      // A legacy (kind unknown) symlink that still points at its source is
+      // upgraded; anything else stays as recorded.
+      if (e.kind == LedgerEntry::Kind::Unknown &&
+          DeployLedger::state_of(target, e) == TargetState::Ours) {
+        auto d = DeployLedger::describe(target, source);
+        if (d.kind == LedgerEntry::Kind::Link)
+          e = d;
+      }
+      new_ledger.entries.emplace(target, std::move(e));
+    } else {
+      new_ledger.entries.emplace(target, DeployLedger::describe(target, source));
+    }
   }
-  if (!save_ledger(ledger_file, ledger_to_save)) {
+  for (const auto &[target, source] : failed_removals) {
+    (void)source;
+    if (auto it = old_full.entries.find(target); it != old_full.entries.end())
+      new_ledger.entries[target] = it->second;
+  }
+  if (!new_ledger.save(ledger_file)) {
     Logger::instance().error("deploy: failed to save deployment ledger " +
                              ledger_file.string());
     work_failed++;
@@ -813,17 +783,17 @@ bool deploy_all_enabled_mods_direct(const path &mods_dir, const path &game_dir,
 bool remove_deployed_files(const path &game_dir, const path &backup_root,
                            const path &ledger_file, unsigned int num_threads,
                            const DeployProgressFn &progress) {
-  auto ledger = load_deploy_ledger(ledger_file);
-  if (ledger.empty()) {
+  const DeployLedger ledger = DeployLedger::load(ledger_file);
+  if (ledger.entries.empty()) {
     if (progress)
       progress(0, 0);
     return true;
   }
 
-  std::vector<std::pair<path, path>> targets;
-  targets.reserve(ledger.size());
-  for (const auto &[target, src] : ledger) {
-    targets.push_back({target, src});
+  std::vector<std::pair<path, const LedgerEntry *>> targets;
+  targets.reserve(ledger.entries.size());
+  for (const auto &[target, entry] : ledger.entries) {
+    targets.push_back({target, &entry});
   }
 
   std::atomic<int> done{0};

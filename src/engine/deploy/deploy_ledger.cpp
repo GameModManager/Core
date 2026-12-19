@@ -1,60 +1,181 @@
-#include "engine/deploy/ledger.h"
+#include "engine/deploy/deploy_ledger.h"
 
-namespace Deploy {
+#include "engine/profile/safe_write_file.h"
 
-void Ledger::record_deploy(const std::string &relative_path, const std::string &mod_id,
-                           uint32_t priority) {
-  Entry entry;
-  entry.relative_path    = relative_path;
-  entry.mod_id           = mod_id;
-  entry.priority         = priority;
-  entry.deployed         = true;
-  ledger_[relative_path] = entry;
-}
+#include <chrono>
+#include <fstream>
+#include <sstream>
+#include <vector>
 
-void Ledger::record_remove(const std::string &relative_path) {
-  ledger_.erase(relative_path);
-}
 
-bool Ledger::is_deployed(const std::string &relative_path) const {
-  auto it = ledger_.find(relative_path);
-  return it != ledger_.end() && it->second.deployed;
-}
+namespace engine {
+namespace fs = std::filesystem;
 
-const Entry *Ledger::find(const std::string &relative_path) const {
-  auto it = ledger_.find(relative_path);
-  return it != ledger_.end() ? &it->second : nullptr;
-}
+namespace {
 
-std::vector<std::string>
-Ledger::diff(const std::unordered_map<std::string, std::string> &new_winners) const {
-  std::vector<std::string> changed;
+  constexpr const char *kHeader = "#gmm-ledger";
 
-  // Check existing deployments - find paths where winner changed
-  for (const auto &[path, entry] : ledger_) {
-    auto it = new_winners.find(path);
-    if (it == new_winners.end()) {
-      // Path no longer has a winner - needs removal
-      changed.push_back(path);
-    } else if (it->second != entry.mod_id) {
-      // Winner changed - needs redeployment
-      changed.push_back(path);
+  std::string escape(const std::string &s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+      switch (c) {
+        case '\\': out += "\\\\"; break;
+        case '\t': out += "\\t"; break;
+        case '\n': out += "\\n"; break;
+        default: out += c;
+      }
+    }
+    return out;
+  }
+
+  std::string unescape(const std::string &s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+      if (s[i] == '\\' && i + 1 < s.size()) {
+        const char n = s[++i];
+        out += n == 't' ? '\t' : n == 'n' ? '\n' : n;
+      } else {
+        out += s[i];
+      }
+    }
+    return out;
+  }
+
+  std::vector<std::string> split_tabs(const std::string &line) {
+    std::vector<std::string> parts;
+    size_t start = 0;
+    for (;;) {
+      const size_t tab = line.find('\t', start);
+      if (tab == std::string::npos) {
+        parts.push_back(line.substr(start));
+        return parts;
+      }
+      parts.push_back(line.substr(start, tab - start));
+      start = tab + 1;
     }
   }
 
-  // Check new winners - find paths not in ledger
-  for (const auto &[path, mod_id] : new_winners) {
-    if (ledger_.find(path) == ledger_.end()) {
-      // New path - needs deployment
-      changed.push_back(path);
-    }
+  std::int64_t mtime_ticks(const fs::path &p, std::error_code &ec) {
+    const auto t = fs::last_write_time(p, ec);
+    return ec ? 0 : static_cast<std::int64_t>(t.time_since_epoch().count());
   }
 
-  return changed;
+}  // namespace
+
+DeployLedger DeployLedger::load(const fs::path &file) {
+  DeployLedger ledger;
+  std::ifstream in(file);
+  std::string line;
+  bool v2 = false;
+  bool first = true;
+  while (std::getline(in, line)) {
+    if (first) {
+      first = false;
+      if (line.rfind(kHeader, 0) == 0) {
+        v2 = true;
+        continue;
+      }
+    }
+    if (line.empty())
+      continue;
+    const auto parts = split_tabs(line);
+    if (parts.size() < 2)
+      continue;
+    LedgerEntry e;
+    if (v2) {
+      e.source = fs::path(unescape(parts[1]));
+      if (parts.size() >= 5) {
+        const char k = parts[2].empty() ? '?' : parts[2][0];
+        e.kind = k == 'L' ? LedgerEntry::Kind::Link
+                 : k == 'C' ? LedgerEntry::Kind::Copy
+                            : LedgerEntry::Kind::Unknown;
+        try {
+          e.size  = static_cast<std::uintmax_t>(std::stoull(parts[3]));
+          e.mtime = static_cast<std::int64_t>(std::stoll(parts[4]));
+        } catch (...) {
+          e.kind = LedgerEntry::Kind::Unknown;
+        }
+      }
+      ledger.entries.emplace(fs::path(unescape(parts[0])), std::move(e));
+    } else {
+      // v1: "<target>\t<source>", unescaped (the source may contain tabs).
+      e.source = fs::path(line.substr(line.find('\t') + 1));
+      ledger.entries.emplace(fs::path(parts[0]), std::move(e));
+    }
+  }
+  return ledger;
 }
 
-void Ledger::clear() {
-  ledger_.clear();
+bool DeployLedger::save(const fs::path &file) const {
+  std::ostringstream out;
+  out << kHeader << '\t' << 2 << '\n';
+  for (const auto &[target, e] : entries) {
+    out << escape(target.string()) << '\t' << escape(e.source.string()) << '\t'
+        << static_cast<char>(e.kind) << '\t' << e.size << '\t' << e.mtime << '\n';
+  }
+  // The one atomic-replace writer (temp + fsync + rename + dir fsync).
+  return profile::safe_write_file(file, out.str());
 }
 
-}  // namespace Deploy
+LedgerEntry DeployLedger::describe(const fs::path &target, const fs::path &source) {
+  LedgerEntry e;
+  e.source = source;
+  std::error_code ec;
+  const auto st = fs::symlink_status(target, ec);
+  if (ec)
+    return e;
+  if (fs::is_symlink(st)) {
+    e.kind = LedgerEntry::Kind::Link;
+  } else if (fs::is_regular_file(st)) {
+    e.kind  = LedgerEntry::Kind::Copy;
+    e.size  = fs::file_size(target, ec);
+    e.mtime = mtime_ticks(target, ec);
+    if (ec)
+      e.kind = LedgerEntry::Kind::Unknown;
+  }
+  return e;
+}
+
+TargetState DeployLedger::state_of(const fs::path &target, const LedgerEntry &e) {
+  std::error_code ec;
+  const auto st = fs::symlink_status(target, ec);
+  if (ec || st.type() == fs::file_type::not_found)
+    return TargetState::Missing;
+
+  if (fs::is_symlink(st)) {
+    // A Copy entry whose target became a symlink is not what we made.
+    if (e.kind == LedgerEntry::Kind::Copy)
+      return TargetState::Changed;
+    if (e.source.empty())
+      return TargetState::Ours;  // legacy entry without a source
+    const auto actual = fs::read_symlink(target, ec);
+    return !ec && actual.lexically_normal() == e.source.lexically_normal()
+               ? TargetState::Ours
+               : TargetState::Changed;
+  }
+
+  if (fs::is_directory(st))
+    return TargetState::Changed;  // never ours: the deploy only creates files
+
+  if (e.kind == LedgerEntry::Kind::Link)
+    return TargetState::Changed;  // a real file replaced our symlink
+  if (e.kind == LedgerEntry::Kind::Copy) {
+    const auto size = fs::file_size(target, ec);
+    if (ec || size != e.size)
+      return TargetState::Changed;
+    const auto m = mtime_ticks(target, ec);
+    return !ec && m == e.mtime ? TargetState::Ours : TargetState::Changed;
+  }
+  return TargetState::Ours;  // legacy entry: kind unknown, behave as before
+}
+
+std::map<fs::path, fs::path> DeployLedger::sources() const {
+  std::map<fs::path, fs::path> m;
+  for (const auto &[target, e] : entries)
+    m.emplace(target, e.source);
+  return m;
+}
+
+}  // namespace engine
