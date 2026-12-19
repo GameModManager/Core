@@ -783,6 +783,7 @@ void DownloadsTab::mark_complete(const std::string &id, bool success) {
 
   const auto prev_state = entry.state;
   entry.state           = success ? DownloadState::Complete : DownloadState::Failed;
+  entry.has_meta        = true;  // the completed transfer owns a state sidecar
   if (success) {
     // Done: normal background, green "Install" text.
     replace_bar_with_label(id, state_label(entry.state), QColor(), QColor("#4CAF50"));
@@ -829,7 +830,8 @@ void DownloadsTab::mark_installed(const std::string &id,
   if (entry.row < 0)
     return;
 
-  entry.state = DownloadState::Installed;
+  entry.has_meta = true;
+  entry.state    = DownloadState::Installed;
   replace_bar_with_label(target, tr("Installed"), QColor(), QColor());
 
   // Which row absorbed the mark, and how it was found. "The archive" is the
@@ -880,7 +882,8 @@ void DownloadsTab::mark_uninstalled(const std::string &archive_filename) {
     if (entry.file_path.filename() != wanted)
       continue;
 
-    entry.state = DownloadState::Uninstalled;
+    entry.state    = DownloadState::Uninstalled;
+    entry.has_meta = true;
     // MO2's status colour for STATE_UNINSTALLED is Qt::darkYellow
     // (downloadlist.cpp:209-210), against READY's dark green. The archive is
     // still on disk and still re-installable, so the colour has to say "there
@@ -1037,6 +1040,7 @@ void DownloadsTab::apply_query_info(const std::string &id,
   auto &entry = entry_for(id);
   if (entry.row < 0)
     return;
+  entry.has_meta = true;  // Query Info is an explicit ask to persist identity
   // Nexus identity - the only source whose answer carries ids to write back.
   if (result.mod_id > 0)
     entry.parent_mod_id = std::to_string(result.mod_id);
@@ -1495,7 +1499,8 @@ void DownloadsTab::hide_batch(DownloadBatch batch, bool unhide) {
     const bool want = !unhide;
     if (it->second.hidden == want)
       continue;
-    it->second.hidden = want;
+    it->second.hidden   = want;
+    it->second.has_meta = true;  // a hide decision is persisted state
     ++changed;
   }
   if (changed == 0)
@@ -2279,6 +2284,12 @@ std::vector<DownloadMeta> DownloadsTab::to_metas() const {
   std::vector<DownloadMeta> metas;
   metas.reserve(downloads_.size());
   for (const auto &[id, entry] : downloads_) {
+    // A file the directory scan found without a meta stays meta-less until a
+    // real state change (download, install, Query Info, hide) claims one.
+    // Writing metas for every scanned row is what made a plain folder refresh
+    // regenerate (and then sweep) sidecars the user had just deleted.
+    if (!entry.has_meta)
+      continue;
     DownloadMeta meta;
     meta.archive = entry.file_path;
     meta.id      = id;
@@ -2506,6 +2517,7 @@ void DownloadsTab::deserialize(const std::string &json,
     entry.page_url      = page_url;
     entry.direct_url    = direct_url;
     entry.hidden        = obj["hidden"].toBool();
+    entry.has_meta      = true;  // restored from a meta; keep persisting it
 
     table_->insertRow(entry.row);
 
