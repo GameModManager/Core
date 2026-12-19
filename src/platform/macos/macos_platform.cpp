@@ -21,6 +21,7 @@
 
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -617,6 +618,18 @@ void unload_shared_library(void *handle) noexcept {
 const char *dlerror_message() {
   const char *msg = ::dlerror();
   return msg ? msg : "";
+}
+
+bool poll_process_exit(std::int64_t pid, int &status) {
+  if (pid <= 0)
+    return true;
+  const pid_t r = ::waitpid(static_cast<pid_t>(pid), &status, WNOHANG);
+  return r == static_cast<pid_t>(pid) || (r < 0 && errno == ECHILD);
+}
+
+void terminate_process(std::int64_t pid) {
+  if (pid > 0)
+    ::kill(static_cast<pid_t>(pid), SIGTERM);
 }
 
 std::int64_t spawn_detached_process(const std::filesystem::path &executable,
