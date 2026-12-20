@@ -4,6 +4,7 @@
 
 #include <filesystem>
 #include <map>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -36,6 +37,7 @@ public:
 private:
   PathResolverRegistry();
 
+  std::mutex mutex_;
   std::map<std::string, PathResolver> resolvers_;
   std::vector<uint64_t> subs_;
 };
