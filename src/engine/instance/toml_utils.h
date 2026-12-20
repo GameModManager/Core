@@ -22,10 +22,13 @@ parse_instance_toml(const std::filesystem::path &path);
 [[nodiscard]] std::optional<toml::table>
 parse_instance_toml_content(const std::string &content);
 
+enum class MissingInstanceFile { Create, Reject };
+
 // Read fresh bytes, apply the edit, and atomically replace instance.toml.
-// Only a missing file starts empty. Read, parse and save failures return false.
+// Callers editing an existing instance can reject a missing file.
 [[nodiscard]] bool mutate_instance_toml(const std::filesystem::path &path,
-                                        const std::function<void(toml::table &)> &edit);
+                                        const std::function<void(toml::table &)> &edit,
+                                        MissingInstanceFile missing = MissingInstanceFile::Create);
 
 // Release the cached bytes and parsed table for this path after writing.
 void invalidate_instance_toml_cache(const std::filesystem::path &path);

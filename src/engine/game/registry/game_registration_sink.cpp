@@ -546,18 +546,12 @@ void RegistrationSink::game_variant_register(const char *game_id,
 void RegistrationSink::save_overlay_register(const char *game_id, void *fn,
                                              int priority, void *user_data) {
   std::string gid = game_id ? game_id : plugin_->game_id;
-  if (gid.empty()) {
+  if (gid.empty() || !fn) {
     Logger::instance().warn("Save overlay registered with empty game_id or null fn");
     return;
   }
 
-  // The Saves tab invokes this on every parsed save. Higher-priority
-  // overlays win; the engine currently keeps the LAST registration
-  // (plugin load order is the priority) - good enough for the single-
-  // overlay-per-game contract MO2 uses. Stored as void* in PluginInfo
-  // so this header doesn't drag the full v2 header in.
-  plugin_->save_overlay_fn        = fn;
-  plugin_->save_overlay_user_data = user_data;
+  plugin_->save_overlays.push_back({std::move(gid), fn, priority, user_data});
 }
 
 void RegistrationSink::category_register(const char *category) {
