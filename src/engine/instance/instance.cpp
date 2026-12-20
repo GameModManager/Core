@@ -5,7 +5,6 @@
 
 #include <cctype>
 #include <cstdlib>
-#include <fstream>
 
 namespace engine {
 
@@ -232,83 +231,75 @@ bool Instance::create_directories() const {
   return true;
 }
 
-bool Instance::write_toml() const {
-  // Read-modify-write: parse the existing file first so that app-owned
-  // sections (e.g. `executables`) survive untouched.  A missing or
-  // unparseable file starts from an empty table (fresh creation path).
-  auto tbl = parse_instance_toml(toml_path());
-  if (!tbl) {
-    tbl = toml::table{};
-  }
+static void apply_instance_info(toml::table &tbl, const Instance::Info &info) {
+  tbl.insert_or_assign("game_id", info.game_id);
+  tbl.insert_or_assign("name", info.display_name);
+  tbl.insert_or_assign("portable", info.portable);
 
-  tbl->insert_or_assign("game_id", info_.game_id);
-  tbl->insert_or_assign("name", info_.display_name);
-  tbl->insert_or_assign("portable", info_.portable);
-
-  if (info_.steam_appid > 0) {
-    tbl->insert_or_assign("steam_appid", static_cast<int64_t>(info_.steam_appid));
+  if (info.steam_appid > 0) {
+    tbl.insert_or_assign("steam_appid", static_cast<int64_t>(info.steam_appid));
   } else {
-    tbl->erase("steam_appid");
+    tbl.erase("steam_appid");
   }
 
   auto assign_or_erase = [&](const std::string &key, const std::filesystem::path &val) {
     if (val.empty())
-      tbl->erase(key);
+      tbl.erase(key);
     else
-      tbl->insert_or_assign(key, val.string());
+      tbl.insert_or_assign(key, val.string());
   };
 
-  assign_or_erase("game_dir", info_.game_dir);
-  assign_or_erase("game_mods_dir", info_.game_mods_dir);
+  assign_or_erase("game_dir", info.game_dir);
+  assign_or_erase("game_mods_dir", info.game_mods_dir);
 
   // Per-folder overrides.
-  assign_or_erase("mods_dir", info_.mods_dir);
-  assign_or_erase("downloads_dir", info_.downloads_dir);
-  assign_or_erase("cache_dir", info_.cache_dir);
-  assign_or_erase("profiles_dir", info_.profiles_dir);
-  assign_or_erase("overwrite_dir", info_.overwrite_dir);
-  assign_or_erase("plugins_txt_path", info_.plugins_txt_path);
+  assign_or_erase("mods_dir", info.mods_dir);
+  assign_or_erase("downloads_dir", info.downloads_dir);
+  assign_or_erase("cache_dir", info.cache_dir);
+  assign_or_erase("profiles_dir", info.profiles_dir);
+  assign_or_erase("overwrite_dir", info.overwrite_dir);
+  assign_or_erase("plugins_txt_path", info.plugins_txt_path);
 
   auto assign_str_or_erase = [&](const std::string &key, const std::string &val) {
     if (val.empty())
-      tbl->erase(key);
+      tbl.erase(key);
     else
-      tbl->insert_or_assign(key, val);
+      tbl.insert_or_assign(key, val);
   };
 
   auto assign_int_or_erase = [&](const std::string &key, int64_t val) {
     if (val == 0)
-      tbl->erase(key);
+      tbl.erase(key);
     else
-      tbl->insert_or_assign(key, val);
+      tbl.insert_or_assign(key, val);
   };
 
-  assign_str_or_erase("proton_runner", info_.proton_runner);
-  if (info_.environment.empty()) {
-    tbl->erase("environment");
+  assign_str_or_erase("proton_runner", info.proton_runner);
+  if (info.environment.empty()) {
+    tbl.erase("environment");
   } else {
     toml::array env;
-    for (const auto &entry : info_.environment)
+    for (const auto &entry : info.environment)
       env.push_back(entry);
-    tbl->insert_or_assign("environment", std::move(env));
+    tbl.insert_or_assign("environment", std::move(env));
   }
-  assign_str_or_erase("deploy_strategy", info_.deploy_strategy);
-  assign_str_or_erase("active_profile", info_.active_profile);
-  assign_str_or_erase("game_variant", info_.game_variant);
-  assign_str_or_erase("modpack_id", info_.modpack_id);
-  assign_int_or_erase("modpack_revision", info_.modpack_revision);
-  assign_str_or_erase("last_tab", info_.last_tab);
+  assign_str_or_erase("deploy_strategy", info.deploy_strategy);
+  assign_str_or_erase("active_profile", info.active_profile);
+  assign_str_or_erase("game_variant", info.game_variant);
+  assign_str_or_erase("modpack_id", info.modpack_id);
+  assign_int_or_erase("modpack_revision", info.modpack_revision);
+  assign_str_or_erase("last_tab", info.last_tab);
 
   // Per-instance appearance overrides (Workspace-1065): surgical key updates
   // inside [appearance] so unrelated keys survive; drop the section when it
   // ends up empty.
   {
-    toml::table *app = (*tbl)["appearance"].as_table();
-    if (!info_.appearance_theme.empty() || !info_.appearance_style.empty() ||
-        !info_.appearance_icon_pack.empty()) {
+    toml::table *app = tbl["appearance"].as_table();
+    if (!info.appearance_theme.empty() || !info.appearance_style.empty() ||
+        !info.appearance_icon_pack.empty()) {
       if (!app) {
-        tbl->insert_or_assign("appearance", toml::table{});
-        app = (*tbl)["appearance"].as_table();
+        tbl.insert_or_assign("appearance", toml::table{});
+        app = tbl["appearance"].as_table();
       }
     }
     if (app) {
@@ -318,26 +309,26 @@ bool Instance::write_toml() const {
         else
           app->insert_or_assign(key, val);
       };
-      assign_sub_or_erase("theme", info_.appearance_theme);
-      assign_sub_or_erase("style", info_.appearance_style);
-      assign_sub_or_erase("icon_pack", info_.appearance_icon_pack);
+      assign_sub_or_erase("theme", info.appearance_theme);
+      assign_sub_or_erase("style", info.appearance_style);
+      assign_sub_or_erase("icon_pack", info.appearance_icon_pack);
       if (app->empty())
-        tbl->erase("appearance");
+        tbl.erase("appearance");
     }
   }
 
   // Per-instance disabled plugins (Workspace-1065): nullopt leaves any
   // existing [plugins] content untouched (global fallback); a set value
   // (possibly empty) owns the `disabled` key.
-  if (info_.plugins_disabled.has_value()) {
-    toml::table *plug = (*tbl)["plugins"].as_table();
+  if (info.plugins_disabled.has_value()) {
+    toml::table *plug = tbl["plugins"].as_table();
     if (!plug) {
-      tbl->insert_or_assign("plugins", toml::table{});
-      plug = (*tbl)["plugins"].as_table();
+      tbl.insert_or_assign("plugins", toml::table{});
+      plug = tbl["plugins"].as_table();
     }
     if (plug) {
       toml::array disabled;
-      for (const auto &name : *info_.plugins_disabled)
+      for (const auto &name : *info.plugins_disabled)
         disabled.push_back(name);
       plug->insert_or_assign("disabled", disabled);
     }
@@ -346,27 +337,24 @@ bool Instance::write_toml() const {
   // Per-instance plugin options (Workspace-1065): only our [plugin_options]
   // section is managed; an empty map erases it (all-fallback). Individual
   // entries fall back to globals at read time, so only overrides are stored.
-  if (info_.plugin_options.empty()) {
-    tbl->erase("plugin_options");
+  if (info.plugin_options.empty()) {
+    tbl.erase("plugin_options");
   } else {
     toml::table opts;
-    for (const auto &[basename, settings] : info_.plugin_options) {
+    for (const auto &[basename, settings] : info.plugin_options) {
       toml::table sub;
       for (const auto &[key, value] : settings)
         sub.insert_or_assign(key, value);
       opts.insert_or_assign(basename, sub);
     }
-    tbl->insert_or_assign("plugin_options", opts);
+    tbl.insert_or_assign("plugin_options", opts);
   }
+}
 
-  std::ofstream out(toml_path());
-  if (!out)
-    return false;
-  out << serialize_instance_toml(*tbl);
-  const bool ok = out.good();
-  if (ok)
-    invalidate_instance_toml_cache(toml_path());
-  return ok;
+bool Instance::write_toml() const {
+  return mutate_instance_toml(toml_path(), [&](toml::table &tbl) {
+    apply_instance_info(tbl, info_);
+  });
 }
 
 bool Instance::read_toml() {
@@ -479,28 +467,12 @@ bool Instance::read_toml() {
 }
 
 bool Instance::write_key(const std::string &key, const std::string &value) const {
-  auto path = toml_path();
-  // Read-modify-write: parse the full file (legacy repair included) so
-  // app-owned sections like `executables` survive untouched. A missing or
-  // unparseable file starts from an empty table.
-  auto tbl = parse_instance_toml(path);
-  if (!tbl) {
-    tbl = toml::table{};
-  }
-  if (value.empty()) {
-    tbl->erase(key);
-  } else {
-    tbl->insert_or_assign(key, value);
-  }
-
-  std::ofstream out(path);
-  if (!out)
-    return false;
-  out << serialize_instance_toml(*tbl);
-  const bool ok = out.good();
-  if (ok)
-    invalidate_instance_toml_cache(path);
-  return ok;
+  return mutate_instance_toml(toml_path(), [&](toml::table &tbl) {
+    if (value.empty())
+      tbl.erase(key);
+    else
+      tbl.insert_or_assign(key, value);
+  });
 }
 
 std::string Instance::to_instance_name(const std::string &display_name) {

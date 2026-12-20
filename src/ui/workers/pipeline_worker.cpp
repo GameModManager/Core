@@ -9,6 +9,7 @@
 #include "engine/log/logger.h"
 #include "ui/settings/settings.h"
 
+#include <QEventLoop>
 #include <filesystem>
 
 namespace ui {
@@ -41,7 +42,7 @@ void FetchRunner::stop() {
     // then run() returns and the queued quit is processed.
     cancel_flag_.store(true);
     thread_->quit();
-    thread_->wait(3000);
+    thread_->wait();
   }
 }
 
@@ -144,12 +145,20 @@ PipelineWorker::PipelineWorker(QObject *parent) : QObject(parent) {
 }
 
 PipelineWorker::~PipelineWorker() {
-  // Stop every transfer thread. Bounded waits - an in-flight download aborts
-  // cooperatively via its cancel flag, so this returns almost immediately.
-  for (auto &runner : runners_) {
+  request_stop();
+  drain_fetches();
+}
+
+void PipelineWorker::request_stop() {
+  stopping_.store(true);
+}
+
+void PipelineWorker::drain_fetches() {
+  pending_.clear();
+  for (auto &runner : runners_)
     runner->cancel_flag().store(true);
+  for (auto &runner : runners_)
     runner->stop();
-  }
 }
 
 void PipelineWorker::set_pipeline(std::unique_ptr<engine::Pipeline> pipeline) {
@@ -164,6 +173,10 @@ void PipelineWorker::install_mod(const std::string &id, const std::string &zip_p
                                  const std::string &source_type,
                                  const std::string &source_id, int file_id,
                                  const std::string &name, const std::string &page_url) {
+  if (stopping_.load()) {
+    emit install_canceled(id);
+    return;
+  }
   engine::Logger::instance().debug("Installing mod: " + id);
 
   // One line naming every object the install will act on. "Which archive did
@@ -337,6 +350,8 @@ void PipelineWorker::download_modl(const std::string &id,
 }
 
 void PipelineWorker::dispatch_fetch(PendingDownload &&pd) {
+  if (stopping_.load())
+    return;
   engine::Logger::instance().debug(
       "[Pipeline] dispatch_fetch: id=" + pd.id + " source=" +
       pd.mod.download_source_type + " source_id=" + pd.mod.download_source_id +
@@ -422,7 +437,7 @@ void PipelineWorker::on_fetch_finished(const std::string &id) {
   // the slot only when no other Nexus transfer is in flight. A non-Nexus
   // download may always take it (so the second pool slot never idles behind
   // a blocked Nexus front-runner).
-  if (!pending_.empty()) {
+  if (!stopping_.load() && !pending_.empty()) {
     for (auto pit = pending_.begin(); pit != pending_.end(); ++pit) {
       if (pit->mod.download_source_type == "nexus" && nexus_queue_downloads_.load() &&
           !nexus_in_flight_.empty())
@@ -482,7 +497,6 @@ void PipelineWorker::cancel_download(const std::string &id) {
 PipelineThread::PipelineThread(QObject *parent) : QObject(parent) {
   thread_ = new QThread(this);
   worker_ = new PipelineWorker();
-  worker_->moveToThread(thread_);
 
   connect(thread_, &QThread::finished, worker_, &QObject::deleteLater);
 }
@@ -492,16 +506,45 @@ PipelineThread::~PipelineThread() {
 }
 
 void PipelineThread::start() {
-  if (!thread_->isRunning()) {
+  if (worker_ && !thread_->isRunning()) {
+    worker_->moveToThread(thread_);
     thread_->start();
   }
 }
 
 void PipelineThread::stop() {
-  if (thread_->isRunning()) {
-    thread_->quit();
-    thread_->wait(3000);
+  if (!thread_->isRunning()) {
+    delete worker_;  // Never started, or already stopped and null.
+    worker_ = nullptr;
+    return;
   }
+
+  worker_->request_stop();
+  // Queue behind the active install. Join fetches on the worker while the
+  // GUI services blocking prompt and keyring calls, even after app.exec().
+  bool drained = false;
+  QMetaObject::invokeMethod(
+      worker_,
+      [this, &drained] {
+        worker_->drain_fetches();
+        // Relay terminal fetch signals before acknowledging the drain.
+        QMetaObject::invokeMethod(
+            worker_,
+            [this, &drained] {
+              QMetaObject::invokeMethod(this, [&drained] { drained = true; },
+                                        Qt::QueuedConnection);
+            },
+            Qt::QueuedConnection);
+      },
+      Qt::QueuedConnection);
+  QEventLoop loop;
+  while (!drained)
+    loop.processEvents(QEventLoop::ExcludeUserInputEvents |
+                       QEventLoop::WaitForMoreEvents);
+
+  thread_->quit();
+  thread_->wait();
+  worker_ = nullptr;
 }
 
 }  // namespace ui

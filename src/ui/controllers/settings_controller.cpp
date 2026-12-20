@@ -13,7 +13,12 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QDialogButtonBox>
+#include <QLabel>
 #include <QMessageBox>
+#include <QPushButton>
+#include <QScrollArea>
+#include <QVBoxLayout>
 #include <QProcess>
 #include <QSplitter>
 #include <QStatusBar>
@@ -114,6 +119,80 @@ namespace {
     return QStringLiteral("%1_columns_touched").arg(tab_text);
   }
 }  // namespace
+
+void show_plugin_discovery(QWidget *parent, engine::PluginLoader &loader) {
+  using Kind = engine::DiscoveryResult::Kind;
+  auto label = [](Kind kind) {
+    switch (kind) {
+    case Kind::Loaded: return QObject::tr("Loaded");
+    case Kind::Disabled: return QObject::tr("Disabled");
+    case Kind::Interrupted: return QObject::tr("Interrupted load");
+    case Kind::Unavailable: return QObject::tr("Discovery unavailable");
+    case Kind::Failed: return QObject::tr("Load failed");
+    case Kind::AbiMismatch: return QObject::tr("Incompatible ABI");
+    case Kind::DuplicateGame: return QObject::tr("Duplicate game support");
+    case Kind::UnmetRequirement: return QObject::tr("Unmet requirement (still loaded)");
+    }
+    return QString();
+  };
+  QDialog dialog(parent);
+  dialog.setWindowTitle(QObject::tr("Plugin discovery"));
+  dialog.resize(720, 480);
+  auto *layout = new QVBoxLayout(&dialog);
+  auto *scroll = new QScrollArea(&dialog);
+  scroll->setWidgetResizable(true);
+  auto *content = new QWidget(scroll);
+  auto *rows = new QVBoxLayout(content);
+  scroll->setWidget(content);
+  layout->addWidget(scroll);
+  const auto &results = loader.discovery();
+  // Keep interrupted loads and failures visible above successful registrations.
+  for (int group = 0; group < 3; ++group) {
+    for (size_t i = 0; i < results.size(); ++i) {
+      const auto &result = results[i];
+      if ((result.kind == Kind::Interrupted ? 0 : result.kind == Kind::Loaded ? 2 : 1)
+          != group)
+        continue;
+      auto *row = new QLabel(content);
+      row->setTextFormat(Qt::PlainText);
+      row->setWordWrap(true);
+      row->setTextInteractionFlags(Qt::TextSelectableByMouse);
+      const auto title = label(result.kind) + " — " + QString::fromStdString(result.path);
+      row->setText(title + "\n" + QString::fromStdString(result.detail));
+      rows->addWidget(row);
+      if (result.retry) {
+        auto *retry = new QPushButton(QObject::tr("Retry on next launch"), content);
+        retry->setAutoDefault(false);
+        rows->addWidget(retry, 0, Qt::AlignLeft);
+        QObject::connect(retry, &QPushButton::clicked, &dialog,
+                         [retry, row, title, &loader, i] {
+          if (!loader.retry_on_restart(i)) {
+            QMessageBox::warning(retry, QObject::tr("Retry unavailable"),
+                                 QObject::tr("Recovery state changed or is inaccessible."));
+            return;
+          }
+          retry->setEnabled(false);
+          row->setText(title + "\n" + QString::fromStdString(loader.discovery()[i].detail));
+        });
+      }
+    }
+  }
+  rows->addStretch();
+  auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, &dialog);
+  QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+  layout->addWidget(buttons);
+  dialog.exec();
+}
+
+void add_discovery_guidance(QWidget *parent, engine::PluginLoader *loader) {
+  if (!loader || !parent->layout())
+    return;
+  auto *button = new QPushButton(QObject::tr("Missing a game? View plugin discovery"), parent);
+  button->setAutoDefault(false);
+  QObject::connect(button, &QPushButton::clicked, parent,
+                   [parent, loader] { show_plugin_discovery(parent, *loader); });
+  parent->layout()->setMenuBar(button);
+}
 
 void configure_instance_restart_dialog(TaskDialog &dlg, bool allow_continue) {
   dlg.title(QObject::tr("Restart GameModManager"))
@@ -1199,9 +1278,14 @@ void SettingsController::prompt_nxm_registration() {
   auto reply = msg.exec();
 
   if (reply == QMessageBox::Yes) {
-    w_->managed_games_->add_source(
-        w_->current_game_id_,
-        engine::GameSource{"nexus", "nexusmods.com", nexus_domain.toStdString()});
+    if (!w_->managed_games_->add_source(
+            w_->current_game_id_,
+            engine::GameSource{"nexus", "nexusmods.com", nexus_domain.toStdString()})) {
+      QMessageBox::warning(w_, tr("Nexus Mods Downloads"),
+                           tr("Could not save the managed game settings. "
+                              "Nexus Mods downloads were not enabled."));
+      return;
+    }
 
     engine::Logger::instance().debug("Registered " + w_->current_game_id_ +
                                      " for Nexus Mods downloads (nexusmods.com)");
@@ -1270,6 +1354,13 @@ void SettingsController::ensure_nxm_handler_default() {
 void SettingsController::show_settings_dialog() {
   SettingsDialog dlg(w_->style_manager_, w_->native_style_name_,
                      w_->current_instance_root_, w_->plugin_loader_, this, w_);
+  if (w_->plugin_loader_) {
+    auto *button = new QPushButton(tr("Plugin discovery"), &dlg);
+    button->setAutoDefault(false);
+    dlg.layout()->addWidget(button);
+    connect(button, &QPushButton::clicked, &dlg,
+            [&] { show_plugin_discovery(&dlg, *w_->plugin_loader_); });
+  }
   dlg.exec();
   apply_settings_changes();
 }
@@ -1469,6 +1560,7 @@ bool SettingsController::create_new_instance() {
   auto *selection = new ui::GameSelectionWidget(&sel_dlg);
   selection->set_games(installed_entries, available_entries);
   layout->addWidget(selection);
+  add_discovery_guidance(selection, w_->plugin_loader_);
 
   ui::GameEntry chosen;
   bool chosen_ok = false;
@@ -1515,6 +1607,7 @@ bool SettingsController::create_new_instance() {
 
 bool SettingsController::create_instance_wizard(const GameEntry *preselected) {
   ui::InstanceCreationWizard dlg(w_->plugin_loader_, w_, preselected);
+  add_discovery_guidance(&dlg, w_->plugin_loader_);
   if (dlg.exec() != QDialog::Accepted)
     return false;
 
@@ -1742,8 +1835,16 @@ void SettingsController::export_modpack() {
                              tr("Load an instance before exporting."));
     return;
   }
-  auto inst     = engine::Instance::from_root(w_->current_instance_root_);
-  auto snapshot = engine::InstanceSnapshot::capture(inst);
+  auto inst = engine::Instance::from_root(w_->current_instance_root_);
+  engine::InstanceSnapshot snapshot;
+  try {
+    snapshot = engine::InstanceSnapshot::capture(inst);
+  } catch (const std::exception &e) {
+    QMessageBox::warning(w_, tr("Export Failed"),
+                         tr("Could not capture the instance.\n%1")
+                             .arg(QString::fromUtf8(e.what())));
+    return;
+  }
   auto mods_dir = w_->mods_dir_path();
   // The packer validates its own output against the shipped schemas, and
   // derives an exact version pin from the archive that was actually downloaded.
