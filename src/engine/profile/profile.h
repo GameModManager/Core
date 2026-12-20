@@ -204,6 +204,8 @@ public:
   void write_modlist_now();
   // Path-based copies must drain the actual writer, including an in-flight write.
   static bool flush_for_copy(const std::filesystem::path &directory);
+  // Drain pending edits and report whether the latest write succeeded.
+  [[nodiscard]] bool flush_modlist_checked();
   // Discard a pending modlist.txt write.
   void cancel_modlist_write();
 

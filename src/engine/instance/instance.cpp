@@ -499,6 +499,30 @@ bool Instance::write_key(const std::string &key, const std::string &value) const
   });
 }
 
+bool Instance::save_active_profile(const std::string &name) const {
+  const auto path = toml_path();
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(path, ec)))
+    return false;
+  return mutate_instance_toml(path, [&](toml::table &tbl) {
+    tbl.insert_or_assign("active_profile", name);
+  });
+}
+
+bool Instance::save_toolbar_shortcuts(const std::vector<std::string> &paths) const {
+  return mutate_instance_toml(toml_path(), [&](toml::table &tbl) {
+    // Order now lives in PriorityStore, folding in the per-mod sidecar and
+    // icons in the referenced executable. Remove only the legacy keys.
+    for (const char *legacy : {"mod_order", "folded_separators", "folded_mods",
+                               "mod_parents", "toolbar_shortcut_icons"})
+      tbl.erase(legacy);
+    toml::array shortcuts;
+    for (const auto &path : paths)
+      shortcuts.push_back(path);
+    tbl.insert_or_assign("toolbar_shortcuts", std::move(shortcuts));
+  });
+}
+
 std::string Instance::to_instance_name(const std::string &display_name) {
   static const std::string invalid = R"(\/:*?"<>|)";
   std::string result;

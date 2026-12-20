@@ -108,6 +108,7 @@ public:
   // name to type.
   void create_mod_backup(const QString &mod_id);
   void restore_mod_backup(const QString &mod_id);
+  void restore_install_backup(const QString &mod_id);
 
   // Resolve the live external source folder for a mod row: content_dir
   // when it is still a directory, else the game's external mods dir.
@@ -137,6 +138,9 @@ private:
   QObject mirror_context_;
   bool mirror_busy_ = false;
   void set_action_status(const QString &text);
+  void restore_backup_folder(const std::filesystem::path &mods_dir,
+                             const std::filesystem::path &backup_dir,
+                             const QString &restored_name);
 
   MainWindow *w_ = nullptr;
   ModStore *store_ = nullptr;

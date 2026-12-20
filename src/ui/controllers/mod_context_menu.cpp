@@ -561,6 +561,15 @@ void ModContextMenu::setup_mod_list_context_menu() {
                           "mod if it is still there")
                   .arg(QString::fromStdString(backup_of)));
         }
+        // Keep Backup copies are outside the mod list. Pick one from the
+        // installed mod's row, never from an external source or mirror.
+        if (!entry.is_separator && !entry.is_overwrite && !entry.is_merged &&
+            !entry.is_game_native && !entry.is_mirrored && entry.content_dir.isEmpty()) {
+          menu.addAction(engine::IconManager::instance().resolve_icon("edit-undo"),
+                         QObject::tr("Restore Install Backup..."), w_, [this, mod_id]() {
+                           actions_->restore_install_backup(mod_id);
+                         });
+        }
         if (entry.has_hidden_files) {
           auto *restore =
               menu.addAction(engine::IconManager::instance().resolve_icon("edit-clear"),

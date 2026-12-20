@@ -760,59 +760,7 @@ void LaunchController::launch_with_executable(
 }
 
 void LaunchController::flush_deferred_disable_queue() {
-  if (w_->deferred_disable_queue_.empty())
-    return;
-  if (!w_->knowledge_ || w_->current_game_id_.empty() || w_->current_game_dir_.empty())
-    return;
-
-  auto mods_subpath = w_->knowledge_->get(w_->current_game_id_, "mods_subpath", "");
-  if (mods_subpath.empty()) {
-    engine::Logger::instance().warn(
-        "Cannot flush deferred disable queue: mods_subpath is empty");
-    w_->deferred_disable_queue_.clear();
-    return;
-  }
-
-  engine::Logger::instance().debug("Flushing " +
-                                   std::to_string(w_->deferred_disable_queue_.size()) +
-                                   " deferred disable/enable operations before launch");
-
-  // Apply the queued toggles (latest state per mod wins - already deduplicated
-  // by sync_mod_enable_state / switch_profile). The deploy worker starts only
-  // after this returns, so it reads the reconciled on-disk sentinels.
-  for (const auto &op : w_->deferred_disable_queue_) {
-    auto mod_folder = w_->resolve_mod_folder(op.mod_id, mods_subpath, op.content_dir);
-    std::string reason;
-    const bool ok =
-        op.enabled
-            ? engine::ModScanner::enable_mod(*w_->knowledge_, w_->current_game_id_,
-                                             mod_folder, &reason)
-            : engine::ModScanner::disable_mod(*w_->knowledge_, w_->current_game_id_,
-                                              mod_folder, &reason);
-    if (ok || reason.empty()) {
-      // ok, or the sentinel was already in the requested state - a false
-      // return with no reason, so it is not worth a warning.
-      w_->mod_model_->set_toggle_error(QString::fromStdString(op.mod_id), QString());
-      if (!ok)
-        engine::Logger::instance().debug("Deferred toggle: '" + op.mod_id +
-                                         "' had no sentinel to remove in " +
-                                         mod_folder.string());
-    } else {
-      // A sentinel that fails to write here ships to the deploy worker as a
-      // mod that is still active, which is the state the queue asked to undo.
-      engine::Logger::instance().warn("Deferred toggle: " + reason + " for '" +
-                                      op.mod_id +
-                                      "' - the mod is still active on disk");
-      w_->mod_model_->set_toggle_error(
-          QString::fromStdString(op.mod_id),
-          ui::toggle_badge_reason(
-              engine::game_native_disable_for(*w_->knowledge_, w_->current_game_id_),
-              reason));
-    }
-  }
-
-  w_->deferred_disable_queue_.clear();
-  engine::Logger::instance().debug("Deferred disable queue flushed");
+  w_->queue_->flush_before_launch();
 }
 
 void LaunchController::on_deploy_progress(int files_done, int files_total) {
@@ -1089,12 +1037,12 @@ void LaunchController::check_running_process() {
               ? exit_code_from_status(supervisor_status)
               : reap_supervisor(static_cast<pid_t>(w_->running_process_pid_));
       log_game_session_end(supervisor_exit, w_->cache_dir_path(), w_->launch_time_);
+      w_->running_process_pid_ = -1;
       w_->queue_->flush_pending_changes();
       hide_game_lock_overlay();
       trace.end_stage("launch", true, "Game exited");
       trace.end_flow("launch", true, "Game session finished");
       engine::cgroup_remove({w_->cgroup_path_});
-      w_->running_process_pid_ = -1;
       w_->cgroup_path_.clear();
       if (w_->process_watch_timer_)
         w_->process_watch_timer_->stop();
@@ -1177,11 +1125,11 @@ void LaunchController::check_running_process() {
                                      ") failed: " + std::strerror(errno));
   }
 
+  w_->running_process_pid_ = -1;
   w_->queue_->flush_pending_changes();
   hide_game_lock_overlay();
   trace.end_stage("launch", true, "Game exited");
   trace.end_flow("launch", true, "Game session finished");
-  w_->running_process_pid_ = -1;
   w_->cgroup_path_.clear();
   if (w_->process_watch_timer_)
     w_->process_watch_timer_->stop();
@@ -1979,9 +1927,7 @@ void LaunchController::create_game_lock_overlay() {
 void LaunchController::show_game_lock_overlay(const QString &binary_name, int64_t pid) {
   w_->locked_pid_       = pid;
   w_->had_lock_overlay_ = true;
-  w_->pending_changes_.clear();
-  if (w_->pending_queue_label_)
-    w_->pending_queue_label_->hide();
+  w_->queue_->update_queue_label();
   if (pid > 0) {
     w_->game_lock_label_->setText(
         tr("The game is running: %1 (%2)").arg(binary_name).arg(pid));

@@ -44,9 +44,14 @@ bool save_current_profile(ProfileManager &profile, const ProfileSaveState &state
   if (profile.mods().empty() && std::filesystem::exists(profile.modlist_path())) {
     profile.refresh_mod_status(state.known_mods, state.foreign_mods);
   }
-  if (!ProfileManager::flush_for_copy(profile.directory())) {
+  const bool saved = profile.flush_modlist_checked();
+  if (!saved || !ProfileManager::flush_for_copy(profile.directory())) {
+    const auto message = "failed to save " + profile.modlist_path().string();
     if (error)
-      *error = "failed to flush modlist.txt in " + profile.directory().string();
+      *error = message;
+    Logger::instance().error(message);
+    if (!saved)
+      profile.write_modlist();  // retain the pending edit for a retry
     return false;
   }
 
@@ -65,19 +70,13 @@ bool save_current_profile(ProfileManager &profile, const ProfileSaveState &state
     }
   }
 
-  // 3. archives.txt (always written; an empty list is a valid state).
-  //
-  //    Same defensive guard as modlist.txt above, and for the same reason. The
-  //    Archives tab holds no state yet, so archives.txt on disk is the only
-  //    truth there is; a caller that never fills state.archives would
-  //    otherwise truncate a populated file to nothing on every switch and
-  //    destroy the enabled-archive set for good. state is const, so fold the
-  //    file in locally rather than through the caller's copy.
-  std::vector<std::string> archives = state.archives;
-  if (archives.empty() && std::filesystem::exists(profile.archives_path())) {
-    archives = profile.read_archives();
-  }
-  if (!profile.write_archives(archives)) {
+  // The read-only Archives tab supplies no edits. Leave an existing file
+  // intact, including when a failed read would look like an empty list.
+  std::error_code archive_error;
+  const bool create = state.archives.empty() &&
+                      !std::filesystem::exists(profile.archives_path(), archive_error);
+  if (archive_error || ((!state.archives.empty() || create) &&
+                        !profile.write_archives(state.archives))) {
     const std::string message =
         "failed to write archives.txt in " + profile.directory().string();
     if (error) {

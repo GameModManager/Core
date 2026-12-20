@@ -78,8 +78,16 @@ ModList::ModList(QObject *parent) : QAbstractTableModel(parent) {
 
   // Keep the fold-hidden cache honest across structural mutations that do not
   // route through apply_fold_state().
-  connect(this, &ModList::mod_list_changed, this,
-          [this]() { fold_hidden_cache_dirty_ = true; });
+  const auto invalidate_tree = [this]() {
+    fold_hidden_cache_dirty_ = true;
+    parent_ids_dirty_ = true;
+  };
+  connect(this, &ModList::mod_list_changed, this, invalidate_tree);
+  connect(this, &ModList::modelReset, this, invalidate_tree);
+  connect(this, &ModList::rowsInserted, this, invalidate_tree);
+  connect(this, &ModList::rowsRemoved, this, invalidate_tree);
+  connect(this, &ModList::rowsMoved, this, invalidate_tree);
+  connect(this, &ModList::layoutChanged, this, invalidate_tree);
 }
 
 int ModList::rowCount(const QModelIndex &parent) const {
@@ -624,10 +632,16 @@ bool ModList::setData(const QModelIndex &index, const QVariant &value, int role)
     return false;
 
   if (role == Qt::CheckStateRole && index.column() == Name) {
-    if (m.is_separator)
+    const bool enabled = value.toInt() == Qt::Checked;
+    if (m.is_separator || m.enabled == enabled || (toggle_guard_ && !toggle_guard_()))
       return false;
-    mods_[index.row()].enabled = (value.toInt() == Qt::Checked);
+    const QString id = m.id;
+    m.enabled = enabled;
     emit dataChanged(index, index, {Qt::CheckStateRole});
+    // A failed sentinel write restores the previous state synchronously.
+    const int row = row_of(id);
+    if (row < 0 || mods_[row].enabled != enabled)
+      return false;
     emit mod_list_changed();
     return true;
   }
@@ -1237,6 +1251,7 @@ void ModList::add_mod(const QString &id, const QString &name, const QString &ver
   entry.installation_ts = install_ts;
   entry.changed_ts      = changed_ts;
   mods_.insert(insert_pos, entry);
+  row_index_.insert(id, insert_pos);
   endInsertRows();
   if (priority < 0) {
     renumber_priorities();
@@ -1260,6 +1275,7 @@ void ModList::add_separator(const QString &id, const QString &name,
   entry.is_separator    = true;
   entry.enabled         = true;
   mods_.insert(insert_pos, entry);
+  row_index_.insert(id, insert_pos);
   endInsertRows();
   renumber_priorities();
   emit mod_list_changed();
@@ -1336,6 +1352,7 @@ void ModList::remove_mod(const QString &id) {
 }
 
 void ModList::remove_all_mods() {
+  row_index_.clear();
   // Remove everything except Overwrite (including game-native mods)
   bool changed = false;
   for (int i = mods_.size() - 1; i >= 0; --i) {
@@ -1654,19 +1671,37 @@ void ModList::set_mods_enabled(
 }
 
 void ModList::set_mod_enabled(const QString &id, bool enabled) {
-  for (int i = 0; i < mods_.size(); ++i) {
-    auto &m = mods_[i];
-    if (m.id != id)
-      continue;
-    if (m.is_overwrite || m.is_merged || m.is_game_native || m.is_separator)
-      return;
-    if (m.enabled == enabled)
-      return;
-    m.enabled = enabled;
-    emit dataChanged(index(i, Name), index(i, Name), {Qt::CheckStateRole});
-    emit mod_list_changed();
+  const int i = row_of(id);
+  if (i < 0)
     return;
+  auto &m = mods_[i];
+  if (m.is_overwrite || m.is_merged || m.is_game_native || m.is_separator ||
+      m.enabled == enabled)
+    return;
+  m.enabled = enabled;
+  emit dataChanged(index(i, Name), index(i, Name), {Qt::CheckStateRole});
+  emit mod_list_changed();
+}
+
+void ModList::apply_conflict_summary(const QVector<ConflictSummary> &by_row) {
+  if (by_row.size() != mods_.size())
+    return;
+  int first = rowCount(), last = -1;
+  for (int i = 0; i < mods_.size(); ++i) {
+    const auto &next = by_row.at(i);
+    auto &mod = mods_[i];
+    if (mod.conflict_wins == next.wins && mod.conflict_losses == next.losses &&
+        mod.redundant == next.redundant)
+      continue;
+    mod.conflict_wins = next.wins;
+    mod.conflict_losses = next.losses;
+    mod.redundant = next.redundant;
+    first = std::min(first, i);
+    last = i;
   }
+  if (last >= 0)
+    emit dataChanged(index(first, Conflicts), index(last, Flags),
+                     {Qt::SizeHintRole, kFlagIconsRole, Qt::ToolTipRole, Qt::DisplayRole});
 }
 
 void ModList::set_conflict_stats(const QString &id, int wins, int losses) {
@@ -1693,24 +1728,20 @@ void ModList::set_conflict_redundant(const QString &id, bool redundant) {
 }
 
 void ModList::set_hidden_files(const QString &id, bool has_hidden) {
-  for (int i = 0; i < mods_.size(); ++i) {
-    if (mods_[i].id == id && mods_[i].has_hidden_files != has_hidden) {
-      mods_[i].has_hidden_files = has_hidden;
-      emit dataChanged(index(i, Flags), index(i, Flags),
-                       {Qt::SizeHintRole, kFlagIconsRole});
-      return;
-    }
+  const int i = row_of(id);
+  if (i >= 0 && mods_[i].has_hidden_files != has_hidden) {
+    mods_[i].has_hidden_files = has_hidden;
+    emit dataChanged(index(i, Flags), index(i, Flags),
+                     {Qt::SizeHintRole, kFlagIconsRole});
   }
 }
 
 void ModList::set_empty(const QString &id, bool on) {
-  for (int i = 0; i < mods_.size(); ++i) {
-    if (mods_[i].id == id && mods_[i].is_empty != on) {
-      mods_[i].is_empty = on;
-      emit dataChanged(index(i, Flags), index(i, Flags),
-                       {Qt::SizeHintRole, kFlagIconsRole});
-      return;
-    }
+  const int i = row_of(id);
+  if (i >= 0 && mods_[i].is_empty != on) {
+    mods_[i].is_empty = on;
+    emit dataChanged(index(i, Flags), index(i, Flags),
+                     {Qt::SizeHintRole, kFlagIconsRole});
   }
 }
 
@@ -1728,75 +1759,62 @@ void ModList::set_version(const QString &id, const QString &version) {
 }
 
 void ModList::set_fomod(const QString &id, bool on) {
-  for (int i = 0; i < mods_.size(); ++i) {
-    if (mods_[i].id == id && mods_[i].is_fomod != on) {
-      mods_[i].is_fomod = on;
-      emit dataChanged(index(i, Flags), index(i, Flags),
-                       {Qt::SizeHintRole, kFlagIconsRole, Qt::ToolTipRole});
-      return;
-    }
+  const int i = row_of(id);
+  if (i >= 0 && mods_[i].is_fomod != on) {
+    mods_[i].is_fomod = on;
+    emit dataChanged(index(i, Flags), index(i, Flags),
+                     {Qt::SizeHintRole, kFlagIconsRole, Qt::ToolTipRole});
   }
 }
 
 void ModList::set_root_override(const QString &id, bool on) {
-  for (int i = 0; i < mods_.size(); ++i) {
-    if (mods_[i].id == id && mods_[i].root_override != on) {
-      mods_[i].root_override = on;
-      emit dataChanged(index(i, Flags), index(i, Flags),
-                       {Qt::SizeHintRole, kFlagIconsRole, Qt::ToolTipRole});
-      return;
-    }
+  const int i = row_of(id);
+  if (i >= 0 && mods_[i].root_override != on) {
+    mods_[i].root_override = on;
+    emit dataChanged(index(i, Flags), index(i, Flags),
+                     {Qt::SizeHintRole, kFlagIconsRole, Qt::ToolTipRole});
   }
 }
 
 void ModList::set_invalid_data(const QString &id, bool on) {
-  for (int i = 0; i < mods_.size(); ++i) {
-    if (mods_[i].id == id && mods_[i].invalid_data != on) {
-      mods_[i].invalid_data = on;
-      // Name styling (italic gray) + Flags icon/tooltip both change.
-      emit dataChanged(index(i, Name), index(i, Flags),
-                       {Qt::FontRole, Qt::ForegroundRole, Qt::SizeHintRole,
-                        kFlagIconsRole, Qt::ToolTipRole});
-      return;
-    }
+  const int i = row_of(id);
+  if (i >= 0 && mods_[i].invalid_data != on) {
+    mods_[i].invalid_data = on;
+    // Name styling (italic gray) + Flags icon/tooltip both change.
+    emit dataChanged(index(i, Name), index(i, Flags),
+                     {Qt::FontRole, Qt::ForegroundRole, Qt::SizeHintRole,
+                      kFlagIconsRole, Qt::ToolTipRole});
   }
 }
 
 void ModList::set_no_metadata(const QString &id, bool on) {
-  for (int i = 0; i < mods_.size(); ++i) {
-    if (mods_[i].id == id && mods_[i].no_metadata != on) {
-      mods_[i].no_metadata = on;
-      emit dataChanged(index(i, Flags), index(i, Flags),
-                       {Qt::SizeHintRole, kFlagIconsRole, Qt::ToolTipRole});
-      return;
-    }
+  const int i = row_of(id);
+  if (i >= 0 && mods_[i].no_metadata != on) {
+    mods_[i].no_metadata = on;
+    emit dataChanged(index(i, Flags), index(i, Flags),
+                     {Qt::SizeHintRole, kFlagIconsRole, Qt::ToolTipRole});
   }
 }
 
 void ModList::set_content_dir(const QString &id, const QString &dir) {
-  for (int i = 0; i < mods_.size(); ++i) {
-    if (mods_[i].id == id) {
-      mods_[i].content_dir = dir;
-      return;
-    }
-  }
+  const int i = row_of(id);
+  if (i >= 0)
+    mods_[i].content_dir = dir;
 }
 
 void ModList::set_mirror_info(const QString &id, bool mirrored, bool source_missing,
                               const QString &source_path) {
-  for (int i = 0; i < mods_.size(); ++i) {
-    if (mods_[i].id == id) {
-      auto &m = mods_[i];
-      if (m.is_mirrored == mirrored && m.mirror_source_missing == source_missing &&
-          m.mirror_source_path == source_path)
-        return;
-      m.is_mirrored           = mirrored;
-      m.mirror_source_missing = source_missing;
-      m.mirror_source_path    = source_path;
-      emit dataChanged(index(i, Flags), index(i, Flags),
-                       {Qt::SizeHintRole, kFlagIconsRole, Qt::ToolTipRole});
+  const int i = row_of(id);
+  if (i >= 0) {
+    auto &m = mods_[i];
+    if (m.is_mirrored == mirrored && m.mirror_source_missing == source_missing &&
+        m.mirror_source_path == source_path)
       return;
-    }
+    m.is_mirrored           = mirrored;
+    m.mirror_source_missing = source_missing;
+    m.mirror_source_path    = source_path;
+    emit dataChanged(index(i, Flags), index(i, Flags),
+                     {Qt::SizeHintRole, kFlagIconsRole, Qt::ToolTipRole});
   }
 }
 
@@ -2267,10 +2285,16 @@ bool ModList::has_content(int row) const {
   // Nesting rule: any row whose fold hides something has content. A fold
   // hides its subtree (descendants) and, for separators, its flat band (any
   // hideable row below until the next non-descendant separator or Overwrite).
-  for (int j = 0; j < mods_.size(); ++j) {
-    if (j != row && is_descendant_of(j, m.id))
-      return true;
+  if (parent_ids_dirty_) {
+    parent_ids_.clear();
+    for (const auto &child : mods_) {
+      if (!child.parent_id.isEmpty() && child.id != child.parent_id)
+        parent_ids_.insert(child.parent_id);
+    }
+    parent_ids_dirty_ = false;
   }
+  if (parent_ids_.contains(m.id))
+    return true;
   if (m.is_separator) {
     for (int i = row + 1; i < mods_.size(); ++i) {
       if (mods_[i].is_overwrite)
@@ -2363,6 +2387,8 @@ bool ModList::is_row_view_visible(int row) const {
 }
 
 void ModList::sanitize_parent_links() {
+  parent_ids_dirty_ = true;
+  fold_hidden_cache_dirty_ = true;
   bool changed = false;
   for (int i = 0; i < mods_.size(); ++i) {
     const QString pid = mods_[i].parent_id;
@@ -2418,7 +2444,7 @@ void ModList::restore_parent_links(const QHash<QString, QString> &links) {
 }
 
 bool ModList::has_visible_descendant(int row, const QVector<bool> &visible) const {
-  if (row < 0 || row >= mods_.size() || !nesting_enabled_)
+  if (row < 0 || row >= mods_.size() || !nesting_enabled_ || !has_content(row))
     return false;
   for (int j = 0; j < mods_.size(); ++j)
     if (j != row && visible.value(j, false) && is_descendant_of(j, mods_[row].id))
@@ -2477,6 +2503,33 @@ QStringList ModList::existing_separator_names() const {
       names.append(m.name);
   }
   return names;
+}
+
+void ModList::adopt_scan(ModList &incoming, bool same_target) {
+  beginResetModel();
+  mods_                    = std::move(incoming.mods_);
+  uses_merged_             = incoming.uses_merged_;
+  conflict_order_reversed_ = incoming.conflict_order_reversed_;
+  nesting_enabled_         = incoming.nesting_enabled_;
+  row_index_.clear();
+  filter_visible_.clear();
+  view_visible_.clear();
+  fold_hidden_cache_.clear();
+  fold_hidden_cache_dirty_ = true;
+  hover_expanded_separator_.clear();
+  selected_mod_ids_.clear();
+  selected_winners_.clear();
+  selected_losers_.clear();
+  separator_partners_.clear();
+  conflict_pairs_.clear();
+  if (!same_target) {
+    dirty_priority_ids_.clear();
+    highlighted_mods_.clear();
+    overwrite_path_.clear();
+  }
+  dirty_priority_ids_.unite(incoming.dirty_priority_ids_);
+  endResetModel();
+  emit mod_list_changed();
 }
 
 void ModList::reset_with_order(const QVector<ModEntry> &entries) {
@@ -2598,6 +2651,8 @@ void ModList::band_flag_badges(int row, QList<QIcon> &out) const {
 
 void ModList::set_conflict_pairs(const QMap<QString, ConflictPairs> &pairs) {
   conflict_pairs_ = pairs;
+  if (!selected_mod_ids_.isEmpty())
+    set_selected_mods(selected_mod_ids_);
 }
 
 bool ModList::has_conflicts_within_separator(const QString &mod_id) const {
@@ -2657,9 +2712,24 @@ void ModList::set_selected_mods(const QSet<QString> &ids) {
     }
   }
 
-  if (selected_mod_ids_ == ids && separator_partners_ == partners)
+  // The scrollbar asks for a color for every visible row on every paint.
+  // Resolve the selection once, including when a fresh conflict scan lands.
+  QSet<QString> winners, losers;
+  for (const auto &sel : ids) {
+    const auto it = conflict_pairs_.constFind(sel);
+    if (it == conflict_pairs_.constEnd())
+      continue;
+    for (const auto &other : it->loses_to)
+      winners.insert(other);
+    for (const auto &other : it->wins_against)
+      losers.insert(other);
+  }
+  if (selected_mod_ids_ == ids && separator_partners_ == partners &&
+      selected_winners_ == winners && selected_losers_ == losers)
     return;
   selected_mod_ids_   = ids;
+  selected_winners_ = std::move(winners);
+  selected_losers_ = std::move(losers);
   separator_partners_ = std::move(partners);
 
   // One dataChanged over the full range repaints the visible rows and the
@@ -2671,23 +2741,11 @@ void ModList::set_selected_mods(const QSet<QString> &ids) {
 QColor ModList::conflict_highlight_color(const QString &id) const {
   if (selected_mod_ids_.isEmpty())
     return {};
-  // Two passes so red wins globally (MO2 markerColor: overwritten >
-  // overwrite) even when the same row loses to one selection and wins over
-  // another - a per-selection loses-first check would return green early.
-  for (const auto &sel : selected_mod_ids_) {
-    const auto it = conflict_pairs_.constFind(sel);
-    if (it == conflict_pairs_.constEnd())
-      continue;
-    if (it->loses_to.contains(id))
-      return Settings::instance().modlist_overwriting_loose();
-  }
-  for (const auto &sel : selected_mod_ids_) {
-    const auto it = conflict_pairs_.constFind(sel);
-    if (it == conflict_pairs_.constEnd())
-      continue;
-    if (it->wins_against.contains(id))
-      return Settings::instance().modlist_overwritten_loose();
-  }
+  // Red wins when a row both wins over and loses to different selections.
+  if (selected_winners_.contains(id))
+    return Settings::instance().modlist_overwriting_loose();
+  if (selected_losers_.contains(id))
+    return Settings::instance().modlist_overwritten_loose();
   // Mods a selected separator's band conflicts with, seeded by
   // set_selected_mods() under "from separators". Green first, then red: this
   // is a weaker signal than a direct pair, so it never displaces one.

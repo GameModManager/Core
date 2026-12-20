@@ -2,6 +2,7 @@
 #include "ui/controllers/downloads_controller.h"
 #include "ui/controllers/launch_controller.h"
 #include "ui/controllers/mod_store.h"
+#include "ui/controllers/queue_controller.h"
 #include "ui/panels/downloads_tab.h"
 #include "ui/widgets/mod_list_sort_proxy.h"
 #include "engine/backup/backup_service.h"
@@ -360,10 +361,18 @@ void ModActions::priority_move_selected(int step) {
 }
 
 void ModActions::toggle_selected_mods(bool enabled) {
+  if (w_->loading_ || !w_->knowledge_ || !w_->active_profile_ ||
+      w_->current_game_id_.empty() || w_->current_game_dir_.empty() ||
+      w_->knowledge_->get(w_->current_game_id_, "mods_subpath", "").empty())
+    return;
   w_->mod_model_->set_mods_enabled(selected_mod_ids(), enabled, sync_mod_enable_batch_cb_);
 }
 
 void ModActions::toggle_all_mods(bool enabled) {
+  if (w_->loading_ || !w_->knowledge_ || !w_->active_profile_ ||
+      w_->current_game_id_.empty() || w_->current_game_dir_.empty() ||
+      w_->knowledge_->get(w_->current_game_id_, "mods_subpath", "").empty())
+    return;
   // Snapshot filter matches before changing any checkboxes. Folding alone
   // hides a row in the view but does not exclude it from the operation.
   auto *model = w_->mod_model_;
@@ -580,29 +589,65 @@ void ModActions::restore_mod_backup(const QString &mod_id) {
   const auto restored_name = engine::backup::restored_mod_name(mod_id.toStdString());
   if (restored_name.empty())
     return;
-  const auto mods_dir   = w_->mods_dir_path();
-  const auto backup_dir = mods_dir / mod_id.toStdString();
+  const auto mods_dir = w_->mods_dir_path();
+  restore_backup_folder(mods_dir, mods_dir / engine::path_from_utf8(mod_id.toStdString()),
+                        QString::fromStdString(restored_name));
+}
+
+void ModActions::restore_install_backup(const QString &mod_id) {
+  const auto mods_dir = w_->mods_dir_path();
+  const auto backups = engine::backup::list_install_backups(mods_dir, mod_id.toStdString());
+  const auto title = QObject::tr("Restore Install Backup");
+  if (backups.empty()) {
+    QMessageBox::information(w_, title,
+                             QObject::tr("No readable install backups for \"%1\".").arg(mod_id));
+    return;
+  }
+  const auto mod_dir = mods_dir / engine::path_from_utf8(mod_id.toStdString());
+  const auto matches = engine::pin_directory(mod_dir);
+  QStringList names;
+  for (const auto &backup : backups)
+    names << QString::fromStdString(engine::path_to_utf8(backup.path.filename()));
+  bool ok = false;
+  const auto choice = QInputDialog::getItem(
+      w_, title, QObject::tr("Choose a backup of \"%1\".").arg(mod_id), names, 0, false, &ok);
+  const auto index = names.indexOf(choice);
+  if (!ok || index < 0)
+    return;
+  const auto &selected = backups[static_cast<std::size_t>(index)];
+  if (w_->mods_dir_path() != mods_dir || !matches || !matches(mod_dir) ||
+      !selected.still_current()) {
+    QMessageBox::warning(w_, title, QObject::tr("The mod or backup changed. Please try again."));
+    return;
+  }
+  restore_backup_folder(mods_dir, selected.path, mod_id);
+}
+
+void ModActions::restore_backup_folder(const std::filesystem::path &mods_dir,
+                                       const std::filesystem::path &backup_dir,
+                                       const QString &restored_name) {
+  const auto backup_name = QString::fromStdString(engine::path_to_utf8(backup_dir.filename()));
   bool cancelled = false;
   const auto confirm = [&] {
     cancelled = QMessageBox::question(
                     w_, QObject::tr("Overwrite?"),
-                    QObject::tr("This will replace the existing mod \"%1\". Continue?")
-                        .arg(QString::fromStdString(restored_name)),
-                    QMessageBox::Yes | QMessageBox::No) != QMessageBox::Yes;
-    return !cancelled;
+                    QObject::tr("Replace the existing mod \"%1\" with backup \"%2\"?")
+                        .arg(restored_name, backup_name),
+                    QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes;
+    return !cancelled && w_->mods_dir_path() == mods_dir;
   };
 
   const auto marker = w_->knowledge_
                           ? engine::disable_mechanism_for(*w_->knowledge_, w_->current_game_id_)
                           : engine::kDefaultDisableMechanism;
-  const auto result =
-      engine::backup::restore_mod_backup(mods_dir, backup_dir, restored_name, marker, confirm);
+  const auto result = engine::backup::restore_mod_backup(
+      mods_dir, backup_dir, restored_name.toStdString(), marker, confirm);
   if (cancelled)
     return;
   if (!result.ok) {
     QMessageBox::warning(w_, QObject::tr("Failed"),
                          QObject::tr("Failed to restore \"%1\":\n%2")
-                             .arg(mod_id, QString::fromStdString(result.error)));
+                             .arg(backup_name, QString::fromStdString(result.error)));
     return;
   }
   if (!result.error.empty())
@@ -612,7 +657,7 @@ void ModActions::restore_mod_backup(const QString &mod_id) {
   if (refresh_data_tab_cb_)
     refresh_data_tab_cb_();
   set_action_status(QObject::tr("Restored \"%1\" from \"%2\"")
-                        .arg(QString::fromStdString(restored_name), mod_id));
+                        .arg(restored_name, backup_name));
 }
 
 QString ModActions::create_separator_named(const QString &name, const QString &color) {
@@ -1050,6 +1095,13 @@ void ModActions::apply_rename(int row, const QString &name) {
       return;
     }
   }
+  if (!separator) {
+    w_->queue_->prepare_toggle_rename(entry, rename, plan);
+    if (!plan.failed.empty()) {
+      report_failure(plan.failed);
+      return;
+    }
+  }
   const bool settings_changed = !outputs.edits.empty();
   for (auto &edit : outputs.edits)
     plan.edits.push_back(std::move(edit));
@@ -1134,6 +1186,9 @@ void ModActions::apply_rename(int row, const QString &name) {
   }
 
   w_->mod_model_->rename_mod_in_place(row, new_id, display_name);
+  // A unique folded spelling in a journal may now match the row exactly.
+  if (!separator && w_->active_profile_ && w_->queue_->has_unresolved_toggles())
+    w_->queue_->restore_toggles();
   engine::Logger::instance().debug("Renamed mod: " + old_id + " -> " + internal +
                                    " in " + std::to_string(outcome.rewritten) + " profiles");
 
@@ -1368,9 +1423,29 @@ struct MirrorOutcome {
   QString recovery;
 };
 
+// A missing sidecar and an existing empty file are distinct snapshots.
+struct ExternalRecord {
+  std::filesystem::path target;
+  std::optional<QByteArray> bytes;
+
+  bool operator==(const ExternalRecord &) const = default;
+};
+
+std::optional<ExternalRecord> external_record(const std::filesystem::path &instance,
+                                               const std::string &name) {
+  const auto files = engine::ManagerMetadata::external(instance, name, {});
+  if (files.target.empty() || QFileInfo(files.target.parent_path()).isJunction())
+    return std::nullopt;
+  ExternalRecord record{files.target, std::nullopt};
+  if (!files.source.empty() && !read_mirror_meta(files.source, record.bytes.emplace()))
+    return std::nullopt;
+  return record;
+}
+
 // Keep tracking in the instance backup. Only use the live external folder
 // resolved from the row or game, never a path supplied by backup metadata.
 MirrorResult mirror_single(const ModEntry &entry, const std::filesystem::path &mods_dir,
+                           const std::filesystem::path &instance,
                            const std::filesystem::path &game_mods, MirrorOutcome &out) {
   const auto &mod_id = entry.id;
   std::filesystem::path source(entry.content_dir.toStdString());
@@ -1418,8 +1493,7 @@ MirrorResult mirror_single(const ModEntry &entry, const std::filesystem::path &m
   out.source = QString::fromStdString(source_str);
   QByteArray original;
   engine::ModMeta meta;
-  if (!read_mirror_meta(source / "meta.ini", original) ||
-      !meta.parse(original.toStdString()))
+  if (!read_mirror_meta(source / "meta.ini", original))
     return fail("cannot read source metadata");
 
   fs::create_directories(root, ec);
@@ -1429,6 +1503,7 @@ MirrorResult mirror_single(const ModEntry &entry, const std::filesystem::path &m
   if (ec && ec != std::errc::no_such_file_or_directory)
     return fail(ec.message());
   const bool replacing = status.type() != fs::file_type::not_found;
+  std::optional<ExternalRecord> external;
   QByteArray previous_data;
   fs::path previous_source;
   if (replacing) {
@@ -1448,6 +1523,10 @@ MirrorResult mirror_single(const ModEntry &entry, const std::filesystem::path &m
       return MirrorResult::AlreadyMirrored;
   } else if (entry.is_mirrored) {
     return fail("cannot refresh without the previous mirror metadata");
+  } else {
+    external = external_record(instance, name.string());
+    if (!external || !meta.parse((external->bytes ? *external->bytes : original).toStdString()))
+      return fail("cannot read external mod metadata");
   }
 
   QTemporaryDir work(QFile(root / ".mirror-XXXXXX").fileName());
@@ -1509,7 +1588,8 @@ MirrorResult mirror_single(const ModEntry &entry, const std::filesystem::path &m
 
   const auto source_unchanged = [&]() {
     return plain_directory(source) && fs::canonical(source, ec) == live && !ec &&
-           (!replacing || (fs::equivalent(previous_source, live, ec) && !ec));
+           (replacing ? fs::equivalent(previous_source, live, ec) && !ec
+                      : external_record(instance, name.string()) == external);
   };
   if (!source_unchanged() ||
       (replacing && (!plain_directory(backup) ||
@@ -1553,7 +1633,7 @@ MirrorResult mirror_single(const ModEntry &entry, const std::filesystem::path &m
 }
 
 MirrorResult unmirror_single(const ModEntry &entry, const std::filesystem::path &mods_dir,
-                             const std::filesystem::path &game_mods) {
+                             const std::filesystem::path &instance) {
   namespace fs = std::filesystem;
   const auto backup = mods_dir / entry.id.toStdString();
   std::error_code ec;
@@ -1572,25 +1652,45 @@ MirrorResult unmirror_single(const ModEntry &entry, const std::filesystem::path 
       return MirrorResult::Failed;
     if (fs::exists(source, ec) && fs::equivalent(source, backup, ec))
       return MirrorResult::Failed;
-    if (ec || !engine::remove_path(backup) ||
+    if (ec)
+      return MirrorResult::Failed;
+
+    // The backup owns all edits while mirrored. Hand them back to the
+    // instance before removing it, even when the game source is gone.
+    const auto name = entry.id.toStdString();
+    const auto prior = external_record(instance, name);
+    if (!prior)
+      return MirrorResult::Failed;
+    meta.clear_mirror();
+    QByteArray current;
+    const auto unchanged = [&] {
+      return plain_directory(backup) && read_mirror_meta(backup / "meta.ini", current) &&
+             current == data;
+    };
+    if (!meta.sections().empty()) {
+      // Custom layouts must not put the sidecar inside either mod tree.
+      const auto directory = fs::weakly_canonical(prior->target.parent_path(), ec);
+      if (ec)
+        return MirrorResult::Failed;
+      for (const auto &tree : {backup, source}) {
+        const auto canonical = fs::weakly_canonical(tree, ec);
+        if (ec)
+          return MirrorResult::Failed;
+        const auto relative = directory.lexically_relative(canonical);
+        if (!relative.empty() && *relative.begin() != "..")
+          return MirrorResult::Failed;
+      }
+      if (!unchanged() || external_record(instance, name) != prior ||
+          !meta.save_file(prior->target))
+        return MirrorResult::Failed;
+      const auto saved = external_record(instance, name);
+      if (!saved || !saved->bytes || *saved->bytes != QByteArray::fromStdString(meta.serialize()))
+        return MirrorResult::Failed;
+    }
+    if (!unchanged() || !engine::remove_path(backup) ||
         fs::symlink_status(backup, ec).type() != fs::file_type::not_found ||
         (ec && ec != std::errc::no_such_file_or_directory))
       return MirrorResult::Failed;
-  }
-
-  // A legacy source marker can only be cleared in a known external folder.
-  if (!source.empty() && (source == fs::path(entry.content_dir.toStdString()) ||
-                          (!game_mods.empty() && source == game_mods / entry.id.toStdString())) &&
-      plain_directory(source)) {
-    engine::ModMeta legacy;
-    const auto path = source / "meta.ini";
-    if (!read_mirror_meta(path, data) || !legacy.parse(data.toStdString()))
-      return MirrorResult::Failed;
-    if (legacy.is_mirrored() && fs::path(legacy.mirror_source_path()) == source) {
-      legacy.clear_mirror();
-      if (!legacy.save_file(path))
-        return MirrorResult::Failed;
-    }
   }
   return absent ? MirrorResult::Absent : MirrorResult::Removed;
 }
@@ -1602,6 +1702,7 @@ void ModActions::start_mirrors(const QStringList &ids, MirrorAction action) {
     set_action_status(QObject::tr("A mirror operation is already running"));
     return;
   }
+  const auto instance = w_->current_instance_root_;
   const auto mods_dir = w_->mods_dir_path();
   const auto game_mods = w_->current_game_mods_dir();
   QList<ModEntry> entries;
@@ -1614,7 +1715,7 @@ void ModActions::start_mirrors(const QStringList &ids, MirrorAction action) {
     entries.append(*entry);
     rows.append(QPersistentModelIndex(w_->mod_model_->index(w_->mod_model_->row_of(id), 0)));
   }
-  if (entries.isEmpty() || mods_dir.empty()) {
+  if (entries.isEmpty() || mods_dir.empty() || instance.empty()) {
     set_action_status(QObject::tr("No eligible mods for this mirror operation"));
     return;
   }
@@ -1623,7 +1724,7 @@ void ModActions::start_mirrors(const QStringList &ids, MirrorAction action) {
   set_action_status(QObject::tr("Processing %1 mirror backup(s)…").arg(entries.size()));
   auto *watcher = new QFutureWatcher<MirrorOutcome>(&mirror_context_);
   QObject::connect(watcher, &QFutureWatcher<MirrorOutcome>::resultReadyAt, watcher,
-                   [this, watcher, entries, rows, mods_dir, game_mods](int index) {
+                   [this, watcher, entries, rows, mods_dir, instance, game_mods](int index) {
     const auto outcome = watcher->resultAt(index);
     if (!outcome.recovery.isEmpty())
       QMessageBox::warning(w_, QObject::tr("Mirror recovery"),
@@ -1632,6 +1733,7 @@ void ModActions::start_mirrors(const QStringList &ids, MirrorAction action) {
     const auto &before = entries.at(index);
     const auto &row = rows.at(index);
     if (!row.isValid() || row.model() != w_->mod_model_ ||
+        w_->current_instance_root_ != instance ||
         w_->mods_dir_path() != mods_dir || w_->current_game_mods_dir() != game_mods ||
         row.row() != w_->mod_model_->row_of(before.id))
       return;
@@ -1651,10 +1753,11 @@ void ModActions::start_mirrors(const QStringList &ids, MirrorAction action) {
                           .arg(index + 1).arg(entries.size()));
   });
   QObject::connect(watcher, &QFutureWatcher<MirrorOutcome>::finished, watcher,
-                   [this, watcher, action, mods_dir, rows]() {
+                   [this, watcher, action, mods_dir, instance, rows]() {
     mirror_busy_ = false;
     watcher->deleteLater();
-    if (w_->mods_dir_path() != mods_dir || !rows.first().isValid())
+    if (w_->current_instance_root_ != instance || w_->mods_dir_path() != mods_dir ||
+        !rows.first().isValid())
       return;
     int failed = 0, absent = 0;
     for (int i = 0; i < watcher->future().resultCount(); ++i) {
@@ -1682,7 +1785,7 @@ void ModActions::start_mirrors(const QStringList &ids, MirrorAction action) {
   auto promise = std::make_shared<QPromise<MirrorOutcome>>();
   promise->start();
   watcher->setFuture(promise->future());
-  QThreadPool::globalInstance()->start([promise, entries, mods_dir, game_mods, action]() {
+  QThreadPool::globalInstance()->start([promise, entries, mods_dir, instance, game_mods, action]() {
     for (const auto &entry : entries) {
       MirrorOutcome outcome;
       try {
@@ -1690,8 +1793,8 @@ void ModActions::start_mirrors(const QStringList &ids, MirrorAction action) {
         if (!name.empty() && name == name.filename() && name != "." && name != ".." &&
             !entry.id.contains(QChar::Null))
           outcome.result = action == MirrorAction::Remove
-                               ? unmirror_single(entry, mods_dir, game_mods)
-                               : mirror_single(entry, mods_dir, game_mods, outcome);
+                               ? unmirror_single(entry, mods_dir, instance)
+                               : mirror_single(entry, mods_dir, instance, game_mods, outcome);
       } catch (const std::exception &error) {
         engine::Logger::instance().warn(std::string("Mirror failed: ") + error.what());
       }

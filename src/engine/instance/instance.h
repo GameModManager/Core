@@ -157,6 +157,10 @@ public:
   // when `value` is empty. Returns false on parse or I/O failure.
   bool write_key(const std::string &key, const std::string &value) const;
 
+  // Switching requires an existing, readable instance.
+  [[nodiscard]] bool save_active_profile(const std::string &name) const;
+  [[nodiscard]] bool save_toolbar_shortcuts(const std::vector<std::string> &paths) const;
+
   bool create_directories() const;
   bool write_toml() const;
   bool read_toml();
