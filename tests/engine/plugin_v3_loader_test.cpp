@@ -3,6 +3,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <filesystem>
+#include <random>
 #include <string>
 
 #ifndef GMM_V3_LOADER_FIXTURE_PATH
@@ -55,4 +56,35 @@ TEST_CASE("P3: version mismatch is refused cleanly", "[plugin_v3_loader]") {
   check(loader.plugins().empty(), "no plugin registered on refusal");
   // A non-existent path must also fail without crashing.
   check(!loader.load_plugin("/tmp/opencode/no_such_plugin.so"), "missing file refused");
+}
+
+TEST_CASE("Plugin discovery recovers from invalid directories and skips dangling entries",
+          "[plugin_v3_loader]") {
+  const auto root = fs::temp_directory_path() /
+                    ("gmm-discovery-" + std::to_string(std::random_device{}()));
+  REQUIRE(fs::create_directory(root));
+  struct Cleanup {
+    fs::path path;
+    ~Cleanup() {
+      std::error_code ec;
+      fs::remove_all(path, ec);
+    }
+  } cleanup{root};
+
+  PluginLoader loader;
+  const fs::path fixture = GMM_V3_LOADER_FIXTURE_PATH;
+  const auto plugin = root / fixture.filename();
+  fs::copy_file(fixture, plugin);
+  REQUIRE_FALSE(loader.load_directory(plugin.string()));
+  REQUIRE_FALSE(loader.load_directory((root / "missing").string()));
+  REQUIRE(loader.plugins().empty());
+
+#ifndef _WIN32
+  // Creating symlinks on Windows can require additional privileges.
+  fs::create_symlink(root / "absent", root / "dangling.so");
+#endif
+  REQUIRE(loader.load_directory(root.string()));
+  REQUIRE(loader.plugins().size() == 1);
+  REQUIRE(loader.plugins().front().games.size() == 2);
+  REQUIRE(loader.plugins().front().games.front().game_id == "V3Alpha");
 }

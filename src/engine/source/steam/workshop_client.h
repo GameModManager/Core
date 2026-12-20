@@ -59,8 +59,12 @@ public:
 private:
   void ensure_schema();
   std::optional<WorkshopItem> fetch_from_steam(int64_t workshop_id);
-  void save_to_cache(const WorkshopItem &item);
   void load_dead_ids();
+
+  // Caller holds mutex_ for cache access and request admission.
+  std::optional<WorkshopItem> get_cached_locked(int64_t workshop_id) const;
+  void save_to_cache(const WorkshopItem &item);
+  double prune_requests_locked() const;
 
   std::string db_path_;
   mutable std::mutex mutex_;
@@ -72,7 +76,7 @@ private:
   std::unordered_set<int64_t> dead_ids_;
 
   // Rate limiting: defaults 60 requests per hour, configurable.
-  std::vector<double> request_timestamps_;
+  mutable std::vector<double> request_timestamps_;
   int rate_limit_                     = 60;    // requests per window
   int rate_window_                    = 3600;  // seconds (1 window)
   static constexpr int RETRY_COOLDOWN = 3600;  // seconds before retrying a failed ID

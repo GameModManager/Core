@@ -94,6 +94,30 @@ def register(plugin: type[Plugin] | Plugin) -> None:
 
 # -- RegistrationContext -------------------------------------------------------
 
+class StageMod(int):
+    @property
+    def id(self) -> str: ...
+    @property
+    def name(self) -> str: ...
+    @property
+    def version(self) -> str: ...
+
+class StageInstance(int):
+    @property
+    def game_id(self) -> str: ...
+    @property
+    def display_name(self) -> str: ...
+
+class StageConflicts(int):
+    @property
+    def conflict_count(self) -> int: ...
+
+class StageProfile(int):
+    @property
+    def enabled_mods(self) -> tuple[str, ...]: ...
+
+_StageCallback = Callable[[StageMod, StageInstance, StageConflicts, StageProfile], bool]
+
 class RegistrationContext:
     """Context passed to a plugin's ``register()`` function (or
     :meth:`Plugin.features` / ``hooks`` / ``events``).
@@ -220,13 +244,15 @@ class RegistrationContext:
     # -- Stage / animation claims ----------------------------------------------
 
     def register_stage_claim(
-        self, stage_name: str, fn: Callable[..., bool], priority: int = 100,
+        self, stage_name: str, fn: _StageCallback, priority: int = 100,
     ) -> Self:
         """Claim exclusive ownership of a pipeline stage for this plugin's game.
 
-        ``fn`` is the bridge to the host stage pipeline. It receives opaque
-        integer handles (mod/instance/conflict_index/profile); see the
-        stage-claim bridge docs for the ABI. Highest priority wins for a
+        ``fn(mod, instance, conflicts, profile)`` runs synchronously. Views
+        are opaque integers with read-only fields. Check truthiness before
+        reading optional inputs (all except mod). Missing inputs and expired
+        views raise ValueError on field access. Copy needed values before
+        returning. Never dereference a token. Highest priority wins for a
         given (stage, game_id) pair. The engine falls back to generic
         logic if nothing claims it.
         """
@@ -236,7 +262,7 @@ class RegistrationContext:
         self,
         game_id: str = "",
         stage_name: str = "",
-        fn: Callable[..., bool] = ...,
+        fn: _StageCallback = ...,
         priority: int = 100,
     ) -> Self:
         """Claim exclusive ownership of a pipeline stage for any / specific game.
@@ -261,7 +287,12 @@ class RegistrationContext:
         """Register an animation file parser for the UI preview widget.
 
         ``fn(file_path, base_dir)`` returns a dict that the engine
-        converts into animation data (frames, layers, canvas size). The
+        converts into animation data, or None to decline. Supply positive
+        canvas_width and canvas_height and a nonempty frames list. Each layer
+        needs width, height and exactly width * height * 4 RGBA bytes (bytes
+        or a sequence of integers in 0..255). Dimensions are limited to 16384,
+        with at most 10000 frames, 65536 total layers and 256 MiB combined
+        layer and composited canvas storage per animation.
         ``extension`` is a documentation breadcrumb: the
         Game::Features::Registry keys this feature as
         ``(game_id, "animation_parser")`` with no extension discriminator,
@@ -286,26 +317,32 @@ class RegistrationContext:
 
     def register_diagnostics(
         self,
+        fn: Callable[..., str | list[str] | list[object]],
         game_id: str = "",
-        fn: Callable[[], str | list[str] | list[object]] | None = None,
     ) -> Self:
         """Register a diagnostics provider.
 
-        ``fn()`` is called with no arguments and returns either:
-          - a string / list[str] of short problem messages, or
-          - a list of problems, each a (short, full) tuple or a dict with
-            keys "short_description", "full_description",
-            "has_guided_fix" (int 0/1), and optionally "start_guided_fix"
-            (a callable invoked to fix it).
+        If the callable accepts one positional argument, the host registers
+        it only for Plugins tab rows, even if the argument is optional.
+        The tab calls ``fn(plugin_name)`` on a worker. Do not access widgets
+        or wait for the UI thread. Otherwise, a callable that accepts no
+        arguments is registered for the v2 registry, which calls ``fn()``.
+        To support both routes, register two separate callables.
+
+        Return a string, a list
+        of strings, or a list of problems. Each problem is a (short, full)
+        tuple or a dict with keys "short_description", "full_description",
+        "has_guided_fix" (int 0/1), and optionally "start_guided_fix"
+        (a callable invoked to fix it).
 
         ``game_id`` scopes the provider to one game ("" = this plugin's
-        game). Registered into both the v1 DiagnosticsRegistry and the v2
-        DiagnoseRegistry.
+        game).
         """
         ...
 
     def subscribe_event(
-        self, event_id: str, fn: Callable[[str, dict[str, str]], None]
+        self, event_id: str, fn: Callable[[str, dict[str, str]], None], *,
+        background: bool = False,
     ) -> Self:
         """Subscribe to a host event bus event (MO2 signal analogue).
 
@@ -332,8 +369,11 @@ class RegistrationContext:
           game_launched      {"exe", "args"}
           game_finished      {"exit_code"}
 
-        Handlers run on the emitting thread; keep them short and
-        non-blocking.
+        By default handlers run inline on the emitting thread. For slow,
+        thread-safe observers use background=True. One worker delivers these
+        in enqueue order. At 256 pending deliveries the host warns and drops
+        new observations. Do not access widgets or rely on completion before
+        dispatch returns. Pending work may be cancelled during unload.
         """
         ...
 
@@ -395,9 +435,8 @@ class RegistrationContext:
         """Register a virtual file overlay mapper.
 
         ``fn()`` returns a list of (source, target) virtual-path pairs that
-        the deploy pipeline turns into virtual file overlays. ``game_id``
-        scopes the mapper ("" = this plugin's game). Registered into the
-        FileMapperRegistry.
+        explicit registry callers can collect. Deployment does not apply
+        these mappings. An empty game ID selects this plugin's game.
         """
         ...
 
@@ -412,8 +451,10 @@ class RegistrationContext:
         ``fn(path, game_id)`` parses a save file and returns a dict with
         keys file_path, game_id, creation_time (int), pc_name, pc_level
         (int), pc_location, save_number (int), plugins (list[str]),
-        light_plugins (list[str]). Return None to decline. Higher priority
-        wins on resolve. Registered into the SaveParserRegistry.
+        light_plugins (list[str]). Each list may contain up to 1,048,576
+        entries. Exceeding either limit rejects the entire result.
+        Return None to decline. Higher priority wins on resolve.
+        Registered into the SaveParserRegistry.
         """
         ...
 
@@ -426,21 +467,24 @@ class RegistrationContext:
     ) -> Self:
         """Register a behavior-injection hook.
 
-        ``fn(tag, data)`` is fired at pipeline points (before_deploy,
-        after_scan, conflict_resolution) in priority order. Also stored as
-        game knowledge (data payload). Registered into the v2 HookRegistry.
+        ``fn(tag, payload)`` receives JSON text with event, game_id and count
+        for after_scan, before_deploy or conflict_resolution. Higher priorities
+        run first. Registration data is separate from the event payload.
+        Other tags have no automatic dispatch.
         """
         ...
 
     def register_preview(
-        self, extension: str, fn: Callable[[str], int]
+        self, extension: str, fn: Callable[[str], int | tuple[int, object] | None]
     ) -> Self:
         """Register a file preview generator.
 
-        ``fn(file_path)`` returns the raw QWidget* (e.g. obtained via
-        shiboken6.getCppPointer(widget)[0] when building the widget with
-        PySide6). The engine embeds the widget in the preview panel
-        exactly like a C plugin. Registered into the UI Registry.
+        Return a new unparented QWidget as (address, owner), e.g.
+        ``(shiboken6.getCppPointer(widget)[0], widget)``. The host keeps
+        that owner alive until destruction and adopts and deletes the widget.
+        Never reuse or delete an adopted widget. With a bare integer address
+        the plugin must retain its wrapper until the widget is destroyed.
+        Return None or 0 to decline.
         """
         ...
 

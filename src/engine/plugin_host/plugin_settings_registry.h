@@ -44,6 +44,10 @@ class PluginSettingsRegistry {
 public:
   static PluginSettingsRegistry &instance();
 
+  // Both registration functions take canonical basenames. Names and keys
+  // must be nonempty UTF-8 path components without slashes or backslashes.
+  static bool valid_component(const std::string &value);
+
   // Register plain key:value settings (v2 register_settings). keys[i] pairs
   // with values[i] (the default); count = pair count. NULL keys/values or
   // count = 0 = no-op.
@@ -81,7 +85,7 @@ public:
 private:
   PluginSettingsRegistry() = default;
 
-  // Resolve a plugin id (basename or alias) to the canonical basename used as
+  // Caller holds mutex_. Resolve a plugin id (basename or alias) to the canonical basename used as
   // the QSettings key prefix. Unknown ids pass through unchanged.
   std::string resolve(const std::string &plugin_id) const;
 
@@ -97,7 +101,9 @@ private:
 
 // Host callbacks exposed to plugins at runtime (C ABI). A plugin may dlsym
 // these from the engine and call them outside registration to read/write its
-// own settings. Returned string is engine-owned; the plugin must copy it.
+// own settings. Returned string is engine-owned; copy it before the
+// next get on this thread or thread exit. The ABI supplies no caller identity,
+// so names separate storage but cannot authenticate plugins.
 //
 // There is no secret setting type: whatever a plugin passes here is persisted
 // verbatim as plaintext in the QSettings file (GameModManager.conf, mode 0644

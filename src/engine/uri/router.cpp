@@ -1,9 +1,11 @@
 #include "engine/uri/router.h"
+#include "engine/network/network_manager.h"
 
 #include "engine/source/download/manager.h"
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cstddef>
 #include <cstring>
 #include <string>
@@ -14,206 +16,103 @@ namespace engine::Uri {
 
 namespace {
 
-  // Path segment content up to the first '?' or '&' - nxm links carry the query
-  // string on whatever segment the site appended it to.
-  std::string segment_value(const std::string &segment) {
-    const auto cut = segment.find_first_of("?&");
-    return cut == std::string::npos ? segment : segment.substr(0, cut);
+  bool positive_number(const std::string &text, int64_t &out) {
+    int64_t value = 0;
+    const auto end = text.data() + text.size();
+    const auto result = std::from_chars(text.data(), end, value);
+    if (result.ec != std::errc{} || result.ptr != end || value <= 0)
+      return false;
+    out = value;
+    return true;
   }
 
 }  // namespace
 
+bool NxmLink::valid() const {
+  return !nexus_domain.empty() &&
+         nexus_domain.find_first_not_of(
+             "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") ==
+             std::string::npos;
+}
+
 NxmLink Router::parse(const std::string &url) {
   NxmLink link;
   link.full_url = url;
-
-  // Expected:
-  // nxm://<domain>/mods/<mod_id>/files/<file_id>?key=...&expire=...&user_id=... Or:
-  // nxm://<domain>/mods/<mod_id>/files/<file_id>&key=... The domain is everything after
-  // "nxm://" and before the first '/'
-  // Collections instead carry "nxm://<domain>/collections/<id>/revisions/<n>".
-
   const std::string prefix = "nxm://";
-  if (url.size() <= prefix.size())
-    return link;
-  if (url.substr(0, prefix.size()) != prefix)
+  if (url.compare(0, prefix.size(), prefix) != 0)
     return link;
 
-  auto rest = url.substr(prefix.size());
-
-  // Tolerate an empty authority re-serialized as a leading slash by browser
-  // / portal layers: "nxm:///game/mods/..." is the same link as
-  // "nxm://game/mods/...". Strip any leading slashes.
-  while (rest.size() > 1 && rest[0] == '/')
-    rest.erase(0, 1);
-
-  // Extract domain (up to first '/' or '?')
-  auto domain_end = rest.find_first_of("/?");
-  if (domain_end == std::string::npos) {
-    // Just a domain, no path - e.g. "nxm://isaac"
-    link.nexus_domain = rest;
+  // Allow browser/portal reserialization as nxm:///game/... . Split before
+  // decoding so a slash or ampersand in a signed key cannot become a path.
+  const auto start = url.find_first_not_of('/', prefix.size());
+  if (start == std::string::npos)
     return link;
-  }
-  link.nexus_domain = rest.substr(0, domain_end);
-  if (link.nexus_domain.empty())
-    return link;
-
-  auto path = rest.substr(domain_end + 1);
-
-  // The Nexus site emits "nxm://nexus/<game-domain>/mods/...": the literal
-  // authority "nexus" is not a game domain, the real one follows it.
-  if (rest.substr(0, domain_end) == "nexus") {
-    auto second_end = path.find_first_of("/?");
-    if (second_end != std::string::npos) {
-      auto second = path.substr(0, second_end);
-      if (second != "mods" && second != "files" && second != "collections") {
-        link.nexus_domain = second;
-        path              = path.substr(second_end + 1);
-      }
-    }
-  }
-
-  // Parse path segments: mods/<mod_id>/files/<file_id>
-  // Split on '/' and walk pairs
+  const auto query = url.find_first_of("?&", start);
+  const auto path = url.substr(start, query - start);
   std::vector<std::string> segments;
   size_t pos = 0;
   while (pos < path.size()) {
-    auto slash = path.find('/', pos);
-    if (slash == std::string::npos) {
-      segments.push_back(path.substr(pos));
-      break;
-    }
+    const auto slash = path.find('/', pos);
     segments.push_back(path.substr(pos, slash - pos));
+    if (slash == std::string::npos)
+      break;
     pos = slash + 1;
   }
+  if (segments.empty())
+    return link;
 
-  // Look for "mods" keyword and extract mod_id after it
-  for (size_t i = 0; i + 1 < segments.size(); ++i) {
-    if (segments[i] == "mods") {
-      try {
-        link.mod_id = std::stoll(segments[i + 1]);
-      } catch (...) {
-      }
-      break;
-    }
-  }
+  size_t i = 0;
+  // Site links may wrap the game domain in a literal nexus authority.
+  if (segments[0] == "nexus" && segments.size() > 2 && segments[1] != "mods" &&
+      segments[1] != "files" && segments[1] != "collections")
+    ++i;
+  link.nexus_domain = segments[i++];
+  if (!link.valid())
+    return {};
 
-  // Look for "files" keyword and extract file_id after it
-  for (size_t i = 0; i + 1 < segments.size(); ++i) {
-    if (segments[i] == "files") {
-      try {
-        link.file_id = std::stoll(segment_value(segments[i + 1]));
-      } catch (...) {
-      }
-      break;
-    }
-  }
-
-  // Collection links: "collections/<id>/revisions/<n>". The revision is
-  // optional - the Nexus API resolves a missing one to the latest published
-  // revision - so an absent or unparsable number leaves it at 0. A garbage
-  // number stays 0 too: callers that must not guess compare against the
-  // revision segment themselves.
-  for (size_t i = 0; i < segments.size(); ++i) {
-    if (segments[i] != "collections")
-      continue;
+  const auto count = segments.size() - i;
+  if (count && segments[i] == "collections") {
     link.is_collection = true;
-    if (i + 1 < segments.size())
-      link.collection_id = segment_value(segments[i + 1]);
-    if (i + 3 < segments.size() && segments[i + 2] == "revisions") {
-      try {
-        const long long rev = std::stoll(segment_value(segments[i + 3]));
-        if (rev > 0)
-          link.collection_revision = rev;
-      } catch (...) {
-      }
+    if (count >= 2)
+      link.collection_id = segments[i + 1];
+    // Preserve the collection identity for diagnostics, but never treat a
+    // malformed pin as an omitted one (latest revision).
+    if (count != 2 &&
+        (count != 4 || segments[i + 2] != "revisions" ||
+         !positive_number(segments[i + 3], link.collection_revision))) {
+      link.nexus_domain.clear();
+      return link;
     }
-    break;
+  } else if (count) {
+    // Legacy mod-only links are recognized for the no-file dialog.
+    if ((count != 2 && count != 4) || segments[i] != "mods" ||
+        !positive_number(segments[i + 1], link.mod_id))
+      return {};
+    if (count == 4 && (segments[i + 2] != "files" ||
+                       !positive_number(segments[i + 3], link.file_id)))
+      return {};
   }
 
-  // Parse query parameters: key=..., expire=..., user_id=...
-  auto qpos = path.find('?');
-  if (qpos == std::string::npos) {
-    // Also check for '&' in the file_id segment (nxm uses both ? and &)
-    for (const auto &seg : segments) {
-      auto amp = seg.find('&');
-      if (amp != std::string::npos) {
-        // Parse from here
-        auto query = seg.substr(amp + 1);
-        // Also check previous segments for '?'
-        // Actually, let's just find the query string in the full path
-        break;
-      }
+  if (query == std::string::npos)
+    return link;
+  pos = query;
+  while (pos < url.size()) {
+    pos += url.compare(pos, 5, "&amp;") == 0 ? 5 : 1;
+    const auto amp = url.find('&', pos);
+    const auto pair = url.substr(pos, amp - pos);
+    const auto eq = pair.find('=');
+    const auto name = pair.substr(0, eq);
+    if (name == "key" || name == "expire" || name == "expires" || name == "user_id") {
+      if (eq == std::string::npos)
+        return {};
+      const auto value = engine::download::percent_decode(pair.substr(eq + 1));
+      if (name == "key")
+        link.key = value;
+      else if (!positive_number(value, name == "user_id" ? link.user_id : link.expire))
+        return {};
     }
+    pos = amp;
   }
-
-  // Find query string - could start with '?' or be embedded with '&'
-  {
-    std::string query;
-    auto q1 = url.find('?');
-    if (q1 != std::string::npos) {
-      query = url.substr(q1 + 1);
-    } else {
-      // nxm links sometimes use & without ? - find "key=" anywhere
-      auto key_pos = url.find("key=");
-      if (key_pos != std::string::npos) {
-        // Walk backwards to find the delimiter before "key="
-        while (key_pos > 0 && url[key_pos - 1] != '?' && url[key_pos - 1] != '&') {
-          --key_pos;
-        }
-        if (key_pos > 0)
-          query = url.substr(key_pos);
-      }
-    }
-
-    // Parse key=value pairs separated by '&' or '&amp;'
-    auto parse_kv = [&](const std::string &qs) {
-      size_t p = 0;
-      while (p < qs.size()) {
-        auto eq = qs.find('=', p);
-        if (eq == std::string::npos)
-          break;
-        auto amp = qs.find_first_of("&", eq + 1);
-        auto val = (amp != std::string::npos) ? qs.substr(eq + 1, amp - eq - 1)
-                                              : qs.substr(eq + 1);
-
-        auto key = qs.substr(p, eq - p);
-        // Strip HTML entities
-        auto strip = [](std::string s) {
-          auto pos = s.find("&amp;");
-          while (pos != std::string::npos) {
-            s.replace(pos, 5, "&");
-            pos = s.find("&amp;", pos + 1);
-          }
-          return s;
-        };
-        key = strip(key);
-        val = strip(val);
-
-        if (key == "key")
-          link.key = val;
-        else if (key == "expire" || key == "expires") {
-          try {
-            link.expire = std::stoll(val);
-          } catch (...) {
-          }
-        } else if (key == "user_id") {
-          try {
-            link.user_id = std::stoll(val);
-          } catch (...) {
-          }
-        }
-
-        if (amp != std::string::npos)
-          p = amp + 1;
-        else
-          break;
-      }
-    };
-    if (!query.empty())
-      parse_kv(query);
-  }
-
   return link;
 }
 
@@ -271,23 +170,6 @@ std::string Router::normalize_modl_game_id(const std::string &host) {
   return lower;  // passthrough (lowercased) - caller decides if it matches a plugin
 }
 
-// ponytail: only_ascii - case-insensitive ASCII compare via the two-arg form
-// of std::equal. Rejects HTTPS://, Https://, etc. without a temporary copy.
-static bool istarts_with_ascii(const std::string &s, const char *prefix) {
-  const std::size_t n = std::strlen(prefix);
-  if (s.size() < n)
-    return false;
-  for (std::size_t i = 0; i < n; ++i) {
-    if (static_cast<unsigned char>(s[i]) != static_cast<unsigned char>(prefix[i])) {
-      // Allow case-insensitive only for the scheme letters [A-Za-z]
-      const unsigned char a = static_cast<unsigned char>(s[i]);
-      const unsigned char b = static_cast<unsigned char>(prefix[i]);
-      if (std::tolower(a) != std::tolower(b))
-        return false;
-    }
-  }
-  return true;
-}
 
 ModlLink Router::parse_modl(const std::string &url) {
   ModlLink link;
@@ -358,7 +240,7 @@ ModlLink Router::parse_modl(const std::string &url) {
     decoded.resize(h);
   // Case-insensitive on the scheme (RFC 3986 says schemes are ASCII
   // case-insensitive; HTTPS:// is valid even if every site emits lower).
-  if (!istarts_with_ascii(decoded, "https://"))
+  if (!network::valid_download_url(decoded))
     return link;
   link.direct_url = std::move(decoded);
   return link;

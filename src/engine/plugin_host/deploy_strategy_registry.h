@@ -1,6 +1,8 @@
 #pragma once
 
 #include <filesystem>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -30,7 +32,8 @@ public:
                          GmmRemoveFnV2 remove_fn, void *user_data,
                          const std::string &plugin_path);
 
-  // Get the provider for a game (or nullptr if none registered).
+  // Borrowed metadata snapshot until the next lookup on this thread.
+  // Use the registry operations below to invoke callbacks safely during unload.
   [[nodiscard]] const DeployStrategyProvider *
   get_provider(const std::string &game_id) const;
 
@@ -54,6 +57,9 @@ public:
 private:
   DeployStrategyRegistry() = default;
 
+  std::optional<DeployStrategyProvider> snapshot(const std::string &game_id) const;
+
+  mutable std::mutex mutex_;
   std::vector<DeployStrategyProvider> providers_;
 };
 

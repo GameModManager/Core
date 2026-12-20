@@ -246,6 +246,11 @@ namespace Source {
   }
 
   bool InstallationManager::execute(Mod &mod, PipelineContext &ctx) {
+    // Honor cancellation before preparing the installation.
+    if (ctx.should_abort && ctx.should_abort()) {
+      ctx.canceled = true;
+      return false;
+    }
     // Standalone callers can supply a borrowed tree. Only freshly extracted
     // scratch may be moved or removed.
     auto staging_dir = ctx.extraction_scratch;
