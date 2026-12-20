@@ -518,6 +518,9 @@ static LaunchResult do_launch(const LaunchParams &params) {
         pid = OverlayFsLauncher::launch(
             proton, params.game_dir, capture_dir, ovl_args, params.extra_lowerdirs,
             params.bind_mount_source, params.bind_mount_target, work_dir);
+      } else if (!params.proton_runner.empty()) {
+        return launch_failure("The selected Proton runner could not be found: " +
+                              params.proton_runner);
       } else {
         Logger::instance().warn("OverlayFS: .exe but no Proton found, skipping");
       }
