@@ -121,8 +121,8 @@ namespace redaction {
 
 // Parse the Retry-After response header (seconds OR HTTP-date) into a
 // millisecond delay. Returns 0 when the header is missing, unparseable, or
-// negative. Shared with the nexus_v2 GraphQL client so 429 backoff honors
-// the server-provided delay exactly once.
+// expired. Saturates at 24 hours. Callers must stop retrying if the delay
+// exceeds their wait budget.
 int parse_retry_after_ms(const std::string &response_headers);
 
 // -----------------------------------------------------------------------------
@@ -157,8 +157,12 @@ using Headers = std::vector<std::string>;
 // reach into QSettings. All fields have safe defaults.
 struct NetworkOptions {
   bool offline_mode = false;
-  bool use_proxy    = false;
-  std::string proxy_host;  // e.g. "127.0.0.1"
+  // Without an explicit proxy, libcurl inherits proxy environment variables.
+  // NO_PROXY still applies with an explicit proxy. No separate credentials
+  // are configured here.
+  bool use_proxy = false;
+  std::string proxy_host;  // Optional scheme and port, e.g. socks5://[::1]:1080
+  // Used only when proxy_host omits the port.
   int proxy_port = 8080;
   // Max concurrent downloads (Network:: download paths + PipelineWorker).
   // 0 = legacy 2-slot behaviour (matches the previous PipelineWorker
@@ -417,15 +421,6 @@ private:
 
   std::atomic<std::uint64_t> next_id_{1};
   NetworkOptions opts_;
-
-  // libcurl share handle: keeps DNS cache, TLS session cache, and
-  // connection pool across easy handles. Created once per Manager.
-  CURLSH *share_ = nullptr;
-
-  // Per-data-kind mutexes for the share handle's lock callbacks (DNS,
-  // SSL session, connection). curl_share_setopt only stores a single
-  // userdata pointer, so we point it at this map of mutexes.
-  mutable std::unordered_map<int, std::mutex> share_locks_;
 
   // H2: cancel_all() previously flipped an atomic<bool> and never reset
   // it, which permanently blocked every subsequent request() /
