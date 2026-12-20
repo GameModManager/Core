@@ -30,8 +30,7 @@ namespace ui {
 class FetchRunner : public QObject {
   Q_OBJECT
 public:
-  explicit FetchRunner(QObject *parent = nullptr);
-  ~FetchRunner();
+  FetchRunner();
 
   // Cooperative pause flag, polled by the transfer callback. Written from the
   // worker thread (dispatch/pause), read from this runner's thread.
@@ -44,10 +43,6 @@ public:
   // True while this slot has a download assigned. Read/written only on the
   // worker thread (dispatch selects free slots, fetch_finished frees them).
   std::atomic_bool &busy() { return busy_; }
-
-  // quit() the slot thread and wait for the in-flight transfer to
-  // abort. Called from the worker's destructor / stop path.
-  void stop();
 
 public slots:
   // Run one fetch (download only): produces the archive in the instance
@@ -78,7 +73,6 @@ signals:
 
 private:
   std::unique_ptr<engine::Pipeline> fetch_pipeline_;
-  QThread *thread_ = nullptr;
   std::atomic_bool cancel_flag_{false};
   std::atomic_bool discard_partial_{false};
   std::atomic_bool busy_{false};
@@ -95,8 +89,9 @@ public:
 
   explicit PipelineWorker(QObject *parent = nullptr);
   ~PipelineWorker();
+
+  // Thread-safe. Do not reset cancellation when dispatching another slot.
   void request_stop();
-  void drain_fetches();
 
   void set_pipeline(std::unique_ptr<engine::Pipeline> pipeline);
   void set_context(engine::PipelineContext ctx);
@@ -128,18 +123,18 @@ public slots:
   // downloads run on the fetch pool (kMaxConcurrentDownloads transfers in
   // parallel); excess downloads queue until a slot frees.
   void download_mod(const std::string &id, const engine::Uri::NxmLink &link,
-                    const std::string &game_id, const std::string &mods_dir);
+                    const std::string &mods_dir);
   void download_mod_to(const std::string &id, const engine::Uri::NxmLink &link,
-                       const std::string &game_id, const std::string &mods_dir,
+                       const std::string &mods_dir,
                        const std::filesystem::path &downloads_dir);
 
   // Download only, by pre-assembled URL (LoversLab and other no-API sites).
   // The provider fetches mod.download_url with the configured session
   // cookie. Same pause/progress/resume contract as download_mod.
   void download_mod_url(const std::string &id, const std::string &url,
-                        const std::string &game_id, const std::string &mods_dir);
+                        const std::string &mods_dir);
   void download_mod_url_to(const std::string &id, const std::string &url,
-                           const std::string &game_id, const std::string &mods_dir,
+                           const std::string &mods_dir,
                            const std::filesystem::path &downloads_dir);
 
   // Download only, via a modl:// link (mod.pub / MO2 modlhandler). The
@@ -148,9 +143,9 @@ public slots:
   // section. Same pause/progress/resume contract as download_mod_url.
   // Not gated by the Nexus one-at-a-time rule.
   void download_modl(const std::string &id, const engine::Uri::ModlLink &link,
-                     const std::string &game_id, const std::string &mods_dir);
+                     const std::string &mods_dir);
   void download_modl_to(const std::string &id, const engine::Uri::ModlLink &link,
-                        const std::string &game_id, const std::string &mods_dir,
+                        const std::string &mods_dir,
                         const std::filesystem::path &downloads_dir);
 
   // Request a pause of an in-flight download (cooperative: the transfer
@@ -219,6 +214,10 @@ signals:
   void all_done();
 
 private:
+  friend class PipelineThread;
+  void drain_fetches();
+  std::atomic_bool stopping_{false};
+
   struct PendingDownload {
     std::string id;
     engine::Mod mod;
@@ -240,7 +239,9 @@ private:
   engine::PipelineContext ctx_;
   // Fetch pool. Each runner has its own pipeline + thread; downloads fan out
   // over these and the worker thread itself never blocks on a transfer.
-  std::vector<std::unique_ptr<FetchRunner>> runners_;
+  // Thread controllers are children of this worker. Each thread deletes
+  // its runner on finished, in the runner's own event loop.
+  std::vector<FetchRunner *> runners_;
   std::size_t next_runner_ = 0;
   // Downloads that arrived while every slot was busy, FIFO.
   std::deque<PendingDownload> pending_;
@@ -250,7 +251,6 @@ private:
   // ids of Nexus downloads currently in flight (source_type == "nexus").
   // Worker-thread-only, same as running_. Drives the one-at-a-time rule.
   std::unordered_set<std::string> nexus_in_flight_;
-  std::atomic_bool stopping_{false};
   // Settings mirror (Settings::nexus_queue_downloads), pushed by the owner.
   // Defaults ON so a pool used without an explicit push still queues.
   std::atomic_bool nexus_queue_downloads_{true};

@@ -23,6 +23,7 @@
 #include <QSplitter>
 #include <QStatusBar>
 #include <QTableWidget>
+#include <QScopedValueRollback>
 #include <QTimer>
 #include <QToolBar>
 #include <QTreeWidget>
@@ -254,6 +255,38 @@ void SettingsController::set_game_info(const std::string &game_id,
                                        const std::string &profile_name,
                                        const std::filesystem::path &game_dir,
                                        const std::filesystem::path &instance_root) {
+  if (switching_)
+    return;
+  activate_live(game_id, game_display_name, profile_name, game_dir, instance_root);
+}
+
+bool SettingsController::activate_live(std::string game_id, std::string display_name,
+                                       std::string profile, std::filesystem::path game_dir,
+                                       std::filesystem::path root, std::string selected) {
+  if (w_->close_confirmed_ || w_->draining_pipeline_ ||
+      w_->install_pending_ || w_->downloads_->restart_pending())
+    return false;
+
+  // Keep the old tab and paths bound until its last callback has persisted.
+  return w_->downloads_->pause_active_for_restart([=, this] {
+    if (w_->close_confirmed_ || w_->install_pending_ || w_->locked_pid_ >= 0)
+      return false;
+    QScopedValueRollback<bool> switching(switching_, true);
+    const auto previous_generation = instance_generation_;
+    apply_game_info(game_id, display_name, profile, game_dir, root);
+    if (instance_generation_ == previous_generation)
+      return false;
+    if (!selected.empty())
+      engine::write_last_instance(selected);
+    return true;
+  });
+}
+
+void SettingsController::apply_game_info(const std::string &game_id,
+                                         const std::string &game_display_name,
+                                         const std::string &profile_name,
+                                         const std::filesystem::path &game_dir,
+                                         const std::filesystem::path &instance_root) {
   auto instance = engine::Instance::from_root(instance_root);
   engine::Instance::Paths paths;
   if (!instance_root.empty() && !load_paths(w_, instance, paths))
@@ -264,13 +297,17 @@ void SettingsController::set_game_info(const std::string &game_id,
     save_app_state();
 
   ++w_->instance_generation_;
+  // Invalidate credential reads suspended in a nested GUI event loop.
+  ++instance_generation_;
   // Clear previous instance state before switching
   w_->console_->clear();
   w_->downloads_->hide_install_progress();
   w_->toolbar_->clear_exec_buttons();
   w_->toolbar_shortcut_paths_.clear();
   w_->right_panel_->exec_controls()->clear_executables();
-  w_->nxm_links_.clear();  // NXM links are instance-scoped
+  w_->nxm_links_.clear();
+  w_->modl_links_.clear();
+  w_->url_downloads_.clear();
 
   // The Data tab is the one right-panel tab that survives a switch (the
   // lazy tabs are deleted and rebuilt by set_game below): drop the previous
@@ -486,27 +523,27 @@ void SettingsController::set_game_info(const std::string &game_id,
                const std::filesystem::path &content_root,
                const std::string &suggested_name, const std::string &previous_choices) {
           return w_->downloads_->run_install_prompt([&] {
-          auto &s = Settings::instance();
-          // FOMOD wizard behavior comes from the FomodInstaller plugin's
-          // declared settings (register_settings_tab), which render inline
-          // under Plugins > FOMOD Installer. Fall back to the legacy core
-          // keys when the plugin isn't loaded.
-          bool always_restore = s.always_restore_fomod_choices();
-          bool show_images    = s.show_fomod_images();
-          if (w_->plugin_loader_) {
-            for (const auto &p : w_->plugin_loader_->plugins()) {
-              if (p.settings_tab.title != "FOMOD")
-                continue;
-              const QString basename = QString::fromStdString(
-                  std::filesystem::path(p.path).filename().string());
-              always_restore =
-                  s.plugin_setting(basename, "Restore previous choices", "1") == "1";
-              show_images = s.plugin_setting(basename, "Show FOMOD images", "1") == "1";
-              break;
+            auto &s = Settings::instance();
+            // FOMOD wizard behavior comes from the FomodInstaller plugin's
+            // declared settings (register_settings_tab), which render inline
+            // under Plugins > FOMOD Installer. Fall back to the legacy core
+            // keys when the plugin isn't loaded.
+            bool always_restore = s.always_restore_fomod_choices();
+            bool show_images    = s.show_fomod_images();
+            if (w_->plugin_loader_) {
+              for (const auto &p : w_->plugin_loader_->plugins()) {
+                if (p.settings_tab.title != "FOMOD")
+                  continue;
+                const QString basename = QString::fromStdString(
+                    std::filesystem::path(p.path).filename().string());
+                always_restore =
+                    s.plugin_setting(basename, "Restore previous choices", "1") == "1";
+                show_images = s.plugin_setting(basename, "Show FOMOD images", "1") == "1";
+                break;
+              }
             }
-          }
-          return ui::ask_fomod(view_model, content_root, suggested_name,
-                               previous_choices, always_restore, show_images, w_);
+            return ui::ask_fomod(view_model, content_root, suggested_name,
+                                 previous_choices, always_restore, show_images, w_);
           });
         };
 
@@ -685,8 +722,10 @@ void SettingsController::set_game_info(const std::string &game_id,
     engine::TraceRecorder::instance().declare_flow("install", "Mod install pipeline",
                                                    std::move(flow_stages));
 
-    w_->pipeline_thread_->worker()->set_pipeline(std::move(pipeline));
-    w_->pipeline_thread_->worker()->set_context(ctx);
+    if (auto *worker = w_->pipeline_worker()) {
+      worker->set_pipeline(std::move(pipeline));
+      worker->set_context(ctx);
+    }
 
     // Keep strategy alive for the lifetime of w_ session
     w_->deploy_strategy_ = std::move(deploy_strategy);
@@ -1442,8 +1481,8 @@ void SettingsController::apply_settings_changes() {
     dt->apply_compact_style();
   // The Nexus queue-downloads setting may have changed in the dialog: push
   // the new value into the fetch pool.
-  w_->pipeline_thread_->worker()->set_nexus_queue_downloads(
-      Settings::instance().nexus_queue_downloads());
+  if (auto *worker = w_->pipeline_worker())
+    worker->set_nexus_queue_downloads(Settings::instance().nexus_queue_downloads());
   // Network-affecting settings (offline_mode, use_proxy, proxy_host/port)
   // flow through here too - push them into the Network:: gateway so the
   // next request / download sees the new values.
@@ -1560,6 +1599,10 @@ bool SettingsController::create_new_instance() {
   if (Settings::instance().instance_creation_wizard()) {
     return create_instance_wizard(nullptr);
   }
+  if (switching_ || w_->close_confirmed_ || w_->draining_pipeline_ ||
+      w_->downloads_->restart_pending() || w_->install_pending_ || w_->locked_pid_ >= 0)
+    return false;
+  QScopedValueRollback<bool> switching(switching_, true);
   auto instances_dir = engine::default_instances_dir();
 
   std::vector<engine::DetectedGame> installed_games;
@@ -1646,17 +1689,17 @@ bool SettingsController::create_new_instance() {
     return false;
   }
 
-  engine::write_last_instance(inst.info().root.filename().string());
-  Settings::instance().ensure_modlist_column_defaults(
-      QString::fromStdString(inst.info().root.filename().string()));
-  set_game_info(chosen.game_id, chosen.display_name, "Default", chosen.install_path,
-                inst.info().root);
-  engine::Logger::instance().debug("Created and switched to instance: " +
-                                   inst.info().root.filename().string());
-  return true;
+  const auto selected = inst.info().root.filename().string();
+  Settings::instance().ensure_modlist_column_defaults(QString::fromStdString(selected));
+  return activate_live(chosen.game_id, chosen.display_name, "Default",
+                       chosen.install_path, inst.info().root, selected);
 }
 
 bool SettingsController::create_instance_wizard(const GameEntry *preselected) {
+  if (switching_ || w_->close_confirmed_ || w_->draining_pipeline_ ||
+      w_->downloads_->restart_pending() || w_->install_pending_ || w_->locked_pid_ >= 0)
+    return false;
+  QScopedValueRollback<bool> switching(switching_, true);
   if (!w_->tab_mode_->close_instance_options_for_switch())
     return false;
   ui::InstanceCreationWizard dlg(w_->plugin_loader_, w_, preselected);
@@ -1674,13 +1717,10 @@ bool SettingsController::create_instance_wizard(const GameEntry *preselected) {
   if (inst.info().root.empty() || !inst.read_toml() || !checked_paths(w_, inst))
     return false;
 
-  engine::write_last_instance(inst.info().root.filename().string());
   Settings::instance().ensure_modlist_column_defaults(created);
-  set_game_info(inst.info().game_id, inst.info().display_name, "Default",
-                inst.info().game_dir, inst.info().root);
-  engine::Logger::instance().debug("Created and switched to instance (wizard): " +
-                                   created.toStdString());
-  return true;
+  return activate_live(inst.info().game_id, inst.info().display_name, "Default",
+                       inst.info().game_dir, inst.info().root,
+                       inst.info().root.filename().string());
 }
 
 namespace {
@@ -1921,6 +1961,10 @@ void SettingsController::export_modpack() {
 }
 
 bool SettingsController::switch_to_instance(const QString &name) {
+  if (switching_ || w_->close_confirmed_ || w_->draining_pipeline_ ||
+      w_->downloads_->restart_pending() || w_->install_pending_)
+    return false;
+  QScopedValueRollback<bool> switching(switching_, true);
   auto selected = name.toStdString();
   if (selected.empty())
     return false;
@@ -1981,13 +2025,14 @@ bool SettingsController::switch_to_instance(const QString &name) {
   // set forces a restart (the already-loaded plugin set cannot hot-swap).
   const auto plan =
       ui::instance_switch_plan(w_->current_instance_root_, inst.info().root);
+  const auto activate = [&] {
+    return activate_live(game_id, display_name, "Default", info.game_dir,
+                         inst.info().root, selected);
+  };
   if (plan == ui::InstanceSwitch::Live) {
     if (!w_->tab_mode_->close_instance_options_for_switch())
       return false;
-    engine::write_last_instance(selected);
-    set_game_info(game_id, display_name, "Default", info.game_dir, inst.info().root);
-    engine::Logger::instance().debug("Switched to instance: " + selected);
-    return true;
+    return activate();
   }
 
   // MO2 U044 parity (Workspace-nef3): confirm the restart instead of
@@ -2010,11 +2055,7 @@ bool SettingsController::switch_to_instance(const QString &name) {
           return false;
         engine::Logger::instance().info("Per-instance settings differ for " + selected +
                                         " - continuing without restart");
-        engine::write_last_instance(selected);
-        set_game_info(game_id, display_name, "Default", info.game_dir,
-                      inst.info().root);
-        engine::Logger::instance().debug("Switched to instance: " + selected);
-        return true;
+        return activate();
       }
     } else if (reply != QMessageBox::Yes) {
       return false;  // Cancel or closed: stay on the current instance
@@ -2025,28 +2066,20 @@ bool SettingsController::switch_to_instance(const QString &name) {
   engine::Logger::instance().info("Switching to instance " + selected +
                                   " - restarting to apply");
 
-  // In-flight downloads must survive the restart, not be cancelled: pause
-  // them (the partial is kept and the link is persisted, so the row comes
-  // back resumable). If they cannot be paused cleanly, refuse the switch -
-  // silently cancelling them would lose the user's progress.
-  if (!w_->downloads_->pause_active_for_restart())
-    return false;
-
-  // Mark the close as a restart so minimize-to-tray cannot swallow it
-  // (closeEvent would otherwise hide the window and nothing would switch),
-  // then close: it persists app state and the download manifest, and lets
-  // the user veto (active downloads). A vetoed close aborts the switch and
-  // stays on the current instance.
-  w_->begin_restart();
-  if (!w_->close())
-    return false;  // vetoed: stay on the current instance
-  engine::write_last_instance(selected);
-  if (restart_hook_) {
-    restart_hook_({"--instance", QString::fromStdString(selected)});
+  // Keep the original target across asynchronous pause acknowledgements.
+  // Only an accepted close may change the next launch's instance.
+  return w_->downloads_->pause_active_for_restart([this, selected]() {
+    w_->begin_restart();
+    if (!w_->close())
+      return false;
+    engine::write_last_instance(selected);
+    const QStringList args{"--instance", QString::fromStdString(selected)};
+    if (restart_hook_)
+      restart_hook_(args);
+    else
+      ui::restart_application(args);
     return true;
-  }
-  ui::restart_application({"--instance", QString::fromStdString(selected)});
-  return true;
+  });
 }
 
 void SettingsController::refresh_recent_instances() {

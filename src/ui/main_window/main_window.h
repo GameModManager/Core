@@ -344,7 +344,7 @@ private:
   // instance is loaded; lives at the top of the main area.
   GamePathBanner *game_path_banner_    = nullptr;
   QPointer<QWidget> close_after_modal_;
-  bool draining_pipeline_ = false;
+  bool install_pending_ = false;
   PipelineThread *pipeline_thread_     = nullptr;
   engine::GameKnowledge *knowledge_    = nullptr;
   engine::PluginLoader *plugin_loader_ = nullptr;
@@ -704,6 +704,8 @@ private:
   // window, so the subscription has to be dropped in the destructor or a
   // dispatch during shutdown would call through a dangling pointer.
   uint64_t game_finished_sub_ = 0;
+  bool draining_pipeline_ = false;
+  bool close_confirmed_   = false;
   // Set for the duration of a deliberate shutdown (tray Quit). Keeps
   // closeEvent from treating the shutdown as a close-to-tray request, and
   // still routes it through the normal close path so the manifest, settings
