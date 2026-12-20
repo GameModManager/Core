@@ -52,7 +52,7 @@ struct ChoiceValidation {
 
 // Pure per-group validation of picks against choice groups. Unknown group
 // ids and non-member picks are reported as diagnostics and excluded from
-// the per-group counts; they do not fail validation on their own.
+// the per-group counts. Either fails validation. Repeated picks count once.
 [[nodiscard]] ChoiceValidation
 validate_choice_groups(const std::vector<ChoiceGroup> &groups,
                        const ChoicePicks &picks);

@@ -1,13 +1,24 @@
 #pragma once
 
-#include <atomic>
+#include "engine/pipeline/pipeline.h"
+
 #include <QObject>
 #include <QString>
 #include <QStringList>
+#include <QThread>
+#include <QTimer>
 #include <filesystem>
+#include <functional>
+#include <memory>
+#include <set>
 #include <string>
+#include <type_traits>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "ui/main_window/main_window.h"
+
+class QThread;
 
 namespace engine {
 class ModMeta;
@@ -25,6 +36,9 @@ class DownloadsController : public QObject {
 public:
   explicit DownloadsController(MainWindow *w, QObject *parent = nullptr);
 
+  ~DownloadsController() override;
+  void stop_metadata_jobs();
+
   // Creates the pipeline thread, registers source providers, and connects
   // the pipeline signals (download/install progress, completion, pause).
   // Called from the MainWindow ctor.
@@ -36,12 +50,14 @@ public:
   // (MainWindow::closeEvent) ignores the event otherwise.
   bool confirm_close();
 
-  // Pause every in-flight download ahead of a process restart (instance
-  // switch): the partial is kept and the link is persisted, so the row comes
-  // back resumable after the relaunch. Returns false when a transfer cannot
-  // be paused cleanly - the caller must then refuse the restart rather than
-  // silently cancelling the user's progress.
-  bool pause_active_for_restart();
+  // Returns whether the request was accepted. With active transfers the
+  // continuation runs only after the final terminal state has been saved.
+  bool pause_active_for_restart(std::function<bool()> ready);
+  bool restart_pending() const { return bool(restart_ready_); }
+
+  bool handling_instance_work() const { return handling_instance_work_; }
+  bool has_active_transfers() const { return !active_downloads_.empty(); }
+  bool has_pending_lookups() const { return pending_lookups_ != 0; }
 
   // Ask the mod update database about the current game, gated on the
   // "check for mods for updates after install" setting. Called after a mod
@@ -81,7 +97,7 @@ public:
                                       engine::ModMeta &meta);
 
 public slots:
-  void save_download_manifest();
+  bool save_download_manifest();
   void load_download_manifest();
   // Wire the Downloads tab for the current instance: load its manifest,
   // point it at the instance downloads dir (starts the watchdog), and
@@ -102,8 +118,7 @@ public slots:
   void on_save_fix_missing_requested(int row);
   // "Query Info" on a download whose identity never resolved (MO2
   // DownloadManager::queryInfoMd5): hash the archive's contents, ask the
-  // row's source - through the source layer's query_info(), never a source
-  // client directly - which mod/file they belong to, and write what came
+  // row's source which mod/file they belong to, and write what came
   // back into the row (and, through the next manifest save, its per-file
   // meta). Runs the hash + request off the GUI thread; the row is updated
   // when the answer lands. A source that cannot identify the download
@@ -115,40 +130,84 @@ public slots:
                            const std::string &domain);
   void update_install_progress(const std::string &mod_id, int percent,
                                const std::string &status);
-  // Hides the "Installing..." popup. Safe from any thread: off the GUI
-  // thread it blocks until the GUI thread has done the hide.
   void hide_install_progress();
   void handle_nxm_download(const engine::Uri::NxmLink &link);
   void handle_modl_download(const engine::Uri::ModlLink &link);
   void start_loverslab_download(const std::string &url);
 
 public:  // (templates cannot live in a slots section: moc rejects them)
-  // Runs an interactive install prompt (overwrite / FOMOD / name / password /
-  // layout). The progress popup is hidden first and stays hidden - queued
-  // progress updates cannot re-show it on top of the prompt - until `fn`
-  // returns. Called from the pipeline worker thread.
+  // False while a modal prompt must unwind before close can continue.
+  bool cancel_install_prompts();
+
+  // Marshal the whole decision as one GUI call. Shutdown may have started
+  // while this request was queued, or inside the dialog's nested event loop.
   template <class F> auto run_install_prompt(F &&fn) {
-    install_prompt_depth_.fetch_add(1);
-    hide_install_progress();
-    struct Done {
-      std::atomic<int> &d;
-      ~Done() { d.fetch_sub(1); }
-    } done{install_prompt_depth_};
-    return fn();
+    using Result = decltype(fn());
+    Result canceled{};
+    if constexpr (std::is_same_v<Result, engine::LayoutDecision>)
+      canceled.cancel = true;
+    Result result = canceled;
+    QMetaObject::invokeMethod(
+        this,
+        [&] {
+          if (stopping_)
+            return;
+          prompt_open_ = true;
+          hide_install_progress();
+          if (!stopping_)
+            result = fn();
+          prompt_open_ = false;
+          if (stopping_) {
+            result = canceled;
+            QMetaObject::invokeMethod(w_, [this] { w_->close(); }, Qt::QueuedConnection);
+          }
+        },
+        QThread::currentThread() == thread() ? Qt::DirectConnection
+                                             : Qt::BlockingQueuedConnection);
+    return result;
   }
 
 private:
-  std::atomic<int> install_prompt_depth_{0};
+  static void reconcile_update_symbol_impl(ui::MainWindow *w,
+                                      const std::filesystem::path &mods_dir,
+                                      const std::string &folder_name,
+                                      engine::ModMeta &meta, bool refresh_model);
+  static void apply_installed_version_impl(ui::MainWindow *w,
+                                      const std::filesystem::path &mods_dir,
+                                      const std::string &folder_name,
+                                      const std::string &version,
+                                      bool refresh_model);
+  // Owns the threads and receives their queued GUI completions.
+  std::unique_ptr<QObject> metadata_jobs_ = std::make_unique<QObject>();
+  void start_metadata_job(QThread *job);
+
+  bool handling_instance_work_ = false;
+  std::set<std::string> choosing_instance_;
+  bool stopping_ = false;
+  bool prompt_open_ = false;
+  // Track submissions through their GUI-side terminal writes, including
+  // transfers waiting in the worker queue or whose row has been removed.
+  std::unordered_set<std::string> active_downloads_;
+  using ApplyLookup = std::function<void()>;
+  void start_lookup(std::function<ApplyLookup()> lookup);
+  int pending_lookups_ = 0;
+  void finish_transfer(const std::string &id);
+  void check_restart_ready();
+  QTimer restart_timeout_;
+  std::function<bool()> restart_ready_;
   // Rebuild the in-memory resume links (nxm/modl/URL) from the restored
   // rows' persisted identity, so a download paused before a restart can
   // actually be resumed after it. Called from wire_downloads_tab() after the
   // manifest has been loaded.
   void restore_resume_links();
+  static QString nexus_auth_error(const engine::Uri::NxmLink &link, bool has_api_key);
   // True when a restored row's identity is enough to rebuild its download
   // link: a Nexus row with domain + mod id + file id, or any row carrying a
   // persisted direct URL.
   static bool resume_link_rebuildable(const ui::DownloadMeta &meta);
 
+  // Bind paused Nexus and modl links to the directory holding their partial files.
+  std::unordered_map<std::string, std::filesystem::path> resume_download_dirs_;
   MainWindow *w_ = nullptr;
 };
 

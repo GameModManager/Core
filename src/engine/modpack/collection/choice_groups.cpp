@@ -3,6 +3,7 @@
 #include "engine/log/logger.h"
 
 #include <algorithm>
+#include <unordered_set>
 #include <utility>
 
 namespace engine::Collection {
@@ -11,15 +12,7 @@ namespace {
 
   bool same_members(const std::vector<std::string> &a,
                     const std::vector<std::string> &b) {
-    if (a.size() != b.size()) {
-      return false;
-    }
-    for (const auto &id : a) {
-      if (std::find(b.begin(), b.end(), id) == b.end()) {
-        return false;
-      }
-    }
-    return true;
+    return std::is_permutation(a.begin(), a.end(), b.begin(), b.end());
   }
 
 }  // namespace
@@ -34,6 +27,7 @@ ChoiceValidation validate_choice_groups(const std::vector<ChoiceGroup> &groups,
           return group.id == key;
         });
     if (groupIt == groups.end()) {
+      result.success = false;
       result.unrecognized_groups.push_back(key);
       Logger::instance().debug("validate_choice_groups: no group with id '" + key +
                                "'");
@@ -46,7 +40,10 @@ ChoiceValidation validate_choice_groups(const std::vector<ChoiceGroup> &groups,
 
     const auto pickIt = picks.find(group.id);
     if (pickIt != picks.end()) {
+      std::unordered_set<std::string> seen;
       for (const auto &modId : pickIt->second) {
+        if (!seen.insert(modId).second)
+          continue;
         const bool isMember =
             std::find(group.member_mod_ids.begin(), group.member_mod_ids.end(),
                       modId) != group.member_mod_ids.end();
@@ -56,6 +53,7 @@ ChoiceValidation validate_choice_groups(const std::vector<ChoiceGroup> &groups,
             verdict.winning_pick = modId;
           }
         } else {
+          result.success = false;
           result.unrecognized_members.push_back(modId);
           Logger::instance().debug("validate_choice_groups: '" + modId +
                                    "' is not a member of group '" + group.id + "'");
@@ -137,7 +135,7 @@ ChoicePicks reconcile_prior_choices(const std::vector<ChoiceGroup> &groups,
     }
   }
 
-  Logger::instance().info("reconcile_prior_choices: reconciled " +
+  Logger::instance().debug("reconcile_prior_choices: reconciled " +
                           std::to_string(effective.size()) + " group(s)");
 
   return effective;

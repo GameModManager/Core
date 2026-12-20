@@ -3,6 +3,7 @@
 #include "ui/modinfo/mod_info_data.h"
 
 #include <QDialog>
+#include <QSet>
 
 #include <functional>
 #include <memory>
@@ -36,6 +37,8 @@ public:
 
   // Folder name of the mod currently displayed, empty when none.
   [[nodiscard]] QString current_mod_id() const;
+
+  [[nodiscard]] const QSet<QString> &edited_mod_ids() const { return edited_ids_; }
 
   // Set the builder used by prev/next to rebuild ModInfoData on demand.
   void set_data_builder(std::function<ModInfoData(const QString &)> builder) {
@@ -72,6 +75,8 @@ private:
   // Set by the controller so prev/next can rebuild on demand.
   std::function<ModInfoData(const QString &)> data_builder_;
 
+  void set_current_data(ModInfoData data);
+  QSet<QString> edited_ids_;
   ModInfoData current_mod_data_;
   std::vector<std::pair<QString, bool>> nav_list_;
   int nav_index_           = -1;

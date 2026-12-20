@@ -59,6 +59,16 @@ bool is_repository(const std::filesystem::path &dir) {
          std::filesystem::is_regular_file(dot_git, ec);
 }
 
+std::string display_url(std::string url) {
+  const auto at = url.rfind('@');
+  if (at == std::string::npos)
+    return url;
+  const auto scheme = url.find("://");
+  const auto start  = scheme != std::string::npos && scheme < at ? scheme + 3 : 0;
+  url.erase(start, at + 1 - start);
+  return url;
+}
+
 std::string remote_url(const std::filesystem::path &dir) {
   const auto cfg = config_path(dir);
   if (cfg.empty())
@@ -113,7 +123,8 @@ std::string remote_url(const std::filesystem::path &dir) {
     const auto value_first = line.find_first_not_of(" \t", eq + 1);
     if (value_first == std::string::npos)
       return {};
-    return line.substr(value_first, line.find_last_not_of(" \t\r\n") - value_first + 1);
+    return display_url(
+        line.substr(value_first, line.find_last_not_of(" \t\r\n") - value_first + 1));
   }
   return {};
 }

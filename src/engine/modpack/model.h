@@ -297,7 +297,7 @@ struct PatchEntry {
   std::string archive_path;  // original path in the archive (e.g. "patches/skyui.json")
 };
 
-// A sorted chain of patches for one mod, applied in ascending sequence order.
+// A sorted chain of patches for one target of one mod, applied in ascending sequence order.
 struct PatchChain {
   std::string mod_id;
   std::vector<PatchEntry> patches;  // sorted by sequence ascending
@@ -440,7 +440,7 @@ Diagnostics validate_patch_sequences(const std::vector<PatchEntry> &patches);
 
 // Group patches by mod_id, sort each group by sequence ascending,
 // and validate contiguity (1, 2, 3...). Single patches (no sequence)
-// become a chain of one. Numbering spans all targets of a mod.
+// become a chain of one. Validate numbering across the mod before splitting by target.
 // Duplicate singles, mixed groups or invalid sequences yield no chains.
 std::pair<std::vector<PatchChain>, Diagnostics>
 build_patch_chains(const std::vector<PatchEntry> &patches);

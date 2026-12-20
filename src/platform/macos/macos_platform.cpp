@@ -2,8 +2,12 @@
 #error "This file should only be compiled on the correct platform"
 #endif
 
+#define GMM_POSIX_OUTPUT_IMPLEMENTATION
 #include "platform/macos/macos_platform.h"
+#undef GMM_POSIX_OUTPUT_IMPLEMENTATION
+#include "engine/game/detect/game_detector.h"
 
+#include "engine/deploy/launch/launcher.h"
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
@@ -33,8 +37,8 @@
 // path on macOS (readlink on /proc/self/exe is Linux-only).
 #include <mach-o/dyld.h>
 
-// LaunchServices + the CoreFoundation string/URL wrappers it takes. These are
-// the only macOS frameworks the adaptor needs.
+#import <Foundation/Foundation.h>
+#include <CoreFoundation/CFPreferences.h>
 #include <CoreFoundation/CFString.h>
 #include <CoreFoundation/CFURL.h>
 #include <CoreServices/CoreServices.h>
@@ -42,6 +46,10 @@
 extern char **environ;
 
 namespace engine {
+
+std::filesystem::path application_data_dir() {
+  return safe_home_dir() / ".local/share/GameModManager";
+}
 
 namespace {
 
@@ -55,6 +63,10 @@ namespace {
 }  // namespace
 
 // --- Library directory resolution ---
+
+std::filesystem::path configured_data_dir() {
+  return MacOSPlatform{}.data_dir();
+}
 
 std::filesystem::path MacOSPlatform::data_dir() const {
   auto home = home_dir();
@@ -79,15 +91,25 @@ std::filesystem::path MacOSPlatform::cache_dir() const {
 
 // --- Steam discovery ---
 
+std::vector<std::filesystem::path> MacOSPlatform::steam_library_paths() const {
+  const auto root = find_steam_root();
+  if (root.empty())
+    return {};
+  return steam_metadata::libraries(root);
+}
+
 std::filesystem::path MacOSPlatform::find_steam_root() const {
-  auto home = home_dir();
+  auto home = home_dir_or_empty();
   if (home.empty())
     return {};
 
   auto root = home / "Library" / "Application Support" / "Steam";
-  if (std::filesystem::exists(root)) {
+  std::error_code ec;
+  const auto apps = root / "steamapps";
+  if (root.is_absolute() &&
+      (std::filesystem::is_regular_file(apps / "libraryfolders.vdf", ec) ||
+       std::filesystem::is_directory(apps / "common", ec)))
     return root;
-  }
   return {};
 }
 
@@ -113,6 +135,13 @@ bool MacOSPlatform::launch_executable(const std::filesystem::path &executable,
   if (!std::filesystem::exists(executable))
     return false;
 
+  std::vector<char *> argv;
+  argv.push_back(const_cast<char *>(executable.c_str()));
+  for (const auto &arg : args) {
+    argv.push_back(const_cast<char *>(arg.c_str()));
+  }
+  argv.push_back(nullptr);
+
   // Double-fork so the game process is reparented to launchd and never
   // becomes a zombie of this long-lived GUI process.
   pid_t pid = fork();
@@ -122,12 +151,6 @@ bool MacOSPlatform::launch_executable(const std::filesystem::path &executable,
     setsid();
     pid_t inner = fork();
     if (inner == 0) {
-      std::vector<char *> argv;
-      argv.push_back(const_cast<char *>(executable.c_str()));
-      for (const auto &arg : args) {
-        argv.push_back(const_cast<char *>(arg.c_str()));
-      }
-      argv.push_back(nullptr);
       execvp(executable.c_str(), argv.data());
       _exit(127);  // exec failed
     }
@@ -135,7 +158,11 @@ bool MacOSPlatform::launch_executable(const std::filesystem::path &executable,
   }
 
   int status = 0;
-  if (waitpid(pid, &status, 0) != pid)
+  pid_t waited;
+  do {
+    waited = ::waitpid(pid, &status, 0);
+  } while (waited < 0 && errno == EINTR);
+  if (waited != pid)
     return false;
   return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
@@ -199,8 +226,11 @@ namespace {
 
   std::filesystem::path bundle_path_for(ProtocolHandler protocol) {
     const SchemeSpec spec = spec_for(protocol);
-    return std::filesystem::temp_directory_path() /
-           ("GameModManager-" + std::string(spec.scheme ? spec.scheme : "") + ".app");
+    const auto home = home_dir_or_empty();
+    if (!spec.scheme || !home.is_absolute())
+      return {};
+    return home / "Library" / "Application Support" / "GameModManager" /
+           "ProtocolHandlers" / ("GameModManager-" + std::string(spec.scheme) + ".app");
   }
 
   CFStringRef cf_string(const std::string &s) {
@@ -225,34 +255,60 @@ namespace {
     return ok ? out : std::string{};
   }
 
-}  // namespace
+  // Keep the two same-typed LaunchServices arguments behind one adapter.
+  struct SchemeDefaults {
+    decltype(&LSCopyDefaultHandlerForURLScheme) copy = LSCopyDefaultHandlerForURLScheme;
+    decltype(&LSSetDefaultHandlerForURLScheme) set = LSSetDefaultHandlerForURLScheme;
 
-bool MacOSPlatform::register_protocol_handler(
-    ProtocolHandler protocol, const std::filesystem::path &exe_path) const {
-  const SchemeSpec spec = spec_for(protocol);
-  if (!spec.scheme)
-    return false;
+    std::string current(CFStringRef scheme) const {
+      CFStringRef handler = copy(scheme);
+      const auto name = narrow(handler);
+      if (handler)
+        CFRelease(handler);
+      return name;
+    }
 
-  const auto bundle = bundle_path_for(protocol);
-  std::error_code ec;
-  std::filesystem::create_directories(bundle / "Contents" / "MacOS", ec);
-  if (ec)
-    return false;
+    bool assign(CFStringRef scheme, const std::string &id) const {
+      CFStringRef bundle = cf_string(id);
+      if (!bundle)
+        return false;
+      const OSStatus result = set(scheme, bundle);
+      CFRelease(bundle);
+      return result == noErr && current(scheme) == id;
+    }
+  };
 
-  const auto link = bundle / "Contents" / "MacOS" / "GameModManager";
-  std::filesystem::remove(link, ec);
-  ec.clear();
-  std::filesystem::create_symlink(exe_path, link, ec);
-  if (ec)
-    return false;
+  // Keep the previous choice outside the bundle so a repair does not lose it.
+  CFStringRef preferences_domain() {
+    return CFSTR("org.gamemodmanager.protocol");
+  }
 
-  const std::string scheme    = spec.scheme;
-  const std::string bundle_id = bundle_id_for(protocol);
-
-  {
-    std::ofstream f(bundle / "Contents" / "Info.plist");
-    if (!f)
+  bool remember_default(CFStringRef scheme, const std::string &id) {
+    CFStringRef value = id.empty() ? nullptr : cf_string(id);
+    if (!id.empty() && !value)
       return false;
+    CFPreferencesSetAppValue(scheme, value, preferences_domain());
+    if (value)
+      CFRelease(value);
+    return CFPreferencesAppSynchronize(preferences_domain());
+  }
+
+  std::string previous_default(CFStringRef scheme) {
+    auto value = CFPreferencesCopyAppValue(scheme, preferences_domain());
+    if (!value)
+      return {};
+    std::string result;
+    if (CFGetTypeID(value) == CFStringGetTypeID())
+      result = narrow(static_cast<CFStringRef>(value));
+    CFRelease(value);
+    return result;
+  }
+
+  std::string handler_plist(ProtocolHandler protocol) {
+    const auto spec = spec_for(protocol);
+    const auto scheme = spec.scheme;
+    const auto bundle_id = bundle_id_for(protocol);
+    std::ostringstream f;
     f << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
       << "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
          "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
@@ -269,9 +325,119 @@ bool MacOSPlatform::register_protocol_handler(
       << "<key>CFBundleTypeRole</key><string>" << spec.role << "</string>\n"
       << "</dict></array>\n"
       << "</dict>\n</plist>\n";
-    if (!f.good())
-      return false;
+    return f.str();
   }
+
+  namespace fs = std::filesystem;
+
+  bool directory_chain(const fs::path &path, bool create) {
+    fs::path part;
+    std::error_code ec;
+    for (const auto &component : path) {
+      part /= component;
+      if (create && !fs::exists(fs::symlink_status(part, ec)))
+        fs::create_directory(part, ec);
+      if (!fs::is_directory(fs::symlink_status(part, ec)))
+        return false;
+    }
+    return true;
+  }
+
+  bool matches_plist(const fs::path &path, const std::string &expected) {
+    std::error_code ec;
+    if (!fs::is_regular_file(fs::symlink_status(path, ec)) ||
+        fs::file_size(path, ec) != expected.size())
+      return false;
+    std::ifstream input(path);
+    std::string data(expected.size(), '\0');
+    return input.read(data.data(), data.size()) && data == expected;
+  }
+
+  bool points_to(const fs::path &link, const fs::path &exe) {
+    std::error_code ec;
+    return fs::is_symlink(fs::symlink_status(link, ec)) &&
+           fs::is_regular_file(link, ec) && access(link.c_str(), X_OK) == 0 &&
+           fs::equivalent(link, exe, ec);
+  }
+
+  bool prepare_bundle(const fs::path &bundle, const std::string &expected,
+                      const fs::path &exe) {
+    const auto contents = bundle / "Contents";
+    const auto plist = contents / "Info.plist";
+    const auto link = contents / "MacOS" / "GameModManager";
+    std::error_code ec;
+    if (!exe.is_absolute() || !fs::is_regular_file(exe, ec) ||
+        access(exe.c_str(), X_OK) != 0 || !directory_chain(bundle.parent_path(), true))
+      return false;
+
+    const bool created = fs::create_directory(bundle, ec);
+    if (ec || !directory_chain(bundle, false))
+      return false;
+    if (!created) {
+      if (!directory_chain(contents, false))
+        return false;
+      // Either the generated plist or the existing executable must identify us.
+      if (!matches_plist(plist, expected) &&
+          (!directory_chain(link.parent_path(), false) || !points_to(link, exe)))
+        return false;
+    }
+    if (!directory_chain(link.parent_path(), true))
+      return false;
+    if (!matches_plist(plist, expected)) {
+      // Exclusive creation never follows a pre-existing plist symlink.
+      auto *file = std::fopen(plist.c_str(), "wx");
+      if (!file)
+        return false;
+      const auto written = std::fwrite(expected.data(), 1, expected.size(), file);
+      if (std::fclose(file) != 0 || written != expected.size()) {
+        fs::remove(plist, ec);
+        return false;
+      }
+    }
+    if (points_to(link, exe))
+      return true;
+    if (fs::is_symlink(fs::symlink_status(link, ec)) && !fs::remove(link, ec))
+      return false;
+    fs::create_symlink(exe, link, ec);
+    return !ec && points_to(link, exe);
+  }
+
+}  // namespace
+
+bool MacOSPlatform::needs_secondary_repair(ProtocolHandler protocol) {
+  if (protocol != ProtocolHandler::Gmm && protocol != ProtocolHandler::Modl)
+    return false;
+  const MacOSPlatform platform;
+  const auto current = platform.current_protocol_handler(protocol);
+  return current.empty() || (current == bundle_id_for(protocol) &&
+                             !platform.is_protocol_handler_registered(protocol));
+}
+
+bool MacOSPlatform::register_protocol_handler(
+    ProtocolHandler protocol, const std::filesystem::path &exe_path) const {
+  const auto bundle = bundle_path_for(protocol);
+  if (bundle.empty())
+    return false;
+  const auto id = bundle_id_for(protocol);
+  const auto previous = current_protocol_handler(protocol);
+  // Both user prompts name only nxm. Do not take another app's secondary scheme.
+  if (!previous.empty() && previous != id && protocol != ProtocolHandler::Nxm)
+    return false;
+  if (!prepare_bundle(bundle, handler_plist(protocol), exe_path))
+    return false;
+
+  const auto scheme = cf_string(spec_for(protocol).scheme);
+  if (!scheme)
+    return false;
+  const SchemeDefaults defaults;
+  // A missing bundle can temporarily leave LaunchServices without a
+  // default. Keep the saved predecessor across that repair.
+  const bool ready = defaults.current(scheme) == previous &&
+                     (previous.empty() || previous == id ||
+                      remember_default(scheme, previous));
+  CFRelease(scheme);
+  if (!ready)
+    return false;
 
   // Hand the bundle to LaunchServices, then claim the scheme for its id.
   CFStringRef path = cf_string(bundle.string());
@@ -287,69 +453,95 @@ bool MacOSPlatform::register_protocol_handler(
   if (reg != noErr)
     return false;
 
-  CFStringRef bid   = cf_string(bundle_id_for(protocol));
-  CFStringRef sch   = cf_string(spec.scheme);
-  const OSStatus ok = LSSetDefaultHandlerForURLScheme(bid, sch);
-  if (bid)
-    CFRelease(bid);
-  if (sch)
-    CFRelease(sch);
-  return ok == noErr;
+  CFStringRef sch = cf_string(spec_for(protocol).scheme);
+  if (!sch)
+    return false;
+  const auto current = defaults.current(sch);
+  const bool ok = current == id || (current == previous && defaults.assign(sch, id));
+  CFRelease(sch);
+  return ok;
 }
 
 bool MacOSPlatform::unregister_protocol_handler(ProtocolHandler protocol) const {
-  if (!spec_for(protocol).scheme)
+  const auto bundle = bundle_path_for(protocol);
+  if (bundle.empty())
+    return false;
+  const auto contents = bundle / "Contents";
+  const auto link = contents / "MacOS" / "GameModManager";
+  const auto plist = contents / "Info.plist";
+  if (!directory_chain(link.parent_path(), false) ||
+      !matches_plist(plist, handler_plist(protocol)) ||
+      !points_to(link, current_executable_path()))
     return false;
 
-  // Drop the claim first; whether LaunchServices accepts the reset is not
-  // worth failing over, the bundle removal below is the part that must work.
-  CFStringRef bid = cf_string(bundle_id_for(protocol));
-  CFStringRef sch = cf_string(spec_for(protocol).scheme);
-  if (bid && sch)
-    LSSetDefaultHandlerForURLScheme(bid, sch);
-  if (bid)
-    CFRelease(bid);
-  if (sch)
-    CFRelease(sch);
+  const auto id = bundle_id_for(protocol);
+  const auto scheme = cf_string(spec_for(protocol).scheme);
+  if (!scheme)
+    return false;
+  const SchemeDefaults defaults;
+  const auto current = defaults.current(scheme);
+  const auto previous = previous_default(scheme);
+  // There is no supported reset to an unknown default. Keep a working bundle
+  // if we cannot restore the old choice, and never replace a later choice.
+  const bool safe = !current.empty() &&
+                    (current != id || (!previous.empty() && previous != id &&
+                                      defaults.current(scheme) == id &&
+                                      defaults.assign(scheme, previous)));
+  const bool cleared = safe && remember_default(scheme, {});
+  CFRelease(scheme);
+  if (!cleared)
+    return false;
 
+  // Only remove known files and empty directories.
   std::error_code ec;
-  std::filesystem::remove_all(bundle_path_for(protocol), ec);
-  return !ec;
+  return fs::remove(link, ec) && fs::remove(plist, ec) &&
+         fs::remove(link.parent_path(), ec) && fs::remove(contents, ec) &&
+         fs::remove(bundle, ec);
 }
 
 bool MacOSPlatform::is_protocol_handler_registered(ProtocolHandler protocol) const {
-  const SchemeSpec spec = spec_for(protocol);
-  if (!spec.scheme)
+  const auto bundle = bundle_path_for(protocol);
+  if (bundle.empty() || current_protocol_handler(protocol) != bundle_id_for(protocol))
     return false;
-  CFStringRef sch     = cf_string(spec.scheme);
-  CFStringRef handler = LSCopyDefaultHandlerForURLScheme(sch);
-  if (sch)
-    CFRelease(sch);
-  if (!handler)
-    return false;
-  CFStringRef bid    = cf_string(bundle_id_for(protocol));
-  const bool is_ours = bid && CFEqual(handler, bid);
-  if (bid)
-    CFRelease(bid);
-  CFRelease(handler);
-  return is_ours;
+  const auto contents = bundle / "Contents";
+  return directory_chain(contents / "MacOS", false) &&
+         matches_plist(contents / "Info.plist", handler_plist(protocol)) &&
+         points_to(contents / "MacOS" / "GameModManager", current_executable_path());
 }
 
 std::string MacOSPlatform::current_protocol_handler(ProtocolHandler protocol) const {
-  const SchemeSpec spec = spec_for(protocol);
+  const auto spec = spec_for(protocol);
   if (!spec.scheme)
     return {};
-  CFStringRef sch     = cf_string(spec.scheme);
-  CFStringRef handler = LSCopyDefaultHandlerForURLScheme(sch);
-  if (sch)
-    CFRelease(sch);
-  const std::string name = narrow(handler);
-  if (handler)
-    CFRelease(handler);
+  const auto scheme = cf_string(spec.scheme);
+  if (!scheme)
+    return {};
+  const auto name = SchemeDefaults{}.current(scheme);
+  CFRelease(scheme);
   return name;
 }
 
 // --- Free-function forms (see platform.h) ---
+
+std::unique_ptr<Platform> make_platform() {
+  return std::make_unique<MacOSPlatform>();
+}
+
+bool supports_fakeroot() {
+  return false;
+}
+
+std::vector<std::filesystem::path> executable_fallback_roots() {
+  return {MacOSPlatform().home_dir() / "Applications", "/Applications"};
+}
+
+std::filesystem::path epic_manifest_dir() {
+  return {};
+}
+
+std::filesystem::path gog_install(const std::string &) {
+  return {};
+}
 
 std::string platform_id() {
   return MacOSPlatform().platform_name();
@@ -365,6 +557,10 @@ std::filesystem::path default_cache_dir() {
 
 std::filesystem::path find_wine() {
   return MacOSPlatform().find_wine();
+}
+
+DownloadHandlerPolicy download_handler_policy() {
+  return {nullptr, &MacOSPlatform::needs_secondary_repair, true};
 }
 
 bool register_protocol_handler(ProtocolHandler protocol,
@@ -451,6 +647,49 @@ ExclusiveWriteResult write_exclusive_stream(const std::filesystem::path &path,
   return ExclusiveWriteResult::Written;
 }
 
+ExclusiveWriteResult write_private_file(const std::filesystem::path &path,
+                                         const std::string &content) {
+  using std::filesystem::perms;
+  return write_exclusive_file(path, content, perms::owner_read | perms::owner_write);
+}
+
+IpcPaths resolve_ipc_paths(const std::filesystem::path &runtime,
+                           const std::filesystem::path &home,
+                           const std::filesystem::path &,
+                           const std::string &) {
+  // Check the longest encoded endpoint before creating a fallback. Never
+  // follow a planted symlink or change an existing directory's permissions.
+  const auto private_dir = [](const std::filesystem::path &dir, bool create) {
+    if (!dir.is_absolute() || dir.filename().empty() ||
+        (dir / "gmm-focus.sock").native().size() >= 100)
+      return false;
+    if (create && ::mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST)
+      return false;
+    struct stat info {};
+    return ::lstat(dir.c_str(), &info) == 0 && S_ISDIR(info.st_mode) &&
+           info.st_uid == ::geteuid() && (info.st_mode & 0777) == 0700;
+  };
+  auto dir = runtime;
+  if (!private_dir(dir, false)) {
+    dir = home / ".gmm-ipc";
+    if (!private_dir(dir, true)) {
+      dir = "/tmp/gmm-" + std::to_string(::geteuid());
+      if (!private_dir(dir, true))
+        return {};
+    }
+  }
+  return {dir, dir / "gmm.sock", dir / "gmm-focus.sock"};
+}
+
+IpcListenAction ipc_listen_action(const std::filesystem::path &path) {
+  struct stat info {};
+  if (::lstat(path.c_str(), &info) != 0)
+    return errno == ENOENT ? IpcListenAction::Listen : IpcListenAction::Reject;
+  return S_ISSOCK(info.st_mode) && info.st_uid == ::geteuid()
+             ? IpcListenAction::ProbeAndReclaim
+             : IpcListenAction::Reject;
+}
+
 bool sync_replacement_directory(const std::filesystem::path &directory) {
   const int fd = ::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   if (fd < 0)
@@ -464,6 +703,45 @@ bool atomic_replace(const std::filesystem::path &from,
   std::error_code ec;
   std::filesystem::rename(from, to, ec);
   return !ec;
+}
+
+DirectoryMatch pin_directory(const std::filesystem::path &path) {
+  const int fd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0)
+    return {};
+  const std::shared_ptr<int> held(new int(fd), [](int *value) {
+    ::close(*value);
+    delete value;
+  });
+  return [held](const std::filesystem::path &candidate) {
+    struct stat expected{}, actual{};
+    return ::fstat(*held, &expected) == 0 && ::lstat(candidate.c_str(), &actual) == 0 &&
+           S_ISDIR(actual.st_mode) && actual.st_dev == expected.st_dev &&
+           actual.st_ino == expected.st_ino;
+  };
+}
+
+bool create_private_directory(const std::filesystem::path &path) {
+  return ::mkdir(path.c_str(), 0700) == 0;
+}
+
+std::FILE *open_archive_input(const std::filesystem::path &path) {
+  return std::fopen(path.c_str(), "rb");
+}
+
+std::FILE *create_archive_output(const std::filesystem::path &path) {
+  return std::fopen(path.c_str(), "wbx");
+}
+
+int64_t seek_archive_input(std::FILE *file, int64_t offset, int origin) {
+  if (::fseeko(file, offset, origin) != 0)
+    return -1;
+  return ::ftello(file);
+}
+
+std::size_t filename_limit(const std::filesystem::path &directory) {
+  const long limit = ::pathconf(directory.c_str(), _PC_NAME_MAX);
+  return limit > 0 ? static_cast<std::size_t>(limit) : 0;
 }
 
 std::error_code rename_no_replace(const std::filesystem::path &from,
@@ -491,62 +769,38 @@ bool create_truncated_file(const std::filesystem::path &path, std::error_code &e
 }
 
 bool move_to_recycle_bin(const std::filesystem::path &path) {
-  // macOS has no freedesktop trash: the Trash is a per-volume .Trashes
-  // directory that Finder owns, and moving a file into it by rename is what
-  // NSFileManager's trashItemAtURL does under the hood. .Trashes/501 is the
-  // user (uid 501 on a stock macOS account) case Finder itself uses; the uid
-  // is read rather than assumed so a non-501 account still lands correctly.
-  const uid_t uid = getuid();
-  const auto home = home_dir();
-  if (home.empty())
+  if (path.empty() || path.native().find('\0') != std::string::npos)
+    return false;
+  const auto leaf = path.filename().empty() ? path.parent_path() : path;
+  if (leaf.filename().empty() || leaf.filename() == "." || leaf.filename() == "..")
+    return false;
+  std::error_code ec;
+  const auto parent = std::filesystem::canonical(
+      leaf.has_parent_path() ? leaf.parent_path() : ".", ec);
+  if (ec)
+    return false;
+  const auto absolute = parent / leaf.filename();
+  struct stat entry {};
+  if (::lstat(absolute.c_str(), &entry) != 0)
     return false;
 
-  // A volume-local trash is preferred (it is where Finder puts the file, so
-  // "Put Back" and the Trash count in Finder both work), but it must be
-  // writable by the user and the sticky-bit set, which only root can arrange
-  // at the volume root. ~/ .Trash is always ours, so it is the fallback.
-  std::vector<std::filesystem::path> candidates = {
-      path.parent_path() / ".Trashes" / std::to_string(uid),
-      home / ".Trash",
-  };
-
-  for (const auto &trash : candidates) {
-    std::error_code ec;
-    if (!std::filesystem::is_directory(trash, ec))
-      continue;
-    if (::access(trash.c_str(), W_OK) != 0)
-      continue;
-
-    // Collision-free name, same shape as the Linux side.
-    const auto base = path.filename();
-    auto target     = trash / base;
-    int n           = 0;
-    for (;;) {
-      ec.clear();
-      if (!std::filesystem::exists(target, ec))
-        break;
-      target = trash / (base.string() + "." + std::to_string(++n));
-    }
-
-    ec.clear();
-    std::filesystem::rename(path, target, ec);
-    if (!ec)
-      return true;
-
-    // Cross-device (the volume-local trash lives on another filesystem than
-    // a home-directory path): copy then remove.
-    ec.clear();
-    std::filesystem::copy(path, target,
-                          std::filesystem::copy_options::recursive |
-                              std::filesystem::copy_options::copy_symlinks,
-                          ec);
-    if (ec)
-      continue;
-    std::filesystem::remove_all(path, ec);
-    if (!ec)
-      return true;
+  // Let the system select the volume's Trash and handle collisions.
+  @autoreleasepool {
+    NSURL *url = [NSURL fileURLWithFileSystemRepresentation:absolute.c_str()
+                                               isDirectory:S_ISDIR(entry.st_mode)
+                                             relativeToURL:nil];
+    return url && [[NSFileManager defaultManager] trashItemAtURL:url
+                                               resultingItemURL:nullptr
+                                                          error:nullptr];
   }
+}
+
+bool supports_wine_tools() {
   return false;
+}
+
+std::filesystem::path find_wine_helper(const std::string &) {
+  return {};
 }
 
 bool path_is_executable(const std::filesystem::path &path) {
@@ -557,14 +811,9 @@ bool open_with_default_handler(const std::filesystem::path &path) {
   std::error_code ec;
   if (!std::filesystem::exists(path, ec))
     return false;
-  // `open` delegates to LaunchServices' default handler for the file type and
-  // returns once the handler is started, so the detached spawn never waits on
-  // the opened application. /usr/bin/open ships with the OS, so no PATH
-  // resolution is needed.
-  // REVIEW-ONLY (macOS): compiles on this tree but cannot be run-verified
-  // without an SDK; the shape mirrors the Linux adaptor.
-  return spawn_detached_process("/usr/bin/open", {"open", path.string()}, {}, false) >
-         0;
+  // No caller tracks this child. Reap the intermediate process and let
+  // launchd reap open, leaving tracked launches available to their pollers.
+  return MacOSPlatform().launch_executable("/usr/bin/open", {"--", path.string()});
 }
 
 bool filesystem_is_case_insensitive(const std::filesystem::path &root) {
@@ -706,11 +955,79 @@ const char *dlerror_message() {
   return msg ? msg : "";
 }
 
-bool poll_process_exit(std::int64_t pid, int &status) {
+int wait_process_exit(std::int64_t pid) {
   if (pid <= 0)
-    return true;
-  const pid_t r = ::waitpid(static_cast<pid_t>(pid), &status, WNOHANG);
-  return r == static_cast<pid_t>(pid) || (r < 0 && errno == ECHILD);
+    return -1;
+  int status;
+  pid_t result;
+  do {
+    result = ::waitpid(static_cast<pid_t>(pid), &status, 0);
+  } while (result < 0 && errno == EINTR);
+  return result > 0 ? status : -1;
+}
+
+int process_exit_code(int status, bool include_signal) {
+  if (status < 0)
+    return -1;
+  if (WIFEXITED(status))
+    return WEXITSTATUS(status);
+  return include_signal && WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1;
+}
+
+bool process_alive(std::int64_t pid) {
+  return pid > 0 && (::kill(static_cast<pid_t>(pid), 0) == 0 || errno == EPERM);
+}
+
+std::error_code terminate_process_group(std::int64_t pgid, bool force) {
+  if (pgid <= 1 || pgid > INT32_MAX)
+    return std::make_error_code(std::errc::invalid_argument);
+  if (::kill(-static_cast<pid_t>(pgid), force ? SIGKILL : SIGTERM) == 0)
+    return {};
+  return {errno, std::generic_category()};
+}
+
+std::vector<ProcessInfo>
+process_snapshot(const std::optional<std::vector<std::int64_t>> &) {
+  return {};
+}
+
+bool poll_process_exit(std::int64_t pid, int &status) {
+  pid_t r = -1;
+  if (pid > 0) {
+    do {
+      r = ::waitpid(static_cast<pid_t>(pid), &status, WNOHANG);
+    } while (r < 0 && errno == EINTR);
+  }
+  if (r < 0) {
+    if (pid > 0 && errno != ECHILD)
+      return false;
+    status = -1;
+  }
+  return r != 0;
+}
+
+std::vector<GameProcessInfo> game_process_info(const std::vector<std::int64_t> &) {
+  return {};
+}
+
+bool poll_game_exit(std::int64_t pid, int &code) {
+  int status = -1;
+  if (!poll_process_exit(pid, status))
+    return false;
+  code = -1;
+  if (status >= 0 && WIFEXITED(status))
+    code = WEXITSTATUS(status);
+  else if (status >= 0 && WIFSIGNALED(status))
+    code = 128 + WTERMSIG(status);
+  return true;
+}
+
+bool terminate_game_group(std::int64_t pid) {
+  if (pid <= 1)
+    return false;
+  const auto group = -static_cast<pid_t>(pid);
+  return ::kill(group, SIGTERM) == 0 || errno == ESRCH ||
+         ::kill(group, SIGKILL) == 0 || errno == ESRCH;
 }
 
 void terminate_process(std::int64_t pid) {
@@ -914,14 +1231,17 @@ std::int64_t spawn_detached_process_with_env(
       ::close(pid_pipe[1]);
       exec_child();
     }
-    (void)::write(pid_pipe[1], &child2, sizeof(child2));
+    write_raw_fd(pid_pipe[1], reinterpret_cast<const char *>(&child2), sizeof(child2));
     ::close(pid_pipe[1]);
     ::_exit(0);
   }
 
   ::close(pid_pipe[1]);
   pid_t grandchild_pid = -1;
-  const ssize_t got    = ::read(pid_pipe[0], &grandchild_pid, sizeof(grandchild_pid));
+  ssize_t got;
+  do {
+    got = ::read(pid_pipe[0], &grandchild_pid, sizeof(grandchild_pid));
+  } while (got < 0 && errno == EINTR);
   ::close(pid_pipe[0]);
 
   int status = 0;
@@ -958,6 +1278,8 @@ int open_truncated_write_fd(const std::string &path) {
 void write_raw_fd(int fd, const char *data, std::size_t size) {
   while (size > 0) {
     const auto n = ::write(fd, data, size);
+    if (n < 0 && errno == EINTR)
+      continue;
     if (n <= 0)
       return;
     data += n;
@@ -968,5 +1290,29 @@ void write_raw_fd(int fd, const char *data, std::size_t size) {
 void close_raw_fd(int fd) {
   ::close(fd);
 }
+
+int duplicate_launch_descriptor(int) { return -1; }
+void dispatch_launch_helper(const char *, LaunchSetup, LaunchLog, LaunchTrace,
+                            LaunchDescendants) {}
+LaunchResult spawn_launch_supervisor(const std::vector<uint8_t> &, CgroupHandle, int) {
+  return {};
+}
+bool join_launch_group(const std::string &) { return false; }
+std::filesystem::path launch_executable_path(const std::filesystem::path &path) {
+  std::error_code ec;
+  const auto canonical = std::filesystem::canonical(path, ec);
+  return ec ? path : canonical;
+}
+SupervisorState supervisor_state(int64_t) { return SupervisorState::Unknown; }
+Membership launch_membership(const CgroupHandle &h) {
+  return h.path.empty() ? Membership::Empty : Membership::Unknown;
+}
+std::string request_launch_stop(int64_t pid, const CgroupHandle &) {
+  terminate_process(pid);
+  return {};
+}
+CgroupHandle create_launch_cgroup(const std::string &) { return {}; }
+bool cgroup_kill(const CgroupHandle &) { return false; }
+void cgroup_remove(const CgroupHandle &) {}
 
 }  // namespace engine

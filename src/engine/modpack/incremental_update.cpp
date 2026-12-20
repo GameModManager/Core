@@ -2,9 +2,13 @@
 
 #include <algorithm>
 #include <cctype>
-#include <cstdio>
-#include <functional>
+#include <charconv>
+#include <initializer_list>
+#include <string_view>
+#include <map>
+#include <set>
 #include <unordered_set>
+#include <utility>
 
 #include <nlohmann/json.hpp>
 
@@ -23,12 +27,30 @@ namespace {
     return s;
   }
 
-  // Opaque 8-hex change token over content (change detection, not security).
-  std::string hash8(const std::string &s) {
-    const size_t h = std::hash<std::string>{}(s);
-    char buf[17];
-    snprintf(buf, sizeof(buf), "%08x", static_cast<unsigned>(h & 0xffffffffu));
-    return std::string(buf);
+  // v2: FNV-1a 64 over decimal byte length, colon, then bytes per field.
+  // Change detection only. Integrity checks still use the pack's SHA-256.
+  std::string change_token(std::initializer_list<std::string_view> fields) {
+    std::uint64_t hash = 14695981039346656037ULL;
+    const auto feed = [&](std::string_view bytes) {
+      for (unsigned char byte : bytes)
+        hash = (hash ^ byte) * 1099511628211ULL;
+    };
+    for (auto field : fields) {
+      feed(std::to_string(field.size()));
+      feed(":");
+      feed(field);
+    }
+    std::string result(16, '0');
+    for (auto it = result.rbegin(); it != result.rend(); ++it) {
+      *it = "0123456789abcdef"[hash & 15];
+      hash >>= 4;
+    }
+    return result;
+  }
+
+  bool is_token(std::string_view token) {
+    return token.size() == 16 &&
+           token.find_first_not_of("0123456789abcdef") == std::string_view::npos;
   }
 
   // Pinned identity of one mod source. Only present fields compare: a missing
@@ -80,11 +102,8 @@ namespace {
   }
 
   // Reason the mod must be reinstalled, or nullopt when pins match.
-  std::optional<std::string> pin_change_reason(const gmmpack::ModEntry &mod,
+  std::optional<std::string> pin_change_reason(const ModPins &pins,
                                                const ResolvedModEntry &entry) {
-    const ModPins pins = mod_pins(mod);
-    if (pins.latest)
-      return std::string("latest re-check");
     if (pins.has_file_id && pins.file_id != entry.actual_file_id) {
       return "fileId " + std::to_string(entry.actual_file_id) + " -> " +
              std::to_string(pins.file_id);
@@ -100,29 +119,90 @@ namespace {
     return std::nullopt;
   }
 
-  // "target::tweak" identity of an applied-ini key; hash empty when unknown.
+  bool is_hash8(const std::string &s) {
+    return s.size() == 8 && s.find_first_not_of("0123456789abcdefABCDEF") ==
+                                std::string::npos;
+  }
+
+  using PatchId = std::pair<std::string, std::optional<int>>;
+
+  std::optional<PatchId> split_patch_key(const std::string &key) {
+    const auto colon = key.find(':');
+    if (colon != std::string::npos && !is_hash8(key.substr(colon + 1)) &&
+        !(key.compare(colon, 4, ":v2:") == 0 &&
+          is_token(std::string_view(key).substr(colon + 4))))
+      return std::nullopt;
+    const auto base = key.substr(0, colon);
+    const auto sep = base.find('#');
+    PatchId id{base.substr(0, sep), std::nullopt};
+    if (id.first.empty() || id.first.find(':') != std::string::npos)
+      return std::nullopt;
+    if (sep != std::string::npos) {
+      int sequence = 0;
+      const auto end = base.data() + base.size();
+      const auto result = std::from_chars(base.data() + sep + 1, end, sequence);
+      if (result.ec != std::errc{} || result.ptr != end)
+        return std::nullopt;
+      id.second = sequence;
+    }
+    return id;
+  }
+
+  using IniId = std::pair<std::string, std::string>;  // lower target, tweak id
   struct IniKeyParts {
-    std::string target;  // already lowered
-    std::string tweak;
-    std::string hash;  // "" = unknown content
+    IniId id;
+    std::string hash;  // empty for legacy keys without content information
   };
 
-  std::optional<IniKeyParts> split_ini_key(const std::string &key) {
-    const size_t first = key.find("::");
-    if (first == std::string::npos)
-      return std::nullopt;
-    const size_t last = key.rfind("::");
-    IniKeyParts parts;
-    parts.target = normalize_ini_target(key.substr(0, first));
-    if (last == first) {
-      parts.tweak = key.substr(first + 2);
-    } else {
-      parts.tweak = key.substr(first + 2, last - first - 2);
-      parts.hash  = key.substr(last + 2);
+  // Legacy identities are unescaped. Keep collisions explicit so that we
+  // never select a target based on iteration order.
+  using IniAliases = std::unordered_map<std::string, std::optional<IniId>>;
+
+  std::optional<IniKeyParts> split_ini_key(const std::string &key,
+                                           const IniAliases &aliases) {
+    // v2:<target byte count>:<target><id>:<token>. The suffix has fixed
+    // width so delimiters in either identity component are literal bytes.
+    if (key.starts_with("v2:") && !key.starts_with("v2::")) {
+      const auto end = key.data() + key.size();
+      std::size_t length = 0;
+      const auto [start, ec] = std::from_chars(key.data() + 3, end, length);
+      if (ec != std::errc{} || start == end || *start != ':' || length == 0 ||
+          end - start <= 18 || length >= static_cast<std::size_t>(end - start - 18) ||
+          end[-17] != ':' || !is_token(std::string_view(end - 16, 16)))
+        return std::nullopt;
+      return IniKeyParts{{std::string(start + 1, length),
+                          std::string(start + 1 + length, end - 17)},
+                         std::string(end - 16, end)};
     }
-    if (parts.target.empty() || parts.tweak.empty())
+    const auto first = key.find("::");
+    if (first == std::string::npos || first == 0)
       return std::nullopt;
-    return parts;
+    const auto last = key.rfind("::");
+    const bool hashed = last > first + 2 && is_hash8(key.substr(last + 2));
+    const auto normalized = normalize_ini_target(key.substr(0, first)) + key.substr(first);
+    const auto base = hashed ? normalized.substr(0, normalized.size() - 10) : normalized;
+    const auto hash = hashed ? key.substr(last + 2) : std::string{};
+    const auto match = aliases.find(base);
+
+    // A hashless tweak id may itself end in "::" and eight hex digits.
+    if (hashed) {
+      const auto whole = aliases.find(normalized);
+      if (whole != aliases.end()) {
+        if (match != aliases.end() || !whole->second)
+          return std::nullopt;
+        return IniKeyParts{*whole->second, {}};
+      }
+    }
+    if (match != aliases.end()) {
+      if (!match->second)
+        return std::nullopt;
+      return IniKeyParts{*match->second, hash};
+    }
+    // A removed tweak has no new-pack identity to disambiguate its key.
+    const auto sep = base.find("::");
+    if (sep != base.rfind("::") || sep == 0 || sep + 2 >= base.size())
+      return std::nullopt;
+    return IniKeyParts{{base.substr(0, sep), base.substr(sep + 2)}, hash};
   }
 
   // mod_id -> separator path ("" = top level) for every mod in the tree.
@@ -159,9 +239,9 @@ std::string patch_base(const gmmpack::PatchEntry &patch) {
 }
 
 std::string patch_key(const gmmpack::PatchEntry &patch) {
-  return patch_base(patch) + ":" +
-         hash8(patch.target_path + "|" + patch.base_file_sha256 + "|" +
-               patch.algorithm + "|" + patch.payload_base64);
+  return patch_base(patch) + ":v2:" +
+         change_token({patch.target_path, patch.base_file_sha256, patch.algorithm,
+                       patch.payload_base64});
 }
 
 std::unordered_map<std::string, bool>
@@ -186,7 +266,9 @@ ini_choices(const gmmpack::Gmmpack &pack, const InstalledPackState &state) {
 
 std::string ini_key(const std::string &target_file, const std::string &tweak_id,
                     const std::string &content) {
-  return ini_tweak_key(target_file, tweak_id) + "::" + hash8(content);
+  const auto target = normalize_ini_target(target_file);
+  return "v2:" + std::to_string(target.size()) + ":" + target + tweak_id + ":" +
+         change_token({content});
 }
 
 UpdatePlan
@@ -200,6 +282,10 @@ diff_update(const gmmpack::Gmmpack &new_pack, const InstalledPackState &state,
   const auto err = [&](const std::string &path, const std::string &msg) {
     plan.diagnostics.push_back({gmmpack::Diagnostic::Severity::Error, path, msg});
   };
+  if (state.load_failed()) {
+    err("pack", "cannot update after failed installed-pack load");
+    return plan;
+  }
   if (!state.has_pack()) {
     err("pack", "no installed pack: use fresh install, not update");
     return plan;
@@ -215,17 +301,46 @@ diff_update(const gmmpack::Gmmpack &new_pack, const InstalledPackState &state,
     return plan;
   }
 
-  // -- patches first: mods need the per-mod patch verdict below --
-  std::unordered_set<std::string> applied_patches(state.applied_patches().begin(),
-                                                  state.applied_patches().end());
-  std::unordered_set<std::string> applied_bases;
-  for (const auto &key : state.applied_patches()) {
-    const size_t cut = key.find(':');
-    applied_bases.insert(key.substr(0, cut));
+  // Validate installed identities before emitting any actions.
+  IniAliases aliases;
+  for (const auto &file : new_pack.ini_edits) {
+    const auto target = normalize_ini_target(file.target_file);
+    for (const auto &tweak : file.tweaks) {
+      const IniId id{target, tweak.id};
+      auto [it, inserted] = aliases.emplace(target + "::" + tweak.id, id);
+      if (!inserted && it->second != id)
+        it->second.reset();
+    }
   }
-  std::unordered_set<std::string> new_bases;
-  for (const auto &patch : new_pack.patches) {
-    new_bases.insert(patch_base(patch));
+  std::vector<IniKeyParts> applied;
+  for (const auto &key : state.applied_ini_edits()) {
+    auto parts = split_ini_key(key, aliases);
+    if (!parts) {
+      err("appliedIniEdits", "invalid or ambiguous installed INI key");
+      return plan;
+    }
+    applied.push_back(std::move(*parts));
+  }
+
+  // -- patches first: mods need the per-mod patch verdict below --
+  // Multiple targets can share a mod and sequence. The persisted format
+  // includes the target only in the hash, so reserve exact matches before
+  // pairing replacements. Each old key can account for only one new key.
+  std::unordered_set<std::string> new_keys;
+  for (const auto &patch : new_pack.patches)
+    new_keys.insert(patch_key(patch));
+  std::unordered_set<std::string> unchanged;
+  std::map<PatchId, std::set<std::string>> unmatched;
+  for (const auto &key : state.applied_patches()) {
+    auto id = split_patch_key(key);
+    if (!id) {
+      err("appliedPatches", "invalid installed patch key");
+      return plan;
+    }
+    if (new_keys.count(key))
+      unchanged.insert(key);
+    else
+      unmatched[*id].insert(key);
   }
   std::unordered_set<std::string> patch_changed_mods;
   {
@@ -237,30 +352,27 @@ diff_update(const gmmpack::Gmmpack &new_pack, const InstalledPackState &state,
         continue;
       if (state.skip_in_update(patch.mod_id))
         continue;
-      const std::string key  = patch_key(patch);
-      const std::string base = patch_base(patch);
-      if (applied_patches.count(key) != 0)
+      const std::string key = patch_key(patch);
+      const PatchId base{patch.mod_id, patch.sequence};
+      if (unchanged.count(key) != 0)
         continue;
       PatchChange change;
       change.mod_id    = patch.mod_id;
       change.patch_key = key;
-      change.action    = applied_bases.count(base) != 0 ? PatchChange::Action::Changed
-                                                        : PatchChange::Action::New;
+      auto &previous = unmatched[base];
+      change.action = previous.empty() ? PatchChange::Action::New
+                                       : PatchChange::Action::Changed;
+      if (!previous.empty())
+        previous.erase(previous.begin());
       plan.patch_changes.push_back(change);
       patch_changed_mods.insert(patch.mod_id);
     }
-    for (const auto &key : state.applied_patches()) {
-      const size_t cut         = key.find(':');
-      const std::string base   = key.substr(0, cut);
-      const size_t hash        = base.find('#');
-      const std::string mod_id = base.substr(0, hash);
-      if (new_mods.find(mod_id) == new_mods.end())
-        continue;  // removals cover
-      if (new_bases.count(base) != 0)
+    for (const auto &[base, keys] : unmatched) {
+      const auto &mod_id = base.first;
+      if (keys.empty() || !new_mods.count(mod_id) || state.skip_in_update(mod_id))
         continue;
-      if (state.skip_in_update(mod_id))
-        continue;
-      plan.patch_changes.push_back({PatchChange::Action::Removed, mod_id, key});
+      for (const auto &key : keys)
+        plan.patch_changes.push_back({PatchChange::Action::Removed, mod_id, key});
       patch_changed_mods.insert(mod_id);
     }
     for (const auto &change : plan.patch_changes) {
@@ -287,10 +399,13 @@ diff_update(const gmmpack::Gmmpack &new_pack, const InstalledPackState &state,
       }
       if (state.skip_in_update(mod.id))
         continue;  // manual or user-removed
-      if (auto reason = pin_change_reason(mod, *entry)) {
+      const auto pins = mod_pins(mod);
+      if (auto reason = pin_change_reason(pins, *entry)) {
         plan.reinstalls.push_back({mod.id, *reason});
       } else if (patch_changed_mods.count(mod.id) != 0) {
         plan.reinstalls.push_back({mod.id, "patch changed"});
+      } else if (pins.latest) {
+        plan.latest_checks.push_back(mod.id);
       }
     }
     for (const auto &[mod_id, entry] : state.all_resolved_mods()) {
@@ -356,21 +471,10 @@ diff_update(const gmmpack::Gmmpack &new_pack, const InstalledPackState &state,
       std::string target_file;  // new pack casing
       gmmpack::IniTweak tweak;
     };
-    std::unordered_map<std::string, NewTweak> fresh;
+    std::map<IniId, NewTweak> fresh;
     for (const auto &file : new_pack.ini_edits) {
       for (const auto &tweak : file.tweaks) {
-        fresh[ini_tweak_key(file.target_file, tweak.id)] = {file.target_file, tweak};
-      }
-    }
-    struct AppliedTweak {
-      std::string target;  // lowered
-      std::string tweak;
-      std::string hash;
-    };
-    std::vector<AppliedTweak> applied;
-    for (const auto &key : state.applied_ini_edits()) {
-      if (auto parts = split_ini_key(key)) {
-        applied.push_back({parts->target, parts->tweak, parts->hash});
+        fresh[{normalize_ini_target(file.target_file), tweak.id}] = {file.target_file, tweak};
       }
     }
     const auto owner_removed = [&](const std::string &source_mod_id, bool has_source) {
@@ -380,15 +484,15 @@ diff_update(const gmmpack::Gmmpack &new_pack, const InstalledPackState &state,
       return owner != nullptr && owner->presence == PackModPresence::Removed;
     };
     const auto choices = ini_choices(new_pack, state);
-    std::unordered_set<std::string> matched;  // fresh keys consumed by applied
+    std::set<IniId> matched;  // fresh keys consumed by applied
     for (const auto &old : applied) {
-      const std::string id = ini_tweak_key(old.target, old.tweak);
-      const auto it        = fresh.find(id);
+      const auto &id = old.id;
+      const auto it  = fresh.find(id);
       if (it == fresh.end()) {
         IniChange change;
         change.action      = IniChange::Action::Retract;
-        change.target_file = old.target;
-        change.tweak_id    = old.tweak;
+        change.target_file = id.first;
+        change.tweak_id    = id.second;
         plan.ini_changes.push_back(change);
         continue;
       }
@@ -403,9 +507,9 @@ diff_update(const gmmpack::Gmmpack &new_pack, const InstalledPackState &state,
         plan.ini_changes.push_back(change);
         continue;
       }
-      if (!choices.at(id))
+      if (!choices.at(ini_tweak_key(id.first, id.second)))
         continue;  // user/author disabled: alone
-      const std::string new_hash = hash8(tweak.content);
+      const std::string new_hash = change_token({tweak.content});
       if (!old.hash.empty() && old.hash != new_hash) {
         IniChange change;
         change.action        = IniChange::Action::Reapply;
@@ -415,20 +519,14 @@ diff_update(const gmmpack::Gmmpack &new_pack, const InstalledPackState &state,
         plan.ini_changes.push_back(change);
       }
     }
-    std::vector<std::string> fresh_ids;
-    fresh_ids.reserve(fresh.size());
-    for (const auto &[id, entry] : fresh)
-      fresh_ids.push_back(id);
-    std::sort(fresh_ids.begin(), fresh_ids.end());
-    for (const auto &id : fresh_ids) {
-      const NewTweak &entry = fresh.find(id)->second;
+    for (const auto &[id, entry] : fresh) {
       if (matched.count(id) != 0)
         continue;
       const gmmpack::IniTweak &tweak = entry.tweak;
       if (owner_removed(tweak.source_mod_id, tweak.has_source_mod_id)) {
         continue;  // owner gone: nothing to apply
       }
-      if (!choices.at(id)) {
+      if (!choices.at(ini_tweak_key(id.first, id.second))) {
         plan.diagnostics.push_back(
             warn("ini/" + entry.target_file,
                  "tweak " + tweak.id + " disabled, not applied"));
@@ -447,19 +545,19 @@ diff_update(const gmmpack::Gmmpack &new_pack, const InstalledPackState &state,
       for (const auto &[target, text] : current_ini_text) {
         disk[normalize_ini_target(target)] = text;
       }
-      std::unordered_map<std::string, std::unordered_map<std::string, std::string>>
-          disk_cache;  // lower target -> lower "sec\x1fkey" -> value
+      using Values = std::map<std::pair<std::string, std::string>, std::string>;
+      std::unordered_map<std::string, Values> disk_cache;
       const auto disk_edits = [&](const std::string &target)
-          -> const std::unordered_map<std::string, std::string> & {
+          -> const Values & {
         auto cached = disk_cache.find(target);
         if (cached != disk_cache.end())
           return cached->second;
-        std::unordered_map<std::string, std::string> edits;
+        Values edits;
         const auto text = disk.find(target);
         if (text != disk.end()) {
           if (auto parsed = parse_ini_content(text->second)) {
             for (const auto &edit : *parsed) {
-              edits[ascii_lower(edit.section) + "\x1f" + ascii_lower(edit.key)] =
+              edits[{ascii_lower(edit.section), ascii_lower(edit.key)}] =
                   edit.value;
             }
           }
@@ -467,23 +565,23 @@ diff_update(const gmmpack::Gmmpack &new_pack, const InstalledPackState &state,
         return disk_cache[target] = std::move(edits);
       };
       for (const auto &old : applied) {
-        const std::string id = ini_tweak_key(old.target, old.tweak);
-        const auto it        = fresh.find(id);
+        const auto &id = old.id;
+        const auto it  = fresh.find(id);
         if (it == fresh.end())
           continue;  // retract path owns it
         const gmmpack::IniTweak &tweak = it->second.tweak;
-        if (!choices.at(id))
+        if (!choices.at(ini_tweak_key(id.first, id.second)))
           continue;
-        if (!old.hash.empty() && old.hash != hash8(tweak.content)) {
+        if (!old.hash.empty() && old.hash != change_token({tweak.content})) {
           continue;  // reapply path owns it
         }
         auto parsed = parse_ini_content(tweak.content);
         if (!parsed.has_value())
           continue;  // validated packs never hit this
-        const auto &values = disk_edits(old.target);
+        const auto &values = disk_edits(id.first);
         for (const auto &edit : *parsed) {
           const auto found =
-              values.find(ascii_lower(edit.section) + "\x1f" + ascii_lower(edit.key));
+              values.find({ascii_lower(edit.section), ascii_lower(edit.key)});
           if (found != values.end() && found->second != edit.value) {
             IniChange change;
             change.action        = IniChange::Action::FlagUserModified;

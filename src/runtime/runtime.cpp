@@ -71,6 +71,9 @@ bool ProtonRuntime::launch(const std::filesystem::path &executable,
   if (!platform_)
     return fail("No platform adaptor is available to locate Proton.");
 
+  if (steam_appid == 0)
+    return fail("Proton requires a valid, nonzero Steam App ID for this game.");
+
   auto proton = find_proton_binary(platform_, steam_appid, runner_override_);
   if (proton.empty())
     return fail(runner_override_.empty()
@@ -79,16 +82,28 @@ bool ProtonRuntime::launch(const std::filesystem::path &executable,
                     : "The selected Proton runner could not be found: " +
                           runner_override_);
 
-  // Gate, not a second apply: the launch choke point has already put
-  // proton_environment_defaults() into this process (it is the side that can
-  // honour the launch Environment field), and doing it here as well is what
-  // overwrote the user's value for the same key. What is left of the check is
-  // the question it was really asking - can Proton be given a prefix at all -
-  // and that is answered by whether the defaults come back empty.
-  if (proton_environment_defaults(platform_, game_dir, steam_appid).empty())
-    return fail("Proton has no compatibility prefix for this game (the prefix could "
-                "not be located or created). Run the game once through Steam, or "
-                "set a prefix in the instance settings.");
+  // The launcher has already applied defaults and explicit overrides. Check
+  // the directory Proton will use, since discovery can return a future path.
+  auto compat = compat_data_ ? *compat_data_ : platform_->resolve_proton_prefix(steam_appid);
+  if (compat.empty() || platform_->find_steam_root().empty())
+    return fail("Could not locate Steam or the compatibility path for this game.");
+  if (const char *configured = std::getenv("STEAM_COMPAT_DATA_PATH")) {
+    if (compat_data_ && compat != configured)
+      return fail("The Proton compatibility directory changed during launch.");
+    compat = configured;
+  }
+  std::error_code ec;
+  if (compat.empty())
+    return fail("STEAM_COMPAT_DATA_PATH is empty. Set it to a compatibility directory.");
+  if (!std::filesystem::is_directory(compat, ec))
+    return fail("The Proton compatibility directory is missing or inaccessible: " +
+                compat.string() + ". Run the game once through Steam or check "
+                                  "STEAM_COMPAT_DATA_PATH.");
+
+  // Steam may be sandboxed, but this launch executes the runner on the host.
+  if (!std::filesystem::is_regular_file(proton, ec) || !path_is_executable(proton))
+    return fail("The Proton runner cannot be executed on this host: " +
+                proton.string());
 
   // proton waitforexitandrun <exe> <args...>
   //
@@ -127,32 +142,26 @@ ProtonRuntime::find_proton_binary(const Platform *platform, uint32_t steam_appid
   if (!platform)
     return {};
 
-  if (!runner_override.empty()) {
-    auto named = platform->find_proton_named(runner_override);
-    if (!named.empty())
-      return named;
-  }
+  if (!runner_override.empty())
+    return platform->find_proton_named(runner_override);
 
-  if (steam_appid > 0) {
-    auto proton = platform->find_proton_for_game(steam_appid);
-    if (!proton.empty())
-      return proton;
-  }
-  return platform->find_proton();
+  // App ID zero selects Steam's global compatibility mapping.
+  auto proton = platform->find_proton_for_game(steam_appid);
+  return proton.empty() ? platform->find_proton() : proton;
 }
 
 std::vector<std::pair<std::string, std::string>>
-ProtonRuntime::proton_environment_defaults(const Platform *platform,
-                                           const std::filesystem::path &game_dir,
-                                           uint32_t steam_appid) {
-  if (!platform)
+ProtonRuntime::proton_environment_defaults(
+    const Platform *platform, const std::filesystem::path &game_dir,
+    uint32_t steam_appid, const std::optional<std::filesystem::path> &prefix) {
+  if (!platform || steam_appid == 0)
     return {};
 
   auto steam_root = platform->find_steam_root();
   if (steam_root.empty())
     return {};
 
-  auto compat_data = platform->resolve_proton_prefix(steam_appid);
+  auto compat_data = prefix ? *prefix : platform->resolve_proton_prefix(steam_appid);
   if (compat_data.empty())
     return {};
 
@@ -164,11 +173,14 @@ ProtonRuntime::proton_environment_defaults(const Platform *platform,
   auto libs = platform->steam_library_paths();
   std::string library_paths;
   for (const auto &lib : libs) {
+    // Proton splits this variable on colons with no escaping mechanism.
+    if (lib.string().find(':') != std::string::npos)
+      continue;
     if (!library_paths.empty())
       library_paths += ":";
     library_paths += lib.string();
   }
-  if (library_paths.empty()) {
+  if (library_paths.empty() && owning_root.string().find(':') == std::string::npos) {
     library_paths = owning_root.string();
   }
 

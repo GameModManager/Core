@@ -259,8 +259,10 @@ std::vector<IniEntry> build_ini_entries(const std::filesystem::path &mods_dir,
                                         const PackCancel *cancel = nullptr);
 
 // An opt-in patch belongs to the winning mod and requires its embedded
-// file hash to match. Skip ambiguous replacements, unreadable or empty
-// files, and files over 8 MiB. Sequence distinct targets per mod.
+// file hash to match. All sources must be bundled, except for INIs with
+// explicit selection of every source during export. Skip ambiguous
+// replacements and unreadable, empty or over-8-MiB files. Sequence
+// distinct targets per mod.
 std::vector<PatchEntry> build_patches(const InstanceSnapshot &snapshot,
                                       const std::filesystem::path &mods_dir,
                                       const std::vector<ModEntry> &mods,

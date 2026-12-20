@@ -18,6 +18,18 @@ namespace {
 
   using ResolvedById = std::unordered_map<std::string, Pack::ResolvedMod>;
 
+  bool accepts_pack(const InstalledPackState &state, const std::string &id) {
+    if (state.load_failed() || id.empty())
+      return false;
+    if (state.has_pack())
+      return state.pack_id() == id;
+    // An interrupted fresh install can leave entries without an owner.
+    for (const auto &[mod_id, entry] : state.all_resolved_mods())
+      if (entry.origin == PackModOrigin::Pack)
+        return false;
+    return true;
+  }
+
   // Installable pack mods: pack order, minus state-skipped (manual/removed),
   // minus entries the adapter never resolved (reported, not installed).
   void split_candidates(const gmmpack::Gmmpack &pack, const InstalledPackState &state,
@@ -79,8 +91,13 @@ plan_append_install(const gmmpack::Gmmpack &pack, const std::string &instance_ga
   if (!gate.ok)
     return {false, gate.error};
 
+  if (!accepts_pack(state, pack.manifest.id))
+    return {false, "append requires a single matching pack id"};
+
   AppendInstallPlan plan;
-  plan.ok = true;
+  plan.ok       = true;
+  plan.pack_id  = pack.manifest.id;
+  plan.revision = pack.manifest.revision;
 
   std::unordered_map<std::string, Pack::ResolvedMod> resolved_by_id;
   for (const auto &mod : pack_resolved)
@@ -155,8 +172,12 @@ plan_append_install(const gmmpack::Gmmpack &pack, const std::string &instance_ga
   return plan;
 }
 
-void apply_append_state(const AppendInstallPlan &plan, const gmmpack::Gmmpack &pack,
+bool apply_append_state(const AppendInstallPlan &plan, const gmmpack::Gmmpack &pack,
                         InstalledPackState &state) {
+  if (!plan.ok || !plan.unresolved_mods.empty() || !accepts_pack(state, plan.pack_id) ||
+      plan.pack_id != pack.manifest.id || plan.revision != pack.manifest.revision)
+    return false;
+
   if (!state.has_pack())
     state.set_pack(pack.manifest.id, pack.manifest.revision);
   for (const auto &entry : plan.mods_to_install) {
@@ -167,6 +188,7 @@ void apply_append_state(const AppendInstallPlan &plan, const gmmpack::Gmmpack &p
     // Newly installed: nothing resolved yet, so actuals stay empty.
     state.record_pack_version(id, 0, {}, {}, pack.manifest.revision);
   }
+  return true;
 }
 
 }  // namespace engine::Install

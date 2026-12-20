@@ -998,6 +998,9 @@ void ExportWizard::on_pack_built(PackBuildResult result) {
   }
   report_ = std::move(*pending_report_);
   pending_report_.reset();
+  const std::unordered_set<std::string> candidates(report_.ini_candidates.begin(),
+                                                   report_.ini_candidates.end());
+  std::erase_if(selected_ini_, [&](const auto &key) { return !candidates.count(key); });
   pack_       = std::move(result.pack);
   pack_ready_ = true;
   pack_error_.clear();
@@ -1343,10 +1346,18 @@ int ExportWizard::separator_count() const {
   return static_cast<int>(engine::gmmpack::separator_folders(filtered_snapshot()).size());
 }
 
+void ExportWizard::set_mod_included(ModRow &mod, bool included) {
+  mod.included = included;
+  if (!included) {
+    const auto prefix = mod.folder + "/";
+    std::erase_if(selected_ini_, [&](const auto &key) { return key.starts_with(prefix); });
+  }
+}
+
 void ExportWizard::on_exclude_disabled() {
   for (size_t i = 0; i < mods_.size(); ++i) {
     if (mods_[i].disabled && mods_[i].included) {
-      mods_[i].included = false;
+      set_mod_included(mods_[i], false);
       if (mods_table_ != nullptr) {
         if (auto *cell = mods_table_->cellWidget(static_cast<int>(i), 0)) {
           if (auto *check = cell->findChild<QCheckBox *>()) {
@@ -1369,7 +1380,7 @@ void ExportWizard::on_mod_include_toggled() {
   const int row = check->property("row").toInt();
   if (row < 0 || row >= static_cast<int>(mods_.size()))
     return;
-  mods_[static_cast<size_t>(row)].included = check->isChecked();
+  set_mod_included(mods_[static_cast<size_t>(row)], check->isChecked());
   refresh_mods_count();
   mark_pack_dirty();
 }

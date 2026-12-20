@@ -3,10 +3,10 @@
 #include "platform/platform.h"
 #include "runtime/runtime.h"
 
-#include <cstdlib>
+#include <cerrno>
 #include <filesystem>
-#include <sstream>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -16,210 +16,186 @@ namespace engine {
 
 namespace {
 
-  fs::path find_in_path(const std::string &name) {
-    auto *path_env = std::getenv("PATH");
-    if (!path_env)
+  using Environment = std::vector<std::pair<std::string, std::string>>;
+
+  ProtonToolResult spawn(const std::vector<std::string> &cmd, const Environment &env,
+                         const fs::path &cwd = {}) {
+    // Restore pre-renderer values (including user Vulkan driver choices)
+    // and sanitize AppImage variables before applying child-only overrides.
+    const auto pid = spawn_detached_process_with_env(cmd.front(), cmd, cwd, env,
+                                                      true, true);
+    if (pid < 0) {
+      const std::error_code error(errno, std::generic_category());
+      return {-1, "Could not start " + cmd.front() + ": " + error.message()};
+    }
+    return {pid, {}};
+  }
+
+  fs::path game_prefix(const ProtonLaunchRequest &request) {
+    if (!request.prefix.empty())
+      return request.prefix;
+    if (!request.platform || !request.steam_appid)
       return {};
-    std::istringstream ss(path_env);
-    std::string token;
-    while (std::getline(ss, token, ':')) {
-      if (token.empty())
-        continue;
-      const fs::path dir_path(token);
-      if (!dir_path.is_absolute())
-        continue;
-      auto candidate = dir_path / name;
-      std::error_code ec;
-      if (fs::is_regular_file(candidate, ec) && path_is_executable(candidate))
-        return candidate;
+    auto compat = request.platform->resolve_proton_prefix(request.steam_appid);
+    return compat.empty() ? fs::path{} : compat / "pfx";
+  }
+
+  bool initialized(const fs::path &prefix) {
+    std::error_code ec;
+    return prefix.is_absolute() && fs::is_directory(prefix / "drive_c", ec) &&
+           fs::is_regular_file(prefix / "system.reg", ec) &&
+           fs::is_regular_file(prefix / "user.reg", ec);
+  }
+
+  bool executable(const fs::path &path) {
+    std::error_code ec;
+    return path.is_absolute() && fs::is_regular_file(path, ec) && path_is_executable(path);
+  }
+
+  // Never combine a runner's Wine with a wineserver from PATH.
+  fs::path wine_for_runner(const fs::path &proton) {
+    if (proton.empty())
+      return find_wine_helper("wine");
+    for (const auto *layout : {"files", "dist"}) {
+      auto bin = proton.parent_path() / layout / "bin";
+      for (const auto *name : {"wine", "wine64"}) {
+        if (executable(bin / name) && executable(bin / "wineserver"))
+          return bin / name;
+      }
     }
     return {};
   }
 
-  // Detach a child that execs `args[0]` with an explicit child environment
-  // built in the parent and double-forked so the intermediate child is reaped
-  // immediately (preventing zombies). Returns the grandchild PID or -1.
-  int64_t spawn_detached(const std::vector<std::string> &args,
-                         const std::vector<std::string> &environment = {}) {
-    if (args.empty())
-      return -1;
+  ProtonToolResult launch(const ProtonLaunchRequest &request, const fs::path &exe,
+                          const std::vector<std::string> &args) {
+    const auto prefix = game_prefix(request);
+    if (!proton_tools_supported() || !initialized(prefix))
+      return {-1, "An initialized Wine prefix is required."};
 
-    std::vector<std::pair<std::string, std::string>> env_pairs;
-    env_pairs.reserve(environment.size());
-    for (const auto &entry : environment) {
-      const auto eq = entry.find('=');
-      if (eq != std::string::npos && eq != 0)
-        env_pairs.emplace_back(entry.substr(0, eq), entry.substr(eq + 1));
+    const bool builtin = exe.empty() && args.size() == 1 &&
+                         (args[0] == "winecfg" || args[0] == "regedit");
+    const auto proton = resolve_proton_runner(request);
+    if (proton.empty() && !request.runner_override.empty())
+      return {-1, "Cannot find the selected Proton runner: " + request.runner_override};
+
+    // Installers often load sibling files. Pass the absolute path as one
+    // argument and start in its directory, regardless of spaces in either.
+    const auto cwd = exe.parent_path();
+    const bool steam_prefix = request.prefix.empty() && request.steam_appid;
+    if ((!exe.empty() || builtin) && !proton.empty() && steam_prefix) {
+      auto env = ProtonRuntime::proton_environment_defaults(
+          request.platform, request.game_dir, request.steam_appid);
+      if (env.empty())
+        return {-1, "Cannot resolve the Steam environment for this prefix."};
+      // Pin the validated target even if Steam library discovery changed.
+      env.emplace_back("STEAM_COMPAT_DATA_PATH", prefix.parent_path().string());
+      env.emplace_back("WINEPREFIX", prefix.string());
+      std::vector<std::string> cmd{proton.string(), exe.empty() ? "runinprefix" : "run",
+                                   exe.empty() ? args.front() : exe.string()};
+      if (!exe.empty())
+        cmd.insert(cmd.end(), args.begin(), args.end());
+      return spawn(cmd, env, cwd);
     }
 
-    return spawn_detached_process_with_env(args[0], args, {}, env_pairs,
-                                           /*sanitize_appimage_env=*/true,
-                                           /*double_fork=*/true);
-  }
+    auto wine = wine_for_runner(proton);
+    const auto winetricks = find_wine_helper("winetricks");
+    if (!wine.empty() && (!exe.empty() || builtin || !winetricks.empty())) {
+      Environment env{{"WINEPREFIX", prefix.string()}, {"WINE", wine.string()}};
+      auto server = wine.parent_path() / "wineserver";
+      if (!executable(server))
+        return {-1, "Missing matching wineserver: " + server.string()};
+      env.emplace_back("WINESERVER", server.string());
+      const auto wine64 = wine.parent_path() / "wine64";
+      env.emplace_back("WINE64", executable(wine64) ? wine64.string() : wine.string());
+      std::vector<std::string> cmd{(!exe.empty() || builtin) ? wine.string()
+                                                              : winetricks.string()};
+      if (!exe.empty())
+        cmd.push_back(exe.string());
+      cmd.insert(cmd.end(), args.begin(), args.end());
+      return spawn(cmd, env, cwd);
+    }
 
-  // WINEPREFIX for a game's prefix: <steam>/steamapps/compatdata/<appid>/pfx.
-  fs::path game_prefix(const ProtonToolRequest &request) {
-    if (request.steam_appid == 0 || !request.platform)
-      return {};
-    auto compat = request.platform->resolve_proton_prefix(request.steam_appid);
-    if (compat.empty())
-      return {};
-    // Proton stores drive_c under `pfx`; resolve_proton_prefix returns the
-    // compatdata dir itself.
-    return compat / "pfx";
-  }
-
-  bool is_wine_builtin(const std::vector<std::string> &args) {
-    return args.size() == 1 && (args[0] == "winecfg" || args[0] == "regedit");
+    // protontricks accepts verbs, not executable paths. It selects a Steam
+    // prefix by ID and cannot honor an arbitrary prefix or runner path.
+    if (exe.empty() && steam_prefix && request.platform &&
+        request.runner_override.find('/') == std::string::npos) {
+      auto helper = find_wine_helper("protontricks");
+      if (!helper.empty()) {
+        Environment env;
+        const auto root = request.platform->find_steam_root();
+        if (!root.empty())
+          env.emplace_back("STEAM_DIR", root.string());
+        if (!request.runner_override.empty())
+          env.emplace_back("PROTON_VERSION", request.runner_override);
+        std::vector<std::string> cmd{helper.string(), "--no-term",
+                                     std::to_string(request.steam_appid)};
+        cmd.insert(cmd.end(), args.begin(), args.end());
+        return spawn(cmd, env);
+      }
+    }
+    return {-1, "No compatible Wine runner or helper is available for this prefix."};
   }
 
 }  // namespace
 
+bool proton_tools_supported() {
+  return supports_wine_tools();
+}
+
+bool has_initialized_prefix(const ProtonLaunchRequest &request) {
+  return proton_tools_supported() && initialized(game_prefix(request));
+}
+
 fs::path resolve_proton_runner(const ProtonToolRequest &request) {
-  if (!request.platform)
-    return {};
-  if (!request.runner_override.empty()) {
-    auto named = request.platform->find_proton_named(request.runner_override);
-    if (!named.empty())
-      return named;
-  }
-  return ProtonRuntime::find_proton_binary(request.platform, request.steam_appid,
-                                           request.runner_override);
+  const auto runner = ProtonRuntime::find_proton_binary(
+      request.platform, request.steam_appid, request.runner_override);
+  if (runner.empty() || runner.is_absolute())
+    return runner;
+  std::error_code ec;
+  return fs::absolute(runner, ec);
 }
 
 bool proton_tooling_available(const ProtonToolRequest &request) {
-  if (!find_in_path("protontricks").empty())
-    return true;
-  if (find_in_path("winetricks").empty())
+  if (!proton_tools_supported())
     return false;
-  // winetricks needs a wine build; Proton counts, system wine counts.
-  if (!resolve_proton_runner(request).empty())
+  const auto runner = resolve_proton_runner(request);
+  if (runner.empty() && !request.runner_override.empty())
+    return false;
+  if (request.platform && request.steam_appid &&
+      request.runner_override.find('/') == std::string::npos &&
+      !find_wine_helper("protontricks").empty())
     return true;
-  return !find_in_path("wine").empty();
+  if (find_wine_helper("winetricks").empty())
+    return false;
+  const auto wine = wine_for_runner(runner);
+  return !wine.empty() && executable(wine.parent_path() / "wineserver");
+}
+
+ProtonToolResult launch_proton_tool(const ProtonLaunchRequest &request,
+                                    const std::vector<std::string> &args) {
+  return launch(request, {}, args);
+}
+
+ProtonToolResult launch_proton_exe(const ProtonLaunchRequest &request,
+                                   const fs::path &exe,
+                                   const std::vector<std::string> &args) {
+  std::error_code ec;
+  if (exe.empty() || !fs::is_regular_file(exe, ec))
+    return {-1, "Cannot open executable: " + exe.string()};
+  auto path = fs::absolute(exe, ec);
+  if (ec)
+    return {-1, ec.message()};
+  return launch(request, path, args);
 }
 
 int64_t run_proton_tool(const ProtonToolRequest &request,
                         const std::vector<std::string> &args) {
-  // 1. Wine builtins (winecfg/regedit) run via the Proton runner's own
-  //    wine (`proton runinprefix`). winetricks cannot run these.
-  if (is_wine_builtin(args)) {
-    auto proton = resolve_proton_runner(request);
-    if (!proton.empty() && request.platform && request.steam_appid != 0) {
-      std::vector<std::string> environment;
-      for (const auto &[key, value] : ProtonRuntime::proton_environment_defaults(
-               request.platform, request.game_dir, request.steam_appid)) {
-        environment.push_back(key + "=" + value);
-      }
-      std::vector<std::string> cmd = {
-          proton.string(),
-          "runinprefix",
-          args[0],
-      };
-      return spawn_detached(cmd, environment);
-    }
-  }
-
-  // 2. Plain winetricks against the prefix (preferred). We already resolve
-  //    the prefix ourselves, so there is no need for protontricks (which
-  //    scans ALL Steam appmanifest files and crashes on any corrupt one).
-  //    winetricks just needs WINEPREFIX set.
-  auto winetricks = find_in_path("winetricks");
-  if (!winetricks.empty() && !is_wine_builtin(args)) {
-    auto prefix = game_prefix(request);
-    if (!prefix.empty()) {
-      std::vector<std::string> cmd = {winetricks.string()};
-      cmd.insert(cmd.end(), args.begin(), args.end());
-      return spawn_detached(cmd, {"WINEPREFIX=" + prefix.string()});
-    }
-  }
-
-  // 3. protontricks fallback (e.g. winetricks missing, or no resolvable
-  //    prefix). Kept last: it scans ALL Steam appmanifest files and crashes
-  //    on any corrupt one.
-  auto protontricks = find_in_path("protontricks");
-  if (!protontricks.empty() && request.steam_appid != 0 && request.platform) {
-    std::vector<std::string> environment;
-    auto steam_root = request.platform->find_steam_root();
-    if (!steam_root.empty())
-      environment.push_back("STEAM_DIR=" + steam_root.string());
-    // Only a display name maps to protontricks' PROTON_VERSION; an
-    // absolute path doesn't.
-    if (!request.runner_override.empty() &&
-        request.runner_override.find('/') == std::string::npos) {
-      environment.push_back("PROTON_VERSION=" + request.runner_override);
-    }
-
-    std::vector<std::string> cmd = {
-        protontricks.string(),
-        "--no-term",
-        std::to_string(request.steam_appid),
-    };
-    cmd.insert(cmd.end(), args.begin(), args.end());
-    return spawn_detached(cmd, environment);
-  }
-
-  return -1;
+  return launch_proton_tool({request, {}}, args).pid;
 }
 
-int64_t run_proton_exe(const ProtonToolRequest &request,
-                       const std::filesystem::path &exe,
+int64_t run_proton_exe(const ProtonToolRequest &request, const fs::path &exe,
                        const std::vector<std::string> &args) {
-  std::error_code ec;
-  if (exe.empty() || !fs::exists(exe, ec))
-    return -1;
-
-  // 1. protontricks can launch any exe in the game's prefix.
-  auto protontricks = find_in_path("protontricks");
-  if (!protontricks.empty() && request.steam_appid != 0 && request.platform) {
-    std::vector<std::string> environment;
-    auto steam_root = request.platform->find_steam_root();
-    if (!steam_root.empty())
-      environment.push_back("STEAM_DIR=" + steam_root.string());
-    if (!request.runner_override.empty() &&
-        request.runner_override.find('/') == std::string::npos) {
-      environment.push_back("PROTON_VERSION=" + request.runner_override);
-    }
-    std::vector<std::string> cmd = {
-        protontricks.string(),
-        "--no-term",
-        std::to_string(request.steam_appid),
-        exe.string(),
-    };
-    cmd.insert(cmd.end(), args.begin(), args.end());
-    return spawn_detached(cmd, environment);
-  }
-
-  // 2. Proton runtime fallback (same path the game launch uses).
-  auto proton = resolve_proton_runner(request);
-  if (!proton.empty()) {
-    std::vector<std::string> environment;
-    if (request.platform && request.steam_appid != 0) {
-      for (const auto &[key, value] : ProtonRuntime::proton_environment_defaults(
-               request.platform, request.game_dir, request.steam_appid)) {
-        environment.push_back(key + "=" + value);
-      }
-    }
-    std::vector<std::string> cmd = {
-        proton.string(),
-        "run",
-        exe.string(),
-    };
-    cmd.insert(cmd.end(), args.begin(), args.end());
-    return spawn_detached(cmd, environment);
-  }
-
-  // 3. System wine with the game's prefix.
-  auto wine = find_in_path("wine");
-  if (!wine.empty()) {
-    auto prefix                  = game_prefix(request);
-    std::vector<std::string> cmd = {wine.string(), exe.string()};
-    cmd.insert(cmd.end(), args.begin(), args.end());
-    if (!prefix.empty())
-      return spawn_detached(cmd, {"WINEPREFIX=" + prefix.string()});
-    return spawn_detached(cmd);
-  }
-
-  return -1;
+  return launch_proton_exe({request, {}}, exe, args).pid;
 }
 
 }  // namespace engine

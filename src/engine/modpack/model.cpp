@@ -1,5 +1,7 @@
 #include "engine/modpack/model.h"
 
+#include "engine/modpack/gmmpack/unpacker.h"
+
 #include <algorithm>
 #include <charconv>
 #include <map>
@@ -29,7 +31,7 @@ parse_patch_filename(const std::string &path) {
     return std::nullopt;
 
   filename.resize(filename.size() - suffix.size());
-  if (filename.empty())
+  if (!gmmpack::valid_archive_path(filename) || filename.find('/') != std::string::npos)
     return std::nullopt;
 
   const auto dash = filename.rfind('-');
@@ -51,8 +53,21 @@ using PatchGroups = std::map<std::string, std::vector<const PatchEntry *>>;
 Diagnostics group_patch_steps(const std::vector<PatchEntry> &patches,
                               PatchGroups &groups) {
   Diagnostics diag;
-  for (const auto &patch : patches)
+  std::map<std::string, std::string> mod_names;
+  std::map<std::pair<std::string, std::string>, std::string> target_names;
+  for (const auto &patch : patches) {
+    if (!gmmpack::valid_archive_path(patch.mod_id) || patch.mod_id.find('/') != std::string::npos ||
+        !gmmpack::valid_archive_path(patch.target_path) ||
+        mod_names.emplace(gmmpack::archive_path_key(patch.mod_id), patch.mod_id)
+                .first->second != patch.mod_id ||
+        target_names.emplace(std::make_pair(patch.mod_id, gmmpack::archive_path_key(patch.target_path)),
+                             patch.target_path).first->second != patch.target_path) {
+      diag.push_back({Diagnostic::Severity::Error, "patches/" + patch.mod_id,
+                      "invalid or ambiguous patch reference"});
+      continue;
+    }
     groups[patch.mod_id].push_back(&patch);
+  }
 
   for (auto &[mod_id, steps] : groups) {
     std::sort(steps.begin(), steps.end(), [](const auto *a, const auto *b) {
@@ -91,11 +106,14 @@ build_patch_chains(const std::vector<PatchEntry> &patches) {
 
   std::vector<PatchChain> chains;
   for (const auto &[mod_id, steps] : groups) {
-    auto &chain = chains.emplace_back();
-    chain.mod_id = mod_id;
-    chain.patches.reserve(steps.size());
-    for (const auto *step : steps)
+    std::map<std::string, PatchChain> targets;
+    for (const auto *step : steps) {
+      auto &chain = targets[gmmpack::archive_path_key(step->target_path)];
+      chain.mod_id = mod_id;
       chain.patches.push_back(*step);
+    }
+    for (auto &[key, chain] : targets)
+      chains.push_back(std::move(chain));
   }
   return {std::move(chains), std::move(diag)};
 }

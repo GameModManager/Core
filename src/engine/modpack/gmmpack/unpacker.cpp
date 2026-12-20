@@ -4,20 +4,31 @@
 #include "engine/modpack/gmmpack/tree_parser.h"
 #include "engine/modpack/ini_edits.h"
 
-#include <QString>
+#include "engine/network/network_manager.h"
+#include "engine/source/update_policy.h"
+
 #include <archive.h>
 #include <archive_entry.h>
 #include <openssl/evp.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <fstream>
+#include <iterator>
 #include <limits>
+#include <map>
 #include <memory>
-#include <sstream>
+#include <set>
 #include <stdexcept>
 #include <string_view>
 #include <unordered_set>
+
+#include <QString>
+#include <QTemporaryDir>
+
+#include "platform/platform.h"
 
 namespace engine::gmmpack {
 
@@ -61,43 +72,88 @@ static std::string archive_error_msg(struct archive *a) {
 // Schema set loading
 // ---------------------------------------------------------------------------
 
+static constexpr const char *schema_names[] = {
+    "manifest.schema.json", "mod.schema.json", "executable.schema.json",
+    "patch.schema.json",    "ini.schema.json", "tree.schema.json",
+};
+
 SchemaSet load_schema_set(const std::filesystem::path &schema_dir) {
   SchemaSet schemas;
-  static const char *names[] = {
-      "manifest.schema.json", "mod.schema.json", "executable.schema.json",
-      "patch.schema.json",    "ini.schema.json", "tree.schema.json",
-  };
-  for (const char *name : names) {
-    auto p = schema_dir / name;
-    if (std::filesystem::exists(p)) {
-      std::ifstream f(p);
-      if (f.is_open()) {
-        schemas[name] = nlohmann::json::parse(f);
+  if (schema_dir.empty())
+    return schemas;
+  for (const char *name : schema_names) {
+    std::ifstream f(schema_dir / name);
+    if (f) {
+      auto schema = nlohmann::json::parse(f, nullptr, false);
+      if (schema.is_discarded())
+        continue;
+      try {
+        SchemaValidator{}.check_rules(schema);
+      } catch (const std::invalid_argument &) {
+        continue;  // check_schema_set names missing or invalid documents.
+      } catch (const std::length_error &) {
+        continue;
       }
+      schemas.emplace(name, std::move(schema));
     }
   }
   return schemas;
 }
 
 std::filesystem::path find_schema_dir(const std::filesystem::path &app_dir) {
-  // Installed layout first, then the source tree (a dev run under
-  // projects/Core/build finds projects/Core/schemas by walking up).
-  std::vector<std::filesystem::path> candidates = {
-      app_dir / "schemas",
-      app_dir / ".." / "share" / "gamemodmanager" / "schemas",
-  };
-  std::error_code ec;
-  for (std::filesystem::path dir = app_dir; !dir.empty(); dir = dir.parent_path()) {
-    candidates.push_back(dir / "schemas");
-    if (dir == dir.root_path())
-      break;
-  }
-  for (const auto &dir : candidates) {
-    ec.clear();
-    if (std::filesystem::exists(dir / "manifest.schema.json", ec))
+  std::string missing;
+  return find_schema_dir(app_dir, missing);
+}
+
+std::filesystem::path find_schema_dir(const std::filesystem::path &app_dir,
+                                      std::string &missing) {
+  missing.clear();
+  if (!app_dir.is_absolute())
+    return {};
+  size_t best = std::size(schema_names) + 1;
+  for (const auto &dir : {app_dir / "schemas",
+                          app_dir / ".." / "share" / "gamemodmanager" / "schemas"}) {
+    std::error_code ec;
+    size_t count = 0;
+    std::string absent;
+    for (const auto *name : schema_names) {
+      if (!std::filesystem::is_regular_file(dir / name, ec)) {
+        if (count++)
+          absent += ", ";
+        absent += name;
+      }
+    }
+    if (!count) {
+      missing.clear();
       return dir;
+    }
+    if (count < best) {
+      best = count;
+      missing = std::move(absent);
+    }
   }
   return {};
+}
+
+static nlohmann::json parse_document(const std::string &text) {
+  // Bound recursive schema validation and tree conversion, even for small files.
+  size_t events = 0;
+  using Event = nlohmann::json::parse_event_t;
+  std::vector<std::set<std::string>> keys;
+  return nlohmann::json::parse(text, [&](int depth, Event event, nlohmann::json &value) {
+    if (++events > 1000000)
+      throw std::invalid_argument("JSON document complexity limit exceeded");
+    if (depth > 64)
+      throw std::invalid_argument("JSON nesting limit exceeded");
+    if (event == Event::object_start)
+      keys.emplace_back();
+    else if (event == Event::object_end)
+      keys.pop_back();
+    else if (event == Event::key &&
+             !keys.back().insert(value.get_ref<const std::string &>()).second)
+      throw std::invalid_argument("duplicate JSON object key");
+    return true;
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -111,26 +167,31 @@ std::string archive_path_key(std::string_view path) {
       .normalized(QString::NormalizationForm_C).toCaseFolded().toStdString();
 }
 
+static constexpr size_t kMaxArchivePathBytes = 4096;
+
 bool valid_archive_path(std::string_view path) {
-  if (QString::fromUtf8(path.data(), static_cast<qsizetype>(path.size())).toStdString() != path)
+  if (path.size() > kMaxArchivePathBytes ||
+      QString::fromUtf8(path.data(), static_cast<qsizetype>(path.size())).toStdString() != path)
     return false;
-  if (path.find_first_of("\\:") != std::string_view::npos ||
-      path.find('\0') != std::string_view::npos)
-    return false;
-  for (;;) {
-    auto slash = path.find('/');
-    auto part = path.substr(0, slash);
+  while (true) {
+    const auto slash = path.find('/');
+    const auto part = path.substr(0, slash);
+    // Trailing dots include both "." and "..", but allow "a..b".
     if (part.empty() || part.back() == '.' || part.back() == ' ' ||
-        part.find_first_of("<>\"|?*") != std::string_view::npos ||
+        part.find_first_of("\\:<>\"|?*") != std::string_view::npos ||
         std::any_of(part.begin(), part.end(), [](unsigned char c) { return c < 32; }))
       return false;
-    std::string stem(part.substr(0, part.find('.')));
+    auto stem = std::string(part.substr(0, part.find('.')));
+    while (!stem.empty() && stem.back() == ' ')
+      stem.pop_back();
     for (char &c : stem)
       if (c >= 'a' && c <= 'z')
         c -= 'a' - 'A';
     if (stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL" ||
-        (stem.size() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) &&
-         stem.back() >= '1' && stem.back() <= '9'))
+        stem == "CONIN$" || stem == "CONOUT$" ||
+        ((stem.starts_with("COM") || stem.starts_with("LPT")) &&
+         ((stem.size() == 4 && stem[3] >= '0' && stem[3] <= '9') ||
+          stem.substr(3) == "¹" || stem.substr(3) == "²" || stem.substr(3) == "³")))
       return false;
     if (slash == std::string_view::npos)
       return true;
@@ -166,7 +227,8 @@ ExtractResult extract_archive(const std::filesystem::path &archive_path) {
   if (opened != ARCHIVE_OK)
     return fail("", "cannot open archive: " + archive_error_msg(a));
 
-  std::unordered_set<std::string> names;
+  // Check aliases independently of the host filesystem and archive order.
+  std::map<std::string, bool> names;  // normalized name -> directory
   size_t entries = 0, total = 0;
   for (;;) {
     struct archive_entry *entry;
@@ -181,29 +243,33 @@ ExtractResult extract_archive(const std::filesystem::path &archive_path) {
     const char *name = archive_entry_pathname_utf8(entry);
     if (!name)
       name = archive_entry_pathname(entry);
-    if (!name)
-      return fail("", "missing archive path");
+    if (!name || !*name || std::strlen(name) > kMaxArchivePathBytes)
+      return fail("", "missing or oversized archive pathname");
     std::string path(name);
     if (archive_entry_hardlink(entry) || archive_entry_symlink(entry))
       return fail(path, "archive links are not supported");
     // ZIP writers often emit directory headers alongside the actual files.
     // A single trailing slash is valid on those headers only.
-    if (archive_entry_filetype(entry) == AE_IFDIR) {
-      if (!path.empty() && path.back() == '/')
-        path.pop_back();
-      if (!valid_archive_path(path) || archive_read_data_skip(a) != ARCHIVE_OK)
+    const bool directory = archive_entry_filetype(entry) == AE_IFDIR;
+    if (directory && path.ends_with('/'))
+      path.pop_back();
+    if (!valid_archive_path(path))
+      return fail(path, "invalid archive path");
+    if (!names.emplace(archive_path_key(path), directory).second)
+      return fail(path, "duplicate archive entry");
+
+    const auto size = archive_entry_size(entry);
+    if (directory) {
+      if (archive_entry_size_is_set(entry) && size != 0)
+        return fail(path, "unexpected directory data");
+      if (archive_read_data_skip(a) != ARCHIVE_OK)
         return fail(path, "invalid archive directory");
       continue;
     }
-    if (!valid_archive_path(path))
-      return fail(path, "invalid archive path");
     if (archive_entry_filetype(entry) != AE_IFREG)
       return fail(path, "archive entry is not a regular file");
-    if (!names.insert(archive_path_key(path)).second)
-      return fail(path, "duplicate archive entry");
 
     std::string content;
-    const auto size = archive_entry_size(entry);
     if (!archive_entry_size_is_set(entry) || size < 0 ||
         static_cast<std::uintmax_t>(size) > content.max_size())
       return fail(path, "invalid archive entry size");
@@ -239,12 +305,22 @@ ExtractResult extract_archive(const std::filesystem::path &archive_path) {
     if (content.size() != expected)
       return fail(path, "incomplete archive entry");
 
-    result.archive.path_index.emplace(path, result.archive.files.size());
+    if (!result.archive.path_index.emplace(path, result.archive.files.size()).second)
+      return fail(path, "duplicate archive entry");
     result.archive.files.push_back({std::move(path), std::move(content)});
   }
 
   if (archive_read_close(a) != ARCHIVE_OK)
     return fail("", "cannot close archive: " + archive_error_msg(a));
+
+  for (const auto &[key, directory] : names) {
+    if (directory)
+      continue;
+    const auto prefix = key + '/';
+    auto child = names.lower_bound(prefix);
+    if (child != names.end() && child->first.starts_with(prefix))
+      return fail(key, "archive file also used as directory");
+  }
 
   // Parse manifest.json
   auto it = result.archive.path_index.find("manifest.json");
@@ -256,8 +332,8 @@ ExtractResult extract_archive(const std::filesystem::path &archive_path) {
 
   try {
     result.manifest_json =
-        nlohmann::json::parse(result.archive.files[it->second].content);
-  } catch (const nlohmann::json::parse_error &e) {
+        parse_document(result.archive.files[it->second].content);
+  } catch (const std::exception &e) {
     result.diagnostics.push_back({Diagnostic::Severity::Error, "manifest.json",
                                   std::string("JSON parse error: ") + e.what()});
     return result;
@@ -293,7 +369,12 @@ Diagnostics verify_archive_integrity(const ArchiveContents &archive,
                       "hash must be a string"});
       continue;
     }
-    std::string expected = it.value().get<std::string>();
+    const auto &expected = it.value().get_ref<const std::string &>();
+    if (expected.size() != 71) {
+      diag.push_back({Diagnostic::Severity::Error, "archive.fileHashes." + path,
+                      "expected sha256: followed by 64 hex digits"});
+      continue;
+    }
 
     // Strip "sha256:" prefix
     if (expected.rfind("sha256:", 0) != 0) {
@@ -335,62 +416,123 @@ Diagnostics verify_archive_integrity(const ArchiveContents &archive,
 // Stage 2: Schema validation
 // ---------------------------------------------------------------------------
 
-Diagnostics validate_schemas(const ArchiveContents &archive,
-                             const nlohmann::json &manifest_json,
-                             const SchemaSet &schemas) {
+static Diagnostics check_schema_set(const SchemaSet &schemas) {
+  Diagnostics diag;
+  for (const char *name : schema_names) {
+    auto it = schemas.find(name);
+    if (it == schemas.end() || !it->second.is_object() ||
+        !it->second.contains("type") || it->second.at("type") != "object" ||
+        !it->second.contains("required") || !it->second.at("required").is_array() ||
+        it->second.at("required").empty() || !it->second.contains("properties") ||
+        !it->second.at("properties").is_object() || it->second.at("properties").empty())
+      diag.push_back({Diagnostic::Severity::Error, name, "missing or invalid schema"});
+    else {
+      try {
+        SchemaValidator{}.check_rules(it->second);
+      } catch (const std::exception &e) {
+        diag.push_back({Diagnostic::Severity::Error, name, e.what()});
+      }
+    }
+  }
+  return diag;
+}
+
+static void check_provider(const std::string &provider) {
+  if (provider != "nexus" && provider != "loverslab" && provider != "modpub" &&
+      provider != "steam_workshop" && provider != "direct" && provider != "embedded")
+    throw std::invalid_argument("unsupported mod provider: " + provider);
+}
+
+// The exporter only needs diagnostics. Import consumes each validated document
+// immediately, keeping neither a second JSON tree nor a second parsing pass.
+static Diagnostics validate_documents(const ArchiveContents &archive,
+                                      const nlohmann::json &manifest_json,
+                                      const SchemaSet &schemas, Gmmpack *pack) {
   Diagnostics diag;
   SchemaValidator validator;
+  auto validate = [&](const nlohmann::json &doc, const std::string &schema_name,
+                      const std::string &path) {
+    auto errors = validator.validate(doc, schemas.at(schema_name));
+    for (auto &d : errors) {
+      d.path = d.path.empty() ? path : path + "/" + d.path;
+      diag.push_back(std::move(d));
+    }
+    return errors.empty();
+  };
 
-  // Validate manifest.json against manifest.schema.json
-  if (schemas.count("manifest.schema.json")) {
-    const auto &schema = schemas.at("manifest.schema.json");
-    auto manifest_diag = validator.validate(manifest_json, schema, schema);
-    diag.insert(diag.end(), manifest_diag.begin(), manifest_diag.end());
+  try {
+    if (validate(manifest_json, "manifest.schema.json", "manifest.json") && pack)
+      pack->manifest = parse_manifest(manifest_json);
+  } catch (const std::exception &e) {
+    diag.push_back({Diagnostic::Severity::Error, "manifest.json", e.what()});
   }
 
-  // Validate each file against its schema
   for (const auto &f : archive.files) {
-    if (f.path == "manifest.json" || f.path == "instructions.md")
+    if (f.path == "manifest.json" || f.path == "instructions.md" ||
+        f.path.starts_with("files/"))
       continue;
 
     std::string schema_name;
-    if (f.path.rfind("mods/", 0) == 0)
+    if (f.path.starts_with("mods/"))
       schema_name = "mod.schema.json";
-    else if (f.path.rfind("executables/", 0) == 0)
+    else if (f.path.starts_with("executables/"))
       schema_name = "executable.schema.json";
-    else if (f.path.rfind("patches/", 0) == 0)
+    else if (f.path.starts_with("patches/"))
       schema_name = "patch.schema.json";
-    else if (f.path.rfind("ini/", 0) == 0)
+    else if (f.path.starts_with("ini/"))
       schema_name = "ini.schema.json";
     else if (f.path == "tree.json")
       schema_name = "tree.schema.json";
-    else
-      continue;  // unknown path, skip (not in schema set)
-
-    if (schemas.count(schema_name) == 0)
+    else {
+      diag.push_back({Diagnostic::Severity::Warning, f.path, "unknown archive entry ignored"});
       continue;
+    }
 
-    nlohmann::json parsed;
     try {
-      parsed = nlohmann::json::parse(f.content);
-    } catch (const nlohmann::json::parse_error &e) {
-      diag.push_back({Diagnostic::Severity::Error, f.path,
-                      std::string("JSON parse error: ") + e.what()});
-      continue;
+      const auto doc = parse_document(f.content);
+      if (schema_name == "mod.schema.json" && doc.contains("source")) {
+        const auto &source = doc.at("source");
+        if (source.contains("provider") && source.at("provider").is_string())
+          check_provider(source.at("provider").get<std::string>());
+      }
+      if (!validate(doc, schema_name, f.path))
+        continue;
+      if (schema_name == "ini.schema.json") {
+        auto ini = parse_ini_entry(doc);
+        if (!valid_archive_path(ini.target_file) ||
+            f.path != "ini/" + ini.target_file + ".json") {
+          diag.push_back({Diagnostic::Severity::Error, f.path,
+                          "invalid or mismatched INI target path"});
+          continue;
+        }
+        if (pack)
+          pack->ini_edits.push_back(std::move(ini));
+      } else if (pack) {
+        if (schema_name == "mod.schema.json")
+          pack->mods.push_back(parse_mod_entry(doc));
+        else if (schema_name == "executable.schema.json")
+          pack->executables.push_back(parse_executable_entry(doc));
+        else if (schema_name == "patch.schema.json") {
+          auto patch = parse_patch_entry(doc);
+          patch.archive_path = f.path;
+          pack->patches.push_back(std::move(patch));
+        } else if (schema_name == "tree.schema.json")
+          pack->tree = parse_tree(doc);
+      }
+    } catch (const std::exception &e) {
+      diag.push_back({Diagnostic::Severity::Error, f.path, e.what()});
     }
-
-    const auto &schema = schemas.at(schema_name);
-    auto file_diag     = validator.validate(parsed, schema, schema);
-    for (auto &d : file_diag) {
-      if (!d.path.empty())
-        d.path = f.path + "/" + d.path;
-      else
-        d.path = f.path;
-    }
-    diag.insert(diag.end(), file_diag.begin(), file_diag.end());
   }
-
   return diag;
+}
+
+Diagnostics validate_schemas(const ArchiveContents &archive,
+                             const nlohmann::json &manifest_json,
+                             const SchemaSet &schemas) {
+  auto diag = check_schema_set(schemas);
+  if (!diag.empty())
+    return diag;
+  return validate_documents(archive, manifest_json, schemas, nullptr);
 }
 
 // ---------------------------------------------------------------------------
@@ -398,16 +540,20 @@ Diagnostics validate_schemas(const ArchiveContents &archive,
 // ---------------------------------------------------------------------------
 
 Diagnostics check_referential_integrity(const Gmmpack &pack) {
-  Diagnostics diag;
+  Diagnostics diag = validate_tree(pack.tree);
+  if (!diag.empty())
+    return diag;
 
   // Build ID sets
   std::unordered_set<std::string> mod_ids;
   for (const auto &m : pack.mods)
-    mod_ids.insert(m.id);
+    if (!mod_ids.insert(m.id).second)
+      diag.push_back({Diagnostic::Severity::Error, "mods", "duplicate mod id: " + m.id});
 
   std::unordered_set<std::string> exec_ids;
   for (const auto &e : pack.executables)
-    exec_ids.insert(e.id);
+    if (!exec_ids.insert(e.id).second)
+      diag.push_back({Diagnostic::Severity::Error, "executables", "duplicate executable id: " + e.id});
 
   // syntheticModId from executables
   std::unordered_set<std::string> synthetic_ids;
@@ -570,11 +716,33 @@ Diagnostics check_referential_integrity(const Gmmpack &pack) {
 // JSON -> typed struct parsing
 // ---------------------------------------------------------------------------
 
+// JSON Schema permits integral floats. Check range before narrowing into
+// the model, including unsigned JSON values above the signed maximum.
+template <typename T>
+static T integer_field(const nlohmann::json &object, const char *name) {
+  const auto &v = object.at(name);
+  if (v.is_number_unsigned()) {
+    const auto n = v.get<uint64_t>();
+    if (n <= static_cast<uint64_t>(std::numeric_limits<T>::max()))
+      return static_cast<T>(n);
+  } else if (v.is_number_integer()) {
+    const auto n = v.get<int64_t>();
+    if (n >= std::numeric_limits<T>::min() && n <= std::numeric_limits<T>::max())
+      return static_cast<T>(n);
+  } else if (v.is_number_float()) {
+    const auto n = v.get<double>();
+    const auto bound = std::ldexp(1.0, std::numeric_limits<T>::digits);
+    if (n >= -bound && n < bound && std::trunc(n) == n)
+      return static_cast<T>(n);
+  }
+  throw std::invalid_argument(std::string(name) + " is not a representable integer");
+}
+
 Manifest parse_manifest(const nlohmann::json &j) {
   Manifest m;
   m.gmmpack_schema = j.value("gmmpackSchema", "");
   m.id             = j.value("id", "");
-  m.revision       = j.value("revision", 0);
+  m.revision       = integer_field<int>(j, "revision");
 
   if (j.contains("info")) {
     const auto &info   = j["info"];
@@ -683,19 +851,31 @@ Manifest parse_manifest(const nlohmann::json &j) {
 static ModSource parse_mod_source(const nlohmann::json &j) {
   std::string provider = j.value("provider", "");
 
+  if (provider == "nexus" || provider == "direct" || provider == "modpub" ||
+      provider == "loverslab") {
+    const auto pin = Source::parse_source_pin(j.dump());
+    if (pin.policy == Source::UpdatePolicy::Invalid)
+      throw std::invalid_argument("invalid updatePolicy or archive identity");
+    if (provider == "nexus" && pin.policy != Source::UpdatePolicy::Latest &&
+        pin.file_id <= 0)
+      throw std::invalid_argument("missing Nexus fileId");
+  } else if (j.contains("updatePolicy") && j.at("updatePolicy") != "latest") {
+    throw std::invalid_argument("invalid updatePolicy");
+  }
+
   if (provider == "nexus") {
     ModSourceNexus s;
     s.resolution  = j.value("resolution", "");
     s.game_domain = j.value("gameDomain", "");
-    s.mod_id      = j.value("modId", int64_t(0));
+    s.mod_id      = integer_field<int64_t>(j, "modId");
     if (j.contains("fileId"))
-      s.file_id = j["fileId"].get<int64_t>();
+      s.file_id = integer_field<int64_t>(j, "fileId");
     if (j.contains("version"))
       s.version = j["version"].get<std::string>();
     if (j.contains("fileName"))
       s.file_name = j["fileName"].get<std::string>();
     if (j.contains("fileSize"))
-      s.file_size = j["fileSize"].get<int64_t>();
+      s.file_size = integer_field<int64_t>(j, "fileSize");
     if (j.contains("sha256"))
       s.sha256 = j["sha256"].get<std::string>();
     if (j.contains("md5"))
@@ -706,10 +886,10 @@ static ModSource parse_mod_source(const nlohmann::json &j) {
   if (provider == "loverslab") {
     ModSourceLoversLab s;
     s.resolution = j.value("resolution", "browser");
-    if (j["modId"].is_number())
-      s.mod_id = j["modId"].get<int64_t>();
+    if (j.at("modId").is_number())
+      s.mod_id = integer_field<int64_t>(j, "modId");
     else
-      s.mod_id = j["modId"].get<std::string>();
+      s.mod_id = j.at("modId").get<std::string>();
     s.section_slug = j.value("sectionSlug", "");
     if (j.contains("version"))
       s.version = j["version"].get<std::string>();
@@ -723,10 +903,10 @@ static ModSource parse_mod_source(const nlohmann::json &j) {
   if (provider == "modpub") {
     ModSourceModPub s;
     s.resolution = j.value("resolution", "browser");
-    if (j["modId"].is_number())
-      s.mod_id = j["modId"].get<int64_t>();
+    if (j.at("modId").is_number())
+      s.mod_id = integer_field<int64_t>(j, "modId");
     else
-      s.mod_id = j["modId"].get<std::string>();
+      s.mod_id = j.at("modId").get<std::string>();
     if (j.contains("version"))
       s.version = j["version"].get<std::string>();
     if (j.contains("fileName"))
@@ -739,8 +919,8 @@ static ModSource parse_mod_source(const nlohmann::json &j) {
   if (provider == "steam_workshop") {
     ModSourceSteamWorkshop s;
     s.resolution       = j.value("resolution", "client-subscription");
-    s.app_id           = j.value("appId", int64_t(0));
-    s.workshop_item_id = j.value("workshopItemId", int64_t(0));
+    s.app_id           = integer_field<int64_t>(j, "appId");
+    s.workshop_item_id = integer_field<int64_t>(j, "workshopItemId");
     if (j.contains("version") && !j["version"].is_null())
       s.version = j["version"].get<std::string>();
     s.update_policy = j.value("updatePolicy", "latest");
@@ -750,6 +930,8 @@ static ModSource parse_mod_source(const nlohmann::json &j) {
     ModSourceDirect s;
     s.resolution = j.value("resolution", "");
     s.url        = j.value("url", "");
+    if (!network::valid_download_url(s.url))
+      throw std::invalid_argument("direct download requires HTTPS");
     if (j.contains("version"))
       s.version = j["version"].get<std::string>();
     if (j.contains("fileName"))
@@ -767,7 +949,7 @@ static ModSource parse_mod_source(const nlohmann::json &j) {
       for (const auto &fj : j["files"]) {
         ModSourceEmbedded::File f;
         f.path   = fj.value("path", "");
-        f.size   = fj.value("size", int64_t(0));
+        f.size   = integer_field<int64_t>(fj, "size");
         f.sha256 = fj.value("sha256", "");
         s.files.push_back(std::move(f));
       }
@@ -775,8 +957,7 @@ static ModSource parse_mod_source(const nlohmann::json &j) {
     return s;
   }
 
-  // Unknown provider - return default nexus with empty fields
-  return ModSourceNexus{};
+  throw std::invalid_argument("unsupported mod provider: " + provider);
 }
 
 static ModCategory parse_category(const std::string &s) {
@@ -791,10 +972,9 @@ ModEntry parse_mod_entry(const nlohmann::json &j) {
   ModEntry m;
   m.id       = j.value("id", "");
   m.name     = j.value("name", "");
-  m.phase    = j.value("phase", 0);
+  m.phase    = j.contains("phase") ? integer_field<int>(j, "phase") : 0;
   m.category = parse_category(j.value("category", ""));
-  if (j.contains("source"))
-    m.source = parse_mod_source(j["source"]);
+  m.source = parse_mod_source(j.at("source"));
   if (j.contains("installerChoices")) {
     InstallerChoices ic;
     const auto &icj = j["installerChoices"];
@@ -884,8 +1064,17 @@ PatchEntry parse_patch_entry(const nlohmann::json &j) {
 // Embedded mod payload (files/<root>/)
 // ---------------------------------------------------------------------------
 
+namespace fs = std::filesystem;
+
 bool extract_embedded_mod(const Gmmpack &pack, const std::string &mod_id,
-                          const std::filesystem::path &dest_dir, std::string &error) {
+                          const std::filesystem::path &dest_dir, std::string &error) try {
+  if (mod_id.empty() || mod_id.size() > 1024 || mod_id.front() == '-' || mod_id.back() == '-' ||
+      mod_id.find("--") != std::string::npos ||
+      mod_id.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") !=
+          std::string::npos || !valid_archive_path(mod_id)) {
+    error = "invalid embedded mod id: " + mod_id;
+    return false;
+  }
   const ModEntry *entry = find_mod(pack, mod_id);
   if (entry == nullptr) {
     error = "no mod entry '" + mod_id + "' in pack";
@@ -897,55 +1086,90 @@ bool extract_embedded_mod(const Gmmpack &pack, const std::string &mod_id,
     return false;
   }
 
-  if (src->root.empty()) {
-    error = "mod '" + mod_id + "' has no payload root";
+  if (!valid_archive_path(src->root) || src->files.empty()) {
+    error = "mod '" + mod_id + "' has an invalid or empty payload";
     return false;
   }
   const std::string root = "files/" + src->root + "/";
   // Verify every file before writing anything: a half-written mod folder is
   // worse than no mod folder.
   std::vector<std::pair<std::string, const ArchiveFile *>> resolved;
+  std::unordered_map<std::string_view, const ArchiveFile *> payload;
+  for (const auto &file : pack.payload)
+    payload.emplace(file.path, &file);
+  std::unordered_set<std::string_view> requested;
   for (const auto &f : src->files) {
-    // Reject a payload path that would escape dest_dir.
-    if (!valid_archive_path(f.path)) {
+    if (root.size() + f.path.size() > kMaxArchivePathBytes || !valid_archive_path(f.path) ||
+        !requested.insert(f.path).second) {
       error = "mod '" + mod_id + "' has an unsafe payload path: " + f.path;
       return false;
     }
-    auto it = std::find_if(pack.payload.begin(), pack.payload.end(),
-                           [&](const ArchiveFile &af) {
-                             return af.path == root + f.path;
-                           });
-    if (it == pack.payload.end()) {
+    auto it = payload.find(root + f.path);
+    if (it == payload.end()) {
       error = "mod '" + mod_id + "' payload is missing " + root + f.path;
       return false;
     }
-    if (static_cast<int64_t>(it->content.size()) != f.size) {
+    const auto *file = it->second;
+    if (static_cast<int64_t>(file->content.size()) != f.size) {
       error = "mod '" + mod_id + "' payload size mismatch for " + f.path;
       return false;
     }
-    if (!f.sha256.empty() && sha256_hex(it->content) != f.sha256) {
+    if (f.sha256.size() != 64 || sha256_hex(file->content) != f.sha256) {
       error = "mod '" + mod_id + "' payload sha256 mismatch for " + f.path;
       return false;
     }
-    resolved.emplace_back(f.path, &*it);
+    resolved.emplace_back(f.path, file);
   }
 
-  std::error_code ec;
-  for (const auto &[rel, af] : resolved) {
-    const auto out = dest_dir / std::u8string(rel.begin(), rel.end());
-    std::filesystem::create_directories(out.parent_path(), ec);
-    if (ec) {
-      error = "cannot create " + out.parent_path().string() + ": " + ec.message();
-      return false;
-    }
-    std::ofstream os(out, std::ios::binary | std::ios::trunc);
-    if (!os.is_open()) {
-      error = "cannot write " + out.string();
-      return false;
-    }
-    os.write(af->content.data(), static_cast<std::streamsize>(af->content.size()));
+  const auto absolute = fs::absolute(dest_dir);
+  if (!absolute.has_filename() || absolute.filename() == "." ||
+      absolute.filename() == "..") {
+    error = "invalid embedded mod destination";
+    return false;
   }
+  fs::create_directories(absolute.parent_path());
+  const auto parent = fs::canonical(absolute.parent_path());
+  const auto dest = parent / absolute.filename();
+  if (fs::symlink_status(dest).type() != fs::file_type::not_found) {
+    error = "destination already exists: " + dest.string();
+    return false;
+  }
+
+  QTemporaryDir stage(QString::fromStdU16String((parent / ".gmm-stage-XXXXXX").u16string()));
+  if (!stage.isValid()) {
+    error = "cannot create staging folder in " + parent.string();
+    return false;
+  }
+  const fs::path staging_path(stage.path().toStdU16String());
+  for (const auto &[rel, af] : resolved) {
+    const fs::path relative(std::u8string(rel.begin(), rel.end()));
+    auto dir = staging_path;
+    for (const auto &part : relative.parent_path()) {
+      dir /= part;
+      if (!fs::create_directory(dir) &&
+          (!fs::is_directory(fs::symlink_status(dir)) || fs::canonical(dir) != dir)) {
+        error = "unsafe staging directory for " + rel;
+        return false;
+      }
+    }
+    // Exclusive creation rejects duplicate paths, links and filesystem aliases.
+    const auto out = dir / relative.filename();
+    if (engine::write_exclusive_file(out, af->content,
+                                     fs::perms::owner_read | fs::perms::owner_write) !=
+        engine::ExclusiveWriteResult::Written) {
+      error = "cannot finish staged file " + rel;
+      return false;
+    }
+  }
+  if (const auto ec = engine::rename_no_replace(staging_path, dest)) {
+    error = "cannot install " + mod_id + ": " + ec.message();
+    return false;
+  }
+  stage.setAutoRemove(false);
   return true;
+} catch (const std::exception &e) {
+  error = e.what();
+  return false;
 }
 
 // parse_tree() lives in tree_parser.cpp (pure JSON, no archive I/O).
@@ -961,6 +1185,9 @@ UnpackResult unpack_gmmpack(const std::filesystem::path &archive_path,
 
   // Load schema set
   SchemaSet schemas = load_schema_set(schema_dir);
+  result.diagnostics = check_schema_set(schemas);
+  if (!result.diagnostics.empty())
+    return result;
 
   // Stage 1: Extract archive
   auto extract = extract_archive(archive_path);
@@ -969,27 +1196,25 @@ UnpackResult unpack_gmmpack(const std::filesystem::path &archive_path,
     return result;
   }
 
-  // Reject unknown major versions
-  if (extract.manifest_json.contains("gmmpackSchema") &&
-      extract.manifest_json["gmmpackSchema"].is_string()) {
-    std::string ver = extract.manifest_json["gmmpackSchema"].get<std::string>();
-    auto dot1       = ver.find('.');
-    if (dot1 != std::string::npos) {
-      int major = 0;
-      try {
-        major = std::stoi(ver.substr(0, dot1));
-      } catch (...) {
-        major = -1;
-      }
-      if (major != 1) {
-        result.diagnostics.push_back({Diagnostic::Severity::Error, "gmmpackSchema",
-                                      "unsupported major version: " + ver +
-                                          " (only major version 1 is supported)"});
-        result.diagnostics.insert(result.diagnostics.end(), extract.diagnostics.begin(),
-                                  extract.diagnostics.end());
-        return result;
-      }
-    }
+  // Check full decimal components without converting untrusted digits to int.
+  const auto version = extract.manifest_json.find("gmmpackSchema");
+  const auto valid_version = [](std::string_view v) {
+    if (v.size() > 1024 || !v.starts_with("1."))
+      return false;
+    v.remove_prefix(2);
+    const auto dot = v.find('.');
+    const auto decimal = [](std::string_view part) {
+      return !part.empty() && (part.size() == 1 || part.front() != '0') &&
+             part.find_first_not_of("0123456789") == std::string_view::npos;
+    };
+    return dot != std::string_view::npos && decimal(v.substr(0, dot)) &&
+           decimal(v.substr(dot + 1));
+  };
+  if (version == extract.manifest_json.end() || !version->is_string() ||
+      !valid_version(version->get_ref<const std::string &>())) {
+    result.diagnostics.push_back({Diagnostic::Severity::Error, "manifest.json/gmmpackSchema",
+                                  "invalid or unsupported version (expected 1.MINOR.PATCH)"});
+    return result;
   }
 
   // Stage 1b: Archive integrity
@@ -1008,67 +1233,40 @@ UnpackResult unpack_gmmpack(const std::filesystem::path &archive_path,
     return result;
   }
 
-  // Stage 2: Schema validation
-  auto schema_diag = validate_schemas(extract.archive, extract.manifest_json, schemas);
-  bool schema_ok   = true;
-  for (const auto &d : schema_diag) {
-    if (d.severity == Diagnostic::Severity::Error) {
-      schema_ok = false;
-      break;
-    }
+  Gmmpack pack;
+  result.diagnostics =
+      validate_documents(extract.archive, extract.manifest_json, schemas, &pack);
+  for (const auto &d : result.diagnostics)
+    if (d.severity == Diagnostic::Severity::Error)
+      return result;
+
+  for (auto &f : extract.archive.files) {
+    if (f.path == "instructions.md")
+      pack.instructions = std::move(f.content);
+    else if (f.path.starts_with("files/"))
+      pack.payload.push_back(std::move(f));
   }
-  result.diagnostics.insert(result.diagnostics.end(), schema_diag.begin(),
-                            schema_diag.end());
-  if (!schema_ok) {
-    return result;
-  }
 
-  // Parse manifest
-  result.pack.manifest = parse_manifest(extract.manifest_json);
-
-  // Parse all other files
-  for (const auto &f : extract.archive.files) {
-    if (f.path == "manifest.json" || f.path == "instructions.md") {
-      if (f.path == "instructions.md") {
-        result.pack.instructions = f.content;
-      }
-      continue;
+  // Tree order is priority. Unlisted mods follow in stable ID order.
+  std::unordered_map<std::string, size_t> priority;
+  // Avoid copying the entire separator path once per mod.
+  auto index_nodes = [&](auto &visit, const std::vector<TreeNode> &nodes) -> void {
+    for (const auto &node : nodes) {
+      if (const auto *sep = std::get_if<SeparatorNode>(&node.data))
+        visit(visit, sep->children);
+      else if (const auto *mod = std::get_if<ModNode>(&node.data))
+        priority.emplace(mod->id, priority.size());
     }
-
-    // Embedded mod payload: raw bytes, carried as-is (per-file integrity is
-    // checked by extract_embedded_mod against the hashes in the mod entry).
-    if (f.path.rfind("files/", 0) == 0) {
-      result.pack.payload.push_back(f);
-      continue;
-    }
-
-    nlohmann::json parsed;
-    try {
-      parsed = nlohmann::json::parse(f.content);
-    } catch (...) {
-      continue;
-    }
-
-    if (f.path.rfind("mods/", 0) == 0) {
-      result.pack.mods.push_back(parse_mod_entry(parsed));
-    } else if (f.path.rfind("executables/", 0) == 0) {
-      result.pack.executables.push_back(parse_executable_entry(parsed));
-    } else if (f.path.rfind("patches/", 0) == 0) {
-      auto patch         = parse_patch_entry(parsed);
-      patch.archive_path = f.path;
-      result.pack.patches.push_back(std::move(patch));
-    } else if (f.path.rfind("ini/", 0) == 0) {
-      auto ini = parse_ini_entry(parsed);
-      if (!valid_archive_path(ini.target_file) || f.path != "ini/" + ini.target_file + ".json") {
-        result.diagnostics.push_back({Diagnostic::Severity::Error, f.path,
-                                      "invalid or mismatched INI target path"});
-        return result;
-      }
-      result.pack.ini_edits.push_back(std::move(ini));
-    } else if (f.path == "tree.json") {
-      result.pack.tree = parse_tree(parsed);
-    }
-  }
+  };
+  index_nodes(index_nodes, pack.tree.nodes);
+  auto rank = [&](const ModEntry &mod) {
+    auto it = priority.find(mod.id);
+    return it == priority.end() ? priority.size() : it->second;
+  };
+  std::sort(pack.mods.begin(), pack.mods.end(), [&](const auto &lhs, const auto &rhs) {
+    return rank(lhs) == rank(rhs) ? lhs.id < rhs.id : rank(lhs) < rank(rhs);
+  });
+  result.pack = std::move(pack);
 
   // Stage 3: Referential integrity
   auto ref_diag = check_referential_integrity(result.pack);

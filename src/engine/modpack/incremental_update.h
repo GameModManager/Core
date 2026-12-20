@@ -13,7 +13,7 @@
 // - origin manual, or presence removed -> untouched, always
 // - pinned source fields (file id / version / hash) differ from what the
 //   state recorded at apply time -> re-resolve + reinstall
-// - updatePolicy latest -> reinstall (re-check upstream; there is no pin)
+// - updatePolicy latest -> check upstream or embedded files before reinstall
 // - patch set changed for the mod -> reinstall
 // - placement diverged never blocks a version/source update (tree step only)
 // - otherwise -> skip, zero network calls
@@ -43,11 +43,12 @@
 // payloads need fresh consent, scoped to those mods.
 //
 // Key formats owned by this module (the install widget records them):
-// - appliedPatches entries: patch_key() -> "<mod>[#seq]:<hash8>" where the
-//   hash covers target path + base sha + algorithm + payload.
-// - appliedIniEdits entries: ini_key() -> "<lower target>::<tweak>:<hash8>"
-//   where the hash covers the tweak content. Keys without a hash suffix
-//   still parse (treated as unknown content, never a reapply).
+// - appliedPatches: "<mod>[#seq]:v2:<token>" over path, base SHA,
+//   algorithm and payload. Legacy keys require fresh patch consent.
+// - appliedIniEdits: "v2:<target byte count>:<lower target><tweak>:<token>".
+//   Legacy eight-digit hashes cannot prove equality. Hashless keys retain
+//   unknown content. Ambiguous legacy identities stop planning.
+// - Tokens use length-framed FNV-1a 64, never for integrity verification.
 // - treeSnapshot: raw tree.json text, re-parsed here with parse_tree().
 
 #include <cstdint>
@@ -125,9 +126,12 @@ struct UpdatePlan {
   std::vector<PatchChange> patch_changes;
   std::vector<std::string> patch_consent_mods;  // sorted, newly-patched mods
   std::vector<gmmpack::Diagnostic> diagnostics;
+  std::vector<std::string> latest_checks;  // pack order, no reinstall yet
 };
 
 // Diffs new_pack (already unpacked + validated) against the installed state.
+// Only strictly newer revisions qualify. Repairing the installed revision
+// or downgrading requires a separate operation outside this planner.
 // current_ini_text maps INI target files (any casing) to their current
 // on-disk text; it only enables user-modified flagging and may be empty.
 [[nodiscard]] UpdatePlan

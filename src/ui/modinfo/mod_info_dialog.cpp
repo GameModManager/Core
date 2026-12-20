@@ -33,8 +33,8 @@ namespace ui {
 ModInfoDialog::ModInfoDialog(ModInfoData data,
                              std::vector<std::pair<QString, bool>> nav_list,
                              ModInfoTabId initial_tab, QWidget *parent)
-    : QDialog(parent), current_mod_data_(std::move(data)),
-      nav_list_(std::move(nav_list)), nav_index_(-1) {
+    : QDialog(parent), nav_list_(std::move(nav_list)), nav_index_(-1) {
+  set_current_data(std::move(data));
   setWindowTitle(tr("Mod Information"));
   resize(735, 534);
 
@@ -262,6 +262,20 @@ void ModInfoDialog::restore_tab_order() {
   }
 }
 
+void ModInfoDialog::set_current_data(ModInfoData data) {
+  if (data.save_meta) {
+    // Tabs copy these callbacks. Attribute deferred saves to the original mod.
+    data.save_meta = [this, id = data.id, save = std::move(data.save_meta)](
+                         const engine::ModMeta &meta) {
+      if (!save(meta))
+        return false;
+      edited_ids_.insert(id);
+      return true;
+    };
+  }
+  current_mod_data_ = std::move(data);
+}
+
 void ModInfoDialog::switch_to(int index) {
   if (index == nav_index_)
     return;
@@ -277,7 +291,7 @@ void ModInfoDialog::switch_to(int index) {
 
   const QString &target_id = nav_list_[static_cast<size_t>(index)].first;
   if (data_builder_) {
-    current_mod_data_ = data_builder_(target_id);
+    set_current_data(data_builder_(target_id));
     tab_loaded_.assign(tab_order_.size(), false);
     tab_activated_.assign(tab_order_.size(), false);
     // Re-init the currently visible tab: currentChanged only fires on index
@@ -324,7 +338,7 @@ void ModInfoDialog::reload_current(ModInfoData data) {
   for (size_t i = 0; i < tab_order_.size(); ++i)
     if (tab_loaded_[i])
       tab_order_[i]->save_state();
-  current_mod_data_ = std::move(data);
+  set_current_data(std::move(data));
 
   // Mark all tabs as needing reload.
   tab_loaded_.assign(tab_order_.size(), false);

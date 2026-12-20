@@ -28,7 +28,7 @@ bool MacOSFileTypeDispatcher::can_launch(FileType type) const {
   return false;
 }
 
-LaunchResult MacOSFileTypeDispatcher::launch(const std::filesystem::path &file,
+FileTypeLaunchResult MacOSFileTypeDispatcher::launch(const std::filesystem::path &file,
                                              const LaunchOptions &options) const {
   if (!std::filesystem::exists(file))
     return {};
@@ -56,7 +56,7 @@ LaunchResult MacOSFileTypeDispatcher::launch(const std::filesystem::path &file,
   }
 
   if (options.background) {
-    LaunchResult result;
+    FileTypeLaunchResult result;
     result.ok  = true;
     result.pid = static_cast<int64_t>(pid);
     return result;
@@ -65,7 +65,7 @@ LaunchResult MacOSFileTypeDispatcher::launch(const std::filesystem::path &file,
   int status = 0;
   while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
   }
-  LaunchResult result;
+  FileTypeLaunchResult result;
   result.ok  = WIFEXITED(status) && WEXITSTATUS(status) == 0;
   result.pid = static_cast<int64_t>(pid);
   return result;

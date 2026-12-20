@@ -142,6 +142,7 @@ private:
   void build_pack();
   void set_pack_busy(bool busy);
   void mark_pack_dirty();
+  void set_mod_included(ModRow &mod, bool included);
   // Timer slot: read the worker's counters and put them on the bars. Polling
   // rather than signalling keeps the engine Qt-free and keeps a bar that is up
   // for half an hour from emitting thousands of queued events.

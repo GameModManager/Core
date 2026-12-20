@@ -1057,8 +1057,11 @@ collect_mod_entries(const InstanceSnapshot &snapshot, const std::filesystem::pat
           [&](auto &s) {
             using T = std::decay_t<decltype(s)>;
             if constexpr (std::is_same_v<T, ModSourceNexus>) {
+              // Missing download metadata has no size constraint.
               if (id.file_size > 0)
                 s.file_size = id.file_size;
+              else
+                s.file_size.reset();
               if (!id.sha256.empty())
                 s.sha256 = id.sha256;
               if (!id.version.empty())
@@ -1232,6 +1235,11 @@ static std::vector<IniEntry> collect_ini_entries(const std::filesystem::path &mo
       if (!archive_path_key(rel).ends_with(".ini"))
         continue;
       const auto key = mod.name + "/" + rel;
+      if (!modpack::valid_ini_target(rel)) {
+        if (options)
+          warn(*options, key + ": not a portable profile INI filename");
+        continue;
+      }
       std::string text;
       if (!read_file(mod_root / native_path(rel), text)) {
         if (options)
@@ -1241,7 +1249,13 @@ static std::vector<IniEntry> collect_ini_entries(const std::filesystem::path &mo
       // Round-trip through the one INI grammar: the tweak content is re-emitted
       // canonical, so what import parses back is what export validated.
       std::string error;
-      const auto edits = modpack::parse_ini_content(text, &error);
+      std::vector<std::string> warnings;
+      const auto edits = modpack::parse_ini_content(text, &error, &warnings);
+      if (!warnings.empty()) {
+        if (options)
+          warn(*options, key + ": " + warnings.front());
+        continue;
+      }
       if (!edits || edits->empty()) {
         if (options)
           warn(*options, key + ": " + (edits ? "no INI settings" : error));
@@ -1362,6 +1376,7 @@ static std::vector<PatchEntry> collect_patches(
 
   std::map<std::string, std::vector<PatchEntry>> by_mod;
   int colliding = 0;
+  int omitted_unbundled = 0;
   for (const auto &entry : by_path) {
     if (entry.second.size() >= 2)
       ++colliding;
@@ -1375,7 +1390,8 @@ static std::vector<PatchEntry> collect_patches(
     report_step(cancel, rel);
     // A reversible diff can disclose either input. Check every possible
     // replacement before reading any bytes, including for a bundled winner.
-    if (archive_path_key(rel).ends_with(".ini") &&
+    const bool is_ini = archive_path_key(rel).ends_with(".ini");
+    if (is_ini &&
         std::any_of(owners.begin(), owners.end(), [&](const Owner &owner) {
           return !options || !options->selected_ini.count(owner.mod->name + "/" + rel);
         })) {
@@ -1392,10 +1408,18 @@ static std::vector<PatchEntry> collect_patches(
       return *conflict_reversed ? a.pos < b.pos : a.pos > b.pos;
     });
     const auto &winner = owners.front();
-    if (winner.pos == owners[1].pos)
+    if (winner.pos == owners[1].pos || !winner.pin)
       continue;
+    // Provider selection only authorizes a download reference. Only INIs
+    // have a separate per-file opt-in for sharing unbundled local bytes.
+    if (!is_ini && std::any_of(owners.begin(), owners.end(), [](const Owner &owner) {
+          return !owner.pin;
+        })) {
+      ++omitted_unbundled;
+      continue;
+    }
     std::string base;
-    if (!winner.pin || !read_candidate(mods_dir / native_path(winner.mod->name) / native_path(rel), base) ||
+    if (!read_candidate(mods_dir / native_path(winner.mod->name) / native_path(rel), base) ||
         winner.pin->size != static_cast<int64_t>(base.size()) ||
         winner.pin->sha256 != sha256_hex(base))
       continue;
@@ -1439,6 +1463,10 @@ static std::vector<PatchEntry> collect_patches(
     p.payload_base64   = base64_encode(payload);
     by_mod[p.mod_id].push_back(std::move(p));
   }
+
+  if (options && omitted_unbundled > 0)
+    warn(*options, "Binary patches skipped to protect unbundled local files: " +
+                       std::to_string(omitted_unbundled));
 
   // The importer and consent wizard sequence per mod, in target path order.
   // A numeric suffix in a bare mod id would be parsed as a sequence number.
@@ -1596,6 +1624,9 @@ nlohmann::json serialize_ini_entry(const IniEntry &entry) {
                                                  : nlohmann::json(nullptr)},
          {"content", tweak.content}});
   }
+  std::string error;
+  if (!modpack::parse_ini_document(j, &error))
+    throw std::invalid_argument(error);
   return j;
 }
 

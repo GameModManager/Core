@@ -8,6 +8,18 @@
 
 namespace engine {
 
+// Ranked mods precede unranked ones in either game order. Folder names
+// break ties independently of enumeration order in both scans and deployment.
+inline bool conflict_priority_wins(int candidate, const std::string &candidate_folder,
+                                   int incumbent, const std::string &incumbent_folder,
+                                   bool reversed) {
+  if ((candidate < 0) != (incumbent < 0))
+    return candidate >= 0;
+  if (candidate >= 0 && candidate != incumbent)
+    return reversed ? candidate < incumbent : candidate > incumbent;
+  return candidate_folder < incumbent_folder;
+}
+
 using PathRegistry =
     std::unordered_map<std::string, std::vector<std::pair<std::string, int>>>;
 
@@ -19,9 +31,8 @@ struct ConflictStats {
 
 // Unified conflict computation engine.
 //
-// Quick-token caching: each mod dir's mtime + file-count is stored alongside
-// its file list.  On subsequent runs, only mods whose token changed get
-// re-scanned.  The cache is persisted as JSON at the caller's chosen path.
+// Each cached scan fingerprints nested file paths before reusing a mod's
+// filtered, sorted file list. The cache is persisted as JSON.
 class ConflictEngine {
 public:
   ConflictEngine() = default;

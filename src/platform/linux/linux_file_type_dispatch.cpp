@@ -60,10 +60,10 @@ bool LinuxFileTypeDispatcher::ensure_executable(const std::filesystem::path &fil
   return !ec;
 }
 
-LaunchResult LinuxFileTypeDispatcher::fork_exec(
+FileTypeLaunchResult LinuxFileTypeDispatcher::fork_exec(
     const std::filesystem::path &executable, const std::vector<std::string> &argv,
     const std::filesystem::path &working_dir, bool background) {
-  LaunchResult result;
+  FileTypeLaunchResult result;
 
   const pid_t pid = fork();
   if (pid < 0)
@@ -126,7 +126,7 @@ LaunchResult LinuxFileTypeDispatcher::fork_exec(
   return result;
 }
 
-LaunchResult LinuxFileTypeDispatcher::launch(const std::filesystem::path &file,
+FileTypeLaunchResult LinuxFileTypeDispatcher::launch(const std::filesystem::path &file,
                                              const LaunchOptions &options) const {
   if (!std::filesystem::exists(file))
     return {};

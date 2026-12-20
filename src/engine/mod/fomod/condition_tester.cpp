@@ -4,64 +4,34 @@
 #include "engine/log/logger.h"
 
 #include <algorithm>
-#include <set>
+#include <charconv>
+#include <cstdint>
 
 namespace engine {
 
-static std::string setToString(const std::set<int> &set) {
-  std::string str;
-  for (const auto &i : set) {
-    str += std::to_string(i) + ", ";
-  }
-  return str;
-}
-
 bool FomodConditionTester::isStepVisible(
     const std::shared_ptr<FlagMap> &flags,
-    const CompositeDependency &compositeDependency, const int stepIndex,
+    const CompositeDependency &compositeDependency, int stepIndex,
     const std::vector<std::shared_ptr<StepViewModel>> &steps) const {
-  // first things first: is it visible?
-  if (!testCompositeDependency(flags, compositeDependency)) {
-    return false;
-  }
-
-  const auto flagDependencies = compositeDependency.flagDependencies;
-  if (flagDependencies.empty()) {
-    return true;
-  }
-
-  std::set<int> stepsThatSetThisFlag;
-
-  for (const auto &flagDependency : flagDependencies) {
-    // for this flag, find the plugins that set it
-    for (int i = stepIndex - 1; i >= 0; --i) {
-      for (const auto &group : steps[i]->getGroups()) {
-        for (const auto &plugin : group->getPlugins()) {
-          if (std::any_of(plugin->getPlugin()->conditionFlags.flags.begin(),
-                          plugin->getPlugin()->conditionFlags.flags.end(),
-                          [&flagDependency](const ConditionFlag &flag) {
-                            return flag.name == flagDependency.flag &&
-                                   flag.value == flagDependency.value;
-                          })) {
-            stepsThatSetThisFlag.insert(i);
-          }
-        }
+  // A caller can supply a map containing later or now-hidden selections.
+  // Replay only setters present in that map, in visible step order.
+  auto visible = std::make_shared<FlagMap>();
+  for (int i = 0; i < stepIndex && i < static_cast<int>(steps.size()); ++i) {
+    if (!testCompositeDependency(visible, steps[i]->getVisibilityConditions()))
+      continue;
+    for (const auto &group : steps[i]->getGroups()) {
+      for (const auto &plugin : group->getPlugins()) {
+        const auto &conditions = plugin->getConditionFlags();
+        if (conditions.empty())
+          continue;
+        const auto &flag = conditions.front();
+        const auto setters = flags->getPluginsSettingFlag(flag.name, flag.value);
+        if (std::find(setters.begin(), setters.end(), plugin) != setters.end())
+          visible->setFlagsForPlugin(plugin);
       }
     }
   }
-  const auto anyVisible =
-      std::any_of(stepsThatSetThisFlag.begin(), stepsThatSetThisFlag.end(),
-                  [this, &steps, &flags](const int index) {
-                    return isStepVisible(flags, steps[index]->getVisibilityConditions(),
-                                         index, steps);
-                  });
-  if (!anyVisible) {
-    Logger::instance().debug("Step " + steps[stepIndex]->getName() +
-                             " has no dependent steps that are visible.");
-    Logger::instance().debug("Steps that set this flag: " +
-                             setToString(stepsThatSetThisFlag));
-  }
-  return anyVisible;
+  return testCompositeDependency(visible, compositeDependency);
 }
 
 bool FomodConditionTester::testCompositeDependency(
@@ -124,26 +94,22 @@ bool FomodConditionTester::testFileDependency(
 
 bool FomodConditionTester::testGameDependency(
     const GameDependency &gameDependency) const {
-  if (mGameVersionProvider == nullptr) {
-    Logger::instance().warn(
-        "FomodConditionTester: no game-version provider; assuming version condition '" +
-        gameDependency.version + "' is satisfied");
-    return true;
-  }
-  const auto gameVersion = mGameVersionProvider->game_version();
+  const auto gameVersion = mGameVersionProvider ? mGameVersionProvider->game_version()
+                                                : std::string{};
   Logger::instance().debug("Comparing condition version " + gameDependency.version +
                            " against " + gameVersion);
   auto numeric_components = [](const std::string &v) {
-    std::vector<uint64_t> parts;
+    std::vector<std::uint64_t> parts;
     size_t pos = 0;
     while (pos <= v.size()) {
       size_t dot       = v.find('.', pos);
       std::string part = v.substr(pos, dot == std::string::npos ? dot : dot - pos);
-      try {
-        parts.push_back(std::stoull(part));
-      } catch (...) {
-        parts.push_back(0);
-      }
+      std::uint64_t value = 0;
+      const auto end = part.data() + part.size();
+      const auto parsed = std::from_chars(part.data(), end, value);
+      if (parsed.ec != std::errc{} || parsed.ptr != end)
+        return std::vector<std::uint64_t>{};
+      parts.push_back(value);
       if (dot == std::string::npos)
         break;
       pos = dot + 1;
@@ -152,10 +118,16 @@ bool FomodConditionTester::testGameDependency(
   };
   auto required      = numeric_components(gameDependency.version);
   auto actual        = numeric_components(gameVersion);
+  if (actual.empty() || required.empty()) {
+    Logger::instance().warn("FOMOD game version unknown or invalid (installed '" +
+                            gameVersion + "', required '" + gameDependency.version +
+                            "'). Version condition failed.");
+    return false;
+  }
   const size_t count = std::max(required.size(), actual.size());
   for (size_t i = 0; i < count; ++i) {
-    const uint64_t left  = i < required.size() ? required[i] : 0;
-    const uint64_t right = i < actual.size() ? actual[i] : 0;
+    const std::uint64_t left  = i < required.size() ? required[i] : 0;
+    const std::uint64_t right = i < actual.size() ? actual[i] : 0;
     if (left != right)
       return left <= right;
   }
@@ -164,11 +136,6 @@ bool FomodConditionTester::testGameDependency(
 
 FileDependencyTypeEnum
 FomodConditionTester::getFileDependencyState(const std::string &fileName) const {
-  if (const auto it = fileDependencyCache.find(fileName);
-      it != fileDependencyCache.end()) {
-    return it->second;
-  }
-
   FileDependencyTypeEnum state = FileDependencyTypeEnum::Missing;
   if (mFileStateResolver != nullptr) {
     state = mFileStateResolver->file_state(fileName);
@@ -178,7 +145,6 @@ FomodConditionTester::getFileDependencyState(const std::string &fileName) const 
         "' is missing");
   }
 
-  fileDependencyCache[fileName] = state;
   return state;
 }
 

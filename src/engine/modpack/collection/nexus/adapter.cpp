@@ -2,6 +2,7 @@
 
 #include "engine/modpack/collection/nexus/collection_zip.h"
 #include "engine/modpack/collection/nexus/parser.h"
+#include "engine/modpack/collection/resolver.h"
 #include "engine/log/logger.h"
 #include "engine/network/network_manager.h"
 #include "engine/network/nexus_v2/client.h"
@@ -9,90 +10,133 @@
 #include "engine/source/nexus/auth.h"
 #include "engine/uri/router.h"
 
+#include <algorithm>
+#include <charconv>
 #include <cctype>
+#include <filesystem>
+#include <fstream>
+#include <nlohmann/json.hpp>
+#include <unordered_set>
 
 namespace engine::Collection::Nexus {
 
 namespace {
 
-  // ".json" suffix (case-sensitive, matches the Vortex export name).
-  bool is_json_path(const std::string &id) {
-    return id.size() > 5 && id.ends_with(".json");
+  bool identifier(std::string_view value) {
+    constexpr std::string_view alnum =
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    return !value.empty() && alnum.find(value.front()) != std::string_view::npos &&
+           value.find_first_not_of(
+               "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") ==
+               std::string_view::npos;
   }
 
-  bool is_nexus_collection_url(const std::string &id) {
-    return id.find("nexusmods.com") != std::string::npos &&
-           id.find("collection") != std::string::npos;
-  }
-
-  // Bare slug: alnum + '-' + '_' with optional "@<digits>" revision pin.
-  bool is_bare_slug(const std::string &id) {
-    if (id.empty())
+  bool pin(std::string_view value, long long &revision) {
+    if (revision || value.empty())
       return false;
-    std::string slug = id;
-    const auto at    = slug.find('@');
-    if (at != std::string::npos) {
-      const std::string rev = slug.substr(at + 1);
-      if (rev.empty())
-        return false;
-      for (unsigned char c : rev) {
-        if (!std::isdigit(c))
-          return false;
-      }
-      slug.resize(at);
-    }
-    if (slug.empty())
-      return false;
-    for (unsigned char c : slug) {
-      if (!std::isalnum(c) && c != '-' && c != '_')
-        return false;
-    }
-    return true;
+    const auto end    = value.data() + value.size();
+    const auto result = std::from_chars(value.data(), end, revision);
+    return result.ec == std::errc{} && result.ptr == end && revision > 0 &&
+           revision <= 2147483647;  // GraphQL Int
   }
 
-  // Path segment starting at pos up to the next '/' '?' or '#'.
-  std::string take_segment(const std::string &url, std::size_t pos) {
-    const auto end = url.find_first_of("/?#", pos);
-    return url.substr(pos, end == std::string::npos ? end : end - pos);
+  std::string_view take(std::string_view &value, char delimiter) {
+    const auto at = value.find(delimiter);
+    auto part     = value.substr(0, at);
+    value         = at == value.npos ? std::string_view{} : value.substr(at + 1);
+    return part;
   }
 
-  // "?revision=N" / "&revision=N" query param, 0 when absent/invalid.
-  long long query_revision(const std::string &url) {
-    for (const char *key : {"?revision=", "&revision="}) {
-      const auto pos = url.find(key);
-      if (pos == std::string::npos)
-        continue;
-      const std::string val = take_segment(url, pos + std::string(key).size());
-      if (val.empty())
-        continue;
-      try {
-        const long long rev = std::stoll(val);
-        if (rev > 0)
-          return rev;
-      } catch (const std::exception &) {
-      }
-    }
-    return 0;
-  }
-
-  // ".../collections/<slug>[/revisions/<n>][?...]".
-  CollectionRef parse_url(const std::string &url) {
+  CollectionRef parse_reference(std::string_view input,
+                                std::string *contents = nullptr) {
     CollectionRef ref;
-    const auto coll = url.find("/collections/");
-    if (coll == std::string::npos)
-      return ref;
-    ref.slug          = take_segment(url, coll + std::string("/collections/").size());
-    const auto revpos = url.find("/revisions/", coll);
-    if (revpos != std::string::npos) {
-      try {
-        ref.revision =
-            std::stoll(take_segment(url, revpos + std::string("/revisions/").size()));
-      } catch (const std::exception &) {
-        ref.revision = 0;
+    constexpr std::string_view whitespace = " \t\n\r\f\v";
+    const auto first                      = input.find_first_not_of(whitespace);
+    if (first == input.npos)
+      return {};
+    input = input.substr(first, input.find_last_not_of(whitespace) - first + 1);
+    if (input.find('\0') != input.npos)
+      return {};
+    if (input.find("://") == input.npos) {
+      std::error_code ec;
+      const std::filesystem::path path(input);
+      if (std::filesystem::exists(path, ec)) {
+        // An existing local name must never trigger a remote lookup.
+        const auto size = std::filesystem::file_size(path, ec);
+        if (ec || size > 64 * 1024 * 1024 ||
+            !std::filesystem::is_regular_file(path, ec))
+          return {};
+        std::string ext = path.extension().string();
+        std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) {
+          return std::tolower(c);
+        });
+        if (ext != ".json")
+          return {};
+        std::ifstream file(path, std::ios::binary);
+        std::string data(static_cast<std::size_t>(size), '\0');
+        if (!file.read(data.data(), static_cast<std::streamsize>(size)) ||
+            file.peek() != std::char_traits<char>::eof())
+          return {};
+        const auto root = nlohmann::json::parse(data, nullptr, false);
+        if (!root.contains("info") || !root["info"].is_object() ||
+            !root.contains("mods") || !root["mods"].is_array())
+          return {};
+        if (contents)
+          *contents = std::move(data);
+        ref.is_file   = true;
+        ref.file_path = input;
+        return ref;
       }
+      if (ec)
+        return {};
+      const bool pinned = input.find('@') != input.npos;
+      ref.slug          = take(input, '@');
+      if (!identifier(ref.slug) || (pinned && !pin(input, ref.revision)))
+        return {};
+      return ref;
     }
-    if (ref.revision <= 0)
-      ref.revision = query_revision(url);
+
+    if (input.find_first_of(" \t\r\n\\") != input.npos)
+      return {};
+    std::string scheme(take(input, ':'));
+    if (!input.starts_with("//"))
+      return {};
+    input.remove_prefix(2);
+    std::string host(take(input, '/'));
+    for (auto *part : {&scheme, &host})
+      std::transform(part->begin(), part->end(), part->begin(), [](unsigned char c) {
+        return std::tolower(c);
+      });
+    const bool nxm = scheme == "nxm";
+    if (nxm ? !identifier(host)
+            : scheme != "https" ||
+                  (host != "www.nexusmods.com" && host != "nexusmods.com" &&
+                   host != "www.nexusmods.com:443" && host != "nexusmods.com:443"))
+      return {};
+    input     = input.substr(0, input.find('#'));
+    auto path = take(input, '?');
+    if (path.ends_with('/'))
+      path.remove_suffix(1);
+    auto segment = take(path, '/');
+    if (!nxm && segment == "games")
+      segment = take(path, '/');
+    if (!nxm && segment != "collections") {
+      if (!identifier(segment))
+        return {};
+      segment = take(path, '/');
+    }
+    if (segment != "collections")
+      return {};
+    ref.slug = take(path, '/');
+    if (!identifier(ref.slug))
+      return {};
+    if (!path.empty() && (take(path, '/') != "revisions" || !pin(path, ref.revision)))
+      return {};
+    while (!input.empty()) {
+      auto param = take(input, '&');
+      if (take(param, '=') == "revision" && !pin(param, ref.revision))
+        return {};
+    }
     return ref;
   }
 
@@ -108,26 +152,6 @@ namespace {
               std::string &out_error) {
       return fetch_collection_json(download_link, out_json, out_error);
     };
-  }
-
-  // "nxm://<game>/collections/<id>[/revisions/<n>]" - the protocol form the
-  // Nexus site and the official app emit, and the only nxm:// shape this
-  // adapter can serve. Router::parse owns the grammar; a revision is optional
-  // and 0 means "latest published revision", which is what the GraphQL
-  // query's nullable revision argument asks for.
-  //
-  // A "revisions/" segment that is not a positive number is a malformed pin,
-  // not a request for the latest revision, so it is rejected here instead of
-  // being silently downgraded to whatever revision happens to be published.
-  bool parse_nxm_collection(const std::string &url, CollectionRef &ref) {
-    const Uri::NxmLink link = Uri::Router::parse(url);
-    if (!link.valid() || !link.is_collection || link.collection_id.empty())
-      return false;
-    if (link.collection_revision <= 0 && url.find("/revisions/") != std::string::npos)
-      return false;
-    ref.slug     = link.collection_id;
-    ref.revision = link.collection_revision;
-    return true;
   }
 
   // Why a source_id could not be used, naming the forms that would work. A
@@ -160,32 +184,7 @@ namespace {
 }  // namespace
 
 CollectionRef parse_source_id(const std::string &source_id) {
-  CollectionRef ref;
-  if (is_json_path(source_id)) {
-    ref.is_file   = true;
-    ref.file_path = source_id;
-    return ref;
-  }
-  if (parse_nxm_collection(source_id, ref))
-    return ref;
-  if (is_nexus_collection_url(source_id))
-    return parse_url(source_id);
-  // Any other nxm:// link is a mod link. Leaving the slug empty is what keeps
-  // it from being sent to the collection API verbatim.
-  if (Uri::Router::parse(source_id).valid())
-    return ref;
-  const auto at = source_id.find('@');
-  if (at != std::string::npos) {
-    ref.slug = source_id.substr(0, at);
-    try {
-      ref.revision = std::stoll(source_id.substr(at + 1));
-    } catch (const std::exception &) {
-      ref.revision = 0;
-    }
-  } else {
-    ref.slug = source_id;
-  }
-  return ref;
+  return parse_reference(source_id);
 }
 
 std::optional<SourceNexus> mod_file_to_source(const nexus_v2::CollectionModFile &mod,
@@ -214,8 +213,9 @@ RevisionManifest revision_to_manifest(const nexus_v2::CollectionRevision &rev) {
                           : "nexus-" + rev.slug;
   m.revision     = rev.revision_number;
   m.info.name    = rev.name;
-  m.info.game_id = rev.game_domain;
+  m.info.game_id = Uri::Router::normalize_modl_game_id(rev.game_domain);
 
+  std::unordered_set<std::string> used;
   for (const auto &mod : rev.mods) {
     auto src = mod_file_to_source(mod, rev.game_domain);
     if (!src) {
@@ -227,11 +227,11 @@ RevisionManifest revision_to_manifest(const nexus_v2::CollectionRevision &rev) {
       continue;
     }
     ModEntry entry;
-    entry.id       = "nexus-" + std::to_string(src->mod_id);
+    entry.source   = *src;
+    entry.id       = allocate_id(entry, used);
     entry.name     = src->file_name.empty() ? entry.id : src->file_name;
     entry.phase    = 0;
     entry.category = mod.optional ? ModCategory::Optional : ModCategory::Required;
-    entry.source   = *src;
     m.mods.push_back(std::move(entry));
   }
 
@@ -244,7 +244,6 @@ RevisionManifest revision_to_manifest(const nexus_v2::CollectionRevision &rev) {
       continue;
     }
     ModEntry entry;
-    entry.id       = "external-" + std::to_string(m.mods.size());
     entry.name     = res.name.empty() ? res.url : res.name;
     entry.phase    = 0;
     entry.category = res.optional ? ModCategory::Optional : ModCategory::Required;
@@ -253,7 +252,9 @@ RevisionManifest revision_to_manifest(const nexus_v2::CollectionRevision &rev) {
     direct.url        = res.url;
     direct.version    = res.version;
     direct.file_name  = res.name;
+    direct.update_policy = UpdatePolicy::Prefer;
     entry.source      = direct;
+    entry.id          = allocate_id(entry, used);
     m.mods.push_back(std::move(entry));
   }
 
@@ -279,17 +280,35 @@ Adapter::Adapter(RevisionFetcher fetcher, JsonFetcher json_fetcher)
 
 Adapter::Adapter() : Adapter(default_fetcher(), default_json_fetcher()) {}
 
+static void report_rule_issues(Manifest &manifest) {
+  for (const auto &issue : Resolver::validate_rules(manifest))
+    manifest.unresolved.push_back({"modRules", issue.message});
+}
+
 FetchOutcome Adapter::fetch(const std::string &source_id) {
+  return fetch_impl(source_id, true);
+}
+
+FetchOutcome Adapter::fetch_metadata(const std::string &source_id) {
+  return fetch_impl(source_id, false);
+}
+
+FetchOutcome Adapter::fetch_impl(const std::string &source_id, bool enrich) {
   last_skipped_.clear();
   last_revision_status_.clear();
   last_unresolved_.clear();
 
-  const CollectionRef ref = parse_source_id(source_id);
+  std::string local_json;
+  const CollectionRef ref = parse_reference(source_id, &local_json);
   if (ref.is_file) {
     try {
       FetchResult result;
       result.source_id = source_id;
-      result.manifest  = parse_file(ref.file_path);
+      result.manifest  = parse(local_json);
+      auto &game_id    = result.manifest.info.game_id;
+      game_id          = Uri::Router::normalize_modl_game_id(game_id);
+      report_rule_issues(result.manifest);
+      last_unresolved_ = result.manifest.unresolved;
       return result;
     } catch (const ParseError &e) {
       return FetchError{e.what(), 0};
@@ -316,17 +335,18 @@ FetchOutcome Adapter::fetch(const std::string &source_id) {
   Manifest &manifest = converted.manifest;
   std::string json;
   std::string zip_error;
+  if (!enrich || !json_fetcher_) {
+    last_unresolved_ = manifest.unresolved;
+    return FetchResult{std::move(manifest), source_id};
+  }
   if (fetched.revision.download_link.empty()) {
     zip_error = "Nexus reported no download link for this revision";
-  } else if (!json_fetcher_) {
-    // A metadata-only adapter (the RevisionFetcher-only test seam) never had an
-    // archive reader, so there is nothing to have failed and nothing to report.
   } else if (!json_fetcher_(fetched.revision.download_link, json, zip_error)) {
     Logger::instance().debug("[NexusCollection] collection archive unavailable: " +
                              zip_error);
   } else {
     try {
-      merge_collection_json(manifest, json);
+      merge_collection_json(manifest, json, fetched.revision.game_domain);
     } catch (const ParseError &e) {
       zip_error =
           std::string("collection.json in the archive is not readable: ") + e.what();
@@ -342,6 +362,7 @@ FetchOutcome Adapter::fetch(const std::string &source_id) {
     manifest.unresolved.push_back(std::move(u));
   }
 
+  report_rule_issues(manifest);
   last_unresolved_ = manifest.unresolved;
   FetchResult result;
   result.source_id = source_id;
@@ -350,16 +371,8 @@ FetchOutcome Adapter::fetch(const std::string &source_id) {
 }
 
 bool Adapter::can_handle(const std::string &source_id) const {
-  if (source_id.empty())
-    return false;
-  if (is_json_path(source_id))
-    return true;
-  CollectionRef ref;
-  if (parse_nxm_collection(source_id, ref))
-    return true;
-  if (is_nexus_collection_url(source_id))
-    return !parse_url(source_id).slug.empty();
-  return is_bare_slug(source_id);
+  const auto ref = parse_source_id(source_id);
+  return ref.is_file || !ref.slug.empty();
 }
 
 }  // namespace engine::Collection::Nexus
