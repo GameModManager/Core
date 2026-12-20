@@ -136,4 +136,9 @@ size_t apply_sync_plan(const std::vector<OverwriteSyncTarget> &targets,
 // merged. Returns the number of directories merged away.
 std::size_t normalize_overwrite_casing(const std::filesystem::path &overwrite_dir);
 
+// False on links, inspection errors or conflicting output. Leave the tree
+// in place for recovery and do not relay a partially normalized capture.
+[[nodiscard]] bool try_normalize_overwrite_casing(const std::filesystem::path &overwrite_dir,
+                                                  std::size_t &merged);
+
 }  // namespace engine

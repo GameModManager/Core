@@ -319,16 +319,10 @@ int HeadlessLauncher::finish(const StartedLaunch &started,
       "Headless: game exited, waiting 3s for delayed writes");
   std::this_thread::sleep_for(std::chrono::seconds(3));
 
-  // Post-hoc capture. Only for overlay-capable sessions: an OverlayFS launch
-  // already wrote into the upperdir (capture is a no-op), and the plain
-  // fallback needs the harvest. Direct-symlink games write straight into
-  // game_dir and must NOT be harvested - capture would move the game's own
-  // files out of game_dir into Overwrite.
-  if (started.params.use_overlay) {
-    engine::capture_overwrite(config_.game_dir, started.params.overwrite_dir,
-                              started.launch_time, started.case_insensitive);
-  }
-
+  // Redirected writes are already in the upperdir. Plain launches have no
+  // record of the files they wrote, so leave the game directory untouched.
+  if (started.params.overlay_staging && !started.params.overlay_staging->cleanup())
+    return 1;
   engine::Logger::instance().debug("Headless: done");
 #ifndef _WIN32
   return (status != -1 && WIFEXITED(status)) ? WEXITSTATUS(status) : 1;

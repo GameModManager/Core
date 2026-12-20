@@ -2,6 +2,7 @@
 
 #include "engine/instance/toml_utils.h"
 #include "engine/log/logger.h"
+#include "engine/modpack/gmmpack/uuid.h"
 #include "engine/util/fs_utils.h"
 #include "engine/deploy/core.h"
 #include "engine/deploy/deploy_utils.h"
@@ -555,6 +556,65 @@ std::string effective_deploy_strategy(const fs::path &instance_root,
   return deploy_strategy_for(knowledge, game_id);
 }
 
+std::shared_ptr<OverlayStaging> OverlayStaging::reserve(const fs::path &instance,
+                                                        std::string &error) {
+  std::error_code ec;
+  const auto parent = fs::canonical(instance, ec) / ".gmm_staging";
+  if (ec) {
+    error = "Cannot resolve instance " + instance.string() + ": " + ec.message();
+    return {};
+  }
+  const auto status = fs::symlink_status(parent, ec);
+  if (status.type() == fs::file_type::not_found)
+    fs::create_directory(parent, ec);
+  if (ec || !fs::is_directory(fs::symlink_status(parent, ec))) {
+    error = "Unsafe or inaccessible staging directory: " + parent.string();
+    return {};
+  }
+
+  const auto root = parent / ("session-" + generate_uuid_v4());
+  const auto marker = root / (".gmm-owner-" + generate_uuid_v4());
+  if (!fs::create_directory(root, ec)) {
+    error = "Cannot reserve " + root.string() +
+            (ec ? ": " + ec.message() : ": already exists");
+    return {};
+  }
+  // An empty marker lets cleanup reject a replacement directory at the same path.
+  if (!fs::create_directory(marker, ec)) {
+    error = "Cannot mark staging ownership. Retained " + root.string();
+    return {};
+  }
+  auto session = std::shared_ptr<OverlayStaging>(new OverlayStaging);
+  session->root_ = root;
+  session->marker_ = marker;
+  return session;
+}
+
+OverlayStaging::~OverlayStaging() {
+  cleanup();
+}
+
+bool OverlayStaging::cleanup() {
+  if (root_.empty())
+    return true;
+  const auto root = std::exchange(root_, {});
+  std::error_code ec;
+  // Check each component before descending. remove_all unlinks staged
+  // symlinks themselves and never descends into their source trees.
+  if (!fs::is_directory(fs::symlink_status(root.parent_path(), ec)) ||
+      !fs::is_directory(fs::symlink_status(root, ec)) ||
+      !fs::is_directory(fs::symlink_status(marker_, ec))) {
+    Logger::instance().error("Cannot verify ownership, retaining staging: " +
+                             root.string());
+    return false;
+  }
+  fs::remove_all(root, ec);
+  if (ec)
+    Logger::instance().error("Could not clean staging " + root.string() + ": " +
+                             ec.message());
+  return !ec;
+}
+
 LaunchParams prepare_launch_params(const std::filesystem::path &instance_root,
                                    const std::filesystem::path &game_dir,
                                    const std::filesystem::path &executable,
@@ -893,19 +953,53 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
   // blocking).
   bool deployed = false;
   if (use_overlay) {
-    // Ensure staging dir exists (fixes ENOENT when no mods have been
-    // deployed yet)
-    auto staging_dir = req.instance_root / ".gmm_staging";
-    fs::create_directories(staging_dir, ec);
-    if (ec) {
-      params.launch_blocked      = true;
-      params.launch_block_reason = "Could not create the staging directory " +
-                                   staging_dir.string() + ": " + ec.message();
+    // The lowerdir mirrors game_dir. Move the deploy root itself for an
+    // explicit target: rootOverride mods bypass deploy_prefix.
+    const fs::path prefix(deploy_cfg.deploy_prefix);
+    if (prefix.has_root_path() ||
+        std::find(prefix.begin(), prefix.end(), "..") != prefix.end()) {
+      params.launch_blocked = true;
+      params.launch_block_reason = "Unsafe overlay deployment prefix: " + prefix.string();
       Logger::instance().error(params.launch_block_reason);
       return params;
     }
+    fs::path relative;
+    if (!deploy_cfg.game_mods_dir.empty()) {
+      relative = fs::relative(deploy_cfg.deploy_target(), req.game_dir, ec);
+      if (ec || relative.empty() || relative.has_root_path() ||
+          *relative.begin() == "..") {
+        params.launch_blocked = true;
+        params.launch_block_reason =
+            "OverlayFS requires a deployment target inside the game directory. "
+            "Use direct deploy for " + deploy_cfg.deploy_target().string();
+        Logger::instance().error(params.launch_block_reason);
+        return params;
+      }
+    }
+    params.overlay_staging =
+        OverlayStaging::reserve(req.instance_root, params.launch_block_reason);
+    if (!params.overlay_staging) {
+      params.launch_blocked = true;
+      Logger::instance().error(params.launch_block_reason);
+      return params;
+    }
+    const auto &staging_dir = params.overlay_staging->root();
+    auto staging_target = staging_dir;
+    for (const auto &part : relative) {
+      if (part == ".")
+        continue;
+      staging_target /= part;
+      if (!fs::create_directory(staging_target, ec)) {
+        params.launch_blocked = true;
+        params.launch_block_reason = "Cannot reserve staging target " +
+                                     staging_target.string() +
+                                     (ec ? ": " + ec.message() : ": already exists");
+        Logger::instance().error(params.launch_block_reason);
+        return params;
+      }
+    }
     deployed = deploy_all_enabled_mods_parallel(
-        deploy_cfg.mods_dir, staging_dir, deploy_cfg.deploy_prefix,
+        deploy_cfg.mods_dir, staging_target, deploy_cfg.deploy_prefix,
         deploy_cfg.deploy_include_mod_id, deploy_cfg.disable_mechanism,
         deploy_cfg.case_sensitive, 0, progress);
     if (!deployed) {

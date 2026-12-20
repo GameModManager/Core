@@ -5,7 +5,6 @@
 #include "engine/util/fs_utils.h"
 #include "engine/deploy/launch/overlay_launcher.h"
 #include "engine/deploy/launch/preload_interceptor.h"
-#include "engine/mod/overwrite/overwrite_utils.h"
 #include "platform/platform.h"
 #include "runtime/runtime.h"
 
@@ -38,6 +37,12 @@ using pid_t = int;
 namespace fs = std::filesystem;
 
 namespace engine {
+
+void capture_overwrite(const fs::path &, const fs::path &, fs::file_time_type, bool) {
+  // Redirected writes are already captured. Plain runtimes record no output
+  // paths, and an mtime cannot attribute a game update to this session.
+  Logger::instance().debug("Overwrite capture: no recorded files to copy");
+}
 
 void apply_launch_env(const std::vector<std::string> &vars) {
   for (const auto &var : vars) {
@@ -472,7 +477,7 @@ static LaunchResult do_launch(const LaunchParams &params) {
   (void)pid;
 #endif
 
-  // Fallback: standard runtime launch + post-hoc capture
+  // Fallback: standard runtime launch without write redirection
   {
     // A native executable that exists only in the merged view (deployed
     // mod file) can only be run by the OverlayFS launcher - neither the
@@ -528,100 +533,6 @@ static LaunchResult do_launch(const LaunchParams &params) {
   }
 
   return {pid, false};
-}
-
-void capture_overwrite(const fs::path &game_dir, const fs::path &overwrite_dir,
-                       fs::file_time_type capture_time, bool case_insensitive) {
-  if (game_dir.empty() || overwrite_dir.empty())
-    return;
-
-  try {
-    std::error_code ec;
-    if (!fs::exists(overwrite_dir))
-      fs::create_directories(overwrite_dir, ec);
-
-    std::vector<std::string> captured;
-
-    // Walk game_dir and capture files written since capture_time
-    {
-      fs::recursive_directory_iterator it(
-          game_dir, fs::directory_options::skip_permission_denied, ec);
-      auto end = fs::recursive_directory_iterator();
-      while (it != end && !ec) {
-        auto &entry = *it;
-        if (entry.is_regular_file() && !entry.is_symlink()) {
-          auto ft = entry.last_write_time(ec);
-          if (!ec && ft >= capture_time) {
-            auto ext = entry.path().extension().string();
-            std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
-            if (ext != ".tmp" && ext != ".temp" && ext != ".bak") {
-              auto rel = fs::relative(entry.path(), game_dir, ec);
-              if (!ec) {
-                auto dest = overwrite_dir / rel;
-                fs::create_directories(dest.parent_path(), ec);
-                fs::copy_file(entry.path(), dest, fs::copy_options::overwrite_existing,
-                              ec);
-                if (!ec) {
-                  captured.push_back(rel.string());
-                }
-              }
-            }
-          }
-          ec.clear();
-        }
-        it.increment(ec);
-        if (ec) {
-          ec.clear();
-          it = fs::recursive_directory_iterator(
-              game_dir, fs::directory_options::skip_permission_denied, ec);
-        }
-      }
-    }
-
-    // Clean up empty directories
-    bool any_removed = true;
-    while (any_removed) {
-      any_removed = false;
-      fs::recursive_directory_iterator it(
-          game_dir, fs::directory_options::skip_permission_denied, ec);
-      auto end = fs::recursive_directory_iterator();
-      while (it != end && !ec) {
-        auto &entry = *it;
-        if (entry.is_directory() && !entry.is_symlink()) {
-          auto dir = entry.path();
-          if (fs::is_empty(dir, ec) && !ec) {
-            fs::remove(dir, ec);
-            if (!ec)
-              any_removed = true;
-          }
-          ec.clear();
-        }
-        it.increment(ec);
-        if (ec) {
-          ec.clear();
-          it = fs::recursive_directory_iterator(
-              game_dir, fs::directory_options::skip_permission_denied, ec);
-        }
-      }
-    }
-
-    // The game's raw writes can split one logical directory across two
-    // casings ("Meshes" + "meshes" - the overlay upperdir is case-sensitive
-    // but Windows games resolve paths case-insensitively). Fold CI-equal
-    // directories back together so Overwrite follows the same rule the
-    // deploy and conflict registry use.
-    if (case_insensitive && normalize_overwrite_casing(overwrite_dir) > 0) {
-      Logger::instance().debug("Overwrite capture: merged case-insensitive directory "
-                               "duplicates in Overwrite");
-    }
-
-    if (!captured.empty()) {
-      Logger::instance().debug("Overwrite capture: " + std::to_string(captured.size()) +
-                               " file(s) moved to Overwrite after process exit");
-    }
-  } catch (const std::exception &e) {
-    Logger::instance().error("Overwrite capture failed: " + std::string(e.what()));
-  }
 }
 
 bool is_process_group_alive(int64_t pgid) {
@@ -813,15 +724,6 @@ LaunchResult launch_game(const LaunchParams &params) {
   Logger::instance().debug("launch_game: Windows stub - launch not yet implemented");
   (void)params;
   return {};
-}
-
-// -- Overwrite capture (cross-platform std::filesystem, but cgroup path unused on
-// Windows) --
-
-void capture_overwrite(const fs::path & /*game_dir*/,
-                       const fs::path & /*overwrite_dir*/,
-                       fs::file_time_type /*capture_time*/, bool /*case_insensitive*/) {
-  // No-op on Windows until the Windows launch path is implemented.
 }
 
 // -- Cgroup v2 (Linux-only) --

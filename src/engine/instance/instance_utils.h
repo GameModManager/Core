@@ -270,7 +270,7 @@ effective_deploy_strategy(const std::filesystem::path &instance_root,
 
 // Prepare LaunchParams for launching a game from an instance.
 // If OverlayFS is supported on the instance:
-//   - Ensures .gmm_staging exists
+//   - Reserves a fresh session directory under .gmm_staging
 //   - Deploys all enabled mods to staging (creates symlinks)
 //   - Populates extra_lowerdirs with staging dir
 // Otherwise: returns basic LaunchParams with no extra lowerdirs.

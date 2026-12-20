@@ -256,15 +256,20 @@ bool remove_path(const std::filesystem::path &path, bool permanent = false);
 // failure).
 bool move_path(const std::filesystem::path &source, const std::filesystem::path &dest);
 
+// Resolve one output mod name under the configured mods root. Empty on
+// invalid input, links or inspection errors. Recheck before delayed capture.
+[[nodiscard]] std::filesystem::path
+output_mod_path(const std::filesystem::path &mods_root,
+                const std::filesystem::path &name);
+
 // Relay a per-session captured output dir into a mod folder.
 //
 // scratch_dir holds game-root-relative files captured during a single
 // "Output to mod" launch. EVERY captured file is moved into mod_dir -
 // nothing falls through to overwrite_dir (P2: the output mod is the full
 // write target, MO2 Custom Overwrites parity). overwrite_dir is ignored and
-// kept only for API stability. The scratch dir is emptied of remaining
-// directories afterwards (it is NOT removed itself - the caller owns its
-// lifetime).
+// kept only for API stability. Only empty scratch subdirectories are
+// pruned. Rejected or failed moves remain in scratch for recovery.
 //
 // Mapping rules (mirror the game plugin's on-disk layout, via the same
 // overwrite_to_mod_rel bridge the sync dialog uses):

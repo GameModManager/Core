@@ -205,38 +205,47 @@ bool move_path(const std::filesystem::path &source, const std::filesystem::path 
 
 namespace {
 
-  // Remove all empty directories under root (deepest first, repeatedly) so a
-  // relayed scratch dir leaves no skeleton behind.
-  void prune_empty_dirs(const std::filesystem::path &root) {
+  // Check each component before creating parents or copying over a file.
+  // weakly_canonical alone treats a dangling link like a missing component.
+  bool safe_output_path(const std::filesystem::path &root,
+                        const std::filesystem::path &relative) {
+    namespace fs = std::filesystem;
+    if (root.empty() || relative.empty() || relative.has_root_path())
+      return false;
+    auto path = root;
     std::error_code ec;
-    bool any_removed = true;
-    while (any_removed) {
-      any_removed = false;
-      std::filesystem::recursive_directory_iterator it(
-          root, std::filesystem::directory_options::skip_permission_denied, ec);
-      auto end = std::filesystem::recursive_directory_iterator();
-      while (it != end && !ec) {
-        auto &entry = *it;
-        if (entry.is_directory() && !entry.is_symlink()) {
-          auto dir = entry.path();
-          if (std::filesystem::is_empty(dir, ec) && !ec) {
-            std::filesystem::remove(dir, ec);
-            if (!ec)
-              any_removed = true;
-          }
-          ec.clear();
-        }
-        it.increment(ec);
-        if (ec) {
-          ec.clear();
-          it = std::filesystem::recursive_directory_iterator(
-              root, std::filesystem::directory_options::skip_permission_denied, ec);
-        }
-      }
+    for (const auto &part : relative) {
+      const auto name = part.u8string();
+      if (name.empty() || name == u8"." || name == u8".." ||
+          name.find_first_of(u8"/\\:") != std::u8string::npos ||
+          name.find(u8'\0') != std::u8string::npos ||
+          name.back() == u8' ' || name.back() == u8'.')
+        return false;
+      path /= part;
+      const auto status = fs::symlink_status(path, ec);
+      if (status.type() == fs::file_type::not_found)
+        continue;
+      if (ec || fs::is_symlink(status))
+        return false;
+      // Also catch directory junctions reported as ordinary directories.
+      const auto resolved = fs::canonical(path, ec);
+      if (ec)
+        return false;
+      const auto parent = fs::canonical(path.parent_path(), ec);
+      if (ec || resolved.parent_path() != parent)
+        return false;
     }
+    return true;
   }
 
 }  // namespace
+
+std::filesystem::path output_mod_path(const std::filesystem::path &mods_root,
+                                      const std::filesystem::path &name) {
+  if (name.has_parent_path() || !safe_output_path(mods_root, name))
+    return {};
+  return mods_root / name;
+}
 
 size_t relay_output_to_mod(const std::filesystem::path &scratch_dir,
                            const std::filesystem::path &mod_dir,
@@ -245,37 +254,35 @@ size_t relay_output_to_mod(const std::filesystem::path &scratch_dir,
                            const std::string &mod_id) {
   (void)overwrite_dir;  // P2: ALL output goes into the mod, never Overwrite
   std::error_code ec;
-  if (!std::filesystem::is_directory(scratch_dir, ec))
+  if (!std::filesystem::is_directory(std::filesystem::symlink_status(scratch_dir, ec)))
     return 0;
-  if (mod_dir.empty())
+  if (mod_dir.empty() ||
+      output_mod_path(mod_dir.parent_path(), mod_dir.filename()) != mod_dir)
     return 0;
 
   // Collect regular files first (moving during iteration invalidates it).
-  std::vector<std::filesystem::path> files;
+  std::vector<std::filesystem::path> files, directories;
   {
     std::filesystem::recursive_directory_iterator it(
         scratch_dir, std::filesystem::directory_options::skip_permission_denied, ec);
     auto end = std::filesystem::recursive_directory_iterator();
-    while (it != end) {
-      if (ec) {
-        ec.clear();
-        it.increment(ec);
-        continue;
-      }
-      if (it->is_regular_file() && !it->is_symlink())
+    while (it != end && !ec) {
+      const auto status = it->symlink_status(ec);
+      if (ec)
+        break;
+      if (std::filesystem::is_regular_file(status))
         files.push_back(it->path());
+      else if (std::filesystem::is_directory(status))
+        directories.push_back(it->path());
       it.increment(ec);
     }
   }
 
   size_t relayed = 0;
   for (const auto &file : files) {
-    auto rel = std::filesystem::relative(file, scratch_dir, ec);
-    if (ec) {
-      ec.clear();
-      continue;
-    }
-    std::string rel_str = rel.string();
+    const auto rel = file.lexically_relative(scratch_dir);
+    const auto utf8 = rel.u8string();
+    std::string rel_str(utf8.begin(), utf8.end());
     std::replace(rel_str.begin(), rel_str.end(), '\\', '/');
 
     // Route EVERY file into the mod, mapping the scratch path through the
@@ -291,28 +298,25 @@ size_t relay_output_to_mod(const std::filesystem::path &scratch_dir,
       mod_rel = rel_str;
     }
 
-    std::filesystem::path dest = mod_dir / mod_rel;
-    if (!dest.parent_path().empty())
-      std::filesystem::create_directories(dest.parent_path(), ec);
-    std::filesystem::rename(file, dest, ec);
-    if (ec) {
-      // Cross-device fallback: copy then remove the source.
-      ec.clear();
-      std::filesystem::copy_file(file, dest,
-                                 std::filesystem::copy_options::overwrite_existing, ec);
-      if (!ec)
-        std::filesystem::remove(file, ec);
+    const std::filesystem::path mapped(std::u8string(mod_rel.begin(), mod_rel.end()));
+    if (mapped.has_root_path() ||
+        !safe_output_path(mod_dir.parent_path(), mod_dir.filename() / mapped)) {
+      Logger::instance().error("Output-to-mod: unsafe destination for " + rel_str);
+      continue;
     }
-    if (ec) {
-      Logger::instance().error("relay_output_to_mod: failed to move " + file.string() +
-                               " -> " + dest.string() + ": " + ec.message());
-      ec.clear();
+    OutputDirectory parent;
+    bool created = false;
+    if (!parent.open_tree(mod_dir / mapped.parent_path(), true, created) ||
+        !parent.move_in(file, mapped.filename())) {
+      Logger::instance().error("Output-to-mod: refused or failed to move " + rel_str);
     } else {
       ++relayed;
     }
   }
 
-  prune_empty_dirs(scratch_dir);
+  // Children precede their parents. Refused files keep directories nonempty.
+  for (auto it = directories.rbegin(); it != directories.rend(); ++it)
+    (void)OutputDirectory::remove_empty(*it);
   return relayed;
 }
 

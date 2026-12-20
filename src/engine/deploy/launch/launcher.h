@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -11,6 +12,24 @@
 namespace engine {
 
 class Platform;
+
+// Shared across queued GUI delivery and headless StartedLaunch copies.
+// Dropping an abandoned preparation releases only its own lowerdir.
+class OverlayStaging {
+ public:
+  static std::shared_ptr<OverlayStaging> reserve(const std::filesystem::path &instance,
+                                                 std::string &error);
+  ~OverlayStaging();
+  OverlayStaging(const OverlayStaging &) = delete;
+  OverlayStaging &operator=(const OverlayStaging &) = delete;
+  const std::filesystem::path &root() const { return root_; }
+  bool cleanup();
+
+ private:
+  OverlayStaging() = default;
+  std::filesystem::path root_;
+  std::filesystem::path marker_;
+};
 
 struct LaunchParams {
   std::filesystem::path executable;
@@ -85,6 +104,7 @@ struct LaunchParams {
   // a safe launch. Callers must surface this instead of invoking launch_game.
   bool launch_blocked = false;
   std::string launch_block_reason;
+  std::shared_ptr<OverlayStaging> overlay_staging;
 };
 
 struct LaunchResult {
@@ -146,6 +166,8 @@ void apply_proton_env_defaults(
     const std::vector<std::pair<std::string, std::string>> &defaults,
     const std::vector<std::string> &user_entries = {});
 
+// Compatibility entry point for timestamp-only callers. Never harvest the
+// game tree without a record of which files the session wrote.
 void capture_overwrite(const std::filesystem::path &game_dir,
                        const std::filesystem::path &overwrite_dir,
                        std::filesystem::file_time_type capture_time,
