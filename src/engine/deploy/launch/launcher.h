@@ -124,6 +124,7 @@ private:
 
 // Backward-compatible free function wrapper
 LaunchResult launch_game(const LaunchParams &params);
+void dispatch_game_launch(const char *name);
 
 // Applies the per-executable "Environment" entries (NAME=value) to this
 // process before fork/exec, so an explicit override wins over the inherited
@@ -168,12 +169,28 @@ void cgroup_add_pid(const CgroupHandle &h, int64_t pid);
 // Read all PIDs currently in the cgroup (all game descendants).
 std::vector<int64_t> cgroup_members(const CgroupHandle &h);
 
-// Returns true when the cgroup contains zero processes.
+enum class Membership { Unknown, Empty, Populated };
+Membership launch_membership(const CgroupHandle &h);
+// The caller owns the unreaped child until finish/waitpid.
+enum class SupervisorState { Unknown, Running, Finished, Signaled };
+SupervisorState supervisor_state(int64_t pid);
+
+// Only a normal supervisor exit certifies that ungrouped descendants are gone.
+inline Membership session_membership(SupervisorState state, const CgroupHandle &group) {
+  if (state == SupervisorState::Unknown ||
+      (state == SupervisorState::Signaled && group.path.empty()))
+    return Membership::Unknown;
+  return launch_membership(group);
+}
+
+std::string request_launch_stop(int64_t pid, const CgroupHandle &h);
+
+// Returns true only for confirmed empty membership or no group.
 bool cgroup_is_empty(const CgroupHandle &h);
 
 // Kill every process in the cgroup (writes "1" to cgroup.kill).
 // Significantly more reliable than kill(-pgid, SIGTERM).
-void cgroup_kill(const CgroupHandle &h);
+bool cgroup_kill(const CgroupHandle &h);
 
 // Remove a launch cgroup directory after the session ends.  Best-effort:
 // a v2 cgroup can only be rmdir'd once empty, so this fails silently if

@@ -147,12 +147,12 @@ public:
     layout->addWidget(label_);
     layout->addWidget(status_);
     auto *buttons = new QHBoxLayout();
-    auto *kill    = new QPushButton(QObject::tr("Kill game"), this);
+    kill_         = new QPushButton(QObject::tr("Kill game"), this);
     auto *close   = new QPushButton(QObject::tr("Close"), this);
-    buttons->addWidget(kill);
+    buttons->addWidget(kill_);
     buttons->addWidget(close);
     layout->addLayout(buttons);
-    QObject::connect(kill, &QPushButton::clicked, this, [this]() {
+    QObject::connect(kill_, &QPushButton::clicked, this, [this]() {
       kill_game();
     });
     QObject::connect(close, &QPushButton::clicked, this, [this]() {
@@ -161,20 +161,56 @@ public:
   }
 
   int exec_launch() {
-    const auto started = launcher_.start();
-    if (started.pid <= 0)
+    if (engine::uses_launch_supervisor) {
+      status_->setText(QObject::tr("Starting game…"));
+      kill_->setEnabled(false);
+      show();
+      run_with_events([this] { started_ = launcher_.start(); });
+    } else {
+      started_ = launcher_.start();
+      show();
+    }
+    if (started_.pid <= 0)
       return 3;
-    started_ = started;
-    status_->setText(QObject::tr("PID: %1").arg(started.pid));
-    show();
+    kill_->setEnabled(true);
+    status_->setText(QObject::tr("PID: %1").arg(started_.pid));
 
     QEventLoop loop;
     QTimer timer;
+    bool tracking_error = false;
     QObject::connect(&timer, &QTimer::timeout, this, [&]() {
+      if (engine::uses_launch_supervisor) {
+        const auto supervisor = engine::supervisor_state(started_.pid);
+        const auto members = engine::session_membership(supervisor, {started_.cgroup_path});
+        if (members == engine::Membership::Unknown) {
+          if (!tracking_error) {
+            tracking_error = true;
+            status_->setText(QObject::tr("Cannot verify game exit. Changes are on hold.\n"
+                                         "Close the game and all helpers manually before restarting GMM."));
+            show();
+          }
+          return;
+        }
+        if (tracking_error) {
+          tracking_error = false;
+          status_->setText(QObject::tr("Monitoring game session"));
+        }
+        if (supervisor == engine::SupervisorState::Running ||
+            members == engine::Membership::Populated) {
+          if (supervisor == engine::SupervisorState::Signaled)
+            status_->setText(QObject::tr("Launch supervisor failed. Waiting for game processes to exit."));
+          return;
+        }
+      }
       int status = 0;
       if (cli::HeadlessLauncher::poll_for_exit(started_.pid, status)) {
         timer.stop();
-        exit_code_ = launcher_.finish(started_, status);
+        kill_->setEnabled(false);
+        status_->setText(QObject::tr("Collecting game changes…"));
+        if (engine::uses_launch_supervisor)
+          run_with_events([this, status] { exit_code_ = launcher_.finish(started_, status); });
+        else
+          exit_code_ = launcher_.finish(started_, status);
         loop.quit();
       }
     });
@@ -184,21 +220,42 @@ public:
   }
 
 private:
+  // Keep the popup responsive through setup and delayed capture. Join before
+  // accessing the result or releasing the stack-owned launcher.
+  template <typename Work>
+  void run_with_events(Work work) {
+    QEventLoop events;
+    auto *worker = QThread::create([work] {
+      try {
+        work();
+      } catch (const std::exception &) {
+        engine::Logger::instance().error("Launcher popup operation failed.");
+      }
+    });
+    QObject::connect(worker, &QThread::finished, &events, &QEventLoop::quit);
+    worker->start();
+    events.exec();
+    worker->wait();
+    delete worker;
+  }
+
   void kill_game() {
     if (started_.pid <= 0)
       return;
-    if (!started_.cgroup_path.empty())
-      engine::cgroup_kill({started_.cgroup_path});
-    else
-      cli::HeadlessLauncher::kill_process(started_.pid);
+    const auto error = engine::request_launch_stop(started_.pid, {started_.cgroup_path});
+    if (!error.empty()) {
+      status_->setText(QString::fromStdString(error));
+      return;
+    }
     status_->setText(QObject::tr("PID: %1 (stopping)").arg(started_.pid));
   }
 
   cli::HeadlessLauncher &launcher_;
   cli::HeadlessLauncher::StartedLaunch started_;
+  QPushButton *kill_ = nullptr;
   QLabel *label_  = nullptr;
   QLabel *status_ = nullptr;
-  int exit_code_  = 0;
+  int exit_code_  = 3;
 };
 
 }  // namespace

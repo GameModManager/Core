@@ -29,13 +29,7 @@
 #include <unistd.h>  // getpid/getuid (was pulled in transitively by sys/prctl.h on Linux)
 #endif
 #include <unordered_set>
-#ifdef GMM_PLATFORM_LINUX
-#include "engine/util/process_utils.h"
-#include <sys/prctl.h>  // PR_SET_CHILD_SUBREAPER (Linux-only; macOS skips it)
-#endif
-#ifndef _WIN32
-#include <sys/wait.h>
-#endif
+#include <nlohmann/json.hpp>
 
 #ifdef _WIN32
 using pid_t = int;
@@ -110,39 +104,6 @@ void apply_proton_env_defaults(
 #ifndef _WIN32  // POSIX-only launcher - Windows USVFS launch is ticket
                 // Workspace-3br4
 
-// Returns true when a live game chain (other than ourselves) shares our
-// launch cgroup.  Used after the OverlayFS wrapper exits during the grace
-// poll: Proton's `waitforexitandrun` hands a Steam game off and exits 0
-// while the game's own processes keep running in the launch cgroup.
-// Falling back would spawn a SECOND game instance.
-static bool game_chain_alive_in_cgroup() {
-  std::ifstream f("/proc/self/cgroup");
-  std::string line, rel;
-  while (std::getline(f, line)) {
-    auto colon = line.find(':');
-    if (colon == std::string::npos)
-      continue;
-    auto slash = line.find(':', colon + 1);
-    if (slash == std::string::npos)
-      continue;
-    rel = line.substr(slash + 1);
-    break;
-  }
-  // Only trust the check when the launch actually joined a GMM cgroup
-  // (delegation was available).  Otherwise the ambient cgroup is shared
-  // with unrelated processes and would produce a false positive.
-  if (rel.find("/gmm-") == std::string::npos)
-    return false;
-
-  std::ifstream procs("/sys/fs/cgroup" + rel + "/cgroup.procs");
-  int64_t pid;
-  while (procs >> pid) {
-    if (pid != getpid())
-      return true;
-  }
-  return false;
-}
-
 // Validates a launch executable against the merged view (physical, deployed
 // into staging, or only reachable through the overlay mount the launcher is
 // about to create) and logs a specific reason when it cannot be launched.
@@ -167,19 +128,6 @@ static bool check_launch_executable(const fs::path &game_dir, const fs::path &st
 
 static LaunchResult do_launch(const LaunchParams &params);
 
-// POD-only wire format for the launch result pipe. LaunchResult contains a
-// std::string (cgroup_path) whose internal heap pointers are only valid in the
-// child's address space after fork(); serializing the whole struct across the
-// pipe leaves the parent with garbage pointers, and a later std::string
-// assignment operator-deletes memory it never allocated (ASan
-// alloc-dealloc-mismatch). Only the trivially copyable fields cross the pipe;
-// the parent rebuilds cgroup_path from its own local CgroupHandle.
-struct LaunchResultWire {
-  int64_t pid           = -1;
-  bool overlay_launched = false;
-  char error[512]       = {};  // NUL-terminated, truncated; POD so it survives fork
-};
-
 // A failed launch result carrying its reason. Logs at error level too, so the
 // log and the dialog always say the same thing.
 static LaunchResult launch_failure(const std::string &why) {
@@ -187,6 +135,71 @@ static LaunchResult launch_failure(const std::string &why) {
   LaunchResult r;
   r.error = why;
   return r;
+}
+
+namespace {
+using Json = nlohmann::json;
+
+std::vector<uint8_t> encode_launch(const LaunchParams &p, const CgroupHandle &group) {
+  Json saved = Json::object();
+  for (const auto &[name, value] : process_environment_overrides())
+    saved[name] = value ? Json(*value) : Json(nullptr);
+  // CBOR preserves arbitrary Linux filename bytes and has no ARG_MAX limit.
+  return Json::to_cbor(Json{
+      {"executable", p.executable}, {"game", p.game_dir}, {"overwrite", p.overwrite_dir},
+      {"appid", p.steam_appid}, {"windows", p.is_windows_exe}, {"platform", p.platform != nullptr},
+      {"capture", p.output_capture_dir}, {"cache", p.cache_dir}, {"layers", p.extra_lowerdirs},
+      {"overlay", p.use_overlay}, {"runner", p.proton_runner},
+      {"source", p.bind_mount_source}, {"target", p.bind_mount_target},
+      {"environment", p.environment}, {"args", p.args}, {"cwd", p.cwd},
+      {"elevation", elevation_to_string(p.elevation)}, {"saved", saved}, {"group", group.path}});
+}
+
+LaunchParams decode_launch(const Json &j, const Platform &platform) {
+  LaunchParams p;
+  j.at("executable").get_to(p.executable);
+  j.at("game").get_to(p.game_dir);
+  j.at("overwrite").get_to(p.overwrite_dir);
+  j.at("appid").get_to(p.steam_appid);
+  j.at("windows").get_to(p.is_windows_exe);
+  p.platform = j.at("platform").get<bool>() ? &platform : nullptr;
+  j.at("capture").get_to(p.output_capture_dir);
+  j.at("cache").get_to(p.cache_dir);
+  j.at("layers").get_to(p.extra_lowerdirs);
+  j.at("overlay").get_to(p.use_overlay);
+  j.at("runner").get_to(p.proton_runner);
+  j.at("source").get_to(p.bind_mount_source);
+  j.at("target").get_to(p.bind_mount_target);
+  j.at("environment").get_to(p.environment);
+  j.at("args").get_to(p.args);
+  j.at("cwd").get_to(p.cwd);
+  p.elevation = parse_elevation(j.at("elevation").get<std::string>());
+  for (const auto &[name, value] : j.at("saved").items()) {
+    auto &original = process_environment_overrides()[name];
+    if (!value.is_null())
+      original = value.get<std::string>();
+  }
+  return p;
+}
+
+LaunchResult setup_game(const std::vector<uint8_t> &request, const Platform &platform,
+                        bool &joined, bool &wait_for_child) {
+  const auto j = Json::from_cbor(request);
+  const auto params = decode_launch(j, platform);
+  joined = join_launch_group(j.at("group").get<std::string>());
+  auto result = do_launch(params);
+  // Overlay exec is reported before exit, including a Proton wrapper.
+  // Non-overlay Proton retains the existing handoff semantics.
+  wait_for_child = !params.is_windows_exe || result.overlay_launched;
+  return result;
+}
+}  // namespace
+
+void dispatch_game_launch(const char *name) {
+  dispatch_launch_helper(name, setup_game,
+                         [](int fd) { Logger::instance().adopt_launch_log(fd); },
+                         [](const std::string &line) { Logger::instance().raw_append(line); },
+                         get_process_descendants);
 }
 
 // -- ProcessRunner implementation --
@@ -222,183 +235,23 @@ LaunchResult launch_game(const LaunchParams &params) {
     return launch_failure("The executable was not found: " + exec_path.string());
   }
 
-#ifdef GMM_PLATFORM_LINUX
-  // HeadlessLauncher reads a normal exit code. Use shell convention for signals.
-  const auto exit_code = [](int status) {
-    if (WIFEXITED(status))
-      return WEXITSTATUS(status);
-    return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1;
-  };
+  if (!uses_launch_supervisor)
+    return do_launch(params);
 
-  // Create cgroup v2 scope for reliable process tracking.
-  // When delegation is available, all game descendants land in this
-  // cgroup automatically (fork inherits the parent's cgroup).
-  CgroupHandle cgroup;
-  {
-    std::string cg_name = exec_path.stem().string() + "-" + std::to_string(getpid());
-    cgroup              = create_launch_cgroup(cg_name);
+  auto group = create_launch_cgroup("launch");
+  std::vector<uint8_t> request;
+  try {
+    request = encode_launch(params, group);
+  } catch (const std::exception &) {
+    cgroup_remove(group);
+    return launch_failure("Could not encode the launch request.");
   }
-
-  // Fork a subreaper supervisor that claims PR_SET_CHILD_SUBREAPER so
-  // orphaned grandchildren (wineserver, steam.exe, REPENTOGONLauncher,
-  // etc.) reparent to it instead of PID 1.  This keeps the PPID chain
-  // intact for get_process_descendants() and the process-tree display.
-  int result_pipe[2];
-  // An exec'd game must not keep the pipe open if the reporter dies.
-  if (pipe_cloexec(result_pipe) != 0)
-    return launch_failure(std::string("Could not create a pipe: ") + std::strerror(errno));
-
-  pid_t supervisor = fork();
-  if (supervisor < 0) {
-    const std::string why = std::string("Could not fork the launch supervisor: ") +
-                            std::strerror(errno);
-    close(result_pipe[0]);
-    close(result_pipe[1]);
-    return launch_failure(why);
-  }
-
-  if (supervisor == 0) {
-    // ---- subreaper ----
-    close(result_pipe[0]);
-    prctl(PR_SET_CHILD_SUBREAPER, 1);
-
-    pid_t game = fork();
-    if (game < 0)
-      _exit(1);
-
-    if (game == 0) {
-      // ---- game-launch process ----
-      // Join the cgroup BEFORE launching - all future children
-      // (overlay clone, proton, steam.exe, etc.) inherit this
-      // membership automatically.
-      if (!cgroup.path.empty()) {
-        std::ofstream(cgroup.path + "/cgroup.procs") << getpid();
-      }
-      LaunchResult lr = do_launch(params);
-      // Never write the full LaunchResult: its std::string (cgroup_path)
-      // holds child-heap pointers that are meaningless to the parent.
-      // Send only the POD wire fields.
-      LaunchResultWire wire;
-      wire.pid             = lr.pid;
-      wire.overlay_launched = lr.overlay_launched;
-      std::strncpy(wire.error, lr.error.c_str(), sizeof(wire.error) - 1);
-      const auto *bytes = reinterpret_cast<const char *>(&wire);
-      size_t sent = 0;
-      while (sent < sizeof(wire)) {
-        const ssize_t n = write(result_pipe[1], bytes + sent, sizeof(wire) - sent);
-        if (n < 0 && errno == EINTR)
-          continue;
-        if (n <= 0)
-          _exit(1);
-        sent += static_cast<size_t>(n);
-      }
-      close(result_pipe[1]);
-      // Report startup immediately, then wait for the exact native child.
-      // A wrapper handoff can return our own PID instead of a waitable child.
-      if (!params.is_windows_exe && lr.pid > 0 && lr.pid != getpid()) {
-        int status;
-        pid_t waited;
-        do {
-          waited = waitpid(static_cast<pid_t>(lr.pid), &status, 0);
-        } while (waited < 0 && errno == EINTR);
-        _exit(waited > 0 ? exit_code(status) : 1);
-      }
-      _exit(0);
-    }
-    close(result_pipe[1]);
-
-    // Reap-loop: stay alive until no children remain.
-    // Because PR_SET_CHILD_SUBREAPER is set, any orphaned
-    // grandchildren are reparented here and get reaped.
-    // Each reaped child logs its exit status so a game that dies
-    // moments after launch leaves a trail (crash signal vs clean
-    // exit code) instead of a silent "Watchdog: cgroup empty".
-    // raw_append() bypasses the logger mutex + callbacks: this process
-    // was forked from a multithreaded Qt app, so taking the mutex here
-    // could deadlock on a lock a vanished thread held at fork time.
-    int result = params.is_windows_exe ? 0 : 1;
-    while (true) {
-      int status;
-      pid_t p = waitpid(-1, &status, 0);
-      if (p < 0) {
-        if (errno == EINTR)
-          continue;
-        _exit(errno == ECHILD ? result : 1);
-      }
-      // Adopted descendants may outlive the command. Only its launcher
-      // supplies the result, and Proton wrappers retain their old behavior.
-      if (!params.is_windows_exe && p == game) {
-        result = exit_code(status);
-        game = -1;
-      }
-      std::string line;
-      if (WIFEXITED(status)) {
-        line = "[INF] [supervisor] reaped child " + std::to_string(p) +
-               " exited with code " + std::to_string(WEXITSTATUS(status));
-      } else if (WIFSIGNALED(status)) {
-        line = "[WRN] [supervisor] child " + std::to_string(p) + " killed by signal " +
-               std::to_string(WTERMSIG(status));
-      } else {
-        line = "[INF] [supervisor] reaped child " + std::to_string(p) + " status " +
-               std::to_string(status);
-      }
-      Logger::instance().raw_append(line + "\n");
-    }
-  }
-
-  // ---- parent (the returned caller) ----
-  close(result_pipe[1]);
-  LaunchResultWire wire;
-  auto *bytes = reinterpret_cast<char *>(&wire);
-  size_t received = 0;
-  while (received < sizeof(wire)) {
-    const ssize_t n = read(result_pipe[0], bytes + received, sizeof(wire) - received);
-    if (n < 0 && errno == EINTR)
-      continue;
-    if (n <= 0)
-      break;
-    received += static_cast<size_t>(n);
-  }
-  close(result_pipe[0]);
-
-  if (received != sizeof(wire) || wire.pid <= 0) {
-    // Even a failed handshake can leave live descendants. No caller will
-    // track this supervisor, so reap it without blocking the GUI.
-    const auto reap = [supervisor](int options) {
-      while (waitpid(supervisor, nullptr, options) < 0 && errno == EINTR) {
-      }
-    };
-    try {
-      std::thread(reap, 0).detach();
-    } catch (const std::system_error &e) {
-      reap(WNOHANG);
-      Logger::instance().warn(std::string("Could not start supervisor reaper: ") + e.what());
-    }
-    if (received != sizeof(wire))
-      return launch_failure("The launch process ended before reporting a result.");
-    wire.error[sizeof(wire.error) - 1] = '\0';
-    LaunchResult failed;
-    failed.error = wire.error[0] ? std::string(wire.error)
-                                 : std::string("The game could not be started.");
-    return failed;
-  }
-
-  // Rebuild the full result from the POD wire data + local state:
-  // cgroup_path never crosses the pipe (the parent already holds it), and
-  // the tracked PID is the subreaper supervisor (existing behavior).
-  LaunchResult result;
-  result.pid              = static_cast<int64_t>(supervisor);
-  result.overlay_launched = wire.overlay_launched;
-  result.cgroup_path      = cgroup.path;
-  Logger::instance().debug(
-      "launch_game spawned supervisor PID " + std::to_string(supervisor) +
-      (cgroup.path.empty() ? "" : " (cgroup " + cgroup.path + ")"));
+  auto result = spawn_launch_supervisor(request, std::move(group),
+                                        Logger::instance().duplicate_launch_log());
+  if (result.pid <= 0)
+    return launch_failure(result.error);
+  Logger::instance().debug("launch_game spawned supervisor PID " + std::to_string(result.pid));
   return result;
-
-#else
-  // Non-Linux: launch directly, no subreaper or cgroup needed
-  return do_launch(params);
-#endif
 }
 
 // Core launch logic - extracted so it can run inside the subreaper child
@@ -406,6 +259,8 @@ LaunchResult launch_game(const LaunchParams &params) {
 static LaunchResult do_launch(const LaunchParams &params) {
   Logger::instance().debug("Launching " + params.executable.string());
 
+  // Recheck after dispatch: the merged view may have changed since the
+  // caller's early failure check, including a staging-only executable.
   auto exec_path = params.executable;
   const fs::path staging =
       params.extra_lowerdirs.empty() ? fs::path() : params.extra_lowerdirs.back();
@@ -413,17 +268,7 @@ static LaunchResult do_launch(const LaunchParams &params) {
     return launch_failure("The executable was not found: " + exec_path.string());
   }
 
-  // Launch via the canonical (realpath) spelling so the game's own argv /
-  // wine Z: path matches the overlay mountpoint.  The overlay is mounted at
-  // the realpath of game_dir (mount() resolves symlinks), but the instance
-  // path commonly goes through ~/.steam/steam -> ~/.local/share/Steam.  A
-  // walk that crosses that symlink does not enter the namespace-local
-  // overlay mount, so the game would silently see the pristine game dir
-  // with no mods.  Realpath both so both spellings agree.
-  std::error_code ec;
-  auto canonical = fs::canonical(exec_path, ec);
-  if (!ec)
-    exec_path = canonical;
+  exec_path = launch_executable_path(exec_path);
 
   // Normalize the per-executable working directory once here so every
   // launch path below (overlay, LD_PRELOAD, runtime) consumes the same
@@ -573,7 +418,7 @@ static LaunchResult do_launch(const LaunchParams &params) {
           ovl_args.push_back(a);
         pid = OverlayFsLauncher::launch(
             proton, params.game_dir, capture_dir, ovl_args, params.extra_lowerdirs,
-            params.bind_mount_source, params.bind_mount_target, work_dir);
+            params.bind_mount_source, params.bind_mount_target, work_dir, params.cache_dir);
       } else if (!params.proton_runner.empty()) {
         return launch_failure("The selected Proton runner could not be found: " +
                               params.proton_runner);
@@ -585,35 +430,16 @@ static LaunchResult do_launch(const LaunchParams &params) {
     } else {
       pid = OverlayFsLauncher::launch(
           exec_path, params.game_dir, capture_dir, params.args, params.extra_lowerdirs,
-          params.bind_mount_source, params.bind_mount_target, work_dir);
+          params.bind_mount_source, params.bind_mount_target, work_dir,
+          params.cache_dir);
     }
 
     if (pid > 0) {
       Logger::instance().debug("Launched inside OverlayFS overlay. All writes go to " +
                                capture_dir.string());
-      // The overlay child's stderr (wine/proton errors) is captured to
-      // the instance cache when GMM_DEBUG is off - point at it now so a
-      // crash AFTER the 2s grace poll still leaves a trace to read.
-      if (params.is_windows_exe) {
-        Logger::instance().debug(
-            "Game stderr will be captured at " +
-            (capture_dir.parent_path() / "cache" / ".gmm_overlay_stderr.log").string());
-      }
       return {pid, true};
     }
 
-    // The Proton wrapper (`proton waitforexitandrun <game>`) can exit 0
-    // during the grace poll after handing the game off to Steam, while the
-    // game's own processes keep running in the launch cgroup. Falling back
-    // would start a SECOND game instance (double-launch). If the game chain
-    // is still alive in the cgroup, treat the overlay attempt as a success.
-    if (game_chain_alive_in_cgroup()) {
-      Logger::instance().debug(
-          "OverlayFS wrapper exited but game processes remain in the launch "
-          "cgroup - treating as launched (no fallback, avoiding "
-          "double-launch)");
-      return {getpid(), true};
-    }
     if (requires_merged_view)
       return launch_failure("OverlayFS could not start the game with the staged mods.");
     Logger::instance().error("OverlayFS launcher returned failure, falling back");
@@ -933,35 +759,6 @@ std::vector<int64_t> get_process_descendants(int64_t root_pid) {
 
 // -- Cgroup v2 ------------------------------------------------------------
 
-CgroupHandle create_launch_cgroup(const std::string &name) {
-  CgroupHandle h;
-  std::string uid = std::to_string(getuid());
-  std::error_code ec;
-
-  // Try user@.service/app.slice/ (systemd >= 244 delegates this subtree)
-  fs::path base = "/sys/fs/cgroup/user.slice/user-" + uid + ".slice/user@" + uid +
-                  ".service/app.slice";
-  fs::create_directories(base, ec);
-  ec = {};
-
-  fs::path cg = base / ("gmm-" + name);
-  if (fs::create_directory(cg, ec) || !ec) {
-    h.path = cg.string();
-    return h;
-  }
-
-  // Fallback: directly under user@.service/ (some distros omit app.slice)
-  base = "/sys/fs/cgroup/user.slice/user-" + uid + ".slice/user@" + uid + ".service";
-  cg   = base / ("gmm-" + name);
-  ec   = {};
-  if (fs::create_directory(cg, ec) || !ec) {
-    h.path = cg.string();
-    return h;
-  }
-
-  return h;
-}
-
 void cgroup_add_pid(const CgroupHandle &h, int64_t pid) {
   if (h.path.empty() || pid <= 0)
     return;
@@ -982,31 +779,12 @@ std::vector<int64_t> cgroup_members(const CgroupHandle &h) {
 }
 
 bool cgroup_is_empty(const CgroupHandle &h) {
-  if (h.path.empty())
-    return true;
-  std::ifstream f(h.path + "/cgroup.procs");
-  return f.peek() == std::ifstream::traits_type::eof();
-}
-
-void cgroup_kill(const CgroupHandle &h) {
-  if (h.path.empty())
-    return;
-  std::ofstream f(h.path + "/cgroup.kill");
-  if (f)
-    f << "1";
-}
-
-void cgroup_remove(const CgroupHandle &h) {
-  if (h.path.empty())
-    return;
-  // fs::remove (rmdir) on the cgroup directory itself - recursive delete
-  // (remove_all) is wrong here: cgroup control files can't be unlinked
-  // (EPERM), while rmdir on an empty v2 cgroup works.
-  std::error_code ec;
-  fs::remove(h.path, ec);
+  return launch_membership(h) == Membership::Empty;
 }
 
 #else  // _WIN32 -- stub implementations (POSIX process/cgroup APIs unavailable)
+
+void dispatch_game_launch(const char *) {}
 
 // Windows stub: the full Windows launch path (USVFS) is ticket Workspace-3br4.
 // These stubs satisfy the linker; callers on Windows will get empty/default
@@ -1062,7 +840,7 @@ bool cgroup_is_empty(const CgroupHandle & /*h*/) {
   return true;
 }
 
-void cgroup_kill(const CgroupHandle & /*h*/) {}
+bool cgroup_kill(const CgroupHandle & /*h*/) { return false; }
 
 void cgroup_remove(const CgroupHandle & /*h*/) {}
 

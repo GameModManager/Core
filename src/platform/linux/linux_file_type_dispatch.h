@@ -12,7 +12,7 @@ class LinuxFileTypeDispatcher : public FileTypeDispatcher {
 public:
   [[nodiscard]] bool can_launch(FileType type) const override;
 
-  [[nodiscard]] LaunchResult launch(const std::filesystem::path &file,
+  [[nodiscard]] FileTypeLaunchResult launch(const std::filesystem::path &file,
                                     const LaunchOptions &options = {}) const override;
 
 private:
@@ -21,7 +21,7 @@ private:
 
   // Low-level fork+exec. The caller is responsible for being in a
   // fork-safe state (no Qt objects, single-threaded, etc.).
-  static LaunchResult fork_exec(const std::filesystem::path &executable,
+  static FileTypeLaunchResult fork_exec(const std::filesystem::path &executable,
                                 const std::vector<std::string> &argv,
                                 const std::filesystem::path &working_dir,
                                 bool background);

@@ -2,6 +2,7 @@
 
 #include "platform/windows/windows_platform.h"
 
+#include "engine/deploy/launch/launcher.h"
 #include <algorithm>
 #include <cstdlib>
 #include <ctime>
@@ -1053,6 +1054,27 @@ void write_raw_fd(int fd, const char *data, std::size_t size) {
 
 void close_raw_fd(int fd) {
   ::_close(fd);
+}
+
+int duplicate_launch_descriptor(int) { return -1; }
+void dispatch_launch_helper(const char *, LaunchSetup, LaunchLog, LaunchTrace,
+                            LaunchDescendants) {}
+LaunchResult spawn_launch_supervisor(const std::vector<uint8_t> &, CgroupHandle, int) {
+  return {};
+}
+bool join_launch_group(const std::string &) { return false; }
+std::filesystem::path launch_executable_path(const std::filesystem::path &path) {
+  std::error_code ec;
+  const auto canonical = std::filesystem::canonical(path, ec);
+  return ec ? path : canonical;
+}
+SupervisorState supervisor_state(int64_t) { return SupervisorState::Unknown; }
+Membership launch_membership(const CgroupHandle &h) {
+  return h.path.empty() ? Membership::Empty : Membership::Unknown;
+}
+std::string request_launch_stop(int64_t pid, const CgroupHandle &) {
+  terminate_process(pid);
+  return {};
 }
 
 }  // namespace engine
