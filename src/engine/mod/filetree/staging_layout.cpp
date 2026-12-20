@@ -1,44 +1,70 @@
 #include "engine/mod/filetree/staging_layout.h"
 
 #include "engine/util/fs_utils.h"
+#include "platform/platform.h"
 #include "engine/mod/fomod/fomod_utils.h"
 #include "engine/game/registry/game_features/game_feature.h"
 #include "engine/game/registry/game_features/mod_data_checker.h"
 
+#include <algorithm>
 #include <cctype>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace engine {
 
 namespace {
 
-  // MO2 InstallerQuick::isDataTextArchiveTopLayer (installerquick.cpp:66-91): a
-  // "DataText" archive has exactly one folder named like data_folder_name plus
-  // one or more "useless" files (text/pdf/md/images) and nothing else.
-  bool is_data_text_top_layer(const std::shared_ptr<const FileTree> &tree,
-                              const std::string &data_folder_name) {
+  // Extend MO2's DataText rule only for split data folders: every sibling
+  // directory must be game data and also present inside the data wrapper.
+  bool is_data_text_top_layer(
+      const std::shared_ptr<const FileTree> &tree, const std::string &data_folder_name,
+      const std::shared_ptr<const ModDataCheckerFeature> &checker, bool valid_root) {
     static const std::unordered_set<std::string> junk = {
         "txt", "pdf", "md", "jpg", "jpeg", "png", "bmp",
     };
     if (data_folder_name.empty())
       return false;
-    bool data_found = false;
-    bool txt_found  = false;
+    const auto directory_ci = [](const FileTree &parent, const std::string &name)
+        -> std::shared_ptr<const FileTree> {
+      for (const auto &entry : parent) {
+        if (entry->is_dir() &&
+            name_equals(entry->name(), name, NameCompare::CaseInsensitive))
+          return entry->as_tree();
+      }
+      return nullptr;
+    };
+    const auto data = directory_ci(*tree, data_folder_name);
+    if (!data)
+      return false;
+    const auto known_folder = [&](const std::string &name) {
+      if (!checker)
+        return ModDataChecker::folder_names().count(toLower(name)) != 0;
+      const auto &folders = checker->folder_names();
+      return std::any_of(folders.begin(), folders.end(), [&](const auto &folder) {
+        return name_equals(folder, name, NameCompare::CaseInsensitive);
+      });
+    };
+    // A game may recognize the wrapper name itself as content.
+    if (valid_root && known_folder(data_folder_name))
+      return false;
+    bool overlap   = false;
+    bool txt_found = false;
     for (const auto &entry : *tree) {
       if (entry->is_dir()) {
-        if (data_found || !name_equals(entry->name(), data_folder_name,
-                                       NameCompare::CaseInsensitive)) {
+        if (entry->as_tree() == data)
+          continue;
+        if (!known_folder(entry->name()) || !directory_ci(*data, entry->name()))
           return false;
-        }
-        data_found = true;
+        overlap = true;
       } else {
         if (!junk.count(toLower(entry->suffix())))
           return false;
         txt_found = true;
       }
     }
-    return data_found && txt_found;
+    return txt_found && (!valid_root || (overlap && !find_fomod_dir(data)));
   }
 
   // Recursive core of analyze_staging_layout: exactly getSimpleArchiveBase's
@@ -57,14 +83,12 @@ namespace {
     }
     // The declaring game's own allow-lists decide this; the engine's static
     // Bethesda set is only the fallback for a game that declares none.
-    if (checker ? checker->data_looks_valid(tree)
-                : ModDataChecker::data_looks_valid(tree)) {
+    const bool valid_root = checker ? checker->data_looks_valid(tree)
+                                    : ModDataChecker::data_looks_valid(tree);
+    result.merged_data_dir =
+        is_data_text_top_layer(tree, data_folder_name, checker, valid_root);
+    if (valid_root || result.merged_data_dir) {
       result.simple = true;
-      return;
-    }
-    if (is_data_text_top_layer(tree, data_folder_name)) {
-      result.simple          = true;
-      result.merged_data_dir = true;
       return;
     }
     if (tree->size() == 1) {
@@ -137,67 +161,82 @@ std::string lower_ascii(std::string s) {
   return s;
 }
 
-// Move every child of `src` into `dst`, merging instead of failing:
-//  - a child that does not exist in `dst` is renamed over;
-//  - a directory that exists in `dst` under ANY casing (Meshes vs meshes) is
-//    merged into recursively, so the two never collide with ENOTEMPTY;
-//  - a file that exists in `dst` is replaced (the archive's inner data is the
-//    real content, same as MO2's merge);
-//  - a file/directory clash cannot be merged and fails.
-// Children are collected before anything moves, and `src` is only removed by
-// the caller when this returned true, so a failure can never delete files that
-// were not moved yet.
-bool move_children_into(const std::filesystem::path &src,
-                        const std::filesystem::path &dst) {
+// Collect the whole merge before renaming anything, including conflicts in
+// nested directories. Remove only directories emptied by successful moves.
+struct MergePlan {
+  std::vector<std::pair<std::filesystem::path, std::filesystem::path>> moves;
+  std::vector<std::filesystem::path> emptied;
+};
+
+bool plan_merge(const std::filesystem::path &src, const std::filesystem::path &dst,
+                MergePlan &plan) {
+  namespace fs = std::filesystem;
   std::error_code ec;
-  std::vector<std::filesystem::path> children;
-  for (auto it = std::filesystem::directory_iterator(src, ec);
-       it != std::filesystem::directory_iterator(); it.increment(ec)) {
-    if (ec)
+  if (!fs::is_directory(fs::symlink_status(src, ec)) ||
+      !fs::is_directory(fs::symlink_status(dst, ec)))
+    return false;
+
+  const auto key = [](const fs::path &path) {
+    return lower_ascii(path_to_utf8(path.filename()));
+  };
+  std::unordered_map<std::string, fs::path> existing;
+  for (auto it = fs::directory_iterator(dst, ec); it != fs::directory_iterator();
+       it.increment(ec)) {
+    if (ec || !existing.emplace(key(it->path()), it->path()).second)
       return false;
-    children.push_back(it->path());
   }
   if (ec)
     return false;
 
-  std::unordered_map<std::string, std::filesystem::path> existing;
-  for (auto it = std::filesystem::directory_iterator(dst, ec);
-       it != std::filesystem::directory_iterator(); it.increment(ec)) {
+  std::unordered_set<std::string> seen;
+  for (auto it = fs::directory_iterator(src, ec); it != fs::directory_iterator();
+       it.increment(ec)) {
     if (ec)
       return false;
-    existing.emplace(lower_ascii(it->path().filename().string()), it->path());
-  }
-
-  bool ok = true;
-  for (const auto &child : children) {
-    const auto found = existing.find(lower_ascii(child.filename().string()));
-    const bool child_dir = std::filesystem::is_directory(child, ec);
-    if (found == existing.end()) {
-      std::filesystem::rename(child, dst / child.filename(), ec);
-      if (ec)
-        ok = false;
-      continue;
-    }
-    const auto &target   = found->second;
-    const bool target_dir = std::filesystem::is_directory(target, ec);
-    if (child_dir && target_dir) {
-      if (move_children_into(child, target)) {
-        std::filesystem::remove_all(child, ec);  // emptied by the merge
-      } else {
-        ok = false;
-      }
-    } else if (!child_dir && !target_dir) {
-      std::filesystem::rename(child, target, ec);  // replaces the file
-      if (ec)
-        ok = false;
-    } else {
-      ok = false;  // file vs directory
+    const auto &child = it->path();
+    const auto type = it->symlink_status(ec);
+    if (ec || (!fs::is_regular_file(type) && !fs::is_directory(type)))
+      return false;
+    const auto name = key(child);
+    if (!seen.insert(name).second)
+      return false;
+    const auto target = existing.find(name);
+    if (target == existing.end()) {
+      const auto dest = dst / child.filename();
+      // Native case folding can identify aliases missed by the ASCII key.
+      if (fs::symlink_status(dest, ec).type() != fs::file_type::not_found ||
+          (ec && ec != std::errc::no_such_file_or_directory))
+        return false;
+      ec.clear();
+      plan.moves.emplace_back(child, dest);
+    } else if (target->second == src || !fs::is_directory(type) ||
+               !plan_merge(child, target->second, plan)) {
+      return false;
     }
   }
-  return ok;
+  if (ec)
+    return false;
+  plan.emptied.push_back(src);
+  return true;
 }
 
 }  // namespace
+
+bool peel_staging_wrapper(const std::filesystem::path &wrapper) {
+  MergePlan plan;
+  if (!plan_merge(wrapper, wrapper.parent_path(), plan))
+    return false;
+  for (const auto &[from, to] : plan.moves) {
+    if (rename_no_replace(from, to))
+      return false;
+  }
+  std::error_code ec;
+  for (const auto &dir : plan.emptied) {
+    if (!std::filesystem::remove(dir, ec))
+      return false;
+  }
+  return true;
+}
 
 StagingNormalizeResult
 normalize_staging_root(const std::filesystem::path &staging_root,
@@ -205,12 +244,20 @@ normalize_staging_root(const std::filesystem::path &staging_root,
                        std::shared_ptr<const ModDataCheckerFeature> checker,
                        const std::filesystem::path &designated) {
   StagingNormalizeResult result;
-  if (data_folder_name.empty())
+  if (data_folder_name.empty() && designated.empty())
     return result;
 
   // The subtree the user designated is the root of the peel, so the levels
   // leading to it and the wrappers inside it are one chain - recorded below and
   // applied by the single rename loop.
+  if (designated.has_root_path() ||
+      std::any_of(designated.begin(), designated.end(), [](const auto &level) {
+        return level == ".." || level == "." || level.empty();
+      })) {
+    result.incomplete = true;
+    result.needs_review = true;
+    return result;
+  }
   const auto start = designated.empty() ? staging_root : staging_root / designated;
   result           = analyze_staging_root(start, data_folder_name, checker);
   if (result.fomod)
@@ -218,22 +265,20 @@ normalize_staging_root(const std::filesystem::path &staging_root,
 
   std::vector<std::string> chain;
   for (const auto &level : designated)
-    chain.push_back(level.string());
+    chain.push_back(path_to_utf8(level));
   chain.insert(chain.end(), result.peel_chain.begin(), result.peel_chain.end());
   result.peel_chain = std::move(chain);
   // The designated level is the mod's own folder, so it names the mod when its
   // own wrappers gave no hint.
   if (result.peeled_folder_hint.empty() && !designated.empty())
-    result.peeled_folder_hint = designated.filename().string();
+    result.peeled_folder_hint = path_to_utf8(designated.filename());
 
   std::error_code ec;
   // Peel the recorded wrappers: move each wrapper's children up into the
   // root, then drop the wrapper (MO2's install() detach+merge, on disk).
   for (const auto &wrapper_name : result.peel_chain) {
-    const auto wrapper = staging_root / wrapper_name;
-    if (move_children_into(wrapper, staging_root)) {
-      std::filesystem::remove_all(wrapper, ec);
-    } else {
+    const auto wrapper = staging_root / path_from_utf8(wrapper_name);
+    if (!peel_staging_wrapper(wrapper)) {
       result.incomplete   = true;
       result.needs_review = true;
       break;  // deeper levels are relative to a root that did not form
@@ -247,18 +292,18 @@ normalize_staging_root(const std::filesystem::path &staging_root,
          it != std::filesystem::directory_iterator(); it.increment(ec)) {
       if (ec)
         break;
-      if (it->is_directory(ec) && name_matches_ci(it->path(), data_folder_name)) {
+      const auto status = it->symlink_status(ec);
+      if (ec)
+        break;
+      if (std::filesystem::is_directory(status) &&
+          name_matches_ci(it->path(), data_folder_name)) {
         data_dir = it->path();
         break;
       }
     }
-    if (!data_dir.empty()) {
-      if (move_children_into(data_dir, staging_root)) {
-        std::filesystem::remove_all(data_dir, ec);
-      } else {
-        result.incomplete   = true;
-        result.needs_review = true;
-      }
+    if (data_dir.empty() || !peel_staging_wrapper(data_dir)) {
+      result.incomplete   = true;
+      result.needs_review = true;
     }
   }
   return result;

@@ -133,6 +133,7 @@ InstanceOptionsWidget::InstanceOptionsWidget(
   root->addWidget(buttons);
 
   refresh_runners();
+  initial_runner_ = selected_runner();
   load_recommended_packages();
   refresh_environment_view();
 }
@@ -893,7 +894,7 @@ void InstanceOptionsWidget::run_deploy_task(DeployTaskKind kind) {
             config.mods_dir, config.deploy_target(), config.deploy_prefix,
             config.deploy_include_mod_id, config.disable_mechanism,
             config.case_sensitive, config.ledger_file, config.backup_root, 0,
-            on_progress);
+            on_progress, config.conflict_reversed);
       }
     }
     if (!self)

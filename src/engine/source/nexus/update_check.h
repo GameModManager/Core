@@ -253,7 +253,7 @@ struct Unreachable {
 // renderable as "no updates available".
 struct Report {
   bool ok             = false;
-  bool rate_limited   = false;  // Nexus answered 429 / 403: out of budget
+  bool rate_limited   = false;  // Nexus answered 429: rate limited
   std::string message = {};     // empty only on a sweep that fully succeeded
   int requests        = 0;      // API calls this sweep cost
   int updates         = 0;      // mods an update is being shown for

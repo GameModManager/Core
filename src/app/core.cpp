@@ -1,7 +1,13 @@
 #include "app/core.h"
 
 #include <QCommandLineParser>
+#include <QCryptographicHash>
 #include <QDialog>
+#include <QFile>
+#include <QFileInfo>
+#include <QLockFile>
+#include <QSaveFile>
+#include <QUuid>
 #include <QDir>
 #include <QEventLoop>
 #include <QHBoxLayout>
@@ -13,6 +19,7 @@
 #include <QThread>
 #include <QStyle>
 #include <QStyleFactory>
+#include <QDateTime>
 #include <QTimer>
 #include <QTranslator>
 #include <QVBoxLayout>
@@ -36,12 +43,14 @@
 #include "engine/game/detect/game_detector.h"
 #include "engine/network/network_manager.h"
 #include "engine/plugin_host/plugin_loader.h"
+#include "engine/plugin_host/python_loader.h"
 #include "engine/source/game_catalog.h"
 #include "engine/source/loverslab/provider.h"
 #include "engine/source/modpub/provider.h"
 #include "engine/source/nexus/provider.h"
 #include "engine/source/registry.h"
 #include "engine/source/steam/provider.h"
+#include "engine/source/update/mod_update_db_client.h"
 #include "engine/theme/theme_manager.h"
 #include "engine/source/loverslab/auth.h"
 #include "engine/source/nexus/auth.h"
@@ -49,7 +58,9 @@
 #include "engine/uri/router.h"
 #include "platform/platform.h"
 #include "ui/app/multi_process.h"
+#include "ui/controllers/settings_controller.h"
 #include "ui/game_selection/game_selection_widget.h"
+#include "ui/controllers/settings_controller.h"
 #include "ui/main_window/main_window.h"
 #include "ui/nxm/nxm_ipc.h"
 #include "ui/settings/instance_settings.h"
@@ -71,6 +82,87 @@ namespace {
 
 std::string data_dir() {
   return engine::safe_home_dir().string() + "/.local/share/GameModManager";
+}
+
+// Startup precedes the instance lock. Serialize attempts per library so a
+// concurrent URL handler cannot mistake a live registration for a crash.
+bool guarded_load(engine::PluginLoader &loader, const std::string &path,
+                  const std::function<bool()> &load) {
+  using Kind = engine::DiscoveryResult::Kind;
+  const auto dir = QString::fromStdString(data_dir()) + "/plugin-recovery";
+  const auto key = QDir::cleanPath(QString::fromStdString(path)).toUtf8();
+  const auto hash = QCryptographicHash::hash(key, QCryptographicHash::Sha256).toHex();
+  const auto marker = dir + "/" + QString::fromLatin1(hash) + ".pending";
+  const auto lock_path = marker + ".lock";
+  auto unavailable = [&] {
+    loader.report({Kind::Unavailable, path,
+                   "Skipped. Check write access and concurrent loads at " +
+                       marker.toStdString()});
+    engine::Logger::instance().warn("Plugin recovery state unavailable: " + path);
+    return false;
+  };
+  QLockFile lock(lock_path);
+  lock.setStaleLockTime(0);
+  if (!QDir().mkpath(dir) || QFileInfo(dir).isSymLink() || !lock.tryLock(1000) ||
+      QFileInfo(marker).isSymLink())
+    return unavailable();
+
+  const auto prefix = QByteArray("GMM plugin load v1\n") + key + "\n";
+  if (QFile::exists(marker)) {
+    QFile file(marker);
+    if (!QFileInfo(file).isFile() || !file.open(QIODevice::ReadOnly))
+      return unavailable();
+    const auto saved = file.read(prefix.size() + 17);
+    if (!saved.startsWith(prefix) || saved.size() != prefix.size() + 16)
+      return unavailable();
+
+    // A stale dialog must never clear a later attempt's marker.
+    auto retry = [dir, marker, lock_path, saved] {
+      QLockFile retry_lock(lock_path);
+      retry_lock.setStaleLockTime(0);
+      QFile current(marker);
+      if (QFileInfo(dir).isSymLink() || !retry_lock.tryLock() ||
+          QFileInfo(current).isSymLink() || !QFileInfo(current).isFile() ||
+          !current.open(QIODevice::ReadOnly) || current.read(saved.size() + 1) != saved)
+        return false;
+      return current.remove();
+    };
+    loader.report({Kind::Interrupted, path,
+                   "Previous load interrupted. Skipped until you choose Retry on next launch.",
+                   retry});
+    engine::Logger::instance().warn("Interrupted plugin skipped: " + path +
+                                    ". Retry from Settings > Plugin discovery.");
+    return false;
+  }
+
+  const auto attempt = prefix + QUuid::createUuid().toRfc4122();
+  QSaveFile file(marker);
+  if (!file.open(QIODevice::WriteOnly) || file.write(attempt) != attempt.size() ||
+      !file.commit())
+    return unavailable();
+
+  // An exception can leave callbacks in several registries. Unwind startup
+  // with the marker intact instead of running with partial registration.
+  bool loaded = false;
+  try {
+    loaded = load();
+  } catch (...) {
+    engine::Logger::instance().error("Plugin threw during startup: " + path);
+    throw;
+  }
+  QFile current(marker);
+  if (QFileInfo(dir).isSymLink() || QFileInfo(current).isSymLink() ||
+      !QFileInfo(current).isFile() || !current.open(QIODevice::ReadOnly) ||
+      current.read(attempt.size() + 1) != attempt || !current.remove())
+    loader.report({Kind::Unavailable, path,
+                   "Could not clear recovery state. Next startup may skip this plugin."});
+  return loaded;
+}
+
+void print_plugin_issues(const engine::PluginLoader &loader) {
+  for (const auto &result : loader.discovery())
+    if (result.kind != engine::DiscoveryResult::Kind::Loaded)
+      fprintf(stderr, "%s: %s\n", result.path.c_str(), result.detail.c_str());
 }
 
 std::string log_path() {
@@ -197,6 +289,7 @@ namespace Core {
 
 Application::Application(int &argc, char **argv)
     : app_(argc, argv), command_line_(argc, argv) {
+  pending_url_ = ui::SettingsController::take_restart_download();
   // Install the cross-platform crash handler as early as possible, before any
   // UI or engine setup, so crashes during startup are captured too.
   engine::install_crash_handler();
@@ -344,7 +437,7 @@ Application::Application(int &argc, char **argv)
     if (raw.compare(0, gmm_prefix.size(), gmm_prefix) == 0) {
       pending_url_ = "nxm://" + raw.substr(gmm_prefix.size());
     } else {
-      engine::Logger::instance().warn("Unknown gmm:// scheme: " + raw);
+      engine::Logger::instance().warn("Unknown gmm:// scheme");
     }
   } else if (args.handle_modl) {
     pending_url_ = args.modl_url.toStdString();
@@ -353,6 +446,7 @@ Application::Application(int &argc, char **argv)
   // Ensure data directories exist
   std::error_code ec;
   fs::create_directories(fs::path(data_dir()), ec);
+  fs::create_directories(engine::application_data_dir(), ec);
   fs::create_directories(engine::default_instances_dir(), ec);
 
   // Load plugins - needed for both headless and GUI modes. The disabled
@@ -368,11 +462,25 @@ Application::Application(int &argc, char **argv)
       app_dir + "/plugins",
       app_dir + "/../plugins",
   };
-  for (const auto &dir : plugin_dirs) {
-    if (QDir(dir).exists()) {
-      plugin_loader_->load_directory(dir.toStdString());
+  plugin_loader_->set_load_guard([this](const std::string &path, const auto &load) {
+    return guarded_load(*plugin_loader_, path, load);
+  });
+  try {
+    for (const auto &dir : plugin_dirs) {
+      if (QDir(dir).exists() && !plugin_loader_->load_directory(dir.toStdString()))
+        engine::Logger::instance().warn("No plugins loaded from " + dir.toStdString());
     }
+  } catch (...) {
+    engine::Logger::instance().error("Plugin discovery interrupted. Restart GameModManager.");
+    fprintf(stderr, "Plugin discovery interrupted. Restart GameModManager.\n");
+    early_exit_ = true;
+    early_exit_code_ = 1;
+    return;
   }
+  if (plugin_loader_->discovery().empty())
+    plugin_loader_->report({engine::DiscoveryResult::Kind::Unavailable,
+                            plugin_dirs.join(", ").toStdString(),
+                            "No plugins found. Check the installation directories."});
 
   // Prefetch masterlists for all registered games on a background thread so
   // startup never blocks on the network. This runs after plugin loading so
@@ -408,6 +516,10 @@ Application::Application(int &argc, char **argv)
 }
 
 Application::~Application() {
+  // run() has destroyed the windows and joined their workers. Drop loader
+  // callbacks before releasing Python providers on the startup thread.
+  plugin_loader_.reset();
+  engine::python_shutdown();
   ui::FileDialogMemory::save();
   engine::CrashHandler::uninstall();
 }
@@ -440,21 +552,22 @@ int Application::run() {
 
   const auto &args = command_line_.args();
 
+  // Both the standalone pack wizard and MainWindow can start download workers.
+  // Finish registration before either UI (or the CLI catalog) sees the registry.
+  auto &registry = engine::Source::Registry::instance();
+  registry.register_provider(std::make_unique<engine::Source::Nexus::Provider>());
+  registry.register_provider(std::make_unique<engine::Source::LoversLab::Provider>());
+  registry.register_provider(std::make_unique<engine::Source::ModPub::Provider>());
+  registry.register_provider(std::make_unique<engine::Source::Steam::Provider>(
+      (engine::application_data_dir() / "workshop_cache.db").string(),
+      Settings::instance().workshop_rate_limit_per_hour()));
+  engine::update::ModUpdateDbClient::instance().configure_games(
+      plugin_loader_->knowledge());
+
   // --list-games: a pure query. Answer from what is already loaded and exit,
   // before the single-instance guard, before instance scanning and before any
   // URL handling - nothing below it can add a game the catalog cannot see.
   if (args.list_games) {
-    auto &registry = engine::Source::Registry::instance();
-    registry.register_provider(std::make_unique<engine::Source::Nexus::Provider>());
-    registry.register_provider(std::make_unique<engine::Source::LoversLab::Provider>());
-    registry.register_provider(std::make_unique<engine::Source::ModPub::Provider>());
-    // The Workshop db path is never opened here - Provider's constructor only
-    // records it and ensure_client() is the first thing to touch the file -
-    // but the path is still passed so this stays the same call the GUI makes
-    // in DownloadsController rather than a query-only variant of it.
-    registry.register_provider(std::make_unique<engine::Source::Steam::Provider>(
-        data_dir() + "/workshop_cache.db"));
-
     engine::ManagedGames managed_games(fs::path(data_dir()) / "managed_games.json");
     managed_games.load();
     fprintf(stdout, "%s\n",
@@ -615,10 +728,7 @@ int Application::run() {
   if (args.handle_nxm || args.handle_gmm) {
     auto link = engine::Uri::Router::parse(pending_url_);
     if (!link.valid()) {
-      // Redact: a malformed nxm:// URL can still carry key= / expires=.
-      engine::Logger::instance().error(
-          "Invalid download URL: " +
-          engine::network::redaction::redact_url(pending_url_));
+      engine::Logger::instance().error("Invalid Nexus download URL");
       return 1;
     }
 
@@ -639,6 +749,7 @@ int Application::run() {
                                        link.nexus_domain);
       fprintf(stderr, "GameModManager: no game supports Nexus domain '%s'\n",
               link.nexus_domain.c_str());
+      print_plugin_issues(*plugin_loader_);
       return 1;
     }
 
@@ -658,23 +769,10 @@ int Application::run() {
       }
     }
 
-    if (target_instance.empty()) {
-      auto display_name = plugin_loader_->display_name_for(matched_game_id);
-      engine::Logger::instance().error("No instance exists for " + display_name + " (" +
-                                       matched_game_id + ")");
-      fprintf(stderr,
-              "GameModManager: no instance exists for '%s'. "
-              "Open GameModManager and create an instance first.\n",
-              display_name.c_str());
-      return 1;
-    }
-
-    // We have the instance - fall through to normal GUI startup with this
-    // instance
-    instance_name = QString::fromStdString(target_instance);
-    engine::Logger::instance().debug("Download URL: resolved to instance " +
-                                     target_instance + " (game=" + matched_game_id +
-                                     ")");
+    // With no matching instance, let the window offer creation. Do not
+    // silently create an instance just because a browser sent a link.
+    if (!target_instance.empty())
+      instance_name = QString::fromStdString(target_instance);
   } else if (args.handle_modl) {
     // modl:// mirrors the nxm path with one key difference: the host is a MO2
     // GameShortName (not a Nexus domain) and "other" means "last instance".
@@ -704,6 +802,7 @@ int Application::run() {
                                          link.game_id);
         fprintf(stderr, "GameModManager: no game supports modl host '%s'\n",
                 link.game_id.c_str());
+        print_plugin_issues(*plugin_loader_);
         return 1;
       }
     }
@@ -766,7 +865,7 @@ int Application::run() {
         QThread::msleep(250);
       }
       engine::Logger::instance().error(
-          "Another instance holds the lock but never accepted the URL: " + pending_url_);
+          "Another instance holds the lock but never accepted the URL");
       fprintf(stderr, "GameModManager: running instance did not accept the link\n");
       return 1;
     }
@@ -780,8 +879,18 @@ int Application::run() {
   // plugins' store.
   ui::GameIconCache::set_knowledge(&plugin_loader_->knowledge());
 
+  for (const auto &result : plugin_loader_->discovery()) {
+    if (result.kind == engine::DiscoveryResult::Kind::Interrupted) {
+      ui::show_plugin_discovery(nullptr, *plugin_loader_);
+      break;
+    }
+  }
+
   // Determine if we need the game selection screen
-  bool show_selection = existing_instances.empty() && instance_name.isEmpty();
+  // Nexus links already have an instance chooser, including collection
+  // consent. Running first-run creation ahead of it would defeat Cancel.
+  const bool first_run = existing_instances.empty() && instance_name.isEmpty();
+  const bool show_selection = first_run && pending_url_.empty();
 
   if (show_selection) {
     // -- First-run: show game selection screen --
@@ -838,6 +947,7 @@ int Application::run() {
     QStackedWidget stack;
     auto *selection = new ui::GameSelectionWidget();
     selection->set_games(installed_entries, available_entries);
+    ui::add_discovery_guidance(selection, plugin_loader_.get());
 
     ui::MainWindow *main_window = nullptr;
 
@@ -900,18 +1010,6 @@ int Application::run() {
           main_window->show();
           main_window->apply_initial_geometry();
           stack.hide();
-
-          // If a download link was passed, queue it for this instance
-          if (!pending_url_.empty()) {
-            if (args.handle_modl) {
-              main_window->handle_modl_download(
-                  engine::Uri::Router::parse_modl(pending_url_));
-            } else {
-              main_window->handle_nxm_download(
-                  engine::Uri::Router::parse(pending_url_));
-            }
-            pending_url_.clear();
-          }
         });
 
     stack.addWidget(selection);
@@ -928,7 +1026,17 @@ int Application::run() {
     return rc;
   }
 
-  // -- Normal startup: instance exists --
+  // Check both cold launches and restart handoffs before writing the last
+  // instance or prompting for registration. Direct transfers use modl.
+  if (!pending_url_.empty() && !args.handle_modl) {
+    const auto link = engine::Uri::Router::parse(pending_url_);
+    if (link.expire && link.expire <= QDateTime::currentSecsSinceEpoch()) {
+      engine::Logger::instance().warn("Nexus link expired before startup");
+      return 1;
+    }
+  }
+
+  // Normal startup, or a Nexus request that may create the first instance.
   ui::MainWindow window;
   window.set_game_knowledge(&plugin_loader_->knowledge());
   window.set_plugin_loader(plugin_loader_.get());
@@ -945,11 +1053,28 @@ int Application::run() {
                      window.restore_window();
                    });
 
+  // A collection chooses its own destination. Even loading the default
+  // instance can migrate files and prompt for registration before consent.
+  if (!pending_url_.empty() && !args.handle_modl) {
+    const auto link = engine::Uri::Router::parse(pending_url_);
+    if (link.is_collection) {
+      pending_url_.clear();
+      window.handle_nxm_download(link);
+      // Append runs its wizard against the chosen instance directly. Only
+      // creation (or another incoming request) may have activated a game.
+      if (window.current_game_id().empty())
+        return 0;
+      window.show();
+      window.apply_initial_geometry();
+      return app_.exec();
+    }
+  }
+
   // Resolve which instance to load
   std::string active_instance;
   if (!instance_name.isEmpty()) {
     active_instance = instance_name.toStdString();
-  } else {
+  } else if (!first_run) {
     active_instance = engine::read_last_instance();
     if (active_instance.empty() ||
         engine::resolve_instance_path(active_instance).empty()) {
@@ -974,8 +1099,16 @@ int Application::run() {
         engine::Logger::instance().info("Per-instance plugins differ for " +
                                         active_instance + " - restarting to apply");
         engine::write_last_instance(active_instance);
-        ui::restart_application(
-            {"--instance", QString::fromStdString(active_instance)});
+        if (!pending_url_.empty() && !args.handle_modl) {
+          if (!ui::SettingsController::restart_for_download(
+                  QString::fromStdString(active_instance), pending_url_)) {
+            engine::Logger::instance().error("Failed to transfer the Nexus link");
+            return 1;
+          }
+        } else {
+          ui::restart_application(
+              {"--instance", QString::fromStdString(active_instance)});
+        }
         return 0;
       }
       apply_effective_appearance(active_root);
@@ -1032,9 +1165,19 @@ int Application::run() {
     if (args.handle_modl) {
       window.handle_modl_download(engine::Uri::Router::parse_modl(pending_url_));
     } else {
-      window.handle_nxm_download(engine::Uri::Router::parse(pending_url_));
+      auto link = engine::Uri::Router::parse(pending_url_);
+      pending_url_.clear();
+      // Registration was just offered by set_game_info. Honour a refusal
+      // without immediately opening another chooser for the same game.
+      if (link.is_collection || window.current_game_id().empty() ||
+          managed_games.is_managed(window.current_game_id()) ||
+          plugin_loader_->nexus_domain_for(window.current_game_id()) != link.nexus_domain)
+        window.handle_nxm_download(link);
     }
   }
+
+  if (first_run && window.current_game_id().empty())
+    return 0;
 
   int rc = app_.exec();
 

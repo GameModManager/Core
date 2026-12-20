@@ -3,6 +3,7 @@
 #include <QString>
 #include <QWidget>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -57,6 +58,9 @@ public:
   // Active instance root (used to mark the current row and guard deletion).
   void set_active_instance(const std::filesystem::path &root);
 
+  // A non-modal host can switch instances while this widget is open.
+  void set_active_instance_provider(std::function<std::filesystem::path()> provider);
+
   // Action handlers (also wired to buttons).
   void delete_selected();
   void rename_selected();
@@ -91,6 +95,7 @@ private:
   engine::PluginLoader *plugins_ = nullptr;
   std::string instances_dir_;
   std::filesystem::path active_root_;
+  std::function<std::filesystem::path()> active_instance_provider_;
   QListWidget *list_             = nullptr;
   QLineEdit *filter_             = nullptr;
   QWidget *details_              = nullptr;

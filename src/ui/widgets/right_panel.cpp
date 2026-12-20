@@ -176,6 +176,11 @@ void RightPanel::apply_filter() {
     return;
   }
 
+  if (tab_widget_->currentWidget() == data_tab_) {
+    data_tab_->set_filter_text(text);
+    return;
+  }
+
   auto *table = current_table();
   if (table) {
     filter_bar_->apply_to(table);
@@ -190,7 +195,7 @@ void RightPanel::apply_filter() {
     return;
   }
 
-  // ConflictsTab / DataTab use QTreeWidget - filter recursively so a branch
+  // ConflictsTab uses QTreeWidget - filter recursively so a branch
   // stays visible when any descendant matches.
   auto *w = tab_widget_->currentWidget();
   if (!w)

@@ -2,91 +2,374 @@
 #include "ui/controllers/downloads_controller.h"
 #include "ui/controllers/mod_list_controller.h"
 
+#include <QCryptographicHash>
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QHash>
+#include <QJsonDocument>
 #include <QLabel>
+#include <QSaveFile>
+#include <QSet>
 
 #include "engine/game/detect/mod_scanner.h"
 #include "engine/events/event_bus.h"
 #include "engine/log/logger.h"
+#include "engine/profile/profile_creation.h"
 #include "engine/uri/router.h"
 #include "engine/game/registry/game_knowledge.h"
 #include "ui/main_window/main_window.h"
 #include "ui/widgets/mod_list_model.h"
+#include "ui/widgets/status_bar.h"
 
 namespace ui {
 
 QueueController::QueueController(MainWindow *w, QObject *parent)
     : QObject(parent), w_(w) {}
 
-void QueueController::flush_pending_changes() {
-  if (w_->pending_changes_.empty())
-    return;
-  if (!w_->knowledge_ || w_->current_game_id_.empty() || w_->current_game_dir_.empty())
-    return;
-  if (!w_->mod_model_)
-    return;
+namespace {
+bool read_journal(const QString &path, QJsonObject &records, QByteArray *original = nullptr) {
+  if (path.isEmpty())
+    return false;
+  const QFileInfo info(path);
+  if (info.isSymLink())
+    return false;
+  std::error_code ec;
+  const auto status = std::filesystem::symlink_status(info.filesystemFilePath(), ec);
+  if (status.type() == std::filesystem::file_type::not_found)
+    return true;
+  QFile file(path);
+  if (ec || !std::filesystem::is_regular_file(status) || !file.open(QIODevice::ReadOnly))
+    return false;
+  const auto bytes = file.readAll();
+  const auto doc = QJsonDocument::fromJson(bytes);
+  if (file.error() != QFileDevice::NoError || !doc.isObject())
+    return false;
+  records = doc.object();
+  if (original)
+    *original = bytes;
+  return true;
+}
 
-  engine::Logger::instance().debug("Flushing " +
-                                   std::to_string(w_->pending_changes_.size()) +
-                                   " queued mod changes");
+bool save_journal(const QString &path, const QJsonObject &records) {
+  QSaveFile file(path);
+  const auto bytes = QJsonDocument(records).toJson(QJsonDocument::Compact);
+  return !QFileInfo(path).isSymLink() && file.open(QIODevice::WriteOnly) &&
+         file.write(bytes) == bytes.size() && file.commit();
+}
+}  // namespace
 
-  auto mods_subpath = w_->knowledge_->get(w_->current_game_id_, "mods_subpath", "");
-  if (mods_subpath.empty()) {
-    engine::Logger::instance().warn("Cannot flush changes: mods_subpath is empty");
-    w_->pending_changes_.clear();
+QString QueueController::journal_path() const {
+  if (!w_->active_profile_ || w_->current_instance_root_.empty() ||
+      !w_->knowledge_ || !w_->mod_model_ || w_->current_game_id_.empty() ||
+      w_->current_game_dir_.empty())
+    return {};
+  return journal_path(w_->active_profile_->directory());
+}
+
+QString QueueController::journal_path(const std::filesystem::path &directory) const {
+  // Keep the journal outside the profile so copies never inherit pending edits.
+  const QFileInfo profile(directory);
+  if (!profile.isDir() || !profile.birthTime().isValid() ||
+      profile.canonicalFilePath().isEmpty())
+    return {};
+  const auto scope = profile.canonicalFilePath().toUtf8() + '\0' +
+                     QByteArray::number(profile.birthTime().toMSecsSinceEpoch());
+  const auto key = QCryptographicHash::hash(scope, QCryptographicHash::Sha256);
+  return QFileInfo(w_->current_instance_root_).absoluteFilePath() +
+         "/.pending-toggles-" + QString::fromLatin1(key.toHex()) + ".json";
+}
+
+QJsonObject QueueController::toggle_record(const ModEntry &row, bool enabled,
+                                            bool at_exit) const {
+  if (row.is_separator || row.is_merged || row.is_overwrite || row.is_game_native ||
+      row.mirror_source_missing || row.id.isEmpty() || row.id == "." || row.id == ".." ||
+      QFileInfo(row.id).fileName() != row.id)
+    return {};
+  const auto marker = engine::disable_mechanism_for(*w_->knowledge_, w_->current_game_id_);
+  if (marker.empty() || marker == "." || marker == ".." ||
+      std::filesystem::path(marker).filename() != marker)
+    return {};
+
+  // Never fall back from a vanished external source to a same-named local mod.
+  const auto folder = row.content_dir.isEmpty()
+                          ? w_->mods_dir_path() / row.id.toStdString()
+                          : std::filesystem::path(row.content_dir.toStdString());
+  const QFileInfo target(folder);
+  const auto canonical = target.canonicalFilePath();
+  if (!folder.is_absolute() || target.isSymLink() || !target.isDir() ||
+      canonical.isEmpty() || !target.birthTime().isValid())
+    return {};
+  return {{"game", QString::fromStdString(w_->current_game_id_)},
+          {"source", row.content_dir}, {"folder", canonical},
+          {"created", QString::number(target.birthTime().toMSecsSinceEpoch())},
+          {"marker", QString::fromStdString(marker)}, {"enabled", enabled},
+          {"exit", at_exit}};
+}
+
+void QueueController::prepare_toggle_rename(const ModEntry &row,
+                                            const engine::profile::ModRename &rename,
+                                            engine::profile::ModRenamePlan &plan) const {
+  using Match = engine::profile::ModRename::Match;
+  const auto new_id = QString::fromStdString(rename.to);
+  const auto mods = w_->mods_dir_path();
+  const bool local = row.content_dir.isEmpty() ||
+                     row.content_dir.toStdString() == (mods / rename.from).string();
+  for (const auto &directory : plan.profile_dirs) {
+    const auto path = journal_path(directory);
+    QJsonObject records;
+    QByteArray original;
+    if (!read_journal(path, records, &original)) {
+      plan.failed.push_back(directory.string());
+      continue;
+    }
+
+    // Apply the modlist's exact-peer rule to the entire journal before
+    // replacing any key, including for a case-only rename.
+    QString source;
+    bool conflict = false;
+    for (auto it = records.constBegin(); it != records.constEnd(); ++it) {
+      const auto match = rename.match(it.key().toStdString());
+      if (match == Match::Conflict || (match == Match::Source && !source.isEmpty())) {
+        conflict = true;
+        break;
+      }
+      if (match == Match::Source)
+        source = it.key();
+    }
+    if (!conflict && source.isEmpty())
+      continue;
+    auto record = records.value(source).toObject();
+    // Each profile owns its own intent. Only the scanned row can establish
+    // the old folder, creation time, game and marker for that intent.
+    if (conflict || record.isEmpty() ||
+        record != toggle_record(row, record.value("enabled").toBool(),
+                                record.value("exit").toBool())) {
+      plan.failed.push_back(path.toStdString());
+      continue;
+    }
+    // External content stays in place. Local content moves with its folder,
+    // retaining the original creation time for replay's identity check.
+    if (local) {
+      const auto parent = QFileInfo(record.value("folder").toString()).absoluteDir();
+      record.insert("folder", parent.filePath(new_id));
+      if (!row.content_dir.isEmpty())
+        record.insert("source", QString::fromStdString((mods / rename.to).string()));
+    }
+    records.remove(source);
+    records.insert(new_id, record);
+    plan.edits.push_back({QFileInfo(path).filesystemFilePath(), original.toStdString(),
+                          QJsonDocument(records).toJson(QJsonDocument::Compact).toStdString()});
+  }
+}
+
+bool QueueController::queue_toggle(const QString &id, bool enabled) {
+  const auto path = journal_path();
+  QJsonObject records;
+  if (!read_journal(path, records))
+    return false;
+  const bool at_exit = w_->running_process_pid_ > 0;
+  for (const auto &row : w_->mod_model_->mods()) {
+    if (row.id != id)
+      continue;
+    const auto record = toggle_record(row, enabled, at_exit);
+    if (record.isEmpty())
+      return false;
+    for (const auto &pm : w_->active_profile_->mods()) {
+      if (pm.foreign || pm.mod_id != id.toStdString())
+        continue;
+      // Write ahead of modlist.txt. Replay requires both files to agree.
+      records.insert(id, record);
+      if (!save_journal(path, records))
+        return false;
+      w_->active_profile_->set_mod_enabled(pm.mod_id, enabled);
+      if (!w_->active_profile_->flush_modlist_checked()) {
+        w_->active_profile_->write_modlist();
+        engine::Logger::instance().warn("Queued toggle: profile save failed, retrying");
+        if (w_->status_bar_)
+          w_->status_bar_->set_status(tr("Could not save the profile change for %1. "
+                                         "Will retry.").arg(id));
+      }
+      restore_toggles();
+      return true;
+    }
+  }
+  return false;
+}
+
+void QueueController::complete_immediate_toggle(const QString &id) {
+  const auto path = journal_path();
+  QJsonObject records;
+  if (!read_journal(path, records) || !records.contains(id))
+    return;
+  // A subsequent successful direct edit supersedes an earlier failed retry.
+  if (!w_->active_profile_->flush_modlist_checked()) {
+    w_->active_profile_->write_modlist();
     return;
   }
+  records.remove(id);
+  if (!save_journal(path, records))
+    engine::Logger::instance().warn("Could not retire superseded pending toggle");
+  restore_toggles();
+}
 
-  // Apply toggles (latest state per mod wins - already deduplicated by
-  // sync_mod_enable_state)
-  for (const auto &pt : w_->pending_changes_) {
-    auto mod_folder = w_->resolve_mod_folder(pt.mod_id.toStdString(), mods_subpath,
-                                             pt.content_dir.toStdString());
-    std::string reason;
-    const bool ok = pt.enabled
-                        ? engine::ModScanner::enable_mod(*w_->knowledge_,
-                                                         w_->current_game_id_, mod_folder,
-                                                         &reason)
-                        : engine::ModScanner::disable_mod(*w_->knowledge_,
-                                                          w_->current_game_id_,
-                                                          mod_folder, &reason);
-    if (ok || reason.empty()) {
-      // ok, or nothing to do (the sentinel was already in the requested
-      // state) - both mean the row now matches disk.
-      w_->mod_model_->set_toggle_error(pt.mod_id, QString());
-    } else {
-      // A queued toggle that could not be applied is not a transient: disk now
-      // disagrees with the row for every later launch of this instance. The
-      // badge is scoped to games whose own sentinel it was.
-      engine::Logger::instance().warn(
-          "Queued toggle: " + reason + " for '" + pt.mod_id.toStdString() +
-          "' - the on-disk state was not changed");
-      w_->mod_model_->set_toggle_error(
-          pt.mod_id, ui::toggle_badge_reason(
-                          engine::game_native_disable_for(*w_->knowledge_,
-                                                          w_->current_game_id_),
-                          reason));
+bool QueueController::queue_profile() {
+  // An automatic profile sync must not supersede a blocked user edit.
+  if (has_unresolved_toggles())
+    return false;
+  const auto path = journal_path();
+  QJsonObject records;
+  if (!read_journal(path, records))
+    return false;
+  QHash<QString, bool> desired;
+  for (const auto &pm : w_->active_profile_->mods())
+    if (!pm.foreign)
+      desired.insert(QString::fromStdString(pm.mod_id), pm.enabled);
+  for (const auto &row : w_->mod_model_->mods()) {
+    if (!desired.contains(row.id))
+      continue;
+    const auto record =
+        toggle_record(row, desired.value(row.id), w_->running_process_pid_ > 0);
+    if (record.isEmpty())
+      continue;
+    if (records.contains(row.id)) {
+      const auto previous = records.value(row.id).toObject();
+      auto expected = record;
+      expected.insert("exit", previous.value("exit").toBool());
+      if (previous != expected)
+        continue;
     }
-    // P1.3 event bus: mirror MO2 onModStateChanged for the deferred
-    // (game-running) toggle path - the state only actually changed on disk
-    // here, so this is the moment to emit, not at queue time.
+    records.insert(row.id, record);
+  }
+  if (!save_journal(path, records))
+    return false;
+  restore_toggles();
+  return !has_unresolved_toggles();
+}
+
+void QueueController::restore_toggles() { reconcile(Replay::Restore); }
+
+bool QueueController::flush_before_launch() { return reconcile(Replay::Launch); }
+
+void QueueController::flush_pending_changes() {
+  const auto generation = w_->instance_generation_;
+  const auto scan = w_->mod_scan_generation_;
+  if (w_->mod_model_)
+    w_->mod_list_->sync_priorities_now();
+  // Priority synchronization can process a profile switch or a new scan.
+  if (generation == w_->instance_generation_ && scan == w_->mod_scan_generation_)
+    reconcile(Replay::Exit);
+}
+
+bool QueueController::reconcile(Replay mode) {
+  const auto path = journal_path();
+  QJsonObject records;
+  unresolved_toggles_ = false;
+  if (!w_->active_profile_)
+    return w_->pending_changes_.empty() && w_->deferred_disable_queue_.empty();
+  if (!read_journal(path, records)) {
+    unresolved_toggles_ = true;
+    engine::Logger::instance().warn("Could not read pending mod changes");
+    return false;
+  }
+  w_->pending_changes_.clear();
+  w_->deferred_disable_queue_.clear();
+  update_queue_label();
+  if (records.isEmpty())
+    return true;
+
+  // A scan restores intent only. After restart the old game may still be alive.
+  bool apply = mode != Replay::Restore && w_->running_process_pid_ <= 0 &&
+               !w_->loading_ && (mode == Replay::Launch || !w_->launch_prep_pending_);
+  if (apply && !w_->active_profile_->flush_modlist_checked()) {
+    w_->active_profile_->write_modlist();
+    engine::Logger::instance().warn(
+        "Pending mod changes retained after profile save failure");
+    apply = false;
+  }
+  QHash<QString, bool> desired;
+  for (const auto &pm : w_->active_profile_->mods())
+    if (!pm.foreign)
+      desired.insert(QString::fromStdString(pm.mod_id), pm.enabled);
+  std::vector<PendingToggle> events;
+  const auto count = records.size();
+  QSet<QString> matched;
+  for (const auto &row : w_->mod_model_->mods()) {
+    if (!records.contains(row.id) || !desired.contains(row.id))
+      continue;
+    const auto record = records.value(row.id).toObject();
+    const bool enabled = desired.value(row.id);
+    const bool at_exit = record.value("exit").toBool();
+    const auto current = toggle_record(row, enabled, at_exit);
+    if (record.isEmpty() || record != current)
+      continue;
+    matched.insert(row.id);
+    if (apply && (mode == Replay::Launch || at_exit)) {
+      // The persisted path is never used as authority for a filesystem write.
+      const auto folder = row.content_dir.isEmpty()
+                              ? w_->mods_dir_path() / row.id.toStdString()
+                              : std::filesystem::path(row.content_dir.toStdString());
+      const auto marker = folder / current.value("marker").toString().toStdString();
+      std::error_code ec;
+      const auto status = std::filesystem::symlink_status(marker, ec);
+      const bool absent = status.type() == std::filesystem::file_type::not_found;
+      std::string reason;
+      bool ok = false;
+      if (absent || std::filesystem::is_regular_file(status)) {
+        ok = enabled == absent;
+        if (!ok && enabled && std::filesystem::file_size(marker, ec) == 0 && !ec) {
+          ok = engine::ModScanner::enable_mod(*w_->knowledge_, w_->current_game_id_,
+                                              folder, &reason) || reason.empty();
+        } else if (!ok && !enabled) {
+          ok = engine::ModScanner::disable_mod(*w_->knowledge_, w_->current_game_id_,
+                                               folder, &reason);
+        }
+      }
+      if (ok) {
+        records.remove(row.id);
+        w_->mod_model_->set_toggle_error(row.id, QString());
+        if (at_exit)
+          events.push_back({row.id, enabled, row.content_dir});
+        continue;
+      }
+      if (reason.empty())
+        reason = "unsafe or unreadable disable marker";
+      engine::Logger::instance().warn("Queued toggle: " + row.id.toStdString() +
+                                      ": " + reason);
+      w_->mod_model_->set_toggle_error(
+          row.id, ui::toggle_badge_reason(
+                      engine::game_native_disable_for(*w_->knowledge_, w_->current_game_id_),
+                      reason));
+    }
+    if (at_exit)
+      w_->pending_changes_.push_back({row.id, enabled, row.content_dir});
+    else
+      w_->deferred_disable_queue_.push_back(
+          {row.id.toStdString(), enabled, row.content_dir.toStdString()});
+  }
+  // Missing rows, malformed records and replacement folders have no safe
+  // in-memory operation. Keep their journal entries and block reconciliation
+  // until a fresh scan verifies them or an explicit edit supersedes them.
+  unresolved_toggles_ = matched.size() != count;
+  update_queue_label();
+  if (records.size() != count && !save_journal(path, records)) {
+    engine::Logger::instance().warn("Could not save reconciled toggles, will retry");
+    return false;
+  }
+  const auto generation = w_->instance_generation_;
+  const auto scan = w_->mod_scan_generation_;
+  for (const auto &pt : events) {
     engine::EventBus::instance().dispatch(engine::events::kModStateChanged,
                                           engine::json_obj({
                                               {"mod", pt.mod_id.toStdString()},
                                               {"enabled", pt.enabled ? "1" : "0"},
                                           }));
+    if (generation != w_->instance_generation_ || scan != w_->mod_scan_generation_)
+      return false;
   }
-
-  // Save final mod order (priorities may have changed via drag-drop while game
-  // ran)
-  auto saved_pid           = w_->running_process_pid_;
-  w_->running_process_pid_ = -1;  // bypass game-running guard in sync_priorities
-  w_->mod_list_->sync_priorities_now();
-  w_->running_process_pid_ = saved_pid;
-
-  w_->pending_changes_.clear();
-  if (w_->pending_queue_label_)
-    w_->pending_queue_label_->hide();
-  engine::Logger::instance().debug("Queued mod changes flushed");
+  return !unresolved_toggles_ && w_->pending_changes_.empty() &&
+         w_->deferred_disable_queue_.empty();
 }
 
 void QueueController::update_queue_label() {
