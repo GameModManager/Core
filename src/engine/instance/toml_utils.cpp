@@ -207,13 +207,21 @@ std::optional<toml::table> parse_instance_toml(const std::filesystem::path &path
 }
 
 bool mutate_instance_toml(const std::filesystem::path &path,
-                          const std::function<void(toml::table &)> &edit) {
+                          const std::function<void(toml::table &)> &edit,
+                          MissingInstanceFile missing) {
+  // Serialize the entire read-modify-write operation within this process.
+  static std::mutex writer_mutex;
+  std::lock_guard<std::mutex> writer_lock(writer_mutex);
   // A cached mtime and size cannot prove that the current bytes are readable
   // or unchanged. Never replace a symlink (including a dangling one).
   std::error_code ec;
   const auto status = std::filesystem::symlink_status(path, ec);
   toml::table table;
+  std::optional<std::string> bytes;
   if (status.type() == std::filesystem::file_type::not_found) {
+    if (missing == MissingInstanceFile::Reject ||
+        (ec && ec != std::errc::no_such_file_or_directory))
+      return false;
     // safe_write_file would otherwise create a missing instance directory.
     const auto parent = path.parent_path();
     if (!parent.empty() && !std::filesystem::is_directory(parent, ec))
@@ -221,7 +229,7 @@ bool mutate_instance_toml(const std::filesystem::path &path,
   } else {
     if (ec || !std::filesystem::is_regular_file(status))
       return false;
-    const auto bytes = read_instance_bytes(path, true);
+    bytes = read_instance_bytes(path, true);
     if (!bytes)
       return false;
     auto parsed = parse_instance_toml_content(*bytes);
@@ -234,6 +242,16 @@ bool mutate_instance_toml(const std::filesystem::path &path,
   const auto content = serialize_instance_toml(table);
   if (content.empty() || content.size() > kMaxInstanceBytes)
     return false;
+  // Avoid replacing a document changed or removed while the edit was prepared.
+  const auto current = std::filesystem::symlink_status(path, ec);
+  if (bytes) {
+    if (ec || !std::filesystem::is_regular_file(current) ||
+        read_instance_bytes(path, true) != bytes)
+      return false;
+  } else if (current.type() != std::filesystem::file_type::not_found ||
+             (ec && ec != std::errc::no_such_file_or_directory)) {
+    return false;
+  }
   const bool ok = profile::safe_write_file(path, content);
   // A directory sync can fail after the replacement has already happened.
   invalidate_instance_toml_cache(path);
