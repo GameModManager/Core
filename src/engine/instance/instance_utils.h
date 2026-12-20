@@ -186,11 +186,10 @@ struct LaunchPrepRequest {
   Elevation elevation = Elevation::None;
 };
 
-// Shell-like argument splitter (Qt-free mirror of the GUI split_arguments in
-// launch_controller.cpp): whitespace-separated, double quotes group tokens
-// (quotes removed, backslash escapes the next char). Empty input yields an
-// empty vector. Shared by headless --args and the executables entry lookup
-// below so both produce the exact argv.
+// THE launch-argument splitter (GUI, CLI and the executables-entry lookup all
+// call it). POSIX word rules without expansion: '...' literal; inside "..." only
+// \" and \\ are escapes, so Windows paths keep their backslashes; quoted parts
+// may abut plain text; "" is an empty argument. Empty input -> empty vector.
 [[nodiscard]] std::vector<std::string> split_launch_arguments(const std::string &args);
 
 // Working-directory resolver (Qt-free mirror of the GUI resolve_start_in in

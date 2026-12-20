@@ -573,30 +573,56 @@ LaunchParams prepare_launch_params(const std::filesystem::path &instance_root,
 }
 
 std::vector<std::string> split_launch_arguments(const std::string &args) {
+  // POSIX shell word rules, minus expansion: whitespace separates words;
+  // '...' is literal; inside "..." only \" and \\ are escapes and every other
+  // backslash is kept, so Windows paths ("C:\Games\Mods\x") survive intact;
+  // outside quotes a backslash escapes the next character only when that is a
+  // space or quote (a bare C:\Games\x stays as written). Quoted segments can
+  // abut plain text (--dir="a b"), and an explicit "" is an empty argument.
   std::vector<std::string> out;
-  size_t i = 0;
-  while (i < args.size()) {
-    while (i < args.size() && std::isspace(static_cast<unsigned char>(args[i])))
+  std::string token;
+  bool in_token = false;
+  const size_t n = args.size();
+  for (size_t i = 0; i < n;) {
+    const char c = args[i];
+    if (std::isspace(static_cast<unsigned char>(c))) {
+      if (in_token) {
+        out.push_back(std::move(token));
+        token.clear();
+        in_token = false;
+      }
       ++i;
-    if (i >= args.size())
-      break;
-    std::string token;
-    if (args[i] == '"') {
+    } else if (c == '\'') {
+      in_token = true;
       ++i;
-      while (i < args.size() && args[i] != '"') {
-        if (args[i] == '\\' && i + 1 < args.size())
+      while (i < n && args[i] != '\'')
+        token += args[i++];
+      if (i < n)
+        ++i;
+    } else if (c == '"') {
+      in_token = true;
+      ++i;
+      while (i < n && args[i] != '"') {
+        if (args[i] == '\\' && i + 1 < n && (args[i + 1] == '"' || args[i + 1] == '\\'))
           ++i;
         token += args[i++];
       }
-      if (i < args.size())
-        ++i;  // consume closing quote
+      if (i < n)
+        ++i;
+    } else if (c == '\\' && i + 1 < n &&
+               (std::isspace(static_cast<unsigned char>(args[i + 1])) ||
+                args[i + 1] == '"' || args[i + 1] == '\'')) {
+      in_token = true;
+      token += args[i + 1];
+      i += 2;
     } else {
-      while (i < args.size() && !std::isspace(static_cast<unsigned char>(args[i])))
-        token += args[i++];
+      in_token = true;
+      token += c;
+      ++i;
     }
-    if (!token.empty())
-      out.push_back(token);
   }
+  if (in_token)
+    out.push_back(std::move(token));
   return out;
 }
 

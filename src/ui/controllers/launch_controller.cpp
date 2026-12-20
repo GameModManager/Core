@@ -200,38 +200,6 @@ void configure_launch_failed_dialog(TaskDialog &dlg, const QString &exec_path,
       .icon(QMessageBox::Warning);
 }
 
-// Splits an Executables::Entry "args" string into argv tokens the way a shell
-// would: whitespace-separated, double quotes group tokens (quotes removed,
-// backslash escapes the next char). Empty input -> empty vector. This is the
-// exact argv the launched process sees after the executable path (Issue #34).
-std::vector<std::string> split_arguments(const QString &args) {
-  std::vector<std::string> out;
-  const std::string s = args.toStdString();
-  size_t i            = 0;
-  while (i < s.size()) {
-    while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i])))
-      ++i;
-    if (i >= s.size())
-      break;
-    std::string token;
-    if (s[i] == '"') {
-      ++i;
-      while (i < s.size() && s[i] != '"') {
-        if (s[i] == '\\' && i + 1 < s.size())
-          ++i;
-        token += s[i++];
-      }
-      if (i < s.size())
-        ++i;  // consume closing quote
-    } else {
-      while (i < s.size() && !std::isspace(static_cast<unsigned char>(s[i])))
-        token += s[i++];
-    }
-    if (!token.empty())
-      out.push_back(token);
-  }
-  return out;
-}
 
 // Resolves an Executables::Entry "start_in" working directory against the game
 // dir. Empty -> empty (the engine defaults to game_dir); relative -> game_dir +
@@ -770,7 +738,7 @@ void LaunchController::launch_with_executable(
   // leaves cwd empty -> the engine defaults to game_dir.
   for (const auto &e : environment)
     req.environment.push_back(e.toStdString());
-  req.args = split_arguments(arguments);
+  req.args = engine::split_launch_arguments(arguments.toStdString());
   if (!start_in.isEmpty())
     req.cwd = resolve_start_in(w_->current_game_dir_, start_in);
 
