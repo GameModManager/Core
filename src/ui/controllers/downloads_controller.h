@@ -5,10 +5,13 @@
 #include <QString>
 #include <QStringList>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <unordered_map>
 
 #include "ui/main_window/main_window.h"
+
+class QThread;
 
 namespace engine {
 class ModMeta;
@@ -25,6 +28,9 @@ class DownloadsController : public QObject {
   Q_OBJECT
 public:
   explicit DownloadsController(MainWindow *w, QObject *parent = nullptr);
+
+  ~DownloadsController() override;
+  void stop_metadata_jobs();
 
   // Creates the pipeline thread, registers source providers, and connects
   // the pipeline signals (download/install progress, completion, pause).
@@ -103,8 +109,7 @@ public slots:
   void on_save_fix_missing_requested(int row);
   // "Query Info" on a download whose identity never resolved (MO2
   // DownloadManager::queryInfoMd5): hash the archive's contents, ask the
-  // row's source - through the source layer's query_info(), never a source
-  // client directly - which mod/file they belong to, and write what came
+  // row's source which mod/file they belong to, and write what came
   // back into the row (and, through the next manifest save, its per-file
   // meta). Runs the hash + request off the GUI thread; the row is updated
   // when the answer lands. A source that cannot identify the download
@@ -139,6 +144,19 @@ public:  // (templates cannot live in a slots section: moc rejects them)
   }
 
 private:
+  static void reconcile_update_symbol_impl(ui::MainWindow *w,
+                                      const std::filesystem::path &mods_dir,
+                                      const std::string &folder_name,
+                                      engine::ModMeta &meta, bool refresh_model);
+  static void apply_installed_version_impl(ui::MainWindow *w,
+                                      const std::filesystem::path &mods_dir,
+                                      const std::string &folder_name,
+                                      const std::string &version,
+                                      bool refresh_model);
+  // Owns the threads and receives their queued GUI completions.
+  std::unique_ptr<QObject> metadata_jobs_ = std::make_unique<QObject>();
+  void start_metadata_job(QThread *job);
+
   std::atomic<int> install_prompt_depth_{0};
   // Rebuild the in-memory resume links (nxm/modl/URL) from the restored
   // rows' persisted identity, so a download paused before a restart can

@@ -92,6 +92,7 @@
 #include "ui/widgets/file_dialog_memory.h"
 #include "ui/widgets/game_path_banner.h"
 #include "ui/widgets/instance_statistics_dialog.h"
+#include "ui/widgets/instance_switcher_content_widget.h"
 #include "ui/widgets/instance_switcher_dialog.h"
 #include "ui/widgets/main_toolbar.h"
 #include "ui/widgets/menu_bar.h"
@@ -258,6 +259,11 @@ void SettingsController::set_game_info(const std::string &game_id,
   if (!instance_root.empty() && !load_paths(w_, instance, paths))
     return;
 
+  // Save while the outgoing root and its widgets are still paired.
+  if (!w_->current_instance_root_.empty() && w_->current_instance_root_ != instance_root)
+    save_app_state();
+
+  ++w_->instance_generation_;
   // Clear previous instance state before switching
   w_->console_->clear();
   w_->downloads_->hide_install_progress();
@@ -288,6 +294,8 @@ void SettingsController::set_game_info(const std::string &game_id,
   w_->current_instance_      = std::move(instance);
   w_->instance_paths_        = std::move(paths);
   w_->conflict_cache_path_.clear();
+  if (w_->tab_mode_)
+    emit w_->tab_mode_->active_instance_changed();
   if (!instance_root.empty()) {
     // Per-instance category registry (categories.dat): user edits made in the
     // Categories dialog persist here.
@@ -1398,6 +1406,9 @@ void SettingsController::show_settings_dialog() {
 }
 
 void SettingsController::apply_settings_changes() {
+  if (auto *data = w_->right_panel_->data_tab())
+    data->refresh_archive_indicators();
+
   // Per-folder path overrides may have changed in the dialog.
   if (!w_->current_instance_root_.empty()) {
     auto instance = engine::Instance::from_root(w_->current_instance_root_);
@@ -1523,7 +1534,10 @@ void SettingsController::show_instance_switcher() {
 
   InstanceSwitcherDialog dlg(w_->plugin_loader_, w_);
   dlg.load_instances(instances_dir.string());
-  dlg.set_active_instance(w_->current_instance_root_);
+  if (auto *content = dlg.findChild<InstanceSwitcherContentWidget *>())
+    w_->tab_mode_->bind_instance_switcher(content);
+  else
+    dlg.set_active_instance(w_->current_instance_root_);
 
   if (dlg.exec() != QDialog::Accepted) {
     refresh_recent_instances();
@@ -1622,6 +1636,8 @@ bool SettingsController::create_new_instance() {
   dg.steam_appid  = chosen.steam_appid;
   dg.install_path = chosen.install_path;
 
+  if (!w_->tab_mode_->close_instance_options_for_switch())
+    return false;
   auto inst = engine::create_instance_for_game(dg, instances_dir, inst_name);
   if (inst.info().game_id.empty()) {
     QMessageBox::warning(w_, tr("Error"),
@@ -1641,6 +1657,8 @@ bool SettingsController::create_new_instance() {
 }
 
 bool SettingsController::create_instance_wizard(const GameEntry *preselected) {
+  if (!w_->tab_mode_->close_instance_options_for_switch())
+    return false;
   ui::InstanceCreationWizard dlg(w_->plugin_loader_, w_, preselected);
   add_discovery_guidance(&dlg, w_->plugin_loader_);
   if (dlg.exec() != QDialog::Accepted)
@@ -1964,6 +1982,8 @@ bool SettingsController::switch_to_instance(const QString &name) {
   const auto plan =
       ui::instance_switch_plan(w_->current_instance_root_, inst.info().root);
   if (plan == ui::InstanceSwitch::Live) {
+    if (!w_->tab_mode_->close_instance_options_for_switch())
+      return false;
     engine::write_last_instance(selected);
     set_game_info(game_id, display_name, "Default", info.game_dir, inst.info().root);
     engine::Logger::instance().debug("Switched to instance: " + selected);
@@ -1986,6 +2006,8 @@ bool SettingsController::switch_to_instance(const QString &name) {
       if (reply != QMessageBox::Yes && reply != QMessageBox::No)
         return false;
       if (reply == QMessageBox::No) {
+        if (!w_->tab_mode_->close_instance_options_for_switch())
+          return false;
         engine::Logger::instance().info("Per-instance settings differ for " + selected +
                                         " - continuing without restart");
         engine::write_last_instance(selected);
@@ -1998,6 +2020,8 @@ bool SettingsController::switch_to_instance(const QString &name) {
       return false;  // Cancel or closed: stay on the current instance
     }
   }
+  if (!w_->tab_mode_->close_instance_options_for_switch())
+    return false;
   engine::Logger::instance().info("Switching to instance " + selected +
                                   " - restarting to apply");
 

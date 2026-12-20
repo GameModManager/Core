@@ -388,6 +388,7 @@ MainWindow::~MainWindow() {
   draining_pipeline_ = true;
   if (pipeline_thread_)
     pipeline_thread_->stop();
+  downloads_->stop_metadata_jobs();
   // The EventBus is a process-wide singleton, so this subscription would
   // outlive the window and fire into freed memory if a game-finished event
   // landed during shutdown.
@@ -705,6 +706,7 @@ void MainWindow::closeEvent(QCloseEvent *event) {
   if (source_update_thread_)
     source_update_thread_->cancel();
 
+  downloads_->stop_metadata_jobs();
   if (pipeline_thread_ && pipeline_thread_->worker()) {
     disconnect(pipeline_thread_->worker(), nullptr, this, nullptr);
     pipeline_thread_->stop();

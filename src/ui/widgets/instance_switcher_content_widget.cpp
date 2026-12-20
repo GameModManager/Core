@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <utility>
 #include <unordered_set>
 #include <filesystem>
 
@@ -217,6 +218,13 @@ void InstanceSwitcherContentWidget::set_active_instance(
     const std::filesystem::path &root) {
   active_root_ = root;
   refresh_list();
+}
+
+void InstanceSwitcherContentWidget::set_active_instance_provider(
+    std::function<std::filesystem::path()> provider) {
+  active_instance_provider_ = std::move(provider);
+  if (active_instance_provider_)
+    set_active_instance(active_instance_provider_());
 }
 
 void InstanceSwitcherContentWidget::set_filter_text(const QString &text) {
@@ -493,28 +501,37 @@ void InstanceSwitcherContentWidget::delete_selected() {
   QString name = selected_instance();
   if (name.isEmpty())
     return;
-  // active guard
-  if (!active_root_.empty()) {
-    for (auto &e : entries_) {
-      if (e.name == name.toStdString() && e.root == active_root_) {
-        QMessageBox::information(this, tr("Delete instance"),
-                                 tr("The active instance cannot be deleted."));
-        return;
-      }
-    }
-  }
-  // also guard by root equality
-  for (auto &e : entries_) {
-    if (e.name == name.toStdString() && !active_root_.empty() &&
-        e.root == active_root_) {
+  const auto folder = name.toStdString();
+  const auto entry = std::find_if(entries_.begin(), entries_.end(),
+                                  [&folder](const auto &e) { return e.name == folder; });
+  if (entry == entries_.end())
+    return;
+
+  // The engine resolves by folder name across all registered roots. Verify
+  // it still points at the selected row, even after the dialog's event loop.
+  const auto can_delete = [this, &folder, root = entry->root]() {
+    const auto active = active_instance_provider_ ? active_instance_provider_()
+                                                  : active_root_;
+    std::error_code ec;
+    if (!active.empty() &&
+        (root == active || std::filesystem::equivalent(root, active, ec))) {
       QMessageBox::information(this, tr("Delete instance"),
                                tr("The active instance cannot be deleted."));
-      return;
+      return false;
     }
-  }
+    if (ec || !std::filesystem::equivalent(
+                  root, engine::resolve_instance_path(folder), ec)) {
+      QMessageBox::warning(this, tr("Delete instance"),
+                           tr("Could not verify the instance folder."));
+      return false;
+    }
+    return true;
+  };
+  if (!can_delete())
+    return;
 
   // external paths
-  auto ext = engine::instance_external_paths(name.toStdString());
+  auto ext = engine::instance_external_paths(folder);
 
   // TaskDialog
   ui::TaskDialog dlg(this, tr("Deleting instance"));
@@ -540,7 +557,7 @@ void InstanceSwitcherContentWidget::delete_selected() {
   dlg.add_button({"Cancel", "", QMessageBox::Cancel});
 
   auto reply = dlg.exec();
-  if (reply == QMessageBox::Cancel)
+  if ((reply != QMessageBox::Yes && reply != QMessageBox::No) || !can_delete())
     return;
 
   bool permanent = (reply == QMessageBox::No);
@@ -552,7 +569,7 @@ void InstanceSwitcherContentWidget::delete_selected() {
     }
   }
 
-  if (!engine::delete_instance(name.toStdString(), permanent)) {
+  if (!engine::delete_instance(folder, permanent)) {
     QMessageBox::warning(this, tr("Delete instance"),
                          tr("Failed to delete instance %1.").arg(name));
     return;
