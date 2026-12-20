@@ -46,6 +46,7 @@
 #include <cstring>
 #include <filesystem>
 #include <optional>
+#include <system_error>
 
 namespace engine {
 
@@ -1623,8 +1624,11 @@ bool PluginLoader::load_plugin(const std::string &path) {
 bool PluginLoader::load_directory(const std::string &dir_path) {
   namespace fs = std::filesystem;
 
-  if (!fs::exists(dir_path) || !fs::is_directory(dir_path)) {
-    Logger::instance().warn("Plugin directory not found: " + dir_path);
+  std::error_code ec;
+  fs::directory_iterator it(dir_path, ec);
+  if (ec) {
+    Logger::instance().warn("Cannot open plugin directory " + dir_path + ": " +
+                            ec.message());
     return false;
   }
 
@@ -1635,9 +1639,21 @@ bool PluginLoader::load_directory(const std::string &dir_path) {
   // across machines. Sort by filename; "first registrant wins" becomes
   // first in filename order and the whole registry state is reproducible.
   std::vector<fs::path> entries;
-  for (const auto &entry : fs::directory_iterator(dir_path))
-    if (entry.is_regular_file())
-      entries.push_back(entry.path());
+  while (it != fs::directory_iterator{}) {
+    if (it->is_regular_file(ec)) {
+      entries.push_back(it->path());
+    } else if (ec) {
+      Logger::instance().warn("Cannot inspect plugin entry " + it->path().string() +
+                              ": " + ec.message());
+    }
+
+    it.increment(ec);
+    if (ec) {
+      Logger::instance().warn("Incomplete scan of plugin directory " + dir_path +
+                              ": " + ec.message());
+      break;
+    }
+  }
   std::sort(entries.begin(), entries.end());
 
   for (const auto &path : entries) {
