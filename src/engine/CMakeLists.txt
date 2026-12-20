@@ -123,6 +123,7 @@ instance/mod_state.cpp
     tools/external_tool.cpp
     plugin_host/python_loader.cpp
     mod/meta/mod_meta.cpp
+    mod/meta/priority_store.cpp
     mod/meta/categories.cpp
     mod/meta/category_set_registry.cpp
     mod/overwrite/overwrite_utils.cpp

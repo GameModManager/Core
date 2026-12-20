@@ -2,6 +2,7 @@
 #include "engine/instance/instance.h"
 #include "engine/log/logger.h"
 #include "engine/mod/meta/mod_meta.h"
+#include "engine/mod/meta/priority_store.h"
 #include "engine/mod/model/mod.h"
 #include "engine/pipeline/pipeline.h"
 #include "engine/source/modpub/provider.h"
@@ -298,7 +299,8 @@ namespace Source {
       // this the reinstalled mod loses its load-order position and drops out
       // of its separator (from_default never writes either key, and
       // priority() reads -1 for an absent one).
-      replaced_priority  = old_meta.priority();
+      replaced_priority  = PriorityStore::load(mods_dir).get(
+          folder.filename().string(), old_meta.priority());
       replaced_separator = old_meta.get("GameModManager", "separator_id");
       // Both spellings of the version the sweep named newest, for the same
       // reason reconcile_update_symbol reads both: kKeyNewest is the sweep's

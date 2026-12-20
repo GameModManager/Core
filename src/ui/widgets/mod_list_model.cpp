@@ -2074,6 +2074,22 @@ void ModList::set_nesting_enabled(bool on) {
                    {Qt::DisplayRole, kIndentDepthRole});
 }
 
+int ModList::row_of(const QString &id) const {
+  auto it = row_index_.constFind(id);
+  if (it != row_index_.constEnd()) {
+    const int r = it.value();
+    if (r >= 0 && r < mods_.size() && mods_[r].id == id)
+      return r;
+  }
+  // Miss or stale entry: rebuild once, then answer from the fresh map.
+  row_index_.clear();
+  row_index_.reserve(mods_.size());
+  for (int i = 0; i < mods_.size(); ++i)
+    row_index_.insert(mods_[i].id, i);
+  it = row_index_.constFind(id);
+  return it == row_index_.constEnd() ? -1 : it.value();
+}
+
 bool ModList::is_descendant_of(int row, const QString &ancestor_id) const {
   if (row < 0 || row >= mods_.size())
     return false;
@@ -2087,13 +2103,7 @@ bool ModList::is_descendant_of(int row, const QString &ancestor_id) const {
       return true;
     if (cur.isEmpty())
       return false;
-    int idx = -1;
-    for (int i = 0; i < mods_.size(); ++i) {
-      if (mods_[i].id == cur) {
-        idx = i;
-        break;
-      }
-    }
+    const int idx = row_of(cur);
     if (idx < 0)
       return false;
     cur = mods_[idx].parent_id;
@@ -2117,13 +2127,7 @@ int ModList::nesting_depth(int row) const {
   for (int hops = 0; hops <= mods_.size(); ++hops) {
     if (cur.isEmpty())
       return depth;
-    int idx = -1;
-    for (int i = 0; i < mods_.size(); ++i) {
-      if (mods_[i].id == cur) {
-        idx = i;
-        break;
-      }
-    }
+    const int idx = row_of(cur);
     if (idx < 0)
       return depth;  // dangling link: not nested under anyone
     if (mods_[idx].is_separator != mods_[cur_row].is_separator)

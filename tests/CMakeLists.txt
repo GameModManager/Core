@@ -209,6 +209,7 @@ gmm_catch2_test(deploy_case_insensitive_test engine/deploy_case_insensitive_test
 gmm_catch2_test(deploy_parallel_test engine/deploy_parallel_test.cpp)
 gmm_catch2_test(deploy_direct_test engine/deploy_direct_test.cpp)
 gmm_catch2_test(deploy_ledger_test engine/deploy_ledger_test.cpp)
+gmm_catch2_test(priority_store_test engine/priority_store_test.cpp)
 # The --list-games document: derived from plugin registration plus
 # managed_games.json, validated against a checked-in sample. TIMEOUT because a
 # case that opens the Workshop SQLite client would sit on a lock rather than

@@ -9,6 +9,7 @@
 #include "engine/deploy/symlink.h"
 #include "engine/mod/filetree/dir_file_tree.h"
 #include "engine/mod/meta/mod_meta.h"
+#include "engine/mod/meta/priority_store.h"
 
 #include <algorithm>
 #include <atomic>
@@ -389,6 +390,7 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
   // --- Phase 0: snapshot enabled mods (one listing + one sentinel stat +
   //     one meta.ini read per mod; cheap, single-threaded). ---------------
   std::vector<ModSnapshot> mods;
+  const auto stored_priorities = PriorityStore::load(mods_dir);
   for (const auto &entry : std::filesystem::directory_iterator(mods_dir, ec)) {
     if (ec)
       break;
@@ -427,8 +429,9 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
         try {
           engine::ModMeta meta = engine::ModMeta::load_file(meta_ini);
           root_override        = meta.get("General", "rootOverride") == "1";
-          if (meta.priority() >= 0)
-            priority = meta.priority();
+          const int p = stored_priorities.get(folder, meta.priority());
+          if (p >= 0)
+            priority = p;
           // Hybrid games (Isaac-style, deploy_include_mod_id): mods deploy
           // into mods/<ModName>/, so a rootOverride flag would scatter a
           // managed (manually installed, workshop_id==0) mod's files into

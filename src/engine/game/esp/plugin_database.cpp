@@ -8,6 +8,7 @@
 #include "engine/game/registry/game_features/game_feature_registry.h"
 #include "engine/game/registry/game_knowledge.h"
 #include "engine/mod/meta/mod_meta.h"
+#include "engine/mod/meta/priority_store.h"
 #include "engine/profile/safe_write_file.h"
 #include "platform/platform.h"
 
@@ -146,6 +147,7 @@ bool Database::refresh(const std::filesystem::path &game_dir,
     int priority = -1;
   };
   std::vector<ModFolder> folders;
+  const auto stored_priorities = PriorityStore::load(mods_dir);
   if (std::filesystem::is_directory(mods_dir, ec)) {
     for (const auto &entry : std::filesystem::directory_iterator(mods_dir, ec)) {
       if (!entry.is_directory(ec))
@@ -159,7 +161,7 @@ bool Database::refresh(const std::filesystem::path &game_dir,
       }
       int priority = -1;
       if (!mods_dir.empty())
-        priority = ModMeta::load(mods_dir, folder).priority();
+        priority = stored_priorities.get(folder, ModMeta::load(mods_dir, folder).priority());
       folders.push_back({folder, priority});
     }
   }

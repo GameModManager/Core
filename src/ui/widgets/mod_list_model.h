@@ -476,12 +476,8 @@ public:
   [[nodiscard]] const QVector<ModEntry> &mods() const { return mods_; }
   // Row of the mod with this id, or -1. Ids are the identity of a mod; rows
   // shift whenever the list changes, so never keep a row across a mutation.
-  [[nodiscard]] int row_of(const QString &id) const {
-    for (int i = 0; i < mods_.size(); ++i)
-      if (mods_[i].id == id)
-        return i;
-    return -1;
-  }
+  // O(1) on the hot path: see row_index_ below.
+  [[nodiscard]] int row_of(const QString &id) const;
   // The mod with this id, or nullptr. Valid only until the next mutation.
   [[nodiscard]] const ModEntry *find_mod(const QString &id) const {
     const int r = row_of(id);
@@ -651,6 +647,14 @@ private:
   QMap<QString, ConflictPairs> conflict_pairs_;
   QString overwrite_path_;
   QSet<QString> dirty_priority_ids_;
+  // id -> row cache. Parent-chain walks (nesting_depth, is_descendant_of) and
+  // every id-based mutator used to scan mods_ linearly per hop, which made
+  // rebuild_ranks (nesting_depth for every row) and move_mod (is_descendant_of
+  // for every row) O(N^2) on each reorder. The cache is never trusted blindly:
+  // a hit is verified against mods_[row].id, and a miss (new, removed or moved
+  // id) rebuilds it once in O(N), so a stale cache can only cost a rebuild,
+  // never a wrong answer - no mutation site has to remember to invalidate it.
+  mutable QHash<QString, int> row_index_;
 };
 
 // Backward-compat alias

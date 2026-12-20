@@ -2,6 +2,7 @@
 
 #include "engine/parallel/parallel.h"
 #include "engine/mod/meta/mod_meta.h"
+#include "engine/mod/meta/priority_store.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -48,9 +49,10 @@ void ConflictIndex::scan(const std::string &db_path) {
       mod_folders.push_back(entry.path().filename().string());
     }
   }
+  const auto stored_priorities = PriorityStore::load(mods_path_);
   for (int i = 0; i < static_cast<int>(mod_folders.size()); i++) {
     const auto meta             = ModMeta::load(mods_path_, mod_folders[i]);
-    const int saved             = meta.priority();
+    const int saved             = stored_priorities.get(mod_folders[i], meta.priority());
     priorities_[mod_folders[i]] = saved >= 0 ? saved : i;
   }
   std::sort(mod_folders.begin(), mod_folders.end(),
