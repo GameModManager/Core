@@ -47,6 +47,12 @@ void FetchRunner::stop() {
 
 void FetchRunner::run(const std::string &id, engine::Mod mod,
                       const std::string &mods_dir) {
+  run_in_directory(id, std::move(mod), mods_dir, {});
+}
+
+void FetchRunner::run_in_directory(const std::string &id, engine::Mod mod,
+                                    const std::string &mods_dir,
+                                    const std::filesystem::path &downloads_dir) {
   engine::Logger::instance().debug("[Fetch] run started: id=" + id +
                                    " source=" + mod.download_source_type +
                                    " source_id=" + mod.download_source_id);
@@ -60,6 +66,8 @@ void FetchRunner::run(const std::string &id, engine::Mod mod,
   ctx.download_paused      = false;
   ctx.download_resume_from = 0;
 
+  // A pooled runner must also clear the previous request's override.
+  ctx.downloads_dir_override = downloads_dir;
   if (!mods_dir.empty())
     ctx.mods_dir = std::filesystem::path(mods_dir);
 
@@ -256,6 +264,14 @@ void PipelineWorker::download_mod(const std::string &id,
                                   const engine::Uri::NxmLink &link,
                                   const std::string &game_id,
                                   const std::string &mods_dir) {
+  download_mod_to(id, link, game_id, mods_dir, {});
+}
+
+void PipelineWorker::download_mod_to(const std::string &id,
+                                     const engine::Uri::NxmLink &link,
+                                     const std::string &game_id,
+                                     const std::string &mods_dir,
+                                     const std::filesystem::path &downloads_dir) {
   (void)game_id;
   engine::Logger::instance().debug("[Pipeline] download_mod called: id=" + id +
                                    " mod_id=" + std::to_string(link.mod_id) +
@@ -274,12 +290,19 @@ void PipelineWorker::download_mod(const std::string &id,
   mod.download_nxm.user_id      = link.user_id;
   mod.download_nxm.nexus_domain = link.nexus_domain;
 
-  dispatch_fetch({id, std::move(mod), mods_dir});
+  dispatch_fetch({id, std::move(mod), mods_dir, downloads_dir});
 }
 
 void PipelineWorker::download_mod_url(const std::string &id, const std::string &url,
                                       const std::string &game_id,
                                       const std::string &mods_dir) {
+  download_mod_url_to(id, url, game_id, mods_dir, {});
+}
+
+void PipelineWorker::download_mod_url_to(const std::string &id, const std::string &url,
+                                         const std::string &game_id,
+                                         const std::string &mods_dir,
+                                         const std::filesystem::path &downloads_dir) {
   (void)game_id;
   engine::Logger::instance().debug("Downloading URL: " + id);
 
@@ -291,13 +314,21 @@ void PipelineWorker::download_mod_url(const std::string &id, const std::string &
   mod.download_source_id   = id;
   mod.download_url         = url;
 
-  dispatch_fetch({id, std::move(mod), mods_dir});
+  dispatch_fetch({id, std::move(mod), mods_dir, downloads_dir});
 }
 
 void PipelineWorker::download_modl(const std::string &id,
                                    const engine::Uri::ModlLink &link,
                                    const std::string &game_id,
                                    const std::string &mods_dir) {
+  download_modl_to(id, link, game_id, mods_dir, {});
+}
+
+void PipelineWorker::download_modl_to(const std::string &id,
+                                      const engine::Uri::ModlLink &link,
+                                      const std::string &game_id,
+                                      const std::string &mods_dir,
+                                      const std::filesystem::path &downloads_dir) {
   (void)game_id;
   if (!link.valid()) {
     engine::Logger::instance().warn("download_modl: invalid modl link for " + id);
@@ -337,7 +368,7 @@ void PipelineWorker::download_modl(const std::string &id,
   }
   mod.download_url = link.direct_url;
 
-  dispatch_fetch({id, std::move(mod), mods_dir});
+  dispatch_fetch({id, std::move(mod), mods_dir, downloads_dir});
 }
 
 void PipelineWorker::dispatch_fetch(PendingDownload &&pd) {
@@ -400,10 +431,11 @@ void PipelineWorker::start_fetch_on(FetchRunner *runner, PendingDownload &&pd) {
   QMetaObject::invokeMethod(
       runner,
       [runner, id, mod = std::move(pd.mod),
-       mods_dir = std::move(pd.mods_dir)]() mutable {
+       mods_dir = std::move(pd.mods_dir),
+       downloads_dir = std::move(pd.downloads_dir)]() mutable {
         engine::Logger::instance().debug(
             "[Pipeline] FetchRunner lambda executing, calling run() for id=" + id);
-        runner->run(id, std::move(mod), mods_dir);
+        runner->run_in_directory(id, std::move(mod), mods_dir, downloads_dir);
       },
       Qt::QueuedConnection);
 }

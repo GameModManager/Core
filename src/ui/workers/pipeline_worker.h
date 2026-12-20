@@ -8,6 +8,7 @@
 #include <QThread>
 #include <atomic>
 #include <deque>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -53,6 +54,9 @@ public slots:
   // downloads dir, then emits download_complete / paused. Snapshot-by-value
   // input (THREADING §3.5); runs on this runner's own thread.
   void run(const std::string &id, engine::Mod mod, const std::string &mods_dir);
+  void run_in_directory(const std::string &id, engine::Mod mod,
+                        const std::string &mods_dir,
+                        const std::filesystem::path &downloads_dir);
 
 signals:
   void download_progress(const std::string &mod_id, int64_t bytes_downloaded,
@@ -123,12 +127,18 @@ public slots:
   // parallel); excess downloads queue until a slot frees.
   void download_mod(const std::string &id, const engine::Uri::NxmLink &link,
                     const std::string &game_id, const std::string &mods_dir);
+  void download_mod_to(const std::string &id, const engine::Uri::NxmLink &link,
+                       const std::string &game_id, const std::string &mods_dir,
+                       const std::filesystem::path &downloads_dir);
 
   // Download only, by pre-assembled URL (LoversLab and other no-API sites).
   // The provider fetches mod.download_url with the configured session
   // cookie. Same pause/progress/resume contract as download_mod.
   void download_mod_url(const std::string &id, const std::string &url,
                         const std::string &game_id, const std::string &mods_dir);
+  void download_mod_url_to(const std::string &id, const std::string &url,
+                           const std::string &game_id, const std::string &mods_dir,
+                           const std::filesystem::path &downloads_dir);
 
   // Download only, via a modl:// link (mod.pub / MO2 modlhandler). The
   // decoded https direct URL lives in link.direct_url; the page URL
@@ -137,6 +147,9 @@ public slots:
   // Not gated by the Nexus one-at-a-time rule.
   void download_modl(const std::string &id, const engine::Uri::ModlLink &link,
                      const std::string &game_id, const std::string &mods_dir);
+  void download_modl_to(const std::string &id, const engine::Uri::ModlLink &link,
+                        const std::string &game_id, const std::string &mods_dir,
+                        const std::filesystem::path &downloads_dir);
 
   // Request a pause of an in-flight download (cooperative: the transfer
   // callback polls the flag and aborts, keeping the partial file). Also
@@ -208,6 +221,7 @@ private:
     std::string id;
     engine::Mod mod;
     std::string mods_dir;
+    std::filesystem::path downloads_dir{};
   };
 
   // Route a new download to a free pool slot; if every slot is busy, park it

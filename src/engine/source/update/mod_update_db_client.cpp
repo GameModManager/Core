@@ -3,12 +3,15 @@
 #include "engine/instance/instance_utils.h"
 #include "engine/log/logger.h"
 #include "engine/network/network_manager.h"
+#include "engine/profile/safe_write_file.h"
 
 #include <nlohmann/json.hpp>
 
 #include <cassert>
 #include <cctype>
+#include <charconv>
 #include <fstream>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -271,44 +274,40 @@ std::string ModUpdateDbClient::shard_url([[maybe_unused]] const std::string &db_
 
 // --- Pure parsers ----------------------------------------------------------
 
+namespace {
+
+  // A valid empty map is distinct from a malformed or wrong-game response.
+  std::optional<ModUpdateIndex> validated_index(const std::string &body,
+                                                const std::string &expected_game) {
+    const auto j = nlohmann::json::parse(body, nullptr, false);
+    if (!j.is_object() || !j.contains("game") || j["game"] != expected_game ||
+        !j.contains("updated") || !j["updated"].is_object())
+      return std::nullopt;
+
+    ModUpdateIndex out;
+    out.game = expected_game;
+    for (const auto &[key, value] : j["updated"].items()) {
+      std::int64_t id = 0;
+      const auto end = key.data() + key.size();
+      const auto result = std::from_chars(key.data(), end, id);
+      if (result.ec != std::errc{} || result.ptr != end || id <= 0 || !value.is_string())
+        return std::nullopt;
+      const auto &updated = value.get_ref<const std::string &>();
+      if (!looks_like_iso8601(updated) || !out.updated_by_id.emplace(id, updated).second)
+        return std::nullopt;
+    }
+    return out;
+  }
+
+}  // namespace
+
 ModUpdateIndex ModUpdateDbClient::parse_index(const std::string &body,
                                               const std::string &expected_game) {
-  ModUpdateIndex out;
-  out.game = expected_game;
-  if (body.empty())
-    return out;
-  try {
-    auto j = nlohmann::json::parse(body);
-    if (!j.is_object())
-      return out;
-    if (j.contains("game") && j["game"].is_string()) {
-      const std::string g = j["game"].get<std::string>();
-      if (!g.empty())
-        out.game = g;
-    }
-    if (j.contains("updated") && j["updated"].is_object()) {
-      for (auto it = j["updated"].begin(); it != j["updated"].end(); ++it) {
-        if (!it.value().is_string())
-          continue;
-        const std::string &key = it.key();
-        // id is a string of digits in the DB; parse defensively.
-        std::int64_t id = 0;
-        try {
-          id = std::stoll(key);
-        } catch (const std::exception &) {
-          continue;
-        }
-        if (id <= 0)
-          continue;
-        out.updated_by_id.emplace(id, it.value().get<std::string>());
-      }
-    }
-  } catch (const std::exception &) {
-    // Malformed body: leave the index empty. The caller sees ok=true
-    // (the fetch succeeded) but no updates. Better than a crash.
-    out.updated_by_id.clear();
-  }
-  return out;
+  if (auto parsed = validated_index(body, expected_game))
+    return std::move(*parsed);
+  ModUpdateIndex empty;
+  empty.game = expected_game;
+  return empty;
 }
 
 ModUpdateShardRecord ModUpdateDbClient::parse_shard_record(const std::string &body,
@@ -377,15 +376,6 @@ std::string ModUpdateDbClient::load_disk_etag(const fs::path &dir) {
   return trim(buf.str());
 }
 
-void ModUpdateDbClient::save_disk_etag(const fs::path &dir, const std::string &etag) {
-  std::error_code ec;
-  fs::create_directories(dir, ec);
-  std::ofstream ofs(dir / "etag", std::ios::binary | std::ios::trunc);
-  if (!ofs.is_open())
-    return;
-  ofs << etag;
-}
-
 std::string ModUpdateDbClient::load_disk_index(const fs::path &dir) {
   std::error_code ec;
   if (!fs::is_regular_file(dir / "index.json", ec) || ec)
@@ -398,31 +388,27 @@ std::string ModUpdateDbClient::load_disk_index(const fs::path &dir) {
   return buf.str();
 }
 
-void ModUpdateDbClient::save_disk_index(const fs::path &dir, const std::string &body) {
+bool ModUpdateDbClient::save_disk_index(const fs::path &dir, const std::string &body,
+                                         const std::string &etag) {
   std::error_code ec;
-  fs::create_directories(dir, ec);
-  std::ofstream ofs(dir / "index.json", std::ios::binary | std::ios::trunc);
-  if (!ofs.is_open())
-    return;
-  ofs << body;
-}
+  for (const auto &path : {dir.parent_path(), dir}) {
+    const auto status = fs::symlink_status(path, ec);
+    if (status.type() != fs::file_type::not_found && !fs::is_directory(status))
+      return false;
+  }
+  const auto validator = dir / "etag";
+  const auto index = dir / "index.json";
+  for (const auto &path : {index, validator}) {
+    const auto status = fs::symlink_status(path, ec);
+    if (status.type() != fs::file_type::not_found && !fs::is_regular_file(status))
+      return false;
+  }
 
-void ModUpdateDbClient::apply_fetched_index(const std::string &gmm_game_id,
-                                            const std::string &db_game,
-                                            const std::string &body,
-                                            const std::string &etag, bool from_cache) {
-  auto parsed       = parse_index(body, db_game);
-  parsed.etag       = etag;
-  parsed.fetched_at = std::chrono::system_clock::now();
-  const auto dir    = cache_dir_for(gmm_game_id);
-  std::lock_guard<std::mutex> lock(mu_);
-  auto &st        = states_[gmm_game_id];
-  st.index        = std::move(parsed);
-  st.last_etag    = etag;
-  st.last_checked = std::chrono::system_clock::now();
-  st.loaded       = true;
-  (void)from_cache;  // state.markers are uniform; from_cache is for the
-                     // PollResult the caller already decided on
+  // A crash between replacements must leave at worst an unconditional GET.
+  fs::remove(validator, ec);
+  if (ec || !profile::safe_write_file(index, body))
+    return false;
+  return etag.empty() || profile::safe_write_file(validator, etag);
 }
 
 // --- In-memory accessors ---------------------------------------------------
@@ -458,69 +444,59 @@ PollResult ModUpdateDbClient::fetch_index(const std::string &gmm_game_id) {
     return res;
   }
 
+  // Install callbacks can overlap. Serialize each game's read/request/publish
+  // sequence without holding the state mutex across disk or network I/O.
+  std::unique_lock<std::mutex> lock(mu_);
+  auto &state = states_[gmm_game_id];
+  lock.unlock();
+  std::lock_guard<std::mutex> poll(state.poll_mu);
+
   // Never reuse another mapping's ETag or stale index after a remap.
   auto dir = cache_dir_for(gmm_game_id);
   if (db_game != db_game_for(gmm_game_id))
     dir /= "tag-" + db_game;
-  // Use the on-disk etag (last successful fetch) as If-None-Match. The
-  // in-memory copy is the same string for the duration of a session,
-  // but the on-disk copy survives restarts.
-  const std::string etag        = load_disk_etag(dir);
-  const std::string cached_body = load_disk_index(dir);
-
+  // Memory can be newer than disk after a failed cache write.
+  std::optional<ModUpdateIndex> cached;
+  std::string etag;
+  if (state.loaded) {
+    etag = state.index.etag;
+  } else {
+    cached = validated_index(load_disk_index(dir), db_game);
+    if (cached) {
+      etag = load_disk_etag(dir);
+      cached->etag = etag;
+    }
+  }
   const PollResult impl = fetch_index_impl(db_game, etag);
-
-  if (impl.ok) {
-    if (impl.not_modified) {
-      // 304: server says our cache is still current. Refresh the
-      // last_checked timestamp so the UI's greyed label updates,
-      // but don't rewrite the body on disk. If we don't have an
-      // in-memory index yet, populate it from the on-disk cache.
-      if (!cached_body.empty()) {
-        apply_fetched_index(gmm_game_id, db_game, cached_body, etag, true);
-      } else {
-        std::lock_guard<std::mutex> lock(mu_);
-        auto &st        = states_[gmm_game_id];
-        st.last_checked = std::chrono::system_clock::now();
-      }
-      res.ok           = true;
-      res.from_cache   = true;
-      res.not_modified = true;
-      return res;
-    }
-    // 200 OK with body. Write through to disk and parse.
-    if (!impl.body.empty()) {
-      save_disk_index(dir, impl.body);
-      if (!impl.etag.empty())
-        save_disk_etag(dir, impl.etag);
-      apply_fetched_index(gmm_game_id, db_game, impl.body, impl.etag, false);
+  if (impl.ok && !impl.not_modified) {
+    if (auto fresh = validated_index(impl.body, db_game)) {
+      if (!save_disk_index(dir, impl.body, impl.etag))
+        res.last_error = "could not persist update index";
+      fresh->etag = impl.etag;
+      cached = std::move(fresh);
       res.ok = true;
-      return res;
+    } else {
+      res.last_error = impl.body.empty() ? "empty body" : "invalid update index";
     }
-    // 200 with no body? Treat as failure; fall back to cache.
-    res.last_error = "empty body";
-    if (!cached_body.empty()) {
-      apply_fetched_index(gmm_game_id, db_game, cached_body, etag, true);
-      res.ok         = true;
-      res.from_cache = true;
-      return res;
-    }
-    return res;
+  } else if (impl.ok && !etag.empty()) {
+    res.not_modified = true;
+  } else {
+    res.last_error = impl.ok ? "304 without a validated cache" : impl.last_error;
+    if (res.last_error.empty())
+      res.last_error = "network failure";
   }
 
-  // Network failed. Serve the disk cache silently if we have one.
-  if (!cached_body.empty()) {
-    apply_fetched_index(gmm_game_id, db_game, cached_body, etag, true);
-    res.ok         = true;
-    res.from_cache = true;
-    // Keep the reason for the Debug panel; the UI label stays silent
-    // per ticket ("last checked: ..." stays greyed, no error toast).
-    res.last_error = impl.last_error;
-    return res;
+  res.from_cache = !res.ok && (state.loaded || cached.has_value());
+  res.ok = res.ok || res.from_cache;
+  if (res.ok) {
+    lock.lock();
+    state.last_checked = std::chrono::system_clock::now();
+    if (cached) {
+      cached->fetched_at = state.last_checked;
+      state.index = std::move(*cached);
+      state.loaded = true;
+    }
   }
-  res.last_error = impl.last_error.empty()
-                       ? std::string("network failure with no cache")
-                       : impl.last_error;
   return res;
 }
 
@@ -558,17 +534,25 @@ void ModUpdateDbClient::poll_all(const std::vector<std::string> &gmm_game_ids) {
 // --- Singleton -------------------------------------------------------------
 
 namespace {
-  std::unique_ptr<ModUpdateDbClient> g_instance;
+  std::mutex g_instance_mutex;
+  std::shared_ptr<ModUpdateDbClient> g_instance;
 }
 
 ModUpdateDbClient &ModUpdateDbClient::instance() {
+  return *shared_instance();
+}
+
+std::shared_ptr<ModUpdateDbClient> ModUpdateDbClient::shared_instance() {
+  std::lock_guard<std::mutex> lock(g_instance_mutex);
   if (!g_instance)
-    g_instance = std::make_unique<NetworkModUpdateDbClient>();
-  return *g_instance;
+    g_instance = std::make_shared<NetworkModUpdateDbClient>();
+  return g_instance;
 }
 
 void ModUpdateDbClient::set_instance(std::unique_ptr<ModUpdateDbClient> c) {
-  g_instance = std::move(c);
+  std::shared_ptr<ModUpdateDbClient> replacement(std::move(c));
+  std::lock_guard<std::mutex> lock(g_instance_mutex);
+  g_instance.swap(replacement);
 }
 
 // --- Network implementation -----------------------------------------------
