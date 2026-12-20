@@ -378,7 +378,7 @@ install(
 # installer never needs a manual version edit.
 if(WIN32)
     find_program(MAKENSIS_EXECUTABLE makensis)
-    if(MAKENSIS_EXECUTABLE)
+    if(MAKENSIS_EXECUTABLE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/packaging/windows/installer.nsi")
         add_custom_target(package_installer
             COMMAND ${MAKENSIS_EXECUTABLE} -DVERSION=${PROJECT_VERSION} installer.nsi
             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/packaging/windows

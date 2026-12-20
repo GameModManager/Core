@@ -6,6 +6,11 @@ name: Linux Binary
 on:
   workflow_dispatch:
   workflow_call:
+    inputs:
+      core_sha:
+        description: Core commit resolved from the release tag
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -16,10 +21,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.core_sha || github.sha }}
           fetch-depth: 1
+          submodules: recursive
 
-      - name: Checkout submodules at latest main
-        run: git submodule update --init --recursive --remote
+      - name: Record source revisions and check Packaging
+        run: |
+          git rev-parse HEAD
+          git submodule status --recursive
+          test -f packaging/linux/standalone/assemble.sh
 
       # The code needs Qt >= 6.6 (QList::assign etc.); Ubuntu 24.04 ships 6.4,
       # so Qt comes from the official binaries, the rest from apt.
@@ -52,9 +62,7 @@ jobs:
 
       # Layout, bundling and launcher live in the Packaging repo (packaging/).
       - name: Assemble portable layout
-        run: |
-          git submodule update --init --remote packaging
-          bash packaging/linux/standalone/assemble.sh "$PWD" "$PWD/build" "$QT_ROOT_DIR" "$PWD/artifact"
+        run: bash packaging/linux/standalone/assemble.sh "$PWD" "$PWD/build" "$QT_ROOT_DIR" "$PWD/artifact"
 
       # upload-artifact drops the executable bit, so ship a tarball.
       - name: Package

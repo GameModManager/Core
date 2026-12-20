@@ -45,12 +45,16 @@ jobs:
       - name: Collect artifacts
         run: |
           mkdir -p artifact
-          cp -R build/gamemodmanager* artifact/ 2>/dev/null || true
+          cp -R build/gamemodmanager* artifact/
           mkdir -p artifact/plugins
           cp build/plugins/*.dylib artifact/plugins/ 2>/dev/null || true
+          schema_dir=artifact/schemas
           if [ -d artifact/gamemodmanager.app ]; then
             "$(brew --prefix qt@6)/bin/macdeployqt" artifact/gamemodmanager.app
+            schema_dir=artifact/gamemodmanager.app/Contents/MacOS/schemas
           fi
+          mkdir -p "$schema_dir"
+          cp schemas/{manifest,mod,executable,patch,ini,tree}.schema.json "$schema_dir/"
           tar -C artifact -czf GameModManager-macos-arm64.tar.gz .
 
       - uses: actions/upload-artifact@v4

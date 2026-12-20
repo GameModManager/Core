@@ -62,14 +62,25 @@ jobs:
         run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-release -DCMAKE_PREFIX_PATH="$env:QT_ROOT_DIR"
 
       - name: Build
-        run: cmake --build build --config Release --target gamemodmanager
+        run: cmake --build build --config Release --target gamemodmanager SkyrimSpecialEdition Fallout4 TheBindingOfIsaacRebirth
 
       - name: Collect artifacts
         run: |
-          mkdir artifact
-          Copy-Item build/gamemodmanager.exe artifact/
-          Get-ChildItem build/plugins/*.dll -ErrorAction SilentlyContinue | Copy-Item -Destination artifact/
-          Get-ChildItem build/*.dll -ErrorAction SilentlyContinue | Copy-Item -Destination artifact/
+          New-Item -ItemType Directory -Path artifact/plugins, artifact/schemas -Force
+          $bin = 'build'
+          $plugins = 'build/plugins'
+          if (Test-Path build/Release/gamemodmanager.exe) {
+            $bin = 'build/Release'
+            $plugins = 'build/plugins/Release'
+          }
+          Copy-Item "$bin/gamemodmanager.exe" artifact/ -ErrorAction Stop
+          foreach ($plugin in 'SkyrimSpecialEdition', 'Fallout4', 'TheBindingOfIsaacRebirth') {
+            Copy-Item "$plugins/$plugin.dll" artifact/plugins/ -ErrorAction Stop
+          }
+          foreach ($schema in 'manifest', 'mod', 'executable', 'patch', 'ini', 'tree') {
+            Copy-Item "schemas/$schema.schema.json" artifact/schemas/ -ErrorAction Stop
+          }
+          Get-ChildItem "$bin/*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination artifact/
           Copy-Item deps/sqlite/sqlite3.dll artifact/
           Copy-Item deps/python/*.* artifact/ -Recurse
           windeployqt artifact/gamemodmanager.exe
