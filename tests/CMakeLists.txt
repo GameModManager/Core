@@ -94,6 +94,7 @@ add_test(NAME windows_syntax_check
         ${CMAKE_CURRENT_SOURCE_DIR}/mingw_windows_syntax_check.py
         --root ${PROJECT_SOURCE_DIR}
         --skip-if-missing)
+set_tests_properties(windows_syntax_check PROPERTIES SKIP_RETURN_CODE 77)
 
 #
 # Builds a Catch2 test executable and registers every TEST_CASE with CTest.
