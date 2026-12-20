@@ -171,8 +171,6 @@ FomodWizardDialog::FomodWizardDialog(
     step_stack_->addWidget(legacy_widget);
   } else {
     update_step_stack();
-    style_previously_selected_options();
-    style_previously_deselected_options();
   }
 
   auto *container  = new QVBoxLayout(this);
@@ -189,6 +187,7 @@ FomodWizardDialog::FomodWizardDialog(
 
   if (!view_model_->getSteps().empty()) {
     populate_plugin_map();
+    style_previous_choices();
     if (always_restore_choices_) {
       select_previously_selected_options();
     }
@@ -712,85 +711,35 @@ void FomodWizardDialog::update_could_be_usable_indicator(QAbstractButton *button
   }
 }
 
-void FomodWizardDialog::apply_fn_from_json(
-    const std::string &plugin_selector,
-    const std::function<void(QAbstractButton *)> &fn) {
-  if (previous_choices_.isEmpty()) {
+void FomodWizardDialog::style_previous_choices() {
+  if (previous_choices_.isEmpty())
     return;
-  }
 
-  nlohmann::json json;
-  try {
-    json = nlohmann::json::parse(previous_choices_.toStdString());
-  } catch (...) {
-    return;
-  }
-  if (!json.contains("steps") || !json["steps"].is_array()) {
-    return;
-  }
-
-  std::vector<std::string> plugins;
-  const auto &json_steps = json["steps"];
-  for (int step_index = 0; step_index < static_cast<int>(json_steps.size());
-       ++step_index) {
-    const auto &step = json_steps[step_index];
-    if (!step.contains("groups") || !step["groups"].is_array()) {
-      continue;
-    }
-    for (int group_index = 0; group_index < static_cast<int>(step["groups"].size());
-         ++group_index) {
-      const auto &group = step["groups"][group_index];
-      if (!group.contains(plugin_selector)) {
-        continue;
-      }
-      for (const auto &plugin : group[plugin_selector]) {
-        plugins.emplace_back(
-            "[" + std::to_string(step_index) + ":" + std::to_string(group_index) +
-            "] " + group["name"].get<std::string>() + "-" + plugin.get<std::string>());
-      }
-    }
-  }
-
-  for (auto *checkbox : findChildren<QCheckBox *>()) {
-    for (const auto &name : plugins) {
-      if (checkbox->objectName().toStdString() == name) {
-        fn(checkbox);
-      }
-    }
-  }
-  for (auto *radio : findChildren<QRadioButton *>()) {
-    for (const auto &name : plugins) {
-      if (radio->objectName().toStdString() == name) {
-        fn(radio);
-      }
-    }
-  }
-}
-
-void FomodWizardDialog::style_previously_selected_options() {
-  // FOMOD Plus Colors::Green, applied per-widget (ColorApplication::BACKGROUND
-  // opacity 0.4) so it never touches the global QSS theme.
-  const auto stylesheet =
+  const auto selected_style =
       QString("QCheckBox { background-color: rgba(152, 151, 26, 0.4); } "
               "QRadioButton { background-color: rgba(152, 151, 26, 0.4); }");
-  const auto tooltip =
-      tr("You previously selected this plugin when installing this mod.");
-  apply_fn_from_json("plugins", [stylesheet, tooltip](QAbstractButton *button) {
-    button->setStyleSheet(stylesheet);
-    button->setToolTip(tooltip);
-  });
-}
-
-void FomodWizardDialog::style_previously_deselected_options() {
-  const auto stylesheet =
+  const auto deselected_style =
       QString("QCheckBox { border: 1px dashed rgb(152, 151, 26); } "
               "QRadioButton { border: 1px dashed rgb(152, 151, 26); }");
-  const auto tooltip =
+  const auto selected_tip =
+      tr("You previously selected this plugin when installing this mod.");
+  const auto deselected_tip =
       tr("You previously unchecked this plugin when installing this mod.");
-  apply_fn_from_json("deselected", [stylesheet, tooltip](QAbstractButton *button) {
-    button->setStyleSheet(stylesheet);
-    button->setToolTip(tooltip);
-  });
+
+  try {
+    view_model_->previewChoices(
+        nlohmann::json::parse(previous_choices_.toStdString()),
+        [&](engine::GroupRef group, engine::PluginRef plugin, bool selected) {
+          const auto key = object_name_for(plugin, group);
+          if (auto *button = plugin_map_.value(key).ui_element) {
+            button->setStyleSheet(selected ? selected_style : deselected_style);
+            button->setToolTip(selected ? selected_tip : deselected_tip);
+          }
+        });
+  } catch (const std::exception &e) {
+    engine::Logger::instance().warn(
+        std::string("FomodWizardDialog: invalid previous choices: ") + e.what());
+  }
 }
 
 void FomodWizardDialog::select_previously_selected_options() {
@@ -803,9 +752,12 @@ void FomodWizardDialog::select_previously_selected_options() {
     engine::Logger::instance().warn(
         std::string("FomodWizardDialog: failed to restore previous choices: ") +
         e.what());
+    QMessageBox::warning(this, tr("Restore Previous Choices"),
+                         tr("The saved choices could not be restored. %1")
+                             .arg(QString::fromUtf8(e.what())));
     return;
   }
-  update_checkbox_states();
+  refresh_choices();
 }
 
 void FomodWizardDialog::on_reset_choices_clicked() {
@@ -817,6 +769,10 @@ void FomodWizardDialog::on_reset_choices_clicked() {
     return;
   }
 
+  refresh_choices();
+}
+
+void FomodWizardDialog::refresh_choices() {
   step_stack_->setCurrentIndex(view_model_->getCurrentStepIndex());
   update_checkbox_states();
   update_buttons();

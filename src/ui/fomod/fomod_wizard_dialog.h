@@ -116,10 +116,8 @@ private:
   void show_image_viewer();
 
   // Previous-choice restore/styling
-  void apply_fn_from_json(const std::string &plugin_selector,
-                          const std::function<void(QAbstractButton *)> &fn);
-  void style_previously_selected_options();
-  void style_previously_deselected_options();
+  void style_previous_choices();
+  void refresh_choices();
   void select_previously_selected_options();
 
   // View-model sync
