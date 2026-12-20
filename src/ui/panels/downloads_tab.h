@@ -1,10 +1,13 @@
 #pragma once
 
 #include <QColor>
+#include <QDateTime>
 #include <QPoint>
 #include <QString>
 #include <QWidget>
 
+#include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <optional>
@@ -204,6 +207,7 @@ struct DownloadMeta {
   std::string partial_file;
   DownloadState state = DownloadState::Complete;
   bool hidden         = false;
+  bool operator==(const DownloadMeta &) const = default;
 };
 
 // "<archive>.meta" beside the archive. Falls back to the partial for a row
@@ -244,6 +248,8 @@ read_download_meta(const std::filesystem::path &meta_path);
 // meta this sweep keeps.
 [[nodiscard]] std::vector<DownloadMeta>
 read_download_metas(const std::filesystem::path &downloads_dir);
+[[nodiscard]] std::vector<DownloadMeta>
+read_download_metas(const std::filesystem::path &downloads_dir, bool sweep_orphans);
 
 // Writes every meta. False if any single write failed.
 bool write_download_metas(const std::vector<DownloadMeta> &metas,
@@ -476,8 +482,13 @@ public:
   // Persistence
   [[nodiscard]] std::string serialize() const;
   void deserialize(const std::string &json, const std::filesystem::path &downloads_dir);
+  [[nodiscard]] bool migrate_legacy_manifest(
+      const QByteArray &json, const std::filesystem::path &downloads_dir,
+      const std::filesystem::path &legacy_manifest);
   // The tab's rows as per-file metas, for writing one meta per archive.
   [[nodiscard]] std::vector<DownloadMeta> to_metas() const;
+  void remember_restored_metas();
+  void save_changed_metas(const std::filesystem::path &directory);
 
 signals:
   void install_requested(const std::string &id, const std::filesystem::path &file_path,
@@ -520,6 +531,7 @@ private slots:
 
 private:
   struct DownloadEntry {
+    std::optional<DownloadMeta> saved_meta;
     int row = -1;
     std::filesystem::path file_path;
     // Where an in-progress download is writing: "<archive>.unfinished" in the
@@ -645,13 +657,36 @@ protected:
   bool eventFilter(QObject *watched, QEvent *event) override;
 
 private:
-  // Move or copy a dropped local archive into downloads_dir_ and surface it
-  // as a "Manual" Complete entry. Returns true if an entry was added.
-  bool import_dropped_file(const std::filesystem::path &source, bool move);
+  bool can_remove_files(const std::string &id) const;
+
+  // Serialize drops so later conflicts see earlier imports on disk.
+  struct DropFile {
+    bool exists = false;
+    std::uintmax_t size = 0;
+    std::filesystem::file_time_type modified{};
+    QDateTime created;
+    QDateTime metadata_changed;
+    bool operator==(const DropFile &) const = default;
+  };
+  static std::optional<DropFile> inspect_drop_file(const std::filesystem::path &path);
+  static bool transfer_drop(const std::filesystem::path &source,
+                            const std::filesystem::path &dest, bool move,
+                            DropFile input, DropFile target);
+
+  struct PendingDrop {
+    std::filesystem::path source;
+    DropFile input;
+    std::filesystem::path directory;
+    bool move;
+  };
+  std::deque<PendingDrop> pending_drops_;
+  std::vector<std::filesystem::path> drop_sources_;
+  bool drop_running_ = false;
+  void process_drops();
 
   // Add a download entry for a file already sitting in downloads_dir_
   // (e.g. a drop that resolves to the same location, or one moved/copied in
-  // by import_dropped_file). Returns true if an entry was added. Adds
+  // by process_drops). Returns true if an entry was added. Adds
   // nothing if the file is not an archive or already backs a tracked entry.
   bool add_downloads_dir_file(const std::filesystem::path &path);
 

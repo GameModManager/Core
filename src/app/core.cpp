@@ -452,7 +452,7 @@ Application::Application(int &argc, char **argv)
     if (raw.compare(0, gmm_prefix.size(), gmm_prefix) == 0) {
       pending_url_ = "nxm://" + raw.substr(gmm_prefix.size());
     } else {
-      engine::Logger::instance().warn("Unknown gmm:// scheme: " + raw);
+      engine::Logger::instance().warn("Unknown gmm:// scheme");
     }
   } else if (args.handle_modl) {
     pending_url_ = args.modl_url.toStdString();
@@ -749,10 +749,7 @@ int Application::run() {
   if (args.handle_nxm || args.handle_gmm) {
     auto link = engine::Uri::Router::parse(pending_url_);
     if (!link.valid()) {
-      // Redact: a malformed nxm:// URL can still carry key= / expires=.
-      engine::Logger::instance().error(
-          "Invalid download URL: " +
-          engine::network::redaction::redact_url(pending_url_));
+      engine::Logger::instance().error("Invalid Nexus download URL");
       return 1;
     }
 
@@ -902,7 +899,7 @@ int Application::run() {
         QThread::msleep(250);
       }
       engine::Logger::instance().error(
-          "Another instance holds the lock but never accepted the URL: " + pending_url_);
+          "Another instance holds the lock but never accepted the URL");
       fprintf(stderr, "GameModManager: running instance did not accept the link\n");
       return 1;
     }

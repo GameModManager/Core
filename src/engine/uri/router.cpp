@@ -16,138 +16,103 @@ namespace engine::Uri {
 
 namespace {
 
-  int64_t positive_id(const std::string &text) {
+  bool positive_number(const std::string &text, int64_t &out) {
     int64_t value = 0;
-    const auto *end = text.data() + text.size();
-    const auto parsed = std::from_chars(text.data(), end, value);
-    return parsed.ec == std::errc{} && parsed.ptr == end && value > 0 ? value : 0;
+    const auto end = text.data() + text.size();
+    const auto result = std::from_chars(text.data(), end, value);
+    if (result.ec != std::errc{} || result.ptr != end || value <= 0)
+      return false;
+    out = value;
+    return true;
   }
 
 }  // namespace
 
+bool NxmLink::valid() const {
+  return !nexus_domain.empty() &&
+         nexus_domain.find_first_not_of(
+             "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") ==
+             std::string::npos;
+}
+
 NxmLink Router::parse(const std::string &url) {
   NxmLink link;
   link.full_url = url;
-
-  // Expected:
-  // nxm://<domain>/mods/<mod_id>/files/<file_id>?key=...&expire=...&user_id=... Or:
-  // nxm://<domain>/mods/<mod_id>/files/<file_id>&key=... The domain is everything after
-  // "nxm://" and before the first '/'
-  // Collections instead carry "nxm://<domain>/collections/<id>/revisions/<n>".
-
   const std::string prefix = "nxm://";
-  if (url.size() <= prefix.size())
-    return link;
-  if (url.substr(0, prefix.size()) != prefix)
+  if (url.compare(0, prefix.size(), prefix) != 0)
     return link;
 
-  auto rest = url.substr(prefix.size());
-
-  // Tolerate an empty authority re-serialized as a leading slash by browser
-  // / portal layers: "nxm:///game/mods/..." is the same link as
-  // "nxm://game/mods/...". Strip any leading slashes.
-  while (rest.size() > 1 && rest[0] == '/')
-    rest.erase(0, 1);
-
-  // Extract domain (up to first '/' or '?')
-  auto domain_end = rest.find_first_of("/?");
-  if (domain_end == std::string::npos) {
-    // Just a domain, no path - e.g. "nxm://isaac"
-    link.nexus_domain = rest;
+  // Allow browser/portal reserialization as nxm:///game/... . Split before
+  // decoding so a slash or ampersand in a signed key cannot become a path.
+  const auto start = url.find_first_not_of('/', prefix.size());
+  if (start == std::string::npos)
     return link;
-  }
-  link.nexus_domain = rest.substr(0, domain_end);
-  if (link.nexus_domain.empty())
-    return link;
-
-  auto path = rest.substr(domain_end + 1);
-
-  // The Nexus site emits "nxm://nexus/<game-domain>/mods/...": the literal
-  // authority "nexus" is not a game domain, the real one follows it.
-  if (rest.substr(0, domain_end) == "nexus") {
-    auto second_end = path.find_first_of("/?");
-    if (second_end != std::string::npos) {
-      auto second = path.substr(0, second_end);
-      if (second != "mods" && second != "files" && second != "collections") {
-        link.nexus_domain = second;
-        path              = path.substr(second_end + 1);
-      }
-    }
-  }
-
-  const auto query_start = path.find_first_of("?&");
-  const auto query = query_start == std::string::npos ? std::string{}
-                                                      : path.substr(query_start + 1);
-  if (query_start != std::string::npos)
-    path.resize(query_start);
-
-  // Parse path segments: mods/<mod_id>/files/<file_id>
-  // Split on '/' and walk pairs
+  const auto query = url.find_first_of("?&", start);
+  const auto path = url.substr(start, query - start);
   std::vector<std::string> segments;
   size_t pos = 0;
   while (pos < path.size()) {
-    auto slash = path.find('/', pos);
-    if (slash == std::string::npos) {
-      segments.push_back(path.substr(pos));
-      break;
-    }
+    const auto slash = path.find('/', pos);
     segments.push_back(path.substr(pos, slash - pos));
+    if (slash == std::string::npos)
+      break;
     pos = slash + 1;
   }
+  if (segments.empty())
+    return link;
 
-  // Look for "mods" keyword and extract mod_id after it
-  for (size_t i = 0; i + 1 < segments.size(); ++i) {
-    if (segments[i] == "mods") {
-      link.mod_id = positive_id(segments[i + 1]);
-      break;
-    }
-  }
+  size_t i = 0;
+  // Site links may wrap the game domain in a literal nexus authority.
+  if (segments[0] == "nexus" && segments.size() > 2 && segments[1] != "mods" &&
+      segments[1] != "files" && segments[1] != "collections")
+    ++i;
+  link.nexus_domain = segments[i++];
+  if (!link.valid())
+    return {};
 
-  // Look for "files" keyword and extract file_id after it
-  for (size_t i = 0; i + 1 < segments.size(); ++i) {
-    if (segments[i] == "files") {
-      link.file_id = positive_id(segments[i + 1]);
-      break;
-    }
-  }
-
-  // Collection links: "collections/<id>/revisions/<n>". The revision is
-  // optional - the Nexus API resolves a missing one to the latest published
-  // revision - so an absent or unparsable number leaves it at 0. A garbage
-  // number stays 0 too: callers that must not guess compare against the
-  // revision segment themselves.
-  for (size_t i = 0; i < segments.size(); ++i) {
-    if (segments[i] != "collections")
-      continue;
+  const auto count = segments.size() - i;
+  if (count && segments[i] == "collections") {
     link.is_collection = true;
-    if (i + 1 < segments.size())
+    if (count >= 2)
       link.collection_id = segments[i + 1];
-    if (i + 3 < segments.size() && segments[i + 2] == "revisions") {
-      link.collection_revision = positive_id(segments[i + 3]);
+    // Preserve the collection identity for diagnostics, but never treat a
+    // malformed pin as an omitted one (latest revision).
+    if (count != 2 &&
+        (count != 4 || segments[i + 2] != "revisions" ||
+         !positive_number(segments[i + 3], link.collection_revision))) {
+      link.nexus_domain.clear();
+      return link;
     }
-    break;
+  } else if (count) {
+    // Legacy mod-only links are recognized for the no-file dialog.
+    if ((count != 2 && count != 4) || segments[i] != "mods" ||
+        !positive_number(segments[i + 1], link.mod_id))
+      return {};
+    if (count == 4 && (segments[i + 2] != "files" ||
+                       !positive_number(segments[i + 3], link.file_id)))
+      return {};
   }
 
-  // Split before decoding so escaped delimiters stay inside the signed key.
-  for (size_t pos = 0; pos < query.size();) {
-    const auto amp = query.find('&', pos);
-    const auto pair = query.substr(pos, amp - pos);
+  if (query == std::string::npos)
+    return link;
+  pos = query;
+  while (pos < url.size()) {
+    pos += url.compare(pos, 5, "&amp;") == 0 ? 5 : 1;
+    const auto amp = url.find('&', pos);
+    const auto pair = url.substr(pos, amp - pos);
     const auto eq = pair.find('=');
-    if (eq != std::string::npos) {
-      const auto key = pair.substr(0, eq);
+    const auto name = pair.substr(0, eq);
+    if (name == "key" || name == "expire" || name == "expires" || name == "user_id") {
+      if (eq == std::string::npos)
+        return {};
       const auto value = engine::download::percent_decode(pair.substr(eq + 1));
-      if (key == "key")
+      if (name == "key")
         link.key = value;
-      else if (key == "expire" || key == "expires")
-        link.expire = positive_id(value);
-      else if (key == "user_id")
-        link.user_id = positive_id(value);
+      else if (!positive_number(value, name == "user_id" ? link.user_id : link.expire))
+        return {};
     }
-    if (amp == std::string::npos)
-      break;
-    pos = amp + (query.compare(amp, 5, "&amp;") == 0 ? 5 : 1);
+    pos = amp;
   }
-
   return link;
 }
 

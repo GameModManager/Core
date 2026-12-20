@@ -16,21 +16,23 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <limits>
 #include <cctype>
 #include <sstream>
 
 namespace engine::Source::Nexus {
 
-static bool valid_file_source(const Mod &mod) {
-  const auto &id = mod.download_source_id;
-  const auto &domain = mod.download_nxm.nexus_domain;
-  int64_t value = 0;
-  const auto *end = id.data() + id.size();
-  const auto parsed = std::from_chars(id.data(), end, value);
-  return parsed.ec == std::errc{} && parsed.ptr == end && value > 0 &&
-         !domain.empty() && std::all_of(domain.begin(), domain.end(), [](unsigned char c) {
-           return std::isalnum(c) || c == '-' || c == '_';
-         });
+// Pack and resume requests can originate outside the URI parser. Validate
+// both path components before constructing any authenticated API URL.
+static bool valid_game_and_mod(const std::string &domain, const std::string &id) {
+  int64_t number = 0;
+  const auto end = id.data() + id.size();
+  const auto result = std::from_chars(id.data(), end, number);
+  return !domain.empty() &&
+         domain.find_first_not_of(
+             "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") ==
+             std::string::npos &&
+         result.ec == std::errc{} && result.ptr == end && number > 0;
 }
 
 static void reject_credentials(PipelineContext &ctx) {
@@ -41,7 +43,8 @@ static void reject_credentials(PipelineContext &ctx) {
 }
 
 static bool add_signed_query(std::string &url, const std::string &key, int64_t expiry) {
-  if (key.find('\0') != std::string::npos)
+  if (key.size() > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+      key.find('\0') != std::string::npos)
     return false;
   CURLU *parts = curl_url();
   if (!parts)
@@ -190,7 +193,7 @@ Provider::FileList Provider::fetch_file_list(const std::string &nexus_domain,
 
 int64_t Provider::resolve_file_id(const Mod &mod) const {
   const auto &nxm = mod.download_nxm;
-  if (!valid_file_source(mod))
+  if (!valid_game_and_mod(nxm.nexus_domain, mod.download_source_id))
     return 0;
 
   // ---- Step 0: decide WHICH file this policy asks for ----
@@ -530,7 +533,7 @@ SourceDownloadInfo Provider::resolve_download_info(const Mod &mod) const {
   if (mod.download_source_type != "nexus")
     return info;
   const auto &nxm = mod.download_nxm;
-  if (nxm.file_id <= 0 || !valid_file_source(mod))
+  if (nxm.file_id <= 0 || !valid_game_and_mod(nxm.nexus_domain, mod.download_source_id))
     return info;
 
   // The file-metadata endpoint works on free accounts (unlike
@@ -688,7 +691,7 @@ SourceUpdateReport Provider::check_updates(const UpdateSweepContext &ctx) const 
 ModInfoResult Provider::fetch_mod_info(const std::string &nexus_domain,
                                        const std::string &mod_id) const {
   ModInfoResult result;
-  if (nexus_domain.empty() || mod_id.empty())
+  if (!valid_game_and_mod(nexus_domain, mod_id))
     return result;
   if (!Auth::instance().has_api_key()) {
     Logger::instance().debug(

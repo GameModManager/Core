@@ -6,6 +6,7 @@
 #include <QStringList>
 #include <filesystem>
 #include <string>
+#include <unordered_map>
 
 #include "ui/main_window/main_window.h"
 
@@ -144,11 +145,14 @@ private:
   // actually be resumed after it. Called from wire_downloads_tab() after the
   // manifest has been loaded.
   void restore_resume_links();
+  static QString nexus_auth_error(const engine::Uri::NxmLink &link);
   // True when a restored row's identity is enough to rebuild its download
   // link: a Nexus row with domain + mod id + file id, or any row carrying a
   // persisted direct URL.
   static bool resume_link_rebuildable(const ui::DownloadMeta &meta);
 
+  // Bind paused direct links to the directory holding their partial files.
+  std::unordered_map<std::string, std::filesystem::path> modl_download_dirs_;
   MainWindow *w_ = nullptr;
 };
 
