@@ -99,8 +99,7 @@ void apply_proton_env_defaults(
       // than the one on screen, and the log is where that gets noticed.
       Logger::instance().warn(
           "Launch env: " + key +
-          " is set by the user for this launch; Proton's default (" + value +
-          ") is not applied.");
+          " is set by the user for this launch; Proton's default is not applied.");
       continue;
     }
     (void)set_process_env_var(key, value);
@@ -521,7 +520,8 @@ static LaunchResult do_launch(const LaunchParams &params) {
   // step around them.
   if (params.is_windows_exe && params.platform) {
     apply_proton_env_defaults(ProtonRuntime::proton_environment_defaults(
-                                  params.platform, params.game_dir, params.steam_appid),
+                                  params.platform, params.game_dir, params.steam_appid,
+                                  params.compat_data),
                               params.environment);
   }
 
@@ -668,6 +668,7 @@ static LaunchResult do_launch(const LaunchParams &params) {
       // while the OverlayFS path above honored it.
       auto proton = std::make_unique<ProtonRuntime>(params.platform);
       proton->set_runner_override(params.proton_runner);
+      proton->set_compat_data(params.compat_data);
       if (params.platform) {
         const auto runner = ProtonRuntime::find_proton_binary(
             params.platform, params.steam_appid, params.proton_runner);

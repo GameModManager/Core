@@ -555,7 +555,23 @@ std::filesystem::path LinuxPlatform::game_documents_dir(uint32_t steam_appid) co
 
 std::filesystem::path
 LinuxPlatform::game_local_appdata_dir(uint32_t steam_appid) const {
-  auto user = prefix_user_dir(resolve_proton_prefix(steam_appid));
+  return local_appdata_for_prefix(resolve_proton_prefix(steam_appid));
+}
+
+std::optional<std::filesystem::path> LinuxPlatform::launch_proton_prefix(
+    uint32_t steam_appid, const std::vector<std::string> &environment) const {
+  // Match apply_launch_env: the last assignment wins, even when empty.
+  const std::string key = "STEAM_COMPAT_DATA_PATH=";
+  for (auto it = environment.rbegin(); it != environment.rend(); ++it) {
+    if (it->compare(0, key.size(), key) == 0)
+      return std::filesystem::path(it->substr(key.size()));
+  }
+  return resolve_proton_prefix(steam_appid);
+}
+
+std::filesystem::path
+LinuxPlatform::local_appdata_for_prefix(const std::filesystem::path &prefix) const {
+  auto user = prefix_user_dir(prefix);
   if (user.empty())
     return {};
   return user / "AppData" / "Local";

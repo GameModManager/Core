@@ -2,6 +2,8 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -11,6 +13,9 @@
 namespace engine {
 
 class Platform;
+namespace PluginDb {
+  struct LaunchOrder;
+}
 
 struct LaunchParams {
   std::filesystem::path executable;
@@ -85,6 +90,12 @@ struct LaunchParams {
   // a safe launch. Callers must surface this instead of invoking launch_game.
   bool launch_blocked = false;
   std::string launch_block_reason;
+
+  // Keep the worker's result copyable across the queued Qt signal. Only
+  // the GUI or headless owner may commit it before spawning the game.
+  std::optional<std::filesystem::path> compat_data;
+  std::shared_ptr<const PluginDb::LaunchOrder> plugin_order;
+  std::filesystem::path instance_root;
 };
 
 struct LaunchResult {

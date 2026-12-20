@@ -138,6 +138,9 @@ engine::LaunchPrepRequest build_launch_request(const HeadlessLauncher::Config &c
   req.knowledge.set(req.game_id, "steam_appid", std::to_string(req.steam_appid));
   req.is_windows_exe = config.is_windows_exe;
   req.local_saves_enabled = config.local_saves_enabled;
+  req.plugin_profile = config.profile;
+  req.plugin_settings = engine::PluginDb::discovery_settings(
+      req.knowledge, req.game_id, config.force_core_files);
 
   // GUI parity default: the instance.toml executables entry for this binary.
   const auto entry = engine::lookup_executable_launch_config(
@@ -232,19 +235,11 @@ HeadlessLauncher::StartedLaunch HeadlessLauncher::start() {
     engine::Logger::instance().debug("  cwd: " + lparams.cwd.string());
   lparams.platform = platform_;
 
-  // MO2-equivalent plugin order: build + write the game's Plugins.txt (and
-  // the instance profile) right before launch. No-op for games without
-  // plugin support (no localappdata_folder hook).
-  std::string active_profile = engine::PluginDb::Database::kDefaultProfile;
-  engine::Instance inst      = engine::Instance::from_root(config_.instance_root);
-  if (!config_.profile.empty())
-    active_profile = config_.profile;
-  else if (inst.read_toml() && !inst.info().active_profile.empty())
-    active_profile = inst.info().active_profile;
-  engine::PluginDb::Database::write_plugins_txt_for_launch(
-      config_.game_dir, config_.instance_root, config_.game_id, config_.steam_appid,
-      config_.knowledge ? *config_.knowledge : engine::GameKnowledge(), platform_,
-      active_profile);
+  std::string plugin_error;
+  if (lparams.plugin_order && !lparams.plugin_order->commit(plugin_error)) {
+    engine::Logger::instance().error("Headless: launch blocked: " + plugin_error);
+    return started;
+  }
 
   started.launch_time = fs::file_time_type::clock::now();
   auto result         = engine::launch_game(lparams);

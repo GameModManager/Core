@@ -329,6 +329,8 @@ ModListController::ModListController(MainWindow *w, QObject *parent)
     // that did not restore are exactly the ones load_profile cannot apply, and
     // the default path re-derives them and WRITES them back - silently undoing
     // the "not written" the report just promised about those files.
+    // The explicit restore supersedes the old in-memory order.
+    pending_plugin_saves_.erase(w_->profiles_dir_path() / w_->current_profile_name_);
     refresh_plugins_tab(false);
   });
   backup_actions_->set_reload_mod_list([this]() {
@@ -965,6 +967,8 @@ void ModListController::switch_profile(const QString &profile) {
   // it to the game INI is a deploy concern outside this ticket.
   callbacks.set_archive_invalidation = {};
 
+  if (!retry_plugin_save())
+    return;
   // Invalidate before the switcher can replace the live plugin order.
   ++plugin_generation_;
   auto result = engine::profile::switch_profile(profiles_dir, profile.toStdString(),
@@ -1729,18 +1733,16 @@ void ModListController::launch_plugin_db_preload() {
 
   if (!w_->knowledge_ || w_->current_game_id_.empty() || w_->current_game_dir_.empty())
     return;
-  const auto game_native =
-      engine::native_plugins_csv(*w_->knowledge_, w_->current_game_id_);
-  if (game_native.empty())
+  const auto settings = engine::PluginDb::discovery_settings(
+      *w_->knowledge_, w_->current_game_id_,
+      Settings::instance().force_enable_core_files());
+  if (settings.game_native.empty())
     return;  // game declares no plugin hooks - nothing to preload
 
   ui::PluginDbLoadRequest request;
   request.game_dir = w_->current_game_dir_;
   request.mods_dir = w_->mods_dir_path();
-  request.disable_mechanism =
-      engine::disable_mechanism_for(*w_->knowledge_, w_->current_game_id_);
-  request.game_native      = game_native;
-  request.force_core_files = Settings::instance().force_enable_core_files();
+  request.settings = settings;
 
   w_->preload_pending_              = true;
   w_->preloaded_plugin_db_game_dir_ = w_->current_game_dir_;
@@ -3666,15 +3668,26 @@ void ModListController::refresh_plugins_tab(bool write_back) {
     return;  // game without plugin support
   }
 
-  const auto game_native =
-      engine::native_plugins_csv(*w_->knowledge_, w_->current_game_id_);
-  if (game_native.empty()) {  // tab exists but the module declares no plugin hooks
+  const auto settings = engine::PluginDb::discovery_settings(
+      *w_->knowledge_, w_->current_game_id_,
+      Settings::instance().force_enable_core_files());
+  if (settings.game_native.empty()) {
     w_->plugins_db_ = engine::PluginDb::Database{};
     w_->plugin_owner_index_.clear();
     w_->plugin_row_by_name_.clear();
     if (auto *pt = w_->right_panel_ ? w_->right_panel_->plugins_tab() : nullptr)
       pt->set_plugins({});
     return;
+  }
+
+  const auto key = w_->profiles_dir_path() / w_->current_profile_name_;
+  if (const auto pending = pending_plugin_saves_.find(key);
+      pending != pending_plugin_saves_.end()) {
+    w_->plugins_db_ = pending->second;
+    if (!write_back || !retry_plugin_save()) {
+      display_plugins();
+      return;
+    }
   }
 
   // T6: when the concurrently-preloaded DB (launch_plugin_db_preload) is
@@ -3687,15 +3700,7 @@ void ModListController::refresh_plugins_tab(bool write_back) {
     w_->preloaded_plugin_db_.reset();
   }
   if (!adopted) {
-    const auto disable_mechanism =
-        engine::disable_mechanism_for(*w_->knowledge_, w_->current_game_id_);
-    w_->plugins_db_.refresh(w_->current_game_dir_, w_->mods_dir_path(),
-                            disable_mechanism, game_native,
-                            Settings::instance().force_enable_core_files());
-    w_->plugins_db_.load_creation_club(
-        w_->current_game_dir_,
-        engine::creation_club_file_for(*w_->knowledge_, w_->current_game_id_));
-    w_->plugins_db_.sort_load_order();
+    w_->plugins_db_.discover(w_->current_game_dir_, w_->mods_dir_path(), settings);
   }
 
   // A persisted profile is the source of truth once it exists; only a first
@@ -3707,15 +3712,19 @@ void ModListController::refresh_plugins_tab(bool write_back) {
     applied = w_->plugins_db_.load_profile(profiles_dir, w_->current_profile_name_,
                                            &repaired);
     if (repaired && write_back)  // core plugins below user ones - persist the heal
-      w_->plugins_db_.save_profile(profiles_dir, w_->current_profile_name_);
+      persist_plugins(w_->plugins_db_);
   }
   if (!applied) {
     w_->plugins_db_.set_all_enabled();
     w_->plugins_db_.set_missing_masters();
     if (!profiles_dir.empty() && write_back)
-      w_->plugins_db_.save_profile(profiles_dir, w_->current_profile_name_);
+      persist_plugins(w_->plugins_db_);
   }
   w_->plugins_db_.generate_mod_indexes();
+  display_plugins();
+}
+
+void ModListController::display_plugins() {
   if (w_->plugin_loader_)  // plugin-supplied diagnostics land in the tooltip
     w_->plugin_loader_->collect_diagnostics(w_->current_game_id_, w_->plugins_db_);
 
@@ -3745,9 +3754,7 @@ void ModListController::refresh_plugins_tab(bool write_back) {
               const auto moved = w_->plugins_db_.shift_priorities(rows, offset);
               if (moved.empty())
                 return;
-              refresh_plugins_tab();
-              if (w_->right_panel_)
-                w_->right_panel_->reapply_current_filter();
+              save_plugin_edit();
             });
     connect(pt, &ui::PluginsTab::set_all_requested, this,
             &ModListController::on_plugin_set_all);
@@ -3765,7 +3772,8 @@ void ModListController::refresh_plugins_tab(bool write_back) {
       backup_actions_->create_load_order_backup();
     });
     connect(pt, &ui::PluginsTab::restore_requested, this, [this]() {
-      backup_actions_->restore_load_order_backup();
+      if (retry_plugin_save())
+        backup_actions_->restore_load_order_backup();
     });
     connect(pt->table(), &QTableWidget::itemSelectionChanged, this,
             &ModListController::on_plugin_selection_changed);
@@ -4016,7 +4024,7 @@ void ModListController::on_loot_finished(engine::Sorter::Loot::Result result) {
       loot_dialog_->show_error(reason);
     return;
   }
-  w_->plugins_db_.save_profile(context.profiles_dir, context.profile);
+  const bool saved = persist_plugins(w_->plugins_db_);
   // Per-plugin LOOT findings (MO2 LootDialog::showReport -> addLootReport
   // parity, lootdialog.cpp:287-295): replace the previous run's reports so
   // tooltips and emblems reflect this sort.
@@ -4031,7 +4039,10 @@ void ModListController::on_loot_finished(engine::Sorter::Loot::Result result) {
   // popup is here.
   if (loot_dialog_)
     loot_dialog_->show_report(result.general_messages, result.stats);
-  refresh_plugins_tab();
+  ++plugin_generation_;
+  display_plugins();
+  if (!saved)
+    return;
   if (w_->status_bar_) {
     QString summary =
         tr("Load order sorted by LOOT (%1 plugins)").arg(result.sorted_names.size());
@@ -4047,6 +4058,46 @@ void ModListController::on_loot_finished(engine::Sorter::Loot::Result result) {
   }
 }
 
+bool ModListController::retry_plugin_save() {
+  const auto dir = w_->profiles_dir_path();
+  const auto &name = w_->current_profile_name_;
+  const auto pending = pending_plugin_saves_.find(dir / name);
+  if (pending == pending_plugin_saves_.end())
+    return true;
+  return persist_plugins(pending->second);
+}
+
+bool ModListController::persist_plugins(const engine::PluginDb::Database &db) {
+  const auto dir = w_->profiles_dir_path();
+  const auto &name = w_->current_profile_name_;
+  const auto key = dir / name;
+  if (!dir.empty() && !name.empty() && db.save_profile(dir, name)) {
+    pending_plugin_saves_.erase(key);
+    return true;
+  }
+  // A retry already owns its snapshot. Only copy on a failed live edit.
+  if (&db == &w_->plugins_db_)
+    pending_plugin_saves_.insert_or_assign(key, db);
+  QMessageBox::warning(w_, tr("Plugins"),
+                       tr("Could not save all plugin files for %1. Changes are in "
+                          "memory only. Check permissions and free space, then "
+                          "refresh Plugins to retry.").arg(QString::fromStdString(name)));
+  return false;
+}
+
+void ModListController::save_plugin_edit(bool rebuild_rows) {
+  ++plugin_generation_;
+  persist_plugins(w_->plugins_db_);
+  if (!rebuild_rows) {
+    if (auto *pt = w_->right_panel_->plugins_tab())
+      pt->sync_enabled(w_->plugins_db_.plugins());
+    return;
+  }
+  display_plugins();
+  if (w_->right_panel_)
+    w_->right_panel_->reapply_current_filter();
+}
+
 void ModListController::on_plugin_toggle(const std::string &name, bool enabled) {
   std::string err;
   if (!w_->plugins_db_.set_enabled(name, enabled, &err)) {
@@ -4057,11 +4108,7 @@ void ModListController::on_plugin_toggle(const std::string &name, bool enabled) 
       QMessageBox::warning(w_, tr("Plugins"), QString::fromStdString(err));
     return;
   }
-  ++plugin_generation_;
-  w_->plugins_db_.save_profile(w_->profiles_dir_path(), w_->current_profile_name_);
-  auto *pt = w_->right_panel_->plugins_tab();
-  if (pt)
-    pt->sync_enabled(w_->plugins_db_.plugins());
+  save_plugin_edit(false);
   // P1.3 event bus: mirror MO2 onPluginStateChanged.
   engine::EventBus::instance().dispatch(engine::events::kPluginStateChanged,
                                         engine::json_obj({
@@ -4086,8 +4133,7 @@ void ModListController::on_plugin_set_all(bool enabled) {
                                  .arg(enabled ? tr("enabled") : tr("disabled")));
     return;
   }
-  w_->plugins_db_.save_profile(w_->profiles_dir_path(), w_->current_profile_name_);
-  refresh_plugins_tab();
+  save_plugin_edit();
   engine::EventBus::instance().dispatch(engine::events::kPluginStateChanged,
                                         engine::json_obj({
                                             {"plugin", "*"},
@@ -4109,9 +4155,7 @@ void ModListController::on_plugin_reorder(int from_row, int to_row) {
       QMessageBox::warning(w_, tr("Plugins"), QString::fromStdString(err));
     return;
   }
-  w_->plugins_db_.save_profile(w_->profiles_dir_path(), w_->current_profile_name_);
-  refresh_plugins_tab();  // repopulate: new order + recomputed
-                          // priorities/indexes
+  save_plugin_edit();
   // P1.3 event bus: mirror MO2 onPluginMoved.
   engine::EventBus::instance().dispatch(engine::events::kPluginMoved,
                                         engine::json_obj({
@@ -4128,8 +4172,7 @@ void ModListController::on_plugin_lock(const std::string &name, bool locked) {
       QMessageBox::warning(w_, tr("Plugins"), QString::fromStdString(err));
     return;
   }
-  w_->plugins_db_.save_profile(w_->profiles_dir_path(), w_->current_profile_name_);
-  refresh_plugins_tab();  // repopulate: lock emblem + drag flags re-applied
+  save_plugin_edit();
 }
 
 void ModListController::rebuild_plugin_highlight_index() {

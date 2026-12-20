@@ -175,6 +175,7 @@ private:
   // add_toolbar_shortcut_from_path are folded into the referenced entry.
   void materialize_toolbar_shortcuts();
   MainWindow *w_ = nullptr;
+  quint64 launch_plugin_generation_ = 0;
   // Transient legacy-icon handoff between load_order() (toolbar restore runs
   // before load_executables/populate_executables) and materialization. Keyed
   // by the game-relative path; cleared after populate_executables.

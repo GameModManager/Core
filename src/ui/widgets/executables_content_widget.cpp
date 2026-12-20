@@ -151,7 +151,7 @@ namespace Executables {
   }
 
   // Shared MO2 getByBinary matcher: returns the first entry whose game-relative
-  // path equals the launched binary's (case-insensitive, symlink-canonicalized)
+  // path equals the launched binary's (exact before case-folded fallback)
   // AND satisfies `pick`. Returns nullptr when nothing matches / inputs are
   // empty. `pick` keeps each consumer's skip-empty semantics (an entry without
   // an output mod, or without env vars, does not shadow a later configured one).
@@ -181,6 +181,17 @@ namespace Executables {
       return nullptr;
     const QString rel_q = QString::fromStdString(rel.generic_string());
     if (rel_q.isEmpty())
+      return nullptr;
+    // A case-distinct sibling must never supply missing settings.
+    bool exact = false;
+    for (const auto &e : entries) {
+      if (e.path == rel_q) {
+        exact = true;
+        if (pick(e))
+          return &e;
+      }
+    }
+    if (exact)
       return nullptr;
     const QString rel_lower = rel_q.toLower();
 

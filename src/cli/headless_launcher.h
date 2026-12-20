@@ -46,6 +46,7 @@ public:
     // during request assembly so entry and flag cwd share one code path.
     std::filesystem::path cwd;
     bool cwd_set = false;
+    bool force_core_files = true;
   };
 
   // A launch that has already been prepared and spawned. Kept by the popup

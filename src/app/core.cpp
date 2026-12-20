@@ -552,6 +552,7 @@ int Application::run() {
     const bool is_windows_exe = engine::is_windows_executable(exec_path);
 
     cli::HeadlessLauncher::Config cfg;
+    cfg.force_core_files = Settings::instance().force_enable_core_files();
     cfg.executable     = exec_path;
     cfg.game_dir       = inst.info().game_dir;
     cfg.instance_root  = inst.info().root;

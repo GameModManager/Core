@@ -84,11 +84,14 @@ bool ProtonRuntime::launch(const std::filesystem::path &executable,
 
   // The launcher has already applied defaults and explicit overrides. Check
   // the directory Proton will use, since discovery can return a future path.
-  auto compat = platform_->resolve_proton_prefix(steam_appid);
+  auto compat = compat_data_ ? *compat_data_ : platform_->resolve_proton_prefix(steam_appid);
   if (compat.empty() || platform_->find_steam_root().empty())
     return fail("Could not locate Steam or the compatibility path for this game.");
-  if (const char *configured = std::getenv("STEAM_COMPAT_DATA_PATH"))
+  if (const char *configured = std::getenv("STEAM_COMPAT_DATA_PATH")) {
+    if (compat_data_ && compat != configured)
+      return fail("The Proton compatibility directory changed during launch.");
     compat = configured;
+  }
   std::error_code ec;
   if (compat.empty())
     return fail("STEAM_COMPAT_DATA_PATH is empty. Set it to a compatibility directory.");
@@ -148,9 +151,9 @@ ProtonRuntime::find_proton_binary(const Platform *platform, uint32_t steam_appid
 }
 
 std::vector<std::pair<std::string, std::string>>
-ProtonRuntime::proton_environment_defaults(const Platform *platform,
-                                           const std::filesystem::path &game_dir,
-                                           uint32_t steam_appid) {
+ProtonRuntime::proton_environment_defaults(
+    const Platform *platform, const std::filesystem::path &game_dir,
+    uint32_t steam_appid, const std::optional<std::filesystem::path> &prefix) {
   if (!platform || steam_appid == 0)
     return {};
 
@@ -158,7 +161,7 @@ ProtonRuntime::proton_environment_defaults(const Platform *platform,
   if (steam_root.empty())
     return {};
 
-  auto compat_data = platform->resolve_proton_prefix(steam_appid);
+  auto compat_data = prefix ? *prefix : platform->resolve_proton_prefix(steam_appid);
   if (compat_data.empty())
     return {};
 

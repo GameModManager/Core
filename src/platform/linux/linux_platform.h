@@ -34,6 +34,11 @@ public:
   game_documents_dir(uint32_t steam_appid) const override;
   [[nodiscard]] std::filesystem::path
   game_local_appdata_dir(uint32_t steam_appid) const override;
+  [[nodiscard]] std::optional<std::filesystem::path>
+  launch_proton_prefix(uint32_t steam_appid,
+                       const std::vector<std::string> &environment) const override;
+  [[nodiscard]] std::filesystem::path
+  local_appdata_for_prefix(const std::filesystem::path &prefix) const override;
   [[nodiscard]] std::filesystem::path native_documents_dir() const override;
   [[nodiscard]] std::filesystem::path native_appdata_dir() const override;
   [[nodiscard]] std::filesystem::path native_localappdata_dir() const override;

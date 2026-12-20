@@ -106,7 +106,7 @@ signals:
 private:
   enum class DeployTaskKind { Redeploy, Remove };
 
-  void refresh_runners();
+  void refresh_runners(const std::string &current_runner);
   void update_runner_detail();
   void load_recommended_packages();
   void install_packages(const QStringList &verbs);

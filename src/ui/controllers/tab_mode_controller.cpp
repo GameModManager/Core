@@ -5,11 +5,14 @@
 #include <QDialog>
 #include <QWidget>
 
+#include <utility>
+
 #include "engine/instance/instance.h"
 #include "engine/instance/instance_utils.h"
 #include "ui/instance_options/instance_options_widget.h"
 #include "ui/settings/settings.h"
 #include "ui/settings/settings_content_widget.h"
+#include "ui/widgets/error_popup.h"
 #include "ui/widgets/exec_controls_bar.h"
 #include "ui/widgets/executables_entry.h"
 #include "ui/widgets/instance_switcher_content_widget.h"
@@ -219,13 +222,23 @@ void TabModeController::route_instance_options() {
     w_->launch_->flush_deferred_disable_queue();
   });
   connect(content, &InstanceOptionsWidget::save_requested, this,
-          [this, key, content]() {
-            auto runner = content->selected_runner();
-            engine::Instance write =
-                engine::Instance::from_root(w_->current_instance_root_);
-            write.read_toml();
-            write.write_key("proton_runner", runner);
-            w_->current_instance_ = write;
+          [this, key, content, root = params.instance_root,
+           original = params.current_runner]() {
+            const auto runner = content->selected_runner();
+            if (runner != original) {
+              if (root != w_->current_instance_root_) {
+                ui::report_error(tr("Instance Options"), w_,
+                                 tr("The active instance changed. Reopen Instance Options."));
+                return;
+              }
+              auto updated = engine::Instance::from_root(root);
+              if (!updated.write_key("proton_runner", runner)) {
+                ui::report_error(tr("Instance Options"), w_,
+                                 tr("Could not save or reload the Proton runner."));
+                return;
+              }
+              w_->current_instance_ = std::move(updated);
+            }
             close_tab(key);
           });
   connect(content, &InstanceOptionsWidget::cancel_requested, this, [this, key]() {

@@ -8,6 +8,7 @@
 #include <QStringList>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -186,6 +187,8 @@ public slots:
   // be applied" is exactly the state the restore left behind, and writing would
   // silently undo the "not written" the report just promised about it.
   void refresh_plugins_tab(bool write_back = true);
+  bool retry_plugin_save();
+  quint64 plugin_generation() const { return plugin_generation_; }
   // Repopulate the right panel's Archives tab from the enabled plugin files.
   void refresh_archives_tab();
   // Push the current mod selection's conflicts to the ConflictsTab.
@@ -298,6 +301,10 @@ private:
   };
   std::optional<LootContext> pending_loot_;
   quint64 plugin_generation_ = 0;
+  void save_plugin_edit(bool rebuild_rows = true);
+  bool persist_plugins(const engine::PluginDb::Database &db);
+  void display_plugins();
+  std::map<std::filesystem::path, engine::PluginDb::Database> pending_plugin_saves_;
 
   // True only while the gated LockUI lock taken by run_loot_sort() is actually
   // engaged, i.e. while Settings::lock_gui() is on. Guards the matching

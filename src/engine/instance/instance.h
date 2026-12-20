@@ -151,6 +151,9 @@ public:
   // `executables`, so a full rewrite would clobber them). Removes the key
   // when `value` is empty. Returns false on parse or I/O failure.
   bool write_key(const std::string &key, const std::string &value) const;
+  // Mutable callers installing this snapshot after a runner edit need the
+  // committed value (including a return to automatic selection).
+  bool write_key(const std::string &key, const std::string &value);
 
   bool create_directories() const;
   bool write_toml() const;
