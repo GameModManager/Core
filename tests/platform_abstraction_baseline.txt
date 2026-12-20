@@ -43,9 +43,6 @@ engine/log/crash_handler.cpp	osbranch	7
 engine/log/crash_handler.cpp	pathlit:/proc/	1
 engine/modpack/gmmpack/executable_pipeline.cpp	osbranch	1
 engine/plugin_host/plugin_loader.cpp	osbranch	1
-engine/profile/safe_write_file.cpp	include:fcntl.h	1
-engine/profile/safe_write_file.cpp	include:unistd.h	1
-engine/profile/safe_write_file.cpp	osbranch	2
 engine/proton/proton_tweaks.cpp	osbranch	7
 engine/update/appimage_updater.cpp	include:sys/stat.h	1
 engine/update/appimage_updater.cpp	include:unistd.h	1

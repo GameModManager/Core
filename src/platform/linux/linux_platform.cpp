@@ -1434,6 +1434,43 @@ void set_thread_low_priority() {
   LinuxPlatform().set_thread_low_priority();
 }
 
+ExclusiveWriteResult write_exclusive_file(const std::filesystem::path &path,
+                                          const std::string &content,
+                                          std::filesystem::perms access) {
+  const mode_t mode = static_cast<mode_t>(access) & 0777;
+  const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode & 0600);
+  if (fd < 0)
+    return errno == EEXIST ? ExclusiveWriteResult::Exists : ExclusiveWriteResult::Failed;
+
+  std::size_t offset = 0;
+  while (offset < content.size()) {
+    const auto n = ::write(fd, content.data() + offset,
+                           std::min<std::size_t>(content.size() - offset, 1 << 20));
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n <= 0)
+      break;
+    offset += static_cast<std::size_t>(n);
+  }
+  // Keep the staging file private until the complete payload is present.
+  const bool synced = offset == content.size() &&
+                      ::fchmod(fd, mode) == 0 &&
+                      ::fsync(fd) == 0;
+  if (::close(fd) != 0 || !synced) {
+    ::unlink(path.c_str());
+    return ExclusiveWriteResult::Failed;
+  }
+  return ExclusiveWriteResult::Written;
+}
+
+bool sync_replacement_directory(const std::filesystem::path &directory) {
+  const int fd = ::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (fd < 0)
+    return false;
+  const bool synced = ::fsync(fd) == 0;
+  return ::close(fd) == 0 && synced;
+}
+
 bool atomic_replace(const std::filesystem::path &from,
                     const std::filesystem::path &to) {
   std::error_code ec;
