@@ -1439,23 +1439,37 @@ void set_thread_low_priority() {
 ExclusiveWriteResult write_exclusive_file(const std::filesystem::path &path,
                                           const std::string &content,
                                           std::filesystem::perms access) {
+  return write_exclusive_stream(path, [&](const FileSink &sink) { return sink(content); },
+                                access);
+}
+
+ExclusiveWriteResult write_exclusive_stream(const std::filesystem::path &path,
+                                          const FileProducer &produce,
+                                          std::filesystem::perms access) {
   const mode_t mode = static_cast<mode_t>(access) & 0777;
   const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode & 0600);
   if (fd < 0)
     return errno == EEXIST ? ExclusiveWriteResult::Exists : ExclusiveWriteResult::Failed;
 
-  std::size_t offset = 0;
-  while (offset < content.size()) {
-    const auto n = ::write(fd, content.data() + offset,
-                           std::min<std::size_t>(content.size() - offset, 1 << 20));
-    if (n < 0 && errno == EINTR)
-      continue;
-    if (n <= 0)
-      break;
-    offset += static_cast<std::size_t>(n);
+  bool complete = false;
+  try {
+    complete = produce([&](std::string_view content) {
+      std::size_t offset = 0;
+      while (offset < content.size()) {
+        const auto n = ::write(fd, content.data() + offset,
+                               std::min<std::size_t>(content.size() - offset, 1 << 20));
+        if (n < 0 && errno == EINTR)
+          continue;
+        if (n <= 0)
+          break;
+        offset += static_cast<std::size_t>(n);
+      }
+      return offset == content.size();
+    });
+  } catch (...) {
+    // Close and remove the incomplete file even if the producer throws.
   }
-  // Keep the staging file private until the complete payload is present.
-  const bool synced = offset == content.size() &&
+  const bool synced = complete &&
                       ::fchmod(fd, mode) == 0 &&
                       ::fsync(fd) == 0;
   if (::close(fd) != 0 || !synced) {

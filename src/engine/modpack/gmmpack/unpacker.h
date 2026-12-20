@@ -14,6 +14,10 @@
 
 namespace engine::gmmpack {
 
+inline constexpr std::size_t kMaxArchiveEntries = 16384;
+inline constexpr std::size_t kMaxArchiveFileBytes = 256ULL * 1024 * 1024;
+inline constexpr std::size_t kMaxArchiveTotalBytes = 512ULL * 1024 * 1024;
+
 // Load schema JSON files from a directory. The directory should contain
 // manifest.schema.json, mod.schema.json, executable.schema.json,
 // patch.schema.json, ini.schema.json, tree.schema.json.
@@ -50,6 +54,8 @@ UnpackResult unpack_gmmpack(const std::filesystem::path &archive_path,
 
 // The importer and exporter must agree on canonical archive entry names.
 bool valid_archive_path(std::string_view path);
+// Comparison only. Manifest keys always retain their original UTF-8 bytes.
+std::string archive_path_key(std::string_view path);
 
 // Stage 1: Extract all files from the archive into memory + parse manifest.
 struct ExtractResult {

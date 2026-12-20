@@ -577,6 +577,13 @@ void set_thread_low_priority() {
 
 ExclusiveWriteResult write_exclusive_file(const std::filesystem::path &path,
                                           const std::string &content,
+                                          std::filesystem::perms access) {
+  return write_exclusive_stream(path, [&](const FileSink &sink) { return sink(content); },
+                                access);
+}
+
+ExclusiveWriteResult write_exclusive_stream(const std::filesystem::path &path,
+                                          const FileProducer &produce,
                                           std::filesystem::perms) {
   HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
                             FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -587,16 +594,24 @@ ExclusiveWriteResult write_exclusive_file(const std::filesystem::path &path,
                : ExclusiveWriteResult::Failed;
   }
 
-  std::size_t offset = 0;
-  while (offset < content.size()) {
-    const auto chunk = std::min<std::size_t>(content.size() - offset, 1 << 20);
-    DWORD written = 0;
-    if (!WriteFile(file, content.data() + offset, static_cast<DWORD>(chunk),
-                   &written, nullptr) || written == 0)
-      break;
-    offset += written;
+  bool complete = false;
+  try {
+    complete = produce([&](std::string_view content) {
+      std::size_t offset = 0;
+      while (offset < content.size()) {
+        const auto chunk = std::min<std::size_t>(content.size() - offset, 1 << 20);
+        DWORD written = 0;
+        if (!WriteFile(file, content.data() + offset, static_cast<DWORD>(chunk),
+                       &written, nullptr) || written == 0)
+          break;
+        offset += written;
+      }
+      return offset == content.size();
+    });
+  } catch (...) {
+    // Close and remove the incomplete file even if the producer throws.
   }
-  const bool synced = offset == content.size() && FlushFileBuffers(file);
+  const bool synced = complete && FlushFileBuffers(file);
   if (!CloseHandle(file) || !synced) {
     DeleteFileW(path.c_str());
     return ExclusiveWriteResult::Failed;

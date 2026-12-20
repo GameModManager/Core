@@ -10,6 +10,11 @@ namespace engine::profile {
 
 SafeWriteResult safe_write_file_result(const std::filesystem::path &target,
                                        const std::string &content) {
+  return safe_write_stream(target, [&](const FileSink &sink) { return sink(content); });
+}
+
+SafeWriteResult safe_write_stream(const std::filesystem::path &target,
+                                  const FileProducer &produce) {
   namespace fs = std::filesystem;
   // Native path APIs stop at NUL, which would discard the temporary suffix.
   if (target.filename().empty() ||
@@ -41,7 +46,7 @@ SafeWriteResult safe_write_file_result(const std::filesystem::path &target,
     auto temp = target;
     temp += ".tmp" + std::to_string(current_process_id()) + "_" +
             std::to_string(counter.fetch_add(1));
-    const auto staged = write_exclusive_file(temp, content, access);
+    const auto staged = write_exclusive_stream(temp, produce, access);
     if (staged == ExclusiveWriteResult::Exists)
       continue;
     if (staged == ExclusiveWriteResult::Failed)
