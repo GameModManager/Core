@@ -750,21 +750,10 @@ void SettingsController::connect_menu_actions() {
     w_->mod_view_->clearSelection();
   });
   connect(w_->menu_bar_, &AppMenuBar::enable_selected_requested, this, [this]() {
-    auto sel = w_->mod_view_->selectionModel()->selectedRows();
-    for (const auto &idx : sel) {
-      auto src = w_->sort_proxy_ ? w_->sort_proxy_->mapToSource(idx) : idx;
-      w_->mod_model_->setData(src, Qt::Checked, Qt::CheckStateRole);
-    }
-    engine::Logger::instance().debug("Enabled " + std::to_string(sel.size()) + " mods");
+    w_->mod_list_->toggle_selected_mods(true);
   });
   connect(w_->menu_bar_, &AppMenuBar::disable_selected_requested, this, [this]() {
-    auto sel = w_->mod_view_->selectionModel()->selectedRows();
-    for (const auto &idx : sel) {
-      auto src = w_->sort_proxy_ ? w_->sort_proxy_->mapToSource(idx) : idx;
-      w_->mod_model_->setData(src, Qt::Unchecked, Qt::CheckStateRole);
-    }
-    engine::Logger::instance().debug("Disabled " + std::to_string(sel.size()) +
-                                     " mods");
+    w_->mod_list_->toggle_selected_mods(false);
   });
   connect(w_->menu_bar_, &AppMenuBar::priority_up_requested, this, [this]() {
     w_->mod_list_->priority_move_selected(-1);

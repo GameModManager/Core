@@ -71,7 +71,7 @@ public:
   void toggle_all_mods(bool enabled);
   // MO2's global "Refresh" (modlistcontextmenu.cpp:96): re-read the mods dir.
   void reload_mod_list();
-  void toggle_root_override(const QList<int> &rows, bool on);
+  void toggle_root_override(const QStringList &ids, bool on);
 
   // Mirror/backup for external mods (Workspace-0pi5). mirror_mod copies the
   // external source folder into instance/mods/ and stamps [Mirror] in both

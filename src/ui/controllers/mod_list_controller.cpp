@@ -4046,14 +4046,11 @@ void ModListController::on_mod_selection_changed() {
   QSet<QString> seen_contained;
   contained.reserve(w_->plugin_row_by_name_.size());
 
-  const auto rows = w_->mod_view_->selectionModel()->selectedRows();
-  for (const auto &idx : rows) {
-    int r = idx.row();
-    if (w_->sort_proxy_)
-      r = w_->sort_proxy_->mapToSource(idx).row();
-    if (r < 0 || r >= mods.size())
+  for (const QString &sel_id : selected_mod_ids()) {
+    const auto *mp = w_->mod_model_->find_mod(sel_id);
+    if (!mp)
       continue;
-    const auto &m = mods[r];
+    const auto &m = *mp;
     if (m.is_separator || m.is_overwrite || m.is_merged)
       continue;
 
@@ -4279,12 +4276,16 @@ void ModListController::priority_move_selected(int step) {
   mod_actions_->priority_move_selected(step);
 }
 
+QStringList ModListController::selected_mod_ids() const {
+  return mod_actions_->selected_mod_ids();
+}
+
 void ModListController::toggle_selected_mods(bool enabled) {
   mod_actions_->toggle_selected_mods(enabled);
 }
 
-void ModListController::toggle_root_override(const QList<int> &rows, bool on) {
-  mod_actions_->toggle_root_override(rows, on);
+void ModListController::toggle_root_override(const QStringList &ids, bool on) {
+  mod_actions_->toggle_root_override(ids, on);
 }
 
 QString ModListController::current_nexus_domain() const {
@@ -4345,16 +4346,13 @@ SourceVisitInfo ModListController::source_visit_info(const QString &source_type,
 }
 
 void ModListController::visit_selected_mod_source() {
-  const auto sel = w_->mod_view_->selectionModel()->selectedRows();
-  if (sel.isEmpty())
+  const QStringList ids = selected_mod_ids();
+  if (ids.isEmpty())
     return;
-  const auto &mods = w_->mod_model_->mods();
-  int row          = sel.first().row();
-  if (w_->sort_proxy_)
-    row = w_->sort_proxy_->mapToSource(sel.first()).row();
-  if (row < 0 || row >= mods.size())
+  const auto *entry_p = w_->mod_model_->find_mod(ids.first());
+  if (!entry_p)
     return;
-  const auto &entry = mods[row];
+  const auto &entry = *entry_p;
   if (entry.is_overwrite || entry.is_separator || entry.is_game_native)
     return;
   const auto src =

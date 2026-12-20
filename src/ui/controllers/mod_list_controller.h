@@ -204,8 +204,9 @@ public slots:
   void send_to_last_conflict(const QString &id);
   void priority_move_selected(int step);
   void toggle_selected_mods(bool enabled);
+  [[nodiscard]] QStringList selected_mod_ids() const;
   // "Treat mod as root dir" (Tweaks menu).
-  void toggle_root_override(const QList<int> &rows, bool on);
+  void toggle_root_override(const QStringList &ids, bool on);
   // MO2's "Change Categories" (checkable) + "Primary Category" (radio)
   // submenus for a single mod. Both edit the mod's [General] "category" CSV
   // (primary first) in the manager sidecar meta; every change persists

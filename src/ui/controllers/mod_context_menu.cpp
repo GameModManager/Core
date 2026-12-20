@@ -291,8 +291,8 @@ void ModContextMenu::setup_mod_list_context_menu() {
         }
 
         // --- Mod rows below ---
-        auto sel   = w_->mod_view_->selectionModel()->selectedRows();
-        bool multi = sel.size() > 1;
+        const QStringList sel_ids = actions_->selected_mod_ids();
+        const bool multi          = sel_ids.size() > 1;
 
         if (multi) {
           menu.addAction(engine::IconManager::instance().resolve_icon("dialog-ok"),
@@ -310,21 +310,19 @@ void ModContextMenu::setup_mod_list_context_menu() {
           // mirrored/unmirrored selection offers both actions (regular
           // actions, not checkable).
           {
-            QList<int> rows;
+            QStringList root_ids;
             bool any_on         = false;
             bool any_off        = false;
             bool any_mirrorable = false;
             bool any_mirrored   = false;
-            for (const auto &si : sel) {
-              int srow = si.row();
-              if (w_->sort_proxy_)
-                srow = w_->sort_proxy_->mapToSource(si).row();
-              if (srow < 0 || srow >= w_->mod_model_->mods().size())
+            for (const QString &sid : sel_ids) {
+              const auto *mp = w_->mod_model_->find_mod(sid);
+              if (!mp)
                 continue;
-              const auto &m = w_->mod_model_->mods()[srow];
+              const auto &m = *mp;
               if (m.is_separator || m.is_overwrite || m.is_merged || m.is_game_native)
                 continue;
-              rows << srow;
+              root_ids << sid;
               if (m.root_override)
                 any_on = true;
               else
@@ -341,9 +339,9 @@ void ModContextMenu::setup_mod_list_context_menu() {
             root_act->setCheckable(true);
             const bool all_on = any_on && !any_off;
             root_act->setChecked(all_on);
-            root_act->setEnabled(!rows.isEmpty());
-            QObject::connect(root_act, &QAction::triggered, w_, [this, rows, all_on]() {
-              actions_->toggle_root_override(rows, !all_on);
+            root_act->setEnabled(!root_ids.isEmpty());
+            QObject::connect(root_act, &QAction::triggered, w_, [this, root_ids, all_on]() {
+              actions_->toggle_root_override(root_ids, !all_on);
             });
             if (any_mirrorable)
               tweaks->addAction(QObject::tr("Mirror selected mods to instance"), w_,
@@ -361,13 +359,11 @@ void ModContextMenu::setup_mod_list_context_menu() {
           {
             bool has_separator = false;
             QStringList mod_ids;
-            for (const auto &si : sel) {
-              int srow = si.row();
-              if (w_->sort_proxy_)
-                srow = w_->sort_proxy_->mapToSource(si).row();
-              if (srow < 0 || srow >= w_->mod_model_->mods().size())
+            for (const QString &sid : sel_ids) {
+              const auto *mp = w_->mod_model_->find_mod(sid);
+              if (!mp)
                 continue;
-              const auto &m = w_->mod_model_->mods()[srow];
+              const auto &m = *mp;
               if (m.is_separator || m.is_overwrite || m.is_merged || m.is_game_native) {
                 has_separator = true;
                 break;
@@ -613,9 +609,10 @@ void ModContextMenu::setup_mod_list_context_menu() {
                                !entry.is_merged && !entry.is_game_native);
           root_act->setStatusTip(QObject::tr("Deploy the mod's files to the game root "
                                              "instead of the data dir"));
-          QObject::connect(root_act, &QAction::triggered, w_, [this, row]() {
-            actions_->toggle_root_override({row},
-                                           !w_->mod_model_->mods()[row].root_override);
+          QObject::connect(root_act, &QAction::triggered, w_, [this, id = entry.id]() {
+            const auto *m = w_->mod_model_->find_mod(id);
+            if (m)
+              actions_->toggle_root_override({id}, !m->root_override);
           });
           const bool is_pseudo = entry.is_separator || entry.is_overwrite ||
                                  entry.is_merged || entry.is_game_native;

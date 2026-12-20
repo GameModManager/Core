@@ -403,11 +403,12 @@ void ModActions::reload_mod_list() {
     load_mods_from_game_cb_();
 }
 
-void ModActions::toggle_root_override(const QList<int> &rows, bool on) {
-  for (int r : rows) {
-    if (r < 0 || r >= w_->mod_model_->mods().size())
+void ModActions::toggle_root_override(const QStringList &ids, bool on) {
+  for (const QString &id : ids) {
+    const auto *entry_p = w_->mod_model_->find_mod(id);
+    if (!entry_p)
       continue;
-    const auto &entry = w_->mod_model_->mods()[r];
+    const auto &entry = *entry_p;
     if (entry.is_separator || entry.is_overwrite || entry.is_merged ||
         entry.is_game_native)
       continue;
