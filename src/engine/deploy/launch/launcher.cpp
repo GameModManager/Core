@@ -174,7 +174,17 @@ static LaunchResult do_launch(const LaunchParams &params);
 struct LaunchResultWire {
   int64_t pid           = -1;
   bool overlay_launched = false;
+  char error[512]       = {};  // NUL-terminated, truncated; POD so it survives fork
 };
+
+// A failed launch result carrying its reason. Logs at error level too, so the
+// log and the dialog always say the same thing.
+static LaunchResult launch_failure(const std::string &why) {
+  Logger::instance().error("Launch failed: " + why);
+  LaunchResult r;
+  r.error = why;
+  return r;
+}
 
 // -- ProcessRunner implementation --
 
@@ -206,7 +216,7 @@ LaunchResult launch_game(const LaunchParams &params) {
   const fs::path staging =
       params.extra_lowerdirs.empty() ? fs::path() : params.extra_lowerdirs.back();
   if (!check_launch_executable(params.game_dir, staging, exec_path)) {
-    return {};
+    return launch_failure("The executable was not found: " + exec_path.string());
   }
 
 #ifdef GMM_PLATFORM_LINUX
@@ -225,13 +235,15 @@ LaunchResult launch_game(const LaunchParams &params) {
   // intact for get_process_descendants() and the process-tree display.
   int result_pipe[2];
   if (pipe(result_pipe) != 0)
-    return {};
+    return launch_failure(std::string("Could not create a pipe: ") + std::strerror(errno));
 
   pid_t supervisor = fork();
   if (supervisor < 0) {
+    const std::string why = std::string("Could not fork the launch supervisor: ") +
+                            std::strerror(errno);
     close(result_pipe[0]);
     close(result_pipe[1]);
-    return {};
+    return launch_failure(why);
   }
 
   if (supervisor == 0) {
@@ -255,7 +267,10 @@ LaunchResult launch_game(const LaunchParams &params) {
       // Never write the full LaunchResult: its std::string (cgroup_path)
       // holds child-heap pointers that are meaningless to the parent.
       // Send only the POD wire fields.
-      LaunchResultWire wire{lr.pid, lr.overlay_launched};
+      LaunchResultWire wire;
+      wire.pid             = lr.pid;
+      wire.overlay_launched = lr.overlay_launched;
+      std::strncpy(wire.error, lr.error.c_str(), sizeof(wire.error) - 1);
       write(result_pipe[1], &wire, sizeof(wire));
       close(result_pipe[1]);
       _exit(0);
@@ -300,7 +315,18 @@ LaunchResult launch_game(const LaunchParams &params) {
 
   if (n != sizeof(wire)) {
     waitpid(supervisor, nullptr, 0);
-    return {};
+    return launch_failure("The launch process ended before reporting a result.");
+  }
+  // do_launch failed inside the child: the supervisor has nothing to supervise
+  // and exits. Returning its PID as if the game started made the caller think a
+  // launch had succeeded and then watch an already-dead process.
+  if (wire.pid <= 0) {
+    waitpid(supervisor, nullptr, 0);
+    wire.error[sizeof(wire.error) - 1] = '\0';
+    LaunchResult failed;
+    failed.error = wire.error[0] ? std::string(wire.error)
+                                 : std::string("The game could not be started.");
+    return failed;
   }
 
   // Rebuild the full result from the POD wire data + local state:
@@ -330,7 +356,7 @@ static LaunchResult do_launch(const LaunchParams &params) {
   const fs::path staging =
       params.extra_lowerdirs.empty() ? fs::path() : params.extra_lowerdirs.back();
   if (!check_launch_executable(params.game_dir, staging, exec_path)) {
-    return {};
+    return launch_failure("The executable was not found: " + exec_path.string());
   }
 
   // Launch via the canonical (realpath) spelling so the game's own argv /
@@ -383,11 +409,10 @@ static LaunchResult do_launch(const LaunchParams &params) {
       // prefix breaks on the next update, and a Windows binary has no Unix file
       // ownership for fakeroot to fake either. Refuse rather than launching
       // unelevated while the user believes the setting took effect.
-      Logger::instance().error(
+      return launch_failure(
           "Elevation is not supported when launching a Windows executable "
           "through Wine or Proton - run the native Linux build, or turn off "
           "\"Run as\" for this entry.");
-      return {};
     }
     if (params.elevation == Elevation::Root) {
       Logger::instance().warn(
@@ -404,10 +429,9 @@ static LaunchResult do_launch(const LaunchParams &params) {
     const auto plan = plan_elevation(params.elevation, exec_path, launch_args, work_dir,
                                      elevation_env);
     if (!plan.supported || plan.argv.size() < 2) {
-      Logger::instance().error(
+      return launch_failure(
           "Elevation unavailable: " +
           (plan.supported ? std::string("no command was produced") : plan.reason));
-      return {};
     }
     const std::string wrapper = plan.argv.front();
     launch_args.assign(plan.argv.begin() + 1, plan.argv.end());
@@ -474,11 +498,10 @@ static LaunchResult do_launch(const LaunchParams &params) {
       // namespace's uid 0, so wrapping would either do nothing or fail with
       // no usable prompt. Refusing keeps the setting honest instead of
       // launching a game the user believes is elevated and is not.
-      Logger::instance().error(
+      return launch_failure(
           "\"Run as\" is not available for the OverlayFS launch path: the game "
           "already runs inside an unprivileged user namespace. Set the instance "
           "to the symlink deploy strategy, or turn off \"Run as\" for this entry.");
-      return {};
     }
     Logger::instance().debug("OverlayFS launcher: supported, trying overlay launch");
 
@@ -605,8 +628,10 @@ static LaunchResult do_launch(const LaunchParams &params) {
 
     if (!runtime->launch(exec_path, params.game_dir, params.steam_appid, launch_args,
                          work_dir)) {
-      Logger::instance().error("Failed to launch game");
-      return {};
+      return launch_failure(runtime->last_error().empty()
+                                ? "The " + runtime->name() +
+                                      " runtime could not start the game."
+                                : runtime->last_error());
     }
     pid = runtime->last_pid();
   }

@@ -96,6 +96,9 @@ struct LaunchResult {
   // fork() result pipe as raw bytes - send only the POD fields (pid,
   // overlay_launched) and rebuild this from the parent's CgroupHandle.
   std::string cgroup_path;
+  // Why the launch failed (pid <= 0), user-presentable. Empty on success.
+  // Crosses the fork pipe as a fixed-size char buffer (see LaunchResultWire).
+  std::string error;
 };
 
 // ProcessRunner wraps the game launch logic into a class interface.

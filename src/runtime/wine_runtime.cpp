@@ -26,12 +26,14 @@ bool WineRuntime::launch(const std::filesystem::path &executable,
                          const std::filesystem::path &game_dir,
                          uint32_t /*steam_appid*/, const std::vector<std::string> &args,
                          const std::filesystem::path &cwd) {
+  error_.clear();
   auto wine = find_wine_binary();
   if (wine.empty())
-    return false;
+    return fail("Wine was not found. Install Wine or choose a Wine binary in the "
+                "settings.");
   std::error_code ec;
   if (!std::filesystem::exists(executable, ec))
-    return false;
+    return fail("The executable does not exist: " + executable.string());
 
   std::vector<std::string> argv;
   argv.reserve(args.size() + 2);
@@ -42,7 +44,9 @@ bool WineRuntime::launch(const std::filesystem::path &executable,
 
   const auto work_dir = cwd.empty() ? game_dir : cwd;
   last_pid_ = spawn_detached_process(wine, argv, work_dir, /*shell_fallback=*/false);
-  return last_pid_ > 0;
+  if (last_pid_ <= 0)
+    return fail("Wine could not be started: " + wine.string());
+  return true;
 }
 
 bool WineRuntime::is_available() const {

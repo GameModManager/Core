@@ -16,8 +16,9 @@ bool NativeRuntime::launch(const std::filesystem::path &executable,
                            uint32_t /*steam_appid*/,
                            const std::vector<std::string> &args,
                            const std::filesystem::path &cwd) {
+  error_.clear();
   if (!std::filesystem::exists(executable))
-    return false;
+    return fail("The executable does not exist: " + executable.string());
 
   // Ensure the file is executable.
   auto st    = std::filesystem::status(executable);
@@ -46,7 +47,10 @@ bool NativeRuntime::launch(const std::filesystem::path &executable,
   // which is what the old execvp-then-/bin/sh fallback bought.
   last_pid_ =
       spawn_detached_process(executable, argv, work_dir, /*shell_fallback=*/true);
-  return last_pid_ > 0;
+  if (last_pid_ <= 0)
+    return fail("The program could not be started (is it executable?): " +
+                executable.string());
+  return true;
 }
 
 bool NativeRuntime::is_available() const {
@@ -61,14 +65,19 @@ bool ProtonRuntime::launch(const std::filesystem::path &executable,
                            const std::filesystem::path &game_dir, uint32_t steam_appid,
                            const std::vector<std::string> &args,
                            const std::filesystem::path &cwd) {
+  error_.clear();
   if (!std::filesystem::exists(executable))
-    return false;
+    return fail("The executable does not exist: " + executable.string());
   if (!platform_)
-    return false;
+    return fail("No platform adaptor is available to locate Proton.");
 
   auto proton = find_proton_binary(platform_, steam_appid, runner_override_);
   if (proton.empty())
-    return false;
+    return fail(runner_override_.empty()
+                    ? "No Proton installation was found. Install Proton through Steam "
+                      "(or pick a runner in the instance settings)."
+                    : "The selected Proton runner could not be found: " +
+                          runner_override_);
 
   // Gate, not a second apply: the launch choke point has already put
   // proton_environment_defaults() into this process (it is the side that can
@@ -77,7 +86,9 @@ bool ProtonRuntime::launch(const std::filesystem::path &executable,
   // the question it was really asking - can Proton be given a prefix at all -
   // and that is answered by whether the defaults come back empty.
   if (proton_environment_defaults(platform_, game_dir, steam_appid).empty())
-    return false;
+    return fail("Proton has no compatibility prefix for this game (the prefix could "
+                "not be located or created). Run the game once through Steam, or "
+                "set a prefix in the instance settings.");
 
   // proton waitforexitandrun <exe> <args...>
   //
@@ -103,7 +114,9 @@ bool ProtonRuntime::launch(const std::filesystem::path &executable,
   // runner script through /bin/sh.
   last_pid_ = spawn_detached_process(proton, argv, work_dir, /*shell_fallback=*/false,
                                      stderr_log_path_);
-  return last_pid_ > 0;
+  if (last_pid_ <= 0)
+    return fail("Proton could not be started: " + proton.string());
+  return true;
 }
 
 // --- Static helpers ---

@@ -187,9 +187,14 @@ void configure_executable_unreachable_dialog(TaskDialog &dlg,
       .icon(QMessageBox::Warning);
 }
 
-void configure_launch_failed_dialog(TaskDialog &dlg, const QString &exec_path) {
+void configure_launch_failed_dialog(TaskDialog &dlg, const QString &exec_path,
+                                    const QString &reason) {
+  // The reason comes from the failing call itself (LaunchResult::error); the
+  // executable path stays in the details pane for context.
   dlg.title(QObject::tr("Launch"))
       .main(QObject::tr("Failed to launch game."))
+      .content(reason.isEmpty() ? QObject::tr("No reason was reported; see the log.")
+                                : reason)
       .details(exec_path)
       .icon(QMessageBox::Warning);
 }
@@ -949,7 +954,8 @@ void LaunchController::on_launch_params_prepared(engine::LaunchParams lparams) {
     // Workspace-t373: spawn-failure acknowledgment via the shared TaskDialog
     // (executable path in the expandable details pane).
     TaskDialog dlg(w_);
-    configure_launch_failed_dialog(dlg, QString::fromStdString(exec_path.string()));
+    configure_launch_failed_dialog(dlg, QString::fromStdString(exec_path.string()),
+                                   QString::fromStdString(lresult.error));
     dlg.exec();
     trace.end_flow("launch", false, "Failed to launch game");
     if (!w_->output_session_scratch_.empty()) {

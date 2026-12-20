@@ -25,6 +25,17 @@ public:
   virtual std::string name() const                               = 0;
   // PID of the last launched process, or -1 if unknown / not applicable
   virtual int64_t last_pid() const { return -1; }
+  // Why the last launch() returned false, in words a user can act on. Empty
+  // after a successful launch. The reason is only known at the failing call, so
+  // it is recorded there rather than re-derived from the log by the UI.
+  [[nodiscard]] const std::string &last_error() const { return error_; }
+
+protected:
+  bool fail(std::string why) {
+    error_ = std::move(why);
+    return false;
+  }
+  std::string error_;
 };
 
 class NativeRuntime : public Runtime {
