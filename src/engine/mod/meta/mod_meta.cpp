@@ -785,13 +785,14 @@ bool ModMeta::write_game_metadata(const std::filesystem::path &mod_dir,
   if (mod_dir.empty())
     return false;
 
+  std::error_code ec;
   if (metadata_file.empty() || metadata_file == "meta.ini") {
     auto meta_ini = mod_dir / "meta.ini";
-    if (std::filesystem::exists(meta_ini))
-      return true;
-    std::ofstream mf(meta_ini);
-    if (!mf)
+    if (std::filesystem::exists(meta_ini, ec))
+      return std::filesystem::is_regular_file(meta_ini, ec);
+    if (ec)
       return false;
+    std::ostringstream mf;
     // `nexus_mod_id` is the Nexus mod id when the mod came from Nexus
     // and an empty string for every other source (Steam workshop id,
     // LoversLab file id, manual archive, ...). The MO2 meta.ini modid=
@@ -819,15 +820,15 @@ bool ModMeta::write_game_metadata(const std::filesystem::path &mod_dir,
     mf << "category=0\n";
     if (!installation_file.empty())
       mf << "installationFile=" << installation_file << "\n";
-    return mf.good();
+    return mf.good() && profile::safe_write_file(meta_ini, mf.str());
   }
 
   auto metadata_path = mod_dir / metadata_file;
-  if (std::filesystem::exists(metadata_path))
-    return true;
-  std::ofstream mf(metadata_path);
-  if (!mf)
+  if (std::filesystem::exists(metadata_path, ec))
+    return std::filesystem::is_regular_file(metadata_path, ec);
+  if (ec)
     return false;
+  std::ostringstream mf;
   std::string name = display_name.empty() ? mod_dir.filename().string() : display_name;
   mf << "<?xml version=\"1.0\"?>\n"
      << "<mod>\n"
@@ -837,7 +838,7 @@ bool ModMeta::write_game_metadata(const std::filesystem::path &mod_dir,
   if (!version.empty())
     mf << "  <version>" << version << "</version>\n";
   mf << "</mod>\n";
-  return mf.good();
+  return mf.good() && profile::safe_write_file(metadata_path, mf.str());
 }
 
 }  // namespace engine

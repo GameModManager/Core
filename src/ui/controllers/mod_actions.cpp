@@ -6,11 +6,11 @@
 #include "engine/backup/backup_service.h"
 #include "engine/instance/instance_utils.h"
 #include "engine/log/logger.h"
+#include "platform/platform.h"
 #include "engine/mod/meta/categories.h"
 #include "engine/mod/meta/mod_meta.h"
 #include "engine/profile/profile_creation.h"
 #include "engine/plugin_host/category_factory.h"
-#include "engine/util/file_time.h"
 #include "engine/util/fs_utils.h"
 #include "ui/main_window/main_window.h"
 #include "ui/settings/settings.h"
@@ -23,15 +23,25 @@
 #include "ui/workers/pipeline_worker.h"
 
 #include <QColorDialog>
+#include <QCryptographicHash>
 #include <QDesktopServices>
+#include <QDir>
+#include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFutureWatcher>
 #include <QInputDialog>
+#include <QPersistentModelIndex>
+#include <QPromise>
+#include <QThreadPool>
 #include <QMessageBox>
 #include <QRegularExpression>
+#include <QTemporaryDir>
 #include <QSet>
 #include <filesystem>
-#include <fstream>
+#include <map>
+#include <memory>
+#include <optional>
 
 #include "ui/widgets/status_bar.h"
 
@@ -43,13 +53,19 @@ namespace {
                                   const QString &color) {
     auto meta_path = mod_dir / "meta.ini";
     engine::ModMeta meta;
-    if (std::filesystem::exists(meta_path)) {
-      std::ifstream f(meta_path);
-      if (f) {
-        std::string content((std::istreambuf_iterator<char>(f)),
-                            std::istreambuf_iterator<char>());
-        meta.parse(content);
-      }
+    std::error_code ec;
+    if (!std::filesystem::is_directory(mod_dir, ec))
+      return false;
+    const auto status = std::filesystem::symlink_status(meta_path, ec);
+    if (status.type() != std::filesystem::file_type::not_found) {
+      if (ec || !std::filesystem::is_regular_file(status))
+        return false;
+      QFile file(meta_path);
+      if (!file.open(QIODevice::ReadOnly))
+        return false;
+      const auto content = file.readAll();
+      if (file.error() != QFileDevice::NoError || !meta.parse(content.toStdString()))
+        return false;
     }
 
     const bool had_color = !meta.get("General", "color").empty();
@@ -57,7 +73,7 @@ namespace {
     if (color.isEmpty()) {
       if (!had_color)
         return true;  // nothing stored - nothing to clear
-      // Rebuild the meta without the color key (ModMeta has no remove).
+      // Drop sections left empty by the reset, including a color-only file.
       engine::ModMeta rebuilt;
       for (const auto &section : meta.sections()) {
         for (const auto &key : meta.keys(section)) {
@@ -66,24 +82,13 @@ namespace {
           rebuilt.set(section, key, meta.get(section, key));
         }
       }
-      if (rebuilt.sections().empty()) {
-        std::error_code ec;
-        std::filesystem::remove(meta_path, ec);
-        return true;
-      }
-      std::ofstream out(meta_path);
-      if (!out)
-        return false;
-      out << rebuilt.serialize();
-      return out.good();
+      if (rebuilt.sections().empty())
+        return QFile(meta_path).remove();
+      return rebuilt.save_file(meta_path);
     }
 
     meta.set("General", "color", color.toStdString());
-    std::ofstream out(meta_path);
-    if (!out)
-      return false;
-    out << meta.serialize();
-    return out.good();
+    return meta.save_file(meta_path);
   }
 
 }  // namespace
@@ -627,7 +632,7 @@ QString ModActions::create_separator_named(const QString &name, const QString &c
 
   // Create the separator folder
   std::error_code ec;
-  std::filesystem::create_directories(sep_dir, ec);
+  const bool created = std::filesystem::create_directories(sep_dir, ec);
   if (ec)
     return {};
 
@@ -637,7 +642,8 @@ QString ModActions::create_separator_named(const QString &name, const QString &c
   // so no explicit name key is needed.
   if (!color.isEmpty()) {
     if (!write_separator_color_file(sep_dir, color)) {
-      std::filesystem::remove_all(sep_dir, ec);
+      if (created)
+        QDir().rmdir(QFile(sep_dir).fileName());
       return {};
     }
   }
@@ -696,24 +702,33 @@ void ModActions::create_empty_mod() {
   auto name = QInputDialog::getText(w_, QObject::tr("Create Empty Mod"),
                                     QObject::tr("Mod name:"), QLineEdit::Normal,
                                     QString(), &ok);
-  if (!ok || name.trimmed().isEmpty())
+  if (!ok)
     return;
 
-  // Check for duplicate names
-  QString trimmed = name.trimmed();
+  const QString trimmed = name.trimmed();
+  QString folder = trimmed;
+  folder.replace(QRegularExpression(R"([/\\:*?"<>|])"), "_");
+  static const QRegularExpression reserved(
+      R"(^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$))",
+      QRegularExpression::CaseInsensitiveOption);
+  if (folder.isEmpty() || folder.endsWith('.') || reserved.match(folder).hasMatch() ||
+      folder.contains(QRegularExpression(R"([\x00-\x1f\x7f])"))) {
+    QMessageBox::warning(w_, QObject::tr("Create Empty Mod"),
+                         QObject::tr("Enter a non-reserved folder name without control "
+                                     "characters or a trailing dot."));
+    return;
+  }
+
   for (const auto &m : w_->mod_model_->mods()) {
     if (!m.is_separator && !m.is_overwrite && !m.is_merged &&
         (m.name.compare(trimmed, Qt::CaseInsensitive) == 0 ||
-         m.id.compare(trimmed, Qt::CaseInsensitive) == 0)) {
+         m.id.compare(trimmed, Qt::CaseInsensitive) == 0 ||
+         m.id.compare(folder, Qt::CaseInsensitive) == 0)) {
       QMessageBox::warning(w_, QObject::tr("Create Empty Mod"),
-                           QObject::tr("A mod with w_ name already exists."));
+                           QObject::tr("A mod with this name already exists."));
       return;
     }
   }
-
-  // Sanitize the folder name (drop path separators and reserved characters)
-  QString folder = trimmed;
-  folder.replace(QRegularExpression(R"([/\\:*?"<>|])"), "_");
 
   auto mods_dir = w_->mods_dir_path();
   std::error_code ec;
@@ -724,18 +739,23 @@ void ModActions::create_empty_mod() {
     return;
   }
 
-  auto mod_dir = mods_dir / folder.toStdString();
-  if (std::filesystem::exists(mod_dir, ec)) {
-    QMessageBox::warning(
-        w_, QObject::tr("Create Empty Mod"),
-        QObject::tr("A folder named %1 already exists in the mods directory.")
-            .arg(folder));
+  const auto encoded = QFile(folder).filesystemFileName();
+  const auto limit = engine::filename_limit(mods_dir);
+  if (limit > 0 && encoded.native().size() > limit) {
+    QMessageBox::warning(w_, QObject::tr("Create Empty Mod"),
+                         QObject::tr("The folder name is too long for this drive. "
+                                     "Choose a shorter name."));
     return;
   }
-  std::filesystem::create_directories(mod_dir, ec);
-  if (ec) {
-    QMessageBox::warning(w_, QObject::tr("Create Empty Mod"),
-                         QObject::tr("Failed to create mod folder."));
+
+  const auto mod_dir = mods_dir / encoded;
+  if (!std::filesystem::create_directory(mod_dir, ec)) {
+    QMessageBox::warning(
+        w_, QObject::tr("Create Empty Mod"),
+        ec ? QObject::tr("Cannot create folder %1 (%2).")
+                 .arg(folder, QString::fromStdString(ec.message()))
+           : QObject::tr("A folder named %1 already exists in the mods directory.")
+                 .arg(folder));
     return;
   }
 
@@ -748,8 +768,19 @@ void ModActions::create_empty_mod() {
   // it has a folder (Workspace-rvld).
   auto metadata_file =
       w_->knowledge_->get(w_->current_game_id_, "metadata_file", "meta.ini");
-  engine::ModMeta::write_game_metadata(mod_dir, metadata_file, trimmed.toStdString(),
-                                       "1.0", "");
+  if (!engine::ModMeta::write_game_metadata(mod_dir, metadata_file,
+                                            trimmed.toStdString(), "1.0", "")) {
+    // Only remove an empty directory we created. Never delete partial or
+    // concurrently added files on a failed write.
+    const bool removed = QDir().rmdir(QFile(mod_dir).fileName());
+    QString message = QObject::tr("Could not write metadata for %1. Check disk space "
+                                  "and folder permissions.").arg(folder);
+    if (!removed)
+      message += QObject::tr("\nInspect the remaining folder before retrying: %1")
+                     .arg(QString::fromStdString(mod_dir.string()));
+    QMessageBox::warning(w_, QObject::tr("Create Empty Mod"), message);
+    return;
+  }
 
   engine::Logger::instance().debug("Empty mod created: " + folder.toStdString());
   if (load_mods_from_game_cb_)
@@ -1009,16 +1040,28 @@ void ModActions::select_color_for_selected() {
   if (!color.isValid())
     return;
 
-  Settings::instance().set_previous_separator_color(color);
+  QStringList failed;
+  bool saved = false;
   const QString hex = color.name(QColor::HexArgb);
 
   for (const QString &id : ids) {
     const auto *mod = w_->mod_model_->find_mod(id);
     if (!mod || !mod->is_separator)
       continue;
-    write_separator_color_file(w_->mods_dir_path() / id.toStdString(), hex);
+    if (!write_separator_color_file(w_->mods_dir_path() / id.toStdString(), hex)) {
+      failed.append(id);
+      continue;
+    }
+    saved = true;
     w_->mod_model_->set_mod_color(id, color);
   }
+  if (saved)
+    Settings::instance().set_previous_separator_color(color);
+  if (!failed.isEmpty())
+    QMessageBox::warning(w_, QObject::tr("Set Color"),
+                         QObject::tr("Could not save the color for these separators. "
+                                     "Check their meta.ini files and permissions:\n%1")
+                             .arg(failed.join('\n')));
 }
 
 void ModActions::reset_color_for_selected() {
@@ -1026,14 +1069,22 @@ void ModActions::reset_color_for_selected() {
   if (ids.isEmpty())
     return;
 
+  QStringList failed;
   for (const QString &id : ids) {
     const auto *mod = w_->mod_model_->find_mod(id);
     if (!mod || !mod->is_separator)
       continue;
-    write_separator_color_file(w_->mods_dir_path() / id.toStdString(), QString());
+    if (!write_separator_color_file(w_->mods_dir_path() / id.toStdString(), QString())) {
+      failed.append(id);
+      continue;
+    }
     w_->mod_model_->clear_mod_color(id);
   }
-  Settings::instance().remove_previous_separator_color();
+  if (!failed.isEmpty())
+    QMessageBox::warning(w_, QObject::tr("Reset Color"),
+                         QObject::tr("Could not reset the color for these separators. "
+                                     "Check their meta.ini files and permissions:\n%1")
+                             .arg(failed.join('\n')));
 }
 
 // ---------------------------------------------------------------------------
@@ -1042,13 +1093,82 @@ void ModActions::reset_color_for_selected() {
 
 namespace {
 
-  // Folder mtime as epoch seconds (the [Mirror] sourceTimestamp). 0 on error.
-  int64_t folder_mtime_secs(const std::filesystem::path &dir) {
+  // Compare the actual snapshot, including empty directories. Only the
+  // top-level meta.ini is manager bookkeeping. A directory has no digest.
+  using MirrorTree = std::map<std::filesystem::path,
+                              std::pair<QByteArray, std::filesystem::perms>>;
+
+  bool plain_directory(const std::filesystem::path &path) {
     std::error_code ec;
-    auto mtime = std::filesystem::last_write_time(dir, ec);
+    return std::filesystem::is_directory(std::filesystem::symlink_status(path, ec)) &&
+           !ec && !QFileInfo(path).isJunction();
+  }
+
+  std::optional<MirrorTree> mirror_tree(const std::filesystem::path &root) {
+    namespace fs = std::filesystem;
+    MirrorTree tree;
+    std::error_code ec;
+    if (!plain_directory(root))
+      return std::nullopt;
+    tree[fs::path{}] = {{}, fs::status(root, ec).permissions()};
     if (ec)
-      return 0;
-    return engine::file_epoch_seconds(mtime);
+      return std::nullopt;
+    fs::recursive_directory_iterator it(root, ec), end;
+    for (; !ec && it != end; it.increment(ec)) {
+      const auto relative = it->path().lexically_relative(root);
+      const auto status = it->symlink_status(ec);
+      if (ec || (!fs::is_regular_file(status) && !fs::is_directory(status)))
+        return std::nullopt;
+      if (fs::is_directory(status)) {
+        if (QFileInfo(it->path()).isJunction())
+          return std::nullopt;
+        tree[relative] = {{}, status.permissions()};
+        continue;
+      }
+      if (relative == "meta.ini")
+        continue;
+
+      QFile file(it->path());
+      QCryptographicHash hash(QCryptographicHash::Sha256);
+      if (!file.open(QIODevice::ReadOnly) || !hash.addData(&file) ||
+          file.error() != QFileDevice::NoError)
+        return std::nullopt;
+      tree[relative] = {hash.result(), status.permissions()};
+    }
+    if (ec)
+      return std::nullopt;
+    return tree;
+  }
+
+  // Treat dangling links as occupied too. Never use an existing directory
+  // as the target of a rename, even when it is empty.
+  bool move_mirror(const std::filesystem::path &from,
+                   const std::filesystem::path &to) {
+    const auto ec = engine::rename_no_replace(from, to);
+    if (!ec)
+      return true;
+    engine::Logger::instance().warn("mirror_mod: cannot move " + from.string() +
+                                    " to " + to.string() + ": " +
+                                    ec.message());
+    return false;
+  }
+
+  bool read_mirror_meta(const std::filesystem::path &path, QByteArray &data) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const auto status = fs::symlink_status(path, ec);
+    if (status.type() == fs::file_type::not_found &&
+        (!ec || ec == std::errc::no_such_file_or_directory)) {
+      data.clear();
+      return true;
+    }
+    if (ec || !fs::is_regular_file(status))
+      return false;
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+      return false;
+    data = file.readAll();
+    return file.error() == QFileDevice::NoError && data.size() == file.size();
   }
 
 }  // namespace
@@ -1077,241 +1197,369 @@ void ModActions::set_action_status(const QString &text) {
     w_->status_bar_->set_status(text);
 }
 
-// Copy the external source folder into instance/mods/ and stamp [Mirror]
-// (sourcePath + source mtime) in BOTH the source meta and the backup meta:
-// the source copy drives the mirrored badge while the source is present,
-// the backup copy drives source-missing detection and the prune skip after
-// the source is gone. Re-mirroring compares the live source mtime against
-// the stored timestamp and refreshes the backup on mismatch.
-ModActions::MirrorResult ModActions::mirror_single(const QString &mod_id) {
-  const ModEntry *found = nullptr;
-  for (const auto &m : w_->mod_model_->mods()) {
-    if (m.id == mod_id) {
-      found = &m;
-      break;
-    }
+namespace {
+
+enum class MirrorResult { Mirrored, AlreadyMirrored, Removed, Absent, Failed };
+
+struct MirrorOutcome {
+  MirrorResult result = MirrorResult::Failed;
+  QString source;
+  QString recovery;
+};
+
+// Keep tracking in the instance backup. Only use the live external folder
+// resolved from the row or game, never a path supplied by backup metadata.
+MirrorResult mirror_single(const ModEntry &entry, const std::filesystem::path &mods_dir,
+                           const std::filesystem::path &game_mods, MirrorOutcome &out) {
+  const auto &mod_id = entry.id;
+  std::filesystem::path source(entry.content_dir.toStdString());
+  if (source.empty() || !plain_directory(source)) {
+    source.clear();
+    if (!game_mods.empty() && plain_directory(game_mods / mod_id.toStdString()))
+      source = game_mods / mod_id.toStdString();
   }
-  if (!found)
-    return MirrorResult::Failed;
-  const ModEntry entry = *found;
-  if (entry.is_separator || entry.is_overwrite || entry.is_merged ||
-      entry.is_game_native)
-    return MirrorResult::Failed;
-
-  const auto mods_dir = w_->mods_dir_path();
-  if (mods_dir.empty())
-    return MirrorResult::Failed;
-
-  const auto source = mirror_source_for(entry);
   if (source.empty()) {
     engine::Logger::instance().warn("mirror_mod: no live source for '" +
                                     mod_id.toStdString() + "'");
     return MirrorResult::Failed;
   }
 
-  const int64_t source_mtime = folder_mtime_secs(source);
-  const auto backup          = mods_dir / entry.id.toStdString();
+  namespace fs = std::filesystem;
+  const auto fail = [&](const std::string &reason) {
+    engine::Logger::instance().warn("mirror_mod: " + mod_id.toStdString() +
+                                    ": " + reason);
+    return MirrorResult::Failed;
+  };
+  const fs::path name(entry.id.toStdString());
 
-  // Already mirrored: compare the live source mtime to the stored
-  // timestamp (source meta first, backup meta as fallback for XML games
-  // whose source meta may be absent). Match + backup present = no-op.
-  if (entry.is_mirrored && source_mtime != 0) {
-    int64_t stored      = 0;
-    const auto src_meta = engine::ModMeta::load_file(source / "meta.ini");
-    if (src_meta.is_mirrored())
-      stored = src_meta.mirror_source_timestamp();
-    if (stored == 0) {
-      const auto bak_meta = engine::ModMeta::load(mods_dir, entry.id.toStdString());
-      if (bak_meta.is_mirrored())
-        stored = bak_meta.mirror_source_timestamp();
-    }
-    std::error_code ec;
-    if (stored == source_mtime && std::filesystem::is_directory(backup, ec))
-      return MirrorResult::AlreadyMirrored;
-  }
-
-  // Snapshot copy: drop any stale backup first so files deleted from the
-  // source vanish from the backup too.
   std::error_code ec;
-  std::filesystem::create_directories(mods_dir, ec);
-  if (ec) {
-    engine::Logger::instance().warn("mirror_mod: cannot create mods dir: " +
-                                    ec.message());
-    return MirrorResult::Failed;
+  const auto live = fs::canonical(source, ec);
+  if (ec)
+    return fail(ec.message());
+  const auto absolute = fs::absolute(mods_dir, ec);
+  if (ec)
+    return fail(ec.message());
+  const auto root = fs::weakly_canonical(absolute, ec);
+  if (ec)
+    return fail(ec.message());
+  const auto backup = root / name;
+  const auto relative = backup.lexically_relative(live);
+  const auto reverse = live.lexically_relative(backup);
+  if ((!relative.empty() && *relative.begin() != "..") ||
+      (!reverse.empty() && *reverse.begin() != ".."))
+    return fail("source and backup overlap");
+
+  const auto content = mirror_tree(live);
+  if (!content)
+    return fail("cannot verify source content");
+  std::optional<MirrorTree> snapshot;
+  const auto source_str = source.string();
+  out.source = QString::fromStdString(source_str);
+  QByteArray original;
+  engine::ModMeta meta;
+  if (!read_mirror_meta(source / "meta.ini", original) ||
+      !meta.parse(original.toStdString()))
+    return fail("cannot read source metadata");
+
+  fs::create_directories(root, ec);
+  if (ec)
+    return fail(ec.message());
+  const auto status = fs::symlink_status(backup, ec);
+  if (ec && ec != std::errc::no_such_file_or_directory)
+    return fail(ec.message());
+  const bool replacing = status.type() != fs::file_type::not_found;
+  QByteArray previous_data;
+  fs::path previous_source;
+  if (replacing) {
+    // The instance owns the entire root metadata file after creation.
+    // Parse it into the object we will stamp, including custom sections.
+    if (!plain_directory(backup) || fs::equivalent(backup, live, ec) || ec ||
+        !read_mirror_meta(backup / "meta.ini", previous_data) ||
+        !meta.parse(previous_data.toStdString()) || !meta.is_mirrored())
+      return fail("destination is not a verified mirror");
+    previous_source = meta.mirror_source_path();
+    if (!fs::equivalent(previous_source, live, ec) || ec)
+      return fail("destination is not a verified mirror of this source");
+    snapshot = mirror_tree(backup);
+    if (!snapshot)
+      return fail("cannot verify backup content");
+    if (*content == *snapshot)
+      return MirrorResult::AlreadyMirrored;
+  } else if (entry.is_mirrored) {
+    return fail("cannot refresh without the previous mirror metadata");
   }
-  std::filesystem::remove_all(backup, ec);
+
+  QTemporaryDir work(QFile(root / ".mirror-XXXXXX").fileName());
+  if (!work.isValid())
+    return fail(work.errorString().toStdString());
+  // A case alias or mount can defeat the lexical overlap check. Never
+  // recursively copy a source containing our staging directory.
+  for (auto parent = root;; parent = parent.parent_path()) {
+    if (fs::equivalent(parent, live, ec) || ec)
+      return fail("cannot verify separation of source and staging directory");
+    if (parent == parent.parent_path())
+      break;
+  }
+  const auto dir = QFile(work.path()).filesystemFileName();
+  const auto staged = dir / "new";
+  const auto old = dir / "previous";
+  // Copy only the verified entries. Never recursively expand a link that
+  // appeared after the scan. The root meta.ini is written separately.
+  for (const auto &[path, item] : *content) {
+    const auto from = path.empty() ? live : live / path;
+    const auto to = path.empty() ? staged : staged / path;
+    if (item.first.isEmpty()) {
+      if (!plain_directory(from) || !fs::create_directory(to, ec))
+        return fail("cannot stage directory");
+    } else if (!fs::is_regular_file(fs::symlink_status(from, ec)) || ec ||
+               !fs::copy_file(from, to, ec)) {
+      return fail("cannot stage file");
+    }
+  }
+  meta.set_mirror(source_str, 0);
+  const auto stamped = QByteArray::fromStdString(meta.serialize());
+  QByteArray current;
+  if (fs::symlink_status(staged / "meta.ini", ec).type() != fs::file_type::not_found ||
+      (ec && ec != std::errc::no_such_file_or_directory) ||
+      !meta.save_file(staged / "meta.ini"))
+    return fail("cannot stamp staged metadata");
+
   ec.clear();
-  std::filesystem::copy(source, backup,
-                        std::filesystem::copy_options::recursive |
-                            std::filesystem::copy_options::overwrite_existing,
-                        ec);
-  if (ec) {
-    engine::Logger::instance().warn("mirror_mod: copy failed for '" +
-                                    mod_id.toStdString() + "': " + ec.message());
+  // Directory creation can be affected by umask. Restore ordinary modes
+  // from leaves to root, then verify them along with the copied content.
+  for (auto it = content->rbegin(); it != content->rend(); ++it) {
+    const auto target = staged / it->first;
+    const auto status = fs::symlink_status(target, ec);
+    if (ec || (!fs::is_regular_file(status) && !plain_directory(target)))
+      return fail("unexpected staged entry");
+    const auto mode = it->second.second;
+    if (status.permissions() != mode) {
+      if ((mode & ~fs::perms::all) != fs::perms::none)
+        return fail("cannot restore special permissions");
+      fs::permissions(target, mode, fs::perm_options::replace, ec);
+      if (ec)
+        return fail(ec.message());
+    }
+  }
+  if (mirror_tree(staged) != content || mirror_tree(live) != content ||
+      !read_mirror_meta(staged / "meta.ini", current) || current != stamped ||
+      !read_mirror_meta(source / "meta.ini", current) || current != original)
+    return fail("snapshot verification failed");
+
+  const auto source_unchanged = [&]() {
+    return plain_directory(source) && fs::canonical(source, ec) == live && !ec &&
+           (!replacing || (fs::equivalent(previous_source, live, ec) && !ec));
+  };
+  if (!source_unchanged() ||
+      (replacing && (!plain_directory(backup) ||
+                     !read_mirror_meta(backup / "meta.ini", current) ||
+                     current != previous_data)))
+    return fail("source or mirror metadata changed during copy");
+
+  if (replacing && !move_mirror(backup, old))
     return MirrorResult::Failed;
+  // From here on automatic cleanup could destroy the only good snapshot.
+  work.setAutoRemove(false);
+  const auto rollback = [&]() {
+    if (replacing && !move_mirror(old, backup)) {
+      out.recovery = QFile(old).fileName();
+      return fail("rollback blocked: " + old.string());
+    }
+    if (!work.remove())
+      return fail("cannot clean up " + dir.string());
+    return MirrorResult::Failed;
+  };
+  // Copying may take a long time. Recheck what we actually moved before
+  // committing to delete it.
+  // Read metadata last so edits during the tree scan also force rollback.
+  if ((replacing && mirror_tree(old) != snapshot) || !source_unchanged() ||
+      !read_mirror_meta(source / "meta.ini", current) || current != original ||
+      !read_mirror_meta(staged / "meta.ini", current) || current != stamped ||
+      (replacing && (!plain_directory(old) ||
+                     !read_mirror_meta(old / "meta.ini", current) ||
+                     current != previous_data))) {
+    engine::Logger::instance().warn("mirror_mod: source or destination changed during copy");
+    return rollback();
   }
+  if (!move_mirror(staged, backup))
+    return rollback();
+  if (!work.remove())
+    engine::Logger::instance().warn("mirror_mod: cannot clean up " + dir.string());
 
-  // Stamp the marker in the source meta (the marker belongs to the source
-  // mod) and in the backup meta (drives source-missing UI + prune skip).
-  const std::string source_str = source.string();
-  {
-    auto src_meta = engine::ModMeta::load_file(source / "meta.ini");
-    src_meta.set_mirror(source_str, source_mtime);
-    if (!src_meta.save_file(source / "meta.ini"))
-      engine::Logger::instance().warn("mirror_mod: failed to stamp source meta for '" +
-                                      mod_id.toStdString() + "'");
-  }
-  {
-    auto bak_meta = engine::ModMeta::load(mods_dir, entry.id.toStdString());
-    bak_meta.set_mirror(source_str, source_mtime);
-    if (!bak_meta.save(mods_dir, entry.id.toStdString()))
-      engine::Logger::instance().warn("mirror_mod: failed to stamp backup meta for '" +
-                                      mod_id.toStdString() + "'");
-  }
-
-  w_->mod_model_->set_mirror_info(mod_id, true, false,
-                                  QString::fromStdString(source_str));
   engine::Logger::instance().info("mirror_mod: '" + mod_id.toStdString() +
                                   "' mirrored from " + source_str);
   return MirrorResult::Mirrored;
 }
 
-// Delete the instance backup and clear the source marker (when the source
-// still exists). The model row keeps pointing at the source.
-ModActions::MirrorResult ModActions::unmirror_single(const QString &mod_id) {
-  const ModEntry *found = nullptr;
-  for (const auto &m : w_->mod_model_->mods()) {
-    if (m.id == mod_id) {
-      found = &m;
-      break;
-    }
-  }
-  if (!found || !found->is_mirrored)
-    return MirrorResult::Failed;
-  const ModEntry entry = *found;
-
-  const auto mods_dir = w_->mods_dir_path();
-  if (mods_dir.empty())
-    return MirrorResult::Failed;
-
-  // The recorded source path (backup meta first, source meta as fallback),
-  // then the row's content_dir, for the marker cleanup below.
-  std::string stored_path;
-  {
-    const auto bak_meta = engine::ModMeta::load(mods_dir, entry.id.toStdString());
-    if (bak_meta.is_mirrored())
-      stored_path = bak_meta.mirror_source_path();
-  }
-  if (stored_path.empty() && !entry.content_dir.isEmpty()) {
-    std::error_code ec;
-    std::filesystem::path c(entry.content_dir.toStdString());
-    if (std::filesystem::exists(c, ec))
-      stored_path = c.string();
-  }
-
-  // Delete the backup copy (to the system trash, like mod removal).
+MirrorResult unmirror_single(const ModEntry &entry, const std::filesystem::path &mods_dir,
+                             const std::filesystem::path &game_mods) {
+  namespace fs = std::filesystem;
   const auto backup = mods_dir / entry.id.toStdString();
-  {
-    std::error_code ec;
-    if (std::filesystem::is_directory(backup, ec) && !engine::remove_path(backup)) {
-      engine::Logger::instance().warn("unmirror_mod: failed to remove backup for '" +
-                                      mod_id.toStdString() + "'");
+  std::error_code ec;
+  const auto status = fs::symlink_status(backup, ec);
+  const bool absent = status.type() == fs::file_type::not_found &&
+                      (!ec || ec == std::errc::no_such_file_or_directory);
+  const fs::path source(entry.mirror_source_path.toStdString());
+  QByteArray data;
+  if (!absent) {
+    engine::ModMeta meta;
+    if (ec || !plain_directory(backup) || source.empty() ||
+        !read_mirror_meta(backup / "meta.ini", data) ||
+        !meta.parse(data.toStdString()) || !meta.is_mirrored() ||
+        fs::path(meta.mirror_source_path()) != source ||
+        source.lexically_normal() == backup.lexically_normal())
       return MirrorResult::Failed;
-    }
+    if (fs::exists(source, ec) && fs::equivalent(source, backup, ec))
+      return MirrorResult::Failed;
+    if (ec || !engine::remove_path(backup) ||
+        fs::symlink_status(backup, ec).type() != fs::file_type::not_found ||
+        (ec && ec != std::errc::no_such_file_or_directory))
+      return MirrorResult::Failed;
   }
 
-  // Remove the [Mirror] section from the source meta when it still exists.
-  if (!stored_path.empty()) {
-    std::error_code ec;
-    std::filesystem::path src(stored_path);
-    if (std::filesystem::is_directory(src, ec)) {
-      auto src_meta = engine::ModMeta::load_file(src / "meta.ini");
-      if (src_meta.is_mirrored()) {
-        src_meta.clear_mirror();
-        if (!src_meta.save_file(src / "meta.ini"))
-          engine::Logger::instance().warn(
-              "unmirror_mod: failed to clear source marker for '" +
-              mod_id.toStdString() + "'");
+  // A legacy source marker can only be cleared in a known external folder.
+  if (!source.empty() && (source == fs::path(entry.content_dir.toStdString()) ||
+                          (!game_mods.empty() && source == game_mods / entry.id.toStdString())) &&
+      plain_directory(source)) {
+    engine::ModMeta legacy;
+    const auto path = source / "meta.ini";
+    if (!read_mirror_meta(path, data) || !legacy.parse(data.toStdString()))
+      return MirrorResult::Failed;
+    if (legacy.is_mirrored() && fs::path(legacy.mirror_source_path()) == source) {
+      legacy.clear_mirror();
+      if (!legacy.save_file(path))
+        return MirrorResult::Failed;
+    }
+  }
+  return absent ? MirrorResult::Absent : MirrorResult::Removed;
+}
+
+}  // namespace
+
+void ModActions::start_mirrors(const QStringList &ids, MirrorAction action) {
+  if (mirror_busy_) {
+    set_action_status(QObject::tr("A mirror operation is already running"));
+    return;
+  }
+  const auto mods_dir = w_->mods_dir_path();
+  const auto game_mods = w_->current_game_mods_dir();
+  QList<ModEntry> entries;
+  QList<QPersistentModelIndex> rows;
+  for (const auto &id : ids) {
+    const auto *entry = w_->mod_model_->find_mod(id);
+    if (!entry || entry->is_separator || entry->is_overwrite || entry->is_merged ||
+        entry->is_game_native || entry->is_mirrored != (action != MirrorAction::Create))
+      continue;
+    entries.append(*entry);
+    rows.append(QPersistentModelIndex(w_->mod_model_->index(w_->mod_model_->row_of(id), 0)));
+  }
+  if (entries.isEmpty() || mods_dir.empty()) {
+    set_action_status(QObject::tr("No eligible mods for this mirror operation"));
+    return;
+  }
+
+  mirror_busy_ = true;
+  set_action_status(QObject::tr("Processing %1 mirror backup(s)…").arg(entries.size()));
+  auto *watcher = new QFutureWatcher<MirrorOutcome>(&mirror_context_);
+  QObject::connect(watcher, &QFutureWatcher<MirrorOutcome>::resultReadyAt, watcher,
+                   [this, watcher, entries, rows, mods_dir, game_mods](int index) {
+    const auto outcome = watcher->resultAt(index);
+    if (!outcome.recovery.isEmpty())
+      QMessageBox::warning(w_, QObject::tr("Mirror recovery"),
+                           QObject::tr("Could not roll back the mirror. Check %1")
+                               .arg(outcome.recovery));
+    const auto &before = entries.at(index);
+    const auto &row = rows.at(index);
+    if (!row.isValid() || row.model() != w_->mod_model_ ||
+        w_->mods_dir_path() != mods_dir || w_->current_game_mods_dir() != game_mods ||
+        row.row() != w_->mod_model_->row_of(before.id))
+      return;
+    const auto *now = w_->mod_model_->find_mod(before.id);
+    if (!now || now->is_separator || now->is_overwrite || now->is_merged ||
+        now->is_game_native || now->content_dir != before.content_dir ||
+        now->is_mirrored != before.is_mirrored ||
+        now->mirror_source_path != before.mirror_source_path ||
+        now->mirror_source_missing != before.mirror_source_missing)
+      return;
+    if (outcome.result != MirrorResult::Failed) {
+      const bool mirrored = outcome.result == MirrorResult::Mirrored ||
+                            outcome.result == MirrorResult::AlreadyMirrored;
+      w_->mod_model_->set_mirror_info(before.id, mirrored, false, outcome.source);
+    }
+    set_action_status(QObject::tr("Processed %1 of %2 mirror backups")
+                          .arg(index + 1).arg(entries.size()));
+  });
+  QObject::connect(watcher, &QFutureWatcher<MirrorOutcome>::finished, watcher,
+                   [this, watcher, action, mods_dir, rows]() {
+    mirror_busy_ = false;
+    watcher->deleteLater();
+    if (w_->mods_dir_path() != mods_dir || !rows.first().isValid())
+      return;
+    int failed = 0, absent = 0;
+    for (int i = 0; i < watcher->future().resultCount(); ++i) {
+      const auto result = watcher->resultAt(i).result;
+      failed += result == MirrorResult::Failed;
+      absent += result == MirrorResult::Absent;
+    }
+    if (action == MirrorAction::Remove && rows.size() == 1) {
+      set_action_status(failed ? QObject::tr("Failed to remove mirror backup")
+                               : absent ? QObject::tr("Mirror backup already absent")
+                                        : QObject::tr("Mirror backup removed"));
+    } else if (action == MirrorAction::Remove) {
+      set_action_status(QObject::tr("Mirror backups removed %1, absent %2, failed %3")
+                            .arg(rows.size() - failed - absent).arg(absent).arg(failed));
+    } else if (rows.size() == 1 && !failed) {
+      set_action_status(watcher->resultAt(0).result == MirrorResult::AlreadyMirrored
+                            ? QObject::tr("Mirror backup already current")
+                            : QObject::tr("Mod mirrored to instance"));
+    } else {
+      set_action_status(QObject::tr("Mirror backups current %1, failed %2")
+                            .arg(rows.size() - failed).arg(failed));
+    }
+  });
+
+  auto promise = std::make_shared<QPromise<MirrorOutcome>>();
+  promise->start();
+  watcher->setFuture(promise->future());
+  QThreadPool::globalInstance()->start([promise, entries, mods_dir, game_mods, action]() {
+    for (const auto &entry : entries) {
+      MirrorOutcome outcome;
+      try {
+        const std::filesystem::path name(entry.id.toStdString());
+        if (!name.empty() && name == name.filename() && name != "." && name != ".." &&
+            !entry.id.contains(QChar::Null))
+          outcome.result = action == MirrorAction::Remove
+                               ? unmirror_single(entry, mods_dir, game_mods)
+                               : mirror_single(entry, mods_dir, game_mods, outcome);
+      } catch (const std::exception &error) {
+        engine::Logger::instance().warn(std::string("Mirror failed: ") + error.what());
       }
+      promise->addResult(outcome);
     }
-  }
-
-  w_->mod_model_->set_mirror_info(mod_id, false, false, {});
-  engine::Logger::instance().info("unmirror_mod: backup removed for '" +
-                                  mod_id.toStdString() + "'");
-  return MirrorResult::Mirrored;
+    promise->finish();
+  });
 }
 
 void ModActions::mirror_mod(const QString &mod_id) {
-  switch (mirror_single(mod_id)) {
-  case MirrorResult::Mirrored:
-    set_action_status(QObject::tr("Mod mirrored to instance"));
-    break;
-  case MirrorResult::AlreadyMirrored:
-    set_action_status(QObject::tr("Mod already mirrored to instance"));
-    break;
-  case MirrorResult::Failed:
-    set_action_status(QObject::tr("Failed to mirror mod to instance"));
-    break;
-  }
+  const auto *entry = w_->mod_model_->find_mod(mod_id);
+  start_mirrors({mod_id}, entry && entry->is_mirrored ? MirrorAction::Refresh
+                                                      : MirrorAction::Create);
 }
 
 void ModActions::unmirror_mod(const QString &mod_id) {
-  switch (unmirror_single(mod_id)) {
-  case MirrorResult::Mirrored:
-    set_action_status(QObject::tr("Mirror backup removed"));
-    break;
-  case MirrorResult::AlreadyMirrored:
-    set_action_status(QObject::tr("Mod is not mirrored"));
-    break;
-  case MirrorResult::Failed:
-    set_action_status(QObject::tr("Failed to remove mirror backup"));
-    break;
-  }
+  start_mirrors({mod_id}, MirrorAction::Remove);
 }
 
 void ModActions::mirror_selected_mods() {
-  int total = 0;
-  int done  = 0;
-  for (const QString &id : selected_mod_ids()) {
-    const auto *entry = w_->mod_model_->find_mod(id);
-    if (!entry)
-      continue;
-    if (entry->is_separator || entry->is_overwrite || entry->is_merged ||
-        entry->is_game_native || entry->is_mirrored)
-      continue;
-    ++total;
-    if (mirror_single(id) != MirrorResult::Failed)
-      ++done;
-  }
-  if (total == 0)
-    return;
-  if (done == total)
-    set_action_status(QObject::tr("%1 mod(s) mirrored to instance").arg(done));
-  else
-    set_action_status(QObject::tr("Mirrored %1 of %2 selected mods to instance")
-                          .arg(done)
-                          .arg(total));
+  start_mirrors(selected_mod_ids(), MirrorAction::Create);
+}
+
+void ModActions::refresh_selected_mirrors() {
+  start_mirrors(selected_mod_ids(), MirrorAction::Refresh);
 }
 
 void ModActions::unmirror_selected_mods() {
-  int total = 0;
-  int done  = 0;
-  for (const QString &id : selected_mod_ids()) {
-    const auto *entry = w_->mod_model_->find_mod(id);
-    if (!entry || !entry->is_mirrored)
-      continue;
-    ++total;
-    if (unmirror_single(id) != MirrorResult::Failed)
-      ++done;
-  }
-  if (total == 0)
-    return;
-  if (done == total)
-    set_action_status(QObject::tr("%1 mirror backup(s) removed").arg(done));
-  else
-    set_action_status(
-        QObject::tr("Removed %1 of %2 mirror backups").arg(done).arg(total));
+  start_mirrors(selected_mod_ids(), MirrorAction::Remove);
 }
 
 }  // namespace ui

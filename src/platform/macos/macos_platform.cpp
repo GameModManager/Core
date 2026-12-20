@@ -452,6 +452,11 @@ bool atomic_replace(const std::filesystem::path &from,
   return !ec;
 }
 
+std::size_t filename_limit(const std::filesystem::path &directory) {
+  const long limit = ::pathconf(directory.c_str(), _PC_NAME_MAX);
+  return limit > 0 ? static_cast<std::size_t>(limit) : 0;
+}
+
 std::error_code rename_no_replace(const std::filesystem::path &from,
                                   const std::filesystem::path &to) {
 #ifdef RENAME_EXCL

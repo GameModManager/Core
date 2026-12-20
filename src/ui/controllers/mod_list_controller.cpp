@@ -47,6 +47,7 @@
 #include <regex>
 #include <set>
 #include <sstream>
+#include <utility>
 
 #include "engine/events/event_bus.h"
 #include "engine/instance/instance.h"
@@ -2450,6 +2451,12 @@ void ModListController::focus_installed_mod(const std::string &folder_name) {
 }
 
 void ModListController::load_meta_for_mods() {
+  load_mod_metadata(w_->mod_model_->mods());
+}
+
+void ModListController::load_mod_metadata(QVector<ModEntry> mods) {
+  if (mods.isEmpty())
+    return;
   auto mods_dir = w_->mods_dir_path();
   if (mods_dir.empty())
     return;
@@ -2465,9 +2472,7 @@ void ModListController::load_meta_for_mods() {
   if (!w_->current_instance_root_.empty())
     cats = engine::Categories::load(w_->current_instance_root_);
 
-  auto mods = w_->mod_model_->mods();
-  for (int i = 0; i < mods.size(); ++i) {
-    const auto &mod = mods[i];
+  for (const auto &mod : std::as_const(mods)) {
     if (mod.is_separator || is_phantom_row(mod))
       continue;
 
@@ -2952,6 +2957,7 @@ void ModListController::launch_conflict_scan_batch(
     // early-return - the registry is cleared, follow-ups still run so the
     // Data tab (and any incremental install apply) empties.
     w_->last_conflict_registry_.clear();
+    conflict_paths_by_owner_.clear();
     for (auto &f : follow_ups)
       if (f)
         f();
@@ -3141,6 +3147,15 @@ void ModListController::apply_conflict_results(const ui::ConflictScanResult &res
   }
   w_->mod_model_->set_conflict_pairs(pairs);
   w_->last_conflict_registry_ = result.registry;
+  conflict_paths_by_owner_.clear();
+  for (const auto &[path, owners] : w_->last_conflict_registry_) {
+    for (const auto &entry : owners) {
+      auto &paths = conflict_paths_by_owner_[entry.first];
+      // The old membership scan emitted each path once, even for repeated owners.
+      if (paths.empty() || paths.back() != path)
+        paths.push_back(path);
+    }
+  }
 }
 
 void ModListController::reload_open_modinfo_dialog() {
@@ -3349,22 +3364,21 @@ ui::ModInfoData ModListController::build_mod_info_data(const ModEntry &mod) {
   data.mod_dir       = QDir(QString::fromStdString(mod_folder.string()));
   data.instance_root = QString::fromStdString(w_->current_instance_root_.string());
 
-  // Conflicts touching w_ mod (registry paths are mod-dir-relative, i.e.
-  // what ConflictEngine walked with w_ mod folder as the root).
-  for (const auto &[path, owners] : w_->last_conflict_registry_) {
-    bool is_owner = false;
-    for (const auto &[owner, _] : owners)
-      if (owner == mod.id.toStdString()) {
-        is_owner = true;
-        break;
-      }
-    if (!is_owner)
-      continue;
-    ui::ModInfoData::Owners owner_list;
-    owner_list.reserve(owners.size());
-    for (const auto &[owner, prio] : owners)
-      owner_list.emplace_back(QString::fromStdString(owner), prio);
-    data.conflicts.emplace_back(QString::fromStdString(path), std::move(owner_list));
+  // Settings can clear the registry independently. Resolve indexed paths
+  // against the live registry so a clear never leaves stale owner lists.
+  const auto indexed = conflict_paths_by_owner_.find(mod.id.toStdString());
+  if (!w_->last_conflict_registry_.empty() &&
+      indexed != conflict_paths_by_owner_.end()) {
+    for (const auto &path : indexed->second) {
+      const auto entry = w_->last_conflict_registry_.find(path);
+      if (entry == w_->last_conflict_registry_.end())
+        continue;
+      ui::ModInfoData::Owners owner_list;
+      owner_list.reserve(entry->second.size());
+      for (const auto &[owner, prio] : entry->second)
+        owner_list.emplace_back(QString::fromStdString(owner), prio);
+      data.conflicts.emplace_back(QString::fromStdString(path), std::move(owner_list));
+    }
   }
 
   // Persistence: the mod's in-folder meta.ini (mods/<id>/meta.ini,
@@ -3571,17 +3585,10 @@ int ModListController::mod_info_tab_for_column(int column) {
 }
 
 void ModListController::on_data_mod_info(const QString &mod_id, int initial_tab) {
-  ui::ModInfoData mod_data;
-  bool found = false;
-  for (const auto &mod : w_->mod_model_->mods()) {
-    if (mod.id == mod_id) {
-      mod_data = build_mod_info_data(mod);
-      found    = true;
-      break;
-    }
-  }
-  if (!found)
+  const auto *initial = w_->mod_model_->find_mod(mod_id);
+  if (!initial)
     return;
+  auto mod_data = build_mod_info_data(*initial);
 
   std::vector<std::pair<QString, bool>> nav_list;
   nav_list.reserve(w_->mod_model_->mods().size());
@@ -3592,23 +3599,22 @@ void ModListController::on_data_mod_info(const QString &mod_id, int initial_tab)
   ui::ModInfoDialog dlg(std::move(mod_data), std::move(nav_list),
                         static_cast<ui::ModInfoTabId>(initial_tab), w_);
   dlg.set_data_builder([this](const QString &id) -> ui::ModInfoData {
-    for (const auto &mod : w_->mod_model_->mods()) {
-      if (mod.id == id)
-        return build_mod_info_data(mod);
-    }
+    if (const auto *mod = w_->mod_model_->find_mod(id))
+      return build_mod_info_data(*mod);
     return {};
   });
   w_->modinfo_dialog_ = &dlg;
   dlg.exec();
   w_->modinfo_dialog_.clear();
-  // The dialog writes source metadata (Add Source, panel edits) straight to
-  // the sidecar, but the model's ModEntry snapshot predates those writes -
-  // without a re-sync the Source column icon/tooltip and the next dialog's
-  // fetch lambdas stay stale until the next startup scan (Workspace-xdld).
-  // Re-reading the sidecars pushes set_source_info + dataChanged, so the
-  // icon appears immediately. Idempotent: set_source_info only emits when
-  // something actually changed.
-  load_meta_for_mods();
+  // Snapshot only surviving edited rows before updating the model. Navigation
+  // and conflict reloads can both flush pending tab edits.
+  QVector<ModEntry> edited;
+  for (const auto &id : dlg.edited_mod_ids()) {
+    if (const auto *mod = w_->mod_model_->find_mod(id))
+      edited.push_back(*mod);
+  }
+  if (!edited.isEmpty())
+    load_mod_metadata(std::move(edited));
 }
 
 void ModListController::on_data_hide(const QString &file_path, const QString &mod_id,

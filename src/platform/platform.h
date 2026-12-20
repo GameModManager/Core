@@ -286,6 +286,9 @@ enum class ExclusiveWriteResult { Written, Exists, Failed };
 [[nodiscard]] bool atomic_replace(const std::filesystem::path &from,
                                   const std::filesystem::path &to);
 
+// Maximum filename length in native path units, or zero when unknown.
+[[nodiscard]] std::size_t filename_limit(const std::filesystem::path &directory);
+
 // Atomically rename a file or directory on the same filesystem. An existing
 // destination (even a dangling symlink) blocks the move. On failure, including
 // lack of native support, leave the source in place.
