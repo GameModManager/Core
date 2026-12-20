@@ -1,10 +1,14 @@
 #include "engine/instance/toml_utils.h"
 
+#include "engine/profile/safe_write_file.h"
+
 #include <cstdint>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <sstream>
 #include <unordered_map>
+#include <utility>
 
 namespace engine {
 
@@ -140,6 +144,50 @@ std::optional<toml::table> parse_instance_toml(const std::filesystem::path &path
   return tbl;
 }
 
+bool mutate_instance_toml(const std::filesystem::path &path,
+                          const std::function<void(toml::table &)> &edit) {
+  // A cached mtime and size cannot prove that the current bytes are readable
+  // or unchanged. Never replace a symlink (including a dangling one).
+  std::error_code ec;
+  const auto status = std::filesystem::symlink_status(path, ec);
+  toml::table table;
+  if (status.type() == std::filesystem::file_type::not_found) {
+    // safe_write_file would otherwise create a missing instance directory.
+    const auto parent = path.parent_path();
+    if (!parent.empty() && !std::filesystem::is_directory(parent, ec))
+      return false;
+  } else {
+    if (ec || !std::filesystem::is_regular_file(status))
+      return false;
+    const auto size = std::filesystem::file_size(path, ec);
+    if (ec || size > std::numeric_limits<std::streamsize>::max() ||
+        size > std::string{}.max_size())
+      return false;
+    // Replacing a file only needs directory permissions on POSIX. Require
+    // write access to the existing settings too, without truncating them.
+    std::fstream in(path, std::ios::in | std::ios::out | std::ios::binary);
+    if (!in)
+      return false;
+    std::string content(size, '\0');
+    if (!in.read(content.data(), static_cast<std::streamsize>(size)) ||
+        in.peek() != std::char_traits<char>::eof() || in.bad())
+      return false;
+    auto parsed = parse_instance_toml_content(content);
+    if (!parsed)
+      return false;
+    table = std::move(*parsed);
+  }
+
+  edit(table);
+  const auto content = serialize_instance_toml(table);
+  if (content.empty())
+    return false;
+  const bool ok = profile::safe_write_file(path, content);
+  // A directory sync can fail after the replacement has already happened.
+  invalidate_instance_toml_cache(path);
+  return ok;
+}
+
 void invalidate_instance_toml_cache(const std::filesystem::path &path) {
   std::lock_guard<std::mutex> lock(toml_cache_mutex());
   toml_cache().erase(toml_cache_key(path));
@@ -154,7 +202,7 @@ std::string serialize_instance_toml(const toml::table &tbl) {
   std::ostringstream ss;
   ss << toml::toml_formatter(tbl);
   ss << '\n';
-  return ss.str();
+  return ss ? ss.str() : std::string{};
 }
 
 }  // namespace engine

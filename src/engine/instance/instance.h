@@ -149,7 +149,7 @@ public:
   // Surgically set/replace a single string key in instance.toml without
   // touching any other keys (the file also holds app-owned sections like
   // `executables`, so a full rewrite would clobber them). Removes the key
-  // when `value` is empty. Returns false on I/O failure.
+  // when `value` is empty. Returns false on parse or I/O failure.
   bool write_key(const std::string &key, const std::string &value) const;
 
   bool create_directories() const;

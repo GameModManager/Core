@@ -3,6 +3,7 @@
 #include <toml++/toml.hpp>
 
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
 
@@ -20,6 +21,11 @@ parse_instance_toml(const std::filesystem::path &path);
 // Content overload (tests, in-memory callers).
 [[nodiscard]] std::optional<toml::table>
 parse_instance_toml_content(const std::string &content);
+
+// Read fresh bytes, apply the edit, and atomically replace instance.toml.
+// Only a missing file starts empty. Read, parse and save failures return false.
+[[nodiscard]] bool mutate_instance_toml(const std::filesystem::path &path,
+                                        const std::function<void(toml::table &)> &edit);
 
 // Drop the cached parse for `path`, if any. Every instance.toml writer must
 // call this after a successful write: the path-keyed cache below is
