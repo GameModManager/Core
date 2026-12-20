@@ -9,12 +9,15 @@
 #include <cstdint>
 #include <deque>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <vector>
 
+#include "engine/modpack/ini_edits.h"
 #include "engine/modpack/model.h"
 #include "engine/mod/model/mod.h"
 
+class QCheckBox;
 class QListWidget;
 class QListWidgetItem;
 class QPushButton;
@@ -84,6 +87,9 @@ public:
   // user can still Browse over whatever was seeded.
   void set_paths(const QString &instance_root, const QString &mods_dir,
                  const QString &downloads_dir, const QString &profile_path);
+
+  // Provided separately by the instance chooser, never by editable path fields.
+  void set_ini_profile(const std::filesystem::path &directory);
 
 private:
   struct StepState {
@@ -162,7 +168,16 @@ private:
 
   // Steps 3/4/5/7: persisted user decisions.
   QMap<QString, QStringList> choice_selections_;  // group id -> mod ids
-  QMap<QString, bool> ini_enabled_;               // tweak id -> enabled
+  QMap<QString, bool> ini_enabled_;  // normalized target::tweak id -> enabled
+  struct IniRow {
+    QCheckBox *save = nullptr;
+    QLabel *status = nullptr;
+    std::vector<QCheckBox *> tweaks;
+    std::optional<engine::modpack::ProfileIni> preview;
+  };
+  std::vector<IniRow> ini_rows_;  // parallel to pack_.ini_edits
+  QPushButton *save_ini_only_ = nullptr;
+  bool save_selected_inis();
   QMap<QString, QString>
       download_status_;  // mod id -> pending|downloading|downloaded|failed|skipped
   QMap<QString, bool> patch_allowed_;  // patch key -> allowed

@@ -1592,6 +1592,8 @@ void SettingsController::import_modpack(const QString &preset_file) {
     return;
   if (select_dialog.mode() == ModpackInstanceDialog::Mode::Append) {
     const auto folder = select_dialog.selected_folder();
+    if (folder.empty())
+      return;
     const auto root = engine::resolve_instance_path(folder);
     if (root.empty() || !root.is_absolute()) {
       QMessageBox::warning(w_, tr("Install Modpack"),
@@ -1746,6 +1748,18 @@ void SettingsController::install_pack_into(engine::gmmpack::Gmmpack pack,
       QString::fromStdString(target.path_for(engine::InstanceKind::Mods).string()),
       QString::fromStdString(target.path_for(engine::InstanceKind::Downloads).string()),
       QString::fromStdString(target.path_for(engine::InstanceKind::Profiles).string()));
+  // The paths page names the profiles container, not a profile. Only
+  // bind an actual selected profile of this verified append destination.
+  if (!create_new && target.info().root.is_absolute() && !target.info().game_id.empty() &&
+      target.info().game_id == wizard.pack().manifest.info.gmm_game_id) {
+    const bool current = target.info().root == w_->current_instance_root_;
+    const auto &name = current ? w_->current_profile_name_ : target.info().active_profile;
+    const auto profiles = target.path_for(engine::InstanceKind::Profiles);
+    if (profiles.is_absolute() && !name.empty() && name != "." && name != ".." &&
+        name.find_first_of("/\\:\0", 0, 4) == std::string::npos &&
+        (!current || profiles == w_->profiles_dir_path()))
+      wizard.set_ini_profile(profiles / name);
+  }
   wizard.exec();
 }
 

@@ -13,11 +13,11 @@
 //
 // Matching is ASCII case-insensitive for target paths, sections, and keys.
 // The engine is source-agnostic: it never interprets mod ids, it only
-// compares them. Qt-free; persists no state itself - the caller owns the
-// AppliedEdit vector (see applied_state_to_json()) and passes it back to
-// apply/retract.
+// compares them. The Qt-free text operations take and return AppliedEdit
+// records. The profile helpers persist these alongside per-file choices.
 
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -118,6 +118,27 @@ struct IniDirLoad {
   std::vector<IniEditFile> files;
   std::vector<std::string> errors;  // "file: reason"
 };
+
+[[nodiscard]] std::string normalize_ini_target(const std::string &target);
+[[nodiscard]] std::string ini_tweak_key(const std::string &target,
+                                        const std::string &id);
+
+// Bound to one existing INI directly in an existing profile. The stamp
+// covers both the file and its undo record at the time choices were shown.
+struct ProfileIni {
+  std::filesystem::path path;
+  std::string stamp;
+  std::map<std::string, bool> choices;
+};
+
+[[nodiscard]] std::optional<ProfileIni>
+load_profile_ini(const std::filesystem::path &directory, const std::string &pack_id,
+                 const IniEditFile &file, std::string &error);
+
+// Caller serializes profile writers. Empty error means both writes succeeded.
+[[nodiscard]] bool save_profile_ini(const ProfileIni &preview, const std::string &pack_id,
+                                    int revision, const IniEditFile &file,
+                                    size_t &skipped, std::string &error);
 
 // Parse one tweak's plain INI text into key/value edits. Blank lines and
 // ;/# comments are skipped; values use the same trailing-comment rule as the

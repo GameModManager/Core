@@ -1,10 +1,15 @@
 #include "engine/modpack/ini_edits.h"
 
+#include "engine/modpack/gmmpack/sha256.h"
+#include "engine/profile/safe_write_file.h"
+
 #include <algorithm>
 #include <cctype>
 #include <fstream>
 #include <map>
+#include <set>
 #include <sstream>
+#include <stdexcept>
 #include <utility>
 
 #include <nlohmann/json.hpp>
@@ -102,6 +107,7 @@ namespace {
   struct DocLine {
     enum class Kind { Blank, Comment, Section, Key, Other };
     Kind kind = Kind::Other;
+    std::string ending;   // exact original line ending, possibly empty
     std::string text;     // raw line (no EOL)
     std::string section;  // for Key: enclosing section, raw casing
     std::string lhs;      // for Key: raw text before '=' (key + spacing)
@@ -155,19 +161,17 @@ namespace {
       doc.lines.push_back(std::move(line));
       cur.clear();
     };
-    for (size_t i = 0; i < text.size(); ++i) {
-      if (text[i] == '\r' && i + 1 < text.size() && text[i + 1] == '\n')
-        continue;  // CRLF pair handled at '\n'
-      if (text[i] == '\n') {
-        flush();
-      } else {
-        cur.push_back(text[i]);
-      }
-    }
-    // A trailing newline terminates the last line; leftover text without a
-    // terminator is still a line (missing final EOL is preserved as-is).
-    if (!cur.empty() || (!text.empty() && text.back() == '\n'))
+    for (size_t begin = 0; begin < text.size();) {
+      const auto end = text.find('\n', begin);
+      const bool crlf = end != std::string::npos && end > begin && text[end - 1] == '\r';
+      const auto length = end == std::string::npos ? end : end - begin - (crlf ? 1 : 0);
+      cur = text.substr(begin, length);
       flush();
+      if (end == std::string::npos)
+        break;
+      doc.lines.back().ending = crlf ? kEolCrlf : kEolLf;
+      begin = end + 1;
+    }
     return doc;
   }
 
@@ -175,7 +179,7 @@ namespace {
     std::string out;
     for (const auto &line : doc.lines) {
       out += line.text;
-      out += doc.eol;
+      out += line.ending;
     }
     return out;
   }
@@ -201,22 +205,16 @@ namespace {
 
   void set_key_line(DocLine &line, const std::string &value) {
     // Keep the original "key = " prefix and trailing comment, swap the value.
-    std::string text = line.lhs + "=" + value;
-    if (!line.comment.empty()) {
-      if (!value.empty() && text.back() != ' ' && text.back() != '\t')
-        text += ' ';
-      text += line.comment;
-    }
-    // Re-derive the cached fields from the new text.
-    const size_t eq = text.find('=');
-    std::string rhs = text.substr(eq + 1);
-    line.comment.clear();
-    if (const size_t c = comment_pos(rhs); c != std::string::npos) {
-      line.comment = rhs.substr(c);
-      rhs          = rhs.substr(0, c);
-    }
-    line.value = trim(rhs);
-    line.text  = std::move(text);
+    const auto start = line.lhs.size() + 1;
+    const auto end = line.text.size() - line.comment.size();
+    size_t pos = start;
+    while (pos < end && std::isspace(static_cast<unsigned char>(line.text[pos])))
+      ++pos;
+    std::string replacement = value;
+    if (!line.comment.empty() && pos == end && !value.empty())
+      replacement += ' ';
+    line.text.replace(pos, line.value.size(), replacement);
+    line.value = value;
   }
 
   // Insert "key=value" at the end of section (before the next section header
@@ -229,14 +227,13 @@ namespace {
     for (size_t i = 0; i < doc.lines.size(); ++i) {
       if (doc.lines[i].kind != DocLine::Kind::Section)
         continue;
-      const std::string t    = doc.lines[i].text;
+      const std::string t    = trim(doc.lines[i].text);
       const std::string name = trim(t.substr(1, t.size() - 2));
       if (norm_token(name) == want) {
-        header    = i;
-        insert_at = i + 1;  // last matching section wins
-      } else if (header != std::string::npos) {
-        insert_at = i;  // next section after the last match
-        break;
+        header = i;
+        insert_at = doc.lines.size();
+      } else if (header != std::string::npos && insert_at == doc.lines.size()) {
+        insert_at = i;
       }
     }
     DocLine line;
@@ -245,13 +242,21 @@ namespace {
     line.lhs     = key;
     line.value   = value;
     line.text    = make_key_line(key, value);
+    line.ending  = doc.eol;
+    if (insert_at == doc.lines.size() && !doc.lines.empty() &&
+        doc.lines.back().ending.empty()) {
+      doc.lines.back().ending = doc.eol;
+      line.ending.clear();
+    }
     if (header == std::string::npos) {
       if (!doc.lines.empty()) {
         DocLine blank;
+        blank.ending = doc.eol;
         blank.kind = DocLine::Kind::Blank;
         doc.lines.push_back(blank);
       }
       DocLine hdr;
+      hdr.ending = doc.eol;
       hdr.kind = DocLine::Kind::Section;
       hdr.text = "[" + section + "]";
       doc.lines.push_back(hdr);
@@ -285,6 +290,10 @@ namespace {
       }
       if (rec.had_prior) {
         set_key_line(doc.lines[at], rec.prior_value);
+      } else if (!doc.lines[at].comment.empty()) {
+        // Keep a comment the user attached to a key we inserted.
+        doc.lines[at].text = doc.lines[at].comment;
+        doc.lines[at].kind = DocLine::Kind::Comment;
       } else {
         doc.lines.erase(doc.lines.begin() + at);
       }
@@ -294,6 +303,14 @@ namespace {
   }
 
 }  // namespace
+
+std::string normalize_ini_target(const std::string &target) {
+  return norm_path(target);
+}
+
+std::string ini_tweak_key(const std::string &target, const std::string &id) {
+  return norm_path(target) + "::" + id;
+}
 
 std::optional<std::vector<IniEdit>>
 parse_ini_content(const std::string &content, std::string *error,
@@ -734,6 +751,300 @@ std::vector<AppliedEdit> applied_state_from_json(const std::string &json_text,
     ++idx;
   }
   return out;
+}
+
+namespace {
+
+  namespace fs = std::filesystem;
+  using Json = nlohmann::json;
+  using Key = std::pair<std::string, std::string>;
+  using gmmpack::sha256_hex;
+
+  // There is no game-specific path mapping here. Only a unique, already
+  // present profile INI can be selected. Never join a manifest path to disk.
+  fs::path profile_target(const fs::path &directory, const std::string &name) {
+    const auto target = norm_path(name);
+    if (!directory.is_absolute() || directory.lexically_normal() != directory ||
+        !fs::is_directory(fs::symlink_status(directory)) ||
+        fs::canonical(directory) != directory ||
+        !fs::is_regular_file(fs::symlink_status(directory / "settings.ini")) ||
+        name != trim(name) || target.size() <= 4 || !target.ends_with(".ini") ||
+        target.front() == '.' || target.find_first_of("/:") != std::string::npos ||
+        target == "settings.ini" || target == "initweaks.ini" || target == "savepath.ini" ||
+        target == "desktop.ini" || target == "meta.ini" ||
+        std::any_of(name.begin(), name.end(), [](unsigned char c) { return c < 32; }))
+      throw std::runtime_error("Not an eligible profile INI");
+
+    fs::path match;
+    for (const auto &entry : fs::directory_iterator(directory)) {
+      if (lower(entry.path().filename().string()) != target)
+        continue;
+      if (!match.empty())
+        throw std::runtime_error("Ambiguous INI filename");
+      match = entry.path();
+    }
+    if (match.empty())
+      throw std::runtime_error("INI not found in the selected profile");
+    return match;
+  }
+
+  constexpr size_t max_ini_bytes = 8 * 1024 * 1024;
+  constexpr size_t max_state_bytes = 32 * 1024 * 1024;
+
+  std::string read_regular(const fs::path &path, size_t limit) {
+    if (!fs::is_regular_file(fs::symlink_status(path)) || fs::hard_link_count(path) != 1 ||
+        fs::canonical(path) != path)
+      throw std::runtime_error("Unsafe INI or undo file");
+    const auto size = fs::file_size(path);
+    if (size > limit)
+      throw std::runtime_error("Oversized INI or undo file");
+    std::ifstream in(path, std::ios::binary);
+    std::string bytes(static_cast<size_t>(size), '\0');
+    if (!in.read(bytes.data(), static_cast<std::streamsize>(size)) ||
+        in.peek() != std::char_traits<char>::eof() || in.bad())
+      throw std::runtime_error("Could not read the complete INI or undo file");
+    return bytes;
+  }
+
+  void check_document(const std::string &text) {
+    if (text.find('\0') != std::string::npos || text.starts_with("\xef\xbb\xbf"))
+      throw std::runtime_error("Unsupported INI encoding");
+    // parse_doc stores several strings per line. A byte limit alone
+    // doesn't bound expansion of a file made mostly of blank lines.
+    if (std::count(text.begin(), text.end(), '\n') > 100000)
+      throw std::runtime_error("Too many INI lines");
+    std::set<Key> keys;
+    const auto doc = parse_doc(text);
+    for (const auto &line : doc.lines) {
+      if (line.kind == DocLine::Kind::Other || line.text.find('\r') != std::string::npos ||
+          (line.kind == DocLine::Kind::Section &&
+           classify_ini_line(line.text).section_name.empty()) ||
+          (line.kind == DocLine::Kind::Key &&
+           !keys.emplace(norm_token(line.section), norm_token(line.lhs)).second))
+        throw std::runtime_error("Ambiguous INI syntax or duplicate key");
+    }
+  }
+
+  struct Snapshot {
+    ProfileIni preview;
+    fs::path record;
+    std::string text;
+    Json state;
+    std::map<std::string, std::map<std::string, bool>> choices_by_pack;
+    std::vector<AppliedEdit> applied;
+  };
+
+  Snapshot snapshot(const fs::path &directory, const std::string &pack_id,
+                    const IniEditFile &file) {
+    const auto target = norm_path(file.target_file);
+    Snapshot snap;
+    snap.preview.path = profile_target(directory, file.target_file);
+    snap.record = directory / (".gmm-pack-ini-" + sha256_hex(target) + ".json");
+    snap.text = read_regular(snap.preview.path, max_ini_bytes);
+    check_document(snap.text);
+    std::set<std::string> ids;
+    if (trim(pack_id).empty() || file.tweaks.empty())
+      throw std::runtime_error("Missing pack or tweak identity");
+    for (const auto &t : file.tweaks) {
+      if (trim(t.id).empty() || !ids.insert(t.id).second || t.content.size() > max_ini_bytes)
+        throw std::runtime_error("Invalid or duplicate INI tweak");
+      check_document(t.content);
+      const auto edits = parse_ini_content(t.content);
+      if (!edits || edits->empty())
+        throw std::runtime_error("Invalid INI tweak content");
+    }
+
+    const auto hash = sha256_hex(snap.text);
+    const bool present = fs::exists(fs::symlink_status(snap.record));
+    const std::string raw = present ? read_regular(snap.record, max_state_bytes) : "";
+    snap.preview.stamp = hash + (present ? sha256_hex(raw) : "absent");
+    if (!present)
+      return snap;
+
+    Json state = Json::parse(raw);
+    // An interrupted replacement is recoverable only if the file still
+    // matches exactly one side of the journal. Otherwise leave both alone.
+    if (state.contains("pending")) {
+      const auto &pending = state.at("pending");
+      if (pending.at("after") == hash)
+        snap.state = pending.at("next");
+      else if (pending.at("before") == hash)
+        snap.state = pending.at("previous");
+      else
+        throw std::runtime_error("INI changed during an interrupted save");
+      if (snap.state.is_null() && pending.at("before") == hash)
+        return snap;
+    } else {
+      snap.state = std::move(state);
+    }
+    const auto &saved = snap.state;
+    if (saved.at("version") != 1 || saved.at("target") != target ||
+        !saved.at("packId").is_string() || !saved.at("revision").is_number_integer() ||
+        !saved.at("writtenHash").is_string() || !saved.contains("original") ||
+        !saved.at("choices").is_object())
+      throw std::runtime_error("Incompatible INI undo file");
+    saved.at("choices").get_to(snap.choices_by_pack);
+    snap.preview.choices = snap.choices_by_pack[pack_id];
+    std::string error;
+    snap.applied = applied_state_from_json(saved.at("applied").dump(), &error);
+    if (!error.empty())
+      throw std::runtime_error("Invalid INI undo file");
+    // A file has a single writer until its last owned key is retracted.
+    // Inactive packs keep their choices, never another pack's undo rights.
+    if (!snap.applied.empty() && saved.at("packId") != pack_id)
+      throw std::runtime_error("Another pack owns this INI");
+    std::set<Key> keys;
+    for (const auto &r : snap.applied) {
+      if (norm_path(r.target_file) != target || !r.tweak_id ||
+          !snap.preview.choices.at(*r.tweak_id) || trim(r.key).empty() ||
+          trim(r.section).empty() ||
+          !keys.emplace(norm_token(r.section), norm_token(r.key)).second ||
+          r.prior_value.find_first_of("\r\n\0", 0, 3) != std::string::npos ||
+          r.applied_value.find_first_of("\r\n\0", 0, 3) != std::string::npos)
+        throw std::runtime_error("Invalid INI undo entry");
+      if (!ids.contains(*r.tweak_id))
+        throw std::runtime_error("Reopen the original pack to undo missing tweaks first");
+    }
+    return snap;
+  }
+
+}  // namespace
+
+std::optional<ProfileIni> load_profile_ini(const fs::path &directory,
+                                           const std::string &pack_id,
+                                           const IniEditFile &file, std::string &error) {
+  try {
+    error.clear();
+    return snapshot(directory, pack_id, file).preview;
+  } catch (const std::exception &e) {
+    error = e.what();
+    return std::nullopt;
+  }
+}
+
+bool save_profile_ini(const ProfileIni &preview, const std::string &pack_id,
+                      int revision, const IniEditFile &file, size_t &skipped,
+                      std::string &error) {
+  try {
+    error.clear();
+    skipped = 0;
+    auto snap = snapshot(preview.path.parent_path(), pack_id, file);
+    if (preview.path != snap.preview.path || preview.stamp != snap.preview.stamp)
+      throw std::runtime_error("INI or undo file changed. Reopen to review it again");
+
+    auto selected = file;
+    auto &choices = snap.choices_by_pack[pack_id];
+    for (auto &tweak : selected.tweaks) {
+      if (tweak.status == TweakStatus::Required)
+        tweak.enabled = true;
+      choices[tweak.id] = tweak.enabled;
+    }
+    auto targets = merge_ini_edits({selected});
+    MergedTarget desired{file.target_file, {}, {}};
+    if (!targets.empty())
+      desired = std::move(targets.front());
+
+    // A surviving writer takes over the original prior value, even if a
+    // different tweak used to win. Never re-add deleted keys or adopt a
+    // user's new value as ours merely because a new winner wants it too.
+    std::map<Key, const IniEdit *> wanted;
+    for (const auto &e : desired.edits)
+      wanted.emplace(Key{norm_token(e.section), norm_token(e.key)}, &e);
+    const auto doc = parse_doc(snap.text);
+    std::set<Key> drift;
+    std::vector<AppliedEdit> keep;
+    std::map<std::string, std::vector<AppliedEdit>> retract;
+    for (const auto &r : snap.applied) {
+      const Key key{norm_token(r.section), norm_token(r.key)};
+      const auto at = find_key(doc, r.section, r.key);
+      const bool changed = at == std::string::npos || doc.lines[at].value != r.applied_value;
+      if (changed)
+        drift.insert(key);
+      if (!wanted.count(key)) {
+        retract[*r.tweak_id].push_back(r);
+      } else {
+        auto record = r;
+        if (changed) {
+          // Carry the guard with the surviving tweak until it too is disabled.
+          record.tweak_id = wanted.at(key)->tweak_id;
+          record.source_mod_id = wanted.at(key)->source_mod_id;
+        }
+        keep.push_back(std::move(record));
+      }
+    }
+    skipped = drift.size();
+    std::erase_if(desired.edits, [&](const IniEdit &e) {
+      return drift.count({norm_token(e.section), norm_token(e.key)}) != 0;
+    });
+    std::string text = snap.text;
+    for (const auto &[id, entries] : retract)
+      text = retract_ini_tweak(text, entries, id).text;
+    auto result = apply_ini_edits(text, desired, keep);
+    if (result.text.size() > max_ini_bytes)
+      throw std::runtime_error("Resulting INI is too large");
+    // Key undo intentionally leaves unrelated structure intact. When the
+    // last tweak goes away, remove any appended empty headers and separator
+    // newline only if that restores the exact original bytes. A user edit
+    // anywhere in the file permanently disables this optional cleanup.
+    Json original;
+    if (snap.applied.empty()) {
+      original = {{"size", snap.text.size()}, {"hash", sha256_hex(snap.text)}};
+    } else if (snap.state.at("writtenHash") == sha256_hex(snap.text)) {
+      original = snap.state.at("original");
+    }
+    if (result.applied.empty() && !original.is_null()) {
+      const auto size = original.at("size").get<size_t>();
+      if (size < result.text.size() &&
+          sha256_hex(result.text.substr(0, size)) == original.at("hash").get<std::string>()) {
+        const auto suffix = parse_doc(result.text.substr(size));
+        if (std::all_of(suffix.lines.begin(), suffix.lines.end(), [](const DocLine &line) {
+              return line.kind == DocLine::Kind::Blank || line.kind == DocLine::Kind::Section;
+            }))
+          result.text.resize(size);
+      }
+    }
+    check_document(result.text);
+    Json next = {{"version", 1}, {"packId", pack_id}, {"revision", revision},
+                 {"target", norm_path(file.target_file)}, {"choices", snap.choices_by_pack},
+                 {"original", original}, {"writtenHash", sha256_hex(result.text)},
+                 {"applied", Json::parse(applied_state_to_json(result.applied))}};
+    const auto committed = next.dump(2);
+    if (committed.size() > max_state_bytes)
+      throw std::runtime_error("Undo record is too large");
+
+    // Recheck after merging as well as at the beginning of the save. Do
+    // not replace a record changed by another writer since confirmation.
+    const auto record_stamp = [&]() -> std::string {
+      if (!fs::exists(fs::symlink_status(snap.record)))
+        return "absent";
+      return sha256_hex(read_regular(snap.record, max_state_bytes));
+    };
+    auto expected = record_stamp();
+    if (sha256_hex(snap.text) + expected != preview.stamp ||
+        read_regular(preview.path, max_ini_bytes) != snap.text)
+      throw std::runtime_error("INI or undo record changed during save");
+    if (snap.text != result.text) {
+      Json pending = {{"before", sha256_hex(snap.text)}, {"after", sha256_hex(result.text)},
+                      {"previous", snap.state}, {"next", next}};
+      const auto journal = Json{{"pending", pending}}.dump();
+      if (journal.size() > max_state_bytes || !profile::safe_write_file(snap.record, journal))
+        throw std::runtime_error("Could not prepare INI undo record");
+      expected = sha256_hex(journal);
+      if (record_stamp() != expected ||
+          profile_target(preview.path.parent_path(), file.target_file) != preview.path ||
+          read_regular(preview.path, max_ini_bytes) != snap.text ||
+          !profile::safe_write_file(preview.path, result.text))
+        throw std::runtime_error("Could not confirm INI replacement. Undo journal retained");
+    }
+    if (read_regular(preview.path, max_ini_bytes) != result.text ||
+        record_stamp() != expected ||
+        !profile::safe_write_file(snap.record, committed))
+      throw std::runtime_error("Could not confirm undo record. Reopen before retrying");
+    return true;
+  } catch (const std::exception &e) {
+    error = e.what();
+    return false;
+  }
 }
 
 }  // namespace engine::modpack
