@@ -261,8 +261,12 @@ generate_backup_name(const std::filesystem::path &mod_dir);
 
 // Copy a mod (never another backup) through a scanner-excluded sibling.
 // Publish only after all regular files and directories have been copied.
-// Links and special entries fail the backup.
+// Preserve links as links. Special entries fail the backup. A synthetic
+// disable sentinel marks previously enabled copies until restoration.
 [[nodiscard]] ModBackupResult create_mod_backup(const std::filesystem::path &mod_dir);
+[[nodiscard]] ModBackupResult
+create_mod_backup(const std::filesystem::path &mod_dir,
+                   const std::string &disable_file);
 
 // The mod name a backup directory restores INTO: "SkyUI_backup2" -> "SkyUI",
 // "SkyUI_backup" -> "SkyUI". Empty when `name` is not a backup directory at
@@ -282,5 +286,19 @@ generate_backup_name(const std::filesystem::path &mod_dir);
 restore_mod_backup(const std::filesystem::path &mods_dir,
                    const std::filesystem::path &backup_dir,
                    const std::string &restored_name);
+[[nodiscard]] ModBackupResult
+restore_mod_backup(const std::filesystem::path &mods_dir,
+                   const std::filesystem::path &backup_dir,
+                   const std::string &restored_name,
+                   const std::string &disable_file);
+
+// Interactive callers confirm the captured destination. The overloads above
+// authorize the destination as observed at entry for unattended restores.
+[[nodiscard]] ModBackupResult
+restore_mod_backup(const std::filesystem::path &mods_dir,
+                   const std::filesystem::path &backup_dir,
+                   const std::string &restored_name,
+                   const std::string &disable_file,
+                   const std::function<bool()> &confirm_overwrite);
 
 }  // namespace engine::backup

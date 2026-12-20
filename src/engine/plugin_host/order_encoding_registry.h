@@ -2,6 +2,8 @@
 
 #include <cstddef>
 #include <filesystem>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -30,7 +32,8 @@ public:
   void register_provider(const std::string &game_id, GmmOrderEncodingFnV2 fn,
                          void *user_data, const std::string &plugin_path);
 
-  // Get the provider for a game (or nullptr if none registered).
+  // Borrowed metadata snapshot until the next lookup on this thread.
+  // Use the registry operations below to invoke callbacks safely during unload.
   [[nodiscard]] const OrderEncodingProvider *
   get_provider(const std::string &game_id) const;
 
@@ -49,6 +52,9 @@ public:
 private:
   OrderEncodingRegistry() = default;
 
+  std::optional<OrderEncodingProvider> snapshot(const std::string &game_id) const;
+
+  mutable std::mutex mutex_;
   std::vector<OrderEncodingProvider> providers_;
 };
 

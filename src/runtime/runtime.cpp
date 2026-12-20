@@ -127,11 +127,8 @@ ProtonRuntime::find_proton_binary(const Platform *platform, uint32_t steam_appid
   if (!platform)
     return {};
 
-  if (!runner_override.empty()) {
-    auto named = platform->find_proton_named(runner_override);
-    if (!named.empty())
-      return named;
-  }
+  if (!runner_override.empty())
+    return platform->find_proton_named(runner_override);
 
   if (steam_appid > 0) {
     auto proton = platform->find_proton_for_game(steam_appid);
