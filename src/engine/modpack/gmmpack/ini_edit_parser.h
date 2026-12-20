@@ -19,8 +19,8 @@ namespace engine::gmmpack {
 // ---------------------------------------------------------------------------
 
 // Parse one ini/<targetFile>.json document (already schema-validated by the
-// unpack pipeline) into an IniEntry. Lenient by design: missing fields fall
-// back to defaults, since strict shape checking belongs to the schema stage.
+// unpack pipeline) into an IniEntry. Throws std::invalid_argument for an
+// invalid target, tweak or INI content.
 IniEntry parse_ini_entry(const nlohmann::json &j);
 
 // Convert a parsed entry to the engine's tweak structs (notably mapping the

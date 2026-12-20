@@ -1,8 +1,10 @@
 #include "engine/modpack/gmmpack/bsdiff.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <numeric>
+#include <new>
 #include <zlib.h>
 
 namespace engine::gmmpack {
@@ -45,7 +47,7 @@ namespace {
   }
 
   bool zlib_decompress(const uint8_t *in, size_t in_len, std::vector<uint8_t> &out,
-                       std::string &error) {
+                       size_t limit, std::string &error) {
     out.clear();
     z_stream strm{};
     strm.next_in  = const_cast<Bytef *>(in);
@@ -54,26 +56,33 @@ namespace {
       error = "zlib inflateInit failed";
       return false;
     }
-    std::vector<uint8_t> chunk(65536);
+    struct EndInflate {
+      z_stream *stream;
+      ~EndInflate() { inflateEnd(stream); }
+    } guard{&strm};
+    std::array<uint8_t, 65536> chunk;
     int rc = Z_OK;
     while (rc != Z_STREAM_END) {
       strm.next_out  = chunk.data();
       strm.avail_out = static_cast<uInt>(chunk.size());
       rc             = inflate(&strm, Z_NO_FLUSH);
       if (rc != Z_OK && rc != Z_STREAM_END) {
-        inflateEnd(&strm);
         error = "zlib inflate failed: corrupt patch block";
         return false;
       }
-      out.insert(out.end(), chunk.data(),
-                 chunk.data() + (chunk.size() - strm.avail_out));
-      if (out.size() > static_cast<size_t>(1) << 31) {
-        inflateEnd(&strm);
-        error = "patch block unreasonably large";
+      const auto count = chunk.size() - strm.avail_out;
+      if (count > limit - out.size()) {
+        error = "patch block exceeds budget or declared length";
         return false;
       }
+      if (out.capacity() < out.size() + count)
+        out.reserve(std::min(limit, std::max(out.size() + count, 2 * out.capacity())));
+      out.insert(out.end(), chunk.data(), chunk.data() + count);
     }
-    inflateEnd(&strm);
+    if (strm.avail_in != 0) {
+      error = "trailing compressed patch data";
+      return false;
+    }
     return true;
   }
 
@@ -250,8 +259,9 @@ bool bsdiff_create(const uint8_t *old_data, size_t old_len, const uint8_t *new_d
 }
 
 bool bsdiff_apply(const uint8_t *old_data, size_t old_len, const uint8_t *patch,
-                  size_t patch_len, std::vector<uint8_t> &out_new, std::string &error) {
-  if (patch_len < kHeaderLen || std::memcmp(patch, kMagic, 8) != 0) {
+                  size_t patch_len, std::vector<uint8_t> &out_new, std::string &error) try {
+  if (!patch || (old_len && !old_data) || old_len > kPatchFileLimit ||
+      patch_len > kPatchFileLimit || patch_len < kHeaderLen || std::memcmp(patch, kMagic, 8) != 0) {
     error = "not a GMM bsdiff patch (bad magic or truncated header)";
     return false;
   }
@@ -265,11 +275,10 @@ bool bsdiff_apply(const uint8_t *old_data, size_t old_len, const uint8_t *patch,
     error = "corrupt patch header (bad block lengths)";
     return false;
   }
-  const uint64_t base_limit      = static_cast<uint64_t>(old_len);
-  constexpr uint64_t fixed_limit = 1024u * 1024u * 1024u;
-  if (base_limit > (UINT64_MAX - fixed_limit) / 64u ||
-      static_cast<uint64_t>(new_size) > base_limit * 64u + fixed_limit) {
-    error = "corrupt patch (output size exceeds safe limit)";
+  // The inflated diff and extra together must equal the output length.
+  const size_t available = kPatchBufferLimit - old_len - patch_len;
+  if (static_cast<uint64_t>(new_size) > available / 2) {
+    error = "patch exceeds combined buffer budget";
     return false;
   }
   const uint8_t *ctrl_cmp  = patch + kHeaderLen;
@@ -278,72 +287,71 @@ bool bsdiff_apply(const uint8_t *old_data, size_t old_len, const uint8_t *patch,
   size_t extra_len         = patch_len - kHeaderLen - ctrl_len - diff_len;
 
   std::vector<uint8_t> ctrl, diff, extra;
-  if (!zlib_decompress(ctrl_cmp, ctrl_len, ctrl, error))
-    return false;
-  if (!zlib_decompress(diff_cmp, diff_len, diff, error))
-    return false;
-  if (!zlib_decompress(extra_cmp, extra_len, extra, error))
+  // Reserve room for both allocations during vector growth. The data
+  // blocks below reserve their exact sizes and never need to grow.
+  const auto control_limit = std::min(available / 2, available - 2 * static_cast<size_t>(new_size));
+  if (!zlib_decompress(ctrl_cmp, ctrl_len, ctrl, control_limit, error))
     return false;
   if (ctrl.size() % 24 != 0) {
     error = "corrupt patch (control block misaligned)";
     return false;
   }
 
-  const int64_t olds = static_cast<int64_t>(old_len);
+  // First pass validates every seek and computes exact block lengths before
+  // allocating either data block or the result. Seek-only records are legal.
+  const auto olds = static_cast<int64_t>(old_len);
+  int64_t diffpos = 0, extrapos = 0, oldpos = 0;
   std::vector<uint8_t> fresh;
-  try {
-    fresh.resize(static_cast<size_t>(new_size));
-  } catch (const std::bad_alloc &) {
-    error = "patch output allocation failed";
+  auto walk = [&](bool write_output) {
+    oldpos = diffpos = extrapos = 0;
+    for (size_t pos = 0; pos < ctrl.size(); pos += 24) {
+      int64_t x = 0, y = 0, z = 0;
+      get_le64(ctrl.data() + pos, 8, x);
+      get_le64(ctrl.data() + pos + 8, 8, y);
+      get_le64(ctrl.data() + pos + 16, 8, z);
+      const auto written = diffpos + extrapos;
+      const auto left = new_size - written;
+      if (left == 0 || x < 0 || y < 0 || x > left || y > left - x ||
+          x > olds - oldpos || z < -(oldpos + x) || z > olds - oldpos - x) {
+        error = "corrupt patch (segment or seek out of range)";
+        return false;
+      }
+      if (write_output) {
+        for (int64_t i = 0; i < x; ++i)
+          fresh[written + i] = static_cast<uint8_t>(diff[diffpos + i] + old_data[oldpos + i]);
+        if (y)
+          std::copy_n(extra.data() + extrapos, y, fresh.data() + written + x);
+      }
+      oldpos += x + z;
+      diffpos += x;
+      extrapos += y;
+    }
+    if (diffpos + extrapos != new_size) {
+      error = "corrupt patch (incomplete control totals)";
+      return false;
+    }
+    return true;
+  };
+  if (!walk(false))
+    return false;
+  diff.reserve(diffpos);
+  extra.reserve(extrapos);
+  if (!zlib_decompress(diff_cmp, diff_len, diff, diffpos, error) ||
+      !zlib_decompress(extra_cmp, extra_len, extra, extrapos, error))
+    return false;
+  if (diff.size() != static_cast<size_t>(diffpos) ||
+      extra.size() != static_cast<size_t>(extrapos)) {
+    error = "corrupt patch (data lengths disagree with controls)";
     return false;
   }
-  int64_t oldpos = 0, newpos = 0, ctrlpos = 0, diffpos = 0, extrapos = 0;
-  const int64_t ctrls  = static_cast<int64_t>(ctrl.size());
-  const int64_t diffs  = static_cast<int64_t>(diff.size());
-  const int64_t extras = static_cast<int64_t>(extra.size());
-  while (newpos < new_size) {
-    if (ctrlpos + 24 > ctrls) {
-      error = "corrupt patch (control block overrun)";
-      return false;
-    }
-    int64_t x = 0, y = 0, z = 0;
-    get_le64(ctrl.data() + ctrlpos, 8, x);
-    get_le64(ctrl.data() + ctrlpos + 8, 8, y);
-    get_le64(ctrl.data() + ctrlpos + 16, 8, z);
-    ctrlpos += 24;
-    if (x < 0 || y < 0 || x > new_size - newpos || y > new_size - newpos ||
-        diffpos > diffs - x || oldpos > olds - x || extrapos > extras - y) {
-      error = "corrupt patch (segment out of range - wrong base file?)";
-      return false;
-    }
-    for (int64_t i = 0; i < x; ++i) {
-      fresh[newpos + i] =
-          static_cast<uint8_t>(diff[diffpos + i] + old_data[oldpos + i]);
-    }
-    newpos += x;
-    oldpos += x;
-    diffpos += x;
-    for (int64_t i = 0; i < y; ++i) {
-      fresh[newpos + i] = extra[extrapos + i];
-    }
-    newpos += y;
-    extrapos += y;
-    if (z > 0 && oldpos > olds - z) {
-      error = "corrupt patch (base offset overflow)";
-      return false;
-    }
-    if (z < 0 && oldpos < -z) {
-      error = "corrupt patch (base offset overflow)";
-      return false;
-    }
-    oldpos += z;
-    if (oldpos < 0 || oldpos > olds) {
-      error = "corrupt patch (base offset out of range)";
-      return false;
-    }
-  }
+  fresh.resize(new_size);
+  if (!walk(true))
+    return false;
   out_new = std::move(fresh);
   return true;
+} catch (const std::bad_alloc &) {
+  error = "patch allocation failed";
+  return false;
 }
 
 }  // namespace engine::gmmpack

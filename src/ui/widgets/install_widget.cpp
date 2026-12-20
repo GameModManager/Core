@@ -200,6 +200,11 @@ InstallWidget::InstallWidget(QWidget *parent) : QWidget(parent) {
 
 void InstallWidget::build_ui() {
   auto *outer = new QVBoxLayout(this);
+  auto *preview = new QLabel(
+      tr("Install and update preview only. Changes and INI choices are not saved."),
+      this);
+  preview->setWordWrap(true);
+  outer->addWidget(preview);
 
   auto *splitter = new QSplitter(Qt::Horizontal, this);
   outer->addWidget(splitter, 1);
@@ -306,8 +311,15 @@ void InstallWidget::set_pack(const engine::gmmpack::Gmmpack &pack) {
   set_fresh_install();
   // Patch consent: sorted unique patched mod ids.
   std::set<std::string> mods;
-  for (const auto &p : pack.patches) {
-    mods.insert(p.mod_id);
+  const auto errors = engine::modpack::validate_patch_sequences(pack.patches);
+  if (errors.empty()) {
+    for (const auto &p : pack.patches)
+      mods.insert(p.mod_id);
+  } else {
+    set_step_status(InstallStep::PatchConsent, StepStatus::Error);
+    for (const auto &error : errors)
+      add_diagnostic(InstallStep::PatchConsent,
+                     QString::fromStdString(error.path + ": " + error.message));
   }
   patch_mods_.assign(mods.begin(), mods.end());
   rebuild_patch_page();
@@ -537,8 +549,8 @@ void InstallWidget::rebuild_patch_page() {
   for (const auto &mod : patch_mods_) {
     patch_list_->addItem(QString::fromStdString(mod));
   }
-  allow_button_->setEnabled(true);
-  deny_button_->setEnabled(true);
+  allow_button_->setEnabled(has_patches());
+  deny_button_->setEnabled(has_patches());
 }
 
 void InstallWidget::on_allow_patches() {

@@ -70,6 +70,7 @@ public:
   // (returns true). A failed load blocks saves until a successful load,
   // even if the caller clears or edits the in-memory state.
   bool load();
+  [[nodiscard]] bool load_failed() const { return load_failed_; }
 
   // Save state to installed_pack.json atomically. Returns false on blocked writes,
   // invalid UTF-8 or I/O error.

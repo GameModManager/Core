@@ -6,6 +6,7 @@
 #include "engine/network/network_manager.h"
 #include "engine/pipeline/pipeline.h"
 #include "engine/source/download/curl_download.h"
+#include "engine/source/html_scan.h"
 #include "engine/source/http_util.h"
 #include "engine/source/nexus/update_check.h"
 #include "engine/source/page_update.h"
@@ -18,6 +19,7 @@
 #include <filesystem>
 #include <regex>
 #include <string>
+#include <string_view>
 #include <thread>
 
 namespace engine::Source::ModPub {
@@ -87,33 +89,7 @@ namespace {
   // string does not carry "&quot;" etc. Only used as a last-resort fallback
   // when JSON-LD is missing or malformed.
   std::string read_meta(const std::string &html, const std::string &attr) {
-    // Build a tolerant regex that matches any attribute order. Real HTML
-    // pages emit either:
-    //   <meta property="og:..." content="...">
-    //   <meta content="..." property="og:...">
-    // and the same two with name= instead of property=. We allow any
-    // whitespace between attributes and accept both orderings via two
-    // alternatives joined with `|`. The capture group is the content= value.
-    // The regex is reconstructed on each call (mod.pub emits 4-5 og:*
-    // tags per page; LoversLab follows the same pattern). A static
-    // std::regex would need a placeholder+replace dance that std::regex
-    // does not support natively.
-    const std::string key = "(?:property|name)";
-    const std::regex kMeta("<meta\\s+(?:"
-                               // property/name first, content second
-                               + key + "=[\"']" + attr +
-                               "[\"']\\s+content=[\"']([^\"']*)[\"']"
-                               "|" +
-                               // content first, property/name second
-                               "content=[\"']([^\"']*)[\"']\\s+" + key + "=[\"']" +
-                               attr +
-                               "[\"']"
-                               ")",
-                           std::regex::icase);
-    std::smatch m;
-    if (!std::regex_search(html, m, kMeta))
-      return {};
-    std::string raw = m[1].matched ? m[1].str() : m[2].str();
+    std::string raw(HtmlScan::meta(html, attr));
     decode_html_entities(raw);
     return trim(raw);
   }
@@ -157,32 +133,32 @@ namespace {
   std::string read_aside_tag(const std::string &html) {
     // The aside line on the mod page looks like (whitespace variable):
     //   <aside>...<b>Tag</b> User interface ...</aside>
-    // or in a sibling <div> with a class. We accept the text between the
-    // label and the next tag/element boundary. The regex is intentionally
-    // loose; the parser downstream trims the result.
-    static const std::regex kTag(R"(<aside[^>]*>[\s\S]*?<b>\s*Tag\s*</b>\s*([^<]+))",
-                                 std::regex::icase);
-    std::smatch m;
-    if (!std::regex_search(html, m, kTag))
+    size_t pos = 0;
+    if (!HtmlScan::next(html, pos, "aside"))
       return {};
-    std::string raw = m[1].str();
-    decode_html_entities(raw);
-    return trim(raw);
+    while (auto label = HtmlScan::next(html, pos, "b")) {
+      auto close = HtmlScan::next(html, pos, "/b");
+      if (!close)
+        break;
+      auto text = std::string_view(html).substr(label->end, close->start - label->end);
+      if (!HtmlScan::equal(HtmlScan::trim(text), "Tag"))
+        continue;
+      std::string raw = html.substr(pos, html.find('<', pos) - pos);
+      if (raw.empty())
+        continue;
+      decode_html_entities(raw);
+      return trim(raw);
+    }
+    return {};
   }
 
   // Locate the JSON-LD block whose @type is "SoftwareApplication" (the
   // schema mod.pub emits for mod pages). Returns the JSON text, or empty
-  // when none is found. The regex is intentionally simple: anything tagged
-  // application/ld+json whose body parses to an object with
-  // @type=SoftwareApplication wins. We never evaluate HTML or scripts.
+  // when none is found. We never evaluate HTML or scripts.
   std::string find_softwareapp_json_ld(const std::string &html) {
-    static const std::regex kScript(
-        R"(<script[^>]*type=["']application/ld\+json["'][^>]*>([\s\S]*?)</script>)",
-        std::regex::icase);
-    auto begin = std::sregex_iterator(html.begin(), html.end(), kScript);
-    auto end   = std::sregex_iterator();
-    for (auto it = begin; it != end; ++it) {
-      std::string body = trim((*it)[1].str());
+    size_t pos = 0;
+    while (auto script = HtmlScan::json_ld(html, pos)) {
+      std::string body = trim(std::string(*script));
       if (body.empty())
         continue;
       try {
@@ -215,10 +191,10 @@ namespace {
   // ui/modinfo/bbcode.cpp::is_url_scheme_ok). javascript:, data:, etc.
   // are dropped - the link text survives as plain text and the
   // surrounding page is never handed an executable URL.
-  bool is_safe_description_url(const std::string &url) {
+  bool is_safe_description_url(std::string_view url) {
     if (url.empty())
       return false;
-    auto starts_with_ci = [](const std::string &s, const char *prefix) {
+    auto starts_with_ci = [](std::string_view s, const char *prefix) {
       const size_t n = std::strlen(prefix);
       if (s.size() < n)
         return false;
@@ -239,36 +215,21 @@ namespace {
            starts_with_ci(url, "ftps://");
   }
 
-  // Convert a single HTML anchor tag into a BBCode [url=...]text[/url] or,
-  // when the href is unsafe, into the visible text alone. Operates on the
-  // first match in `html`; the caller iterates until no match remains.
-  // Returns true if a replacement was made.
-  bool convert_anchor_once(std::string &html) {
-    static const std::regex kAnchorDq(
-        "<a\\b[^>]*\\bhref\\s*=\\s*\"([^\"]*)\"[^>]*>([\\s\\S]*?)</a>",
-        std::regex::icase);
-    static const std::regex kAnchorSq(
-        "<a\\b[^>]*\\bhref\\s*=\\s*'([^']*)'[^>]*>([\\s\\S]*?)</a>", std::regex::icase);
-    std::smatch m;
-    if (std::regex_search(html, m, kAnchorDq)) {
-      const std::string href = m[1].str();
-      const std::string text = m[2].str();
-      const std::string repl = is_safe_description_url(href)
-                                   ? ("[url=" + href + "]" + text + "[/url]")
-                                   : text;
-      html.replace(m.position(), m.length(), repl);
-      return true;
-    }
-    if (std::regex_search(html, m, kAnchorSq)) {
-      const std::string href = m[1].str();
-      const std::string text = m[2].str();
-      const std::string repl = is_safe_description_url(href)
-                                   ? ("[url=" + href + "]" + text + "[/url]")
-                                   : text;
-      html.replace(m.position(), m.length(), repl);
-      return true;
-    }
-    return false;
+  void convert_anchors(std::string &html) {
+    HtmlScan::rewrite(html, "a", "/a",
+                      [](std::string &out, const HtmlScan::Tag &tag,
+                         std::string_view text, std::string_view) {
+      auto href = tag.attribute("href");
+      if (href && is_safe_description_url(*href)) {
+        out += "[url=";
+        out += *href;
+        out += "]";
+        out += text;
+        out += "[/url]";
+      } else {
+        out += text;
+      }
+    });
   }
 
   // Strip every HTML tag from `html` EXCEPT <a>, <br>, and <p> which are
@@ -277,7 +238,7 @@ namespace {
   // >2 newlines (the <p> pass introduces them) are collapsed to one
   // paragraph break.
   //
-  // Newline discipline (order matters):
+  // Newline discipline:
   //   1. <br> consumes at most ONE trailing line break - pretty-printed
   //      HTML puts a literal newline after every <br>, which must not
   //      become a second break. Trailing spaces/tabs before that newline
@@ -290,14 +251,45 @@ namespace {
   //      no whitespace-only lines. Genuine empty lines (paragraph breaks)
   //      survive - only lines containing spaces/tabs are removed.
   void strip_unwanted_tags(std::string &html) {
-    static const std::regex kBr("<\\s*br\\s*/?\\s*>[ \\t]*\\r?\\n?", std::regex::icase);
-    html = std::regex_replace(html, kBr, "\n");
-    replace_all_inplace(html, "\r\n", "\n");
-    replace_all_inplace(html, "\r", "\n");
-    static const std::regex kP("<p\\b[^>]*>([\\s\\S]*?)</p>", std::regex::icase);
-    html = std::regex_replace(html, kP, "\n\n$1\n\n");
-    static const std::regex kAnyTag("<[^>]+>");
-    html = std::regex_replace(html, kAnyTag, "");
+    HtmlScan::rewrite(html, "p", "/p",
+                      [](std::string &out, const HtmlScan::Tag &,
+                         std::string_view text, std::string_view) {
+      out += "\n\n";
+      out += text;
+      out += "\n\n";
+    });
+    std::string plain;
+    plain.reserve(html.size());
+    for (size_t pos = 0; pos < html.size();) {
+      if (html[pos] == '<') {
+        auto end = html.find('>', pos + 1);
+        if (end == std::string::npos) {
+          plain.append(html, pos);
+          break;
+        }
+        auto tag = HtmlScan::trim(std::string_view(html).substr(pos + 1, end - pos - 1));
+        pos = end + 1;
+        if (tag.ends_with('/'))
+          tag = HtmlScan::trim(tag.substr(0, tag.size() - 1));
+        if (HtmlScan::equal(tag, "br")) {
+          plain += '\n';
+          while (pos < html.size() && (html[pos] == ' ' || html[pos] == '\t'))
+            ++pos;
+          if (pos < html.size() && html[pos] == '\r')
+            ++pos;
+          if (pos < html.size() && html[pos] == '\n')
+            ++pos;
+        }
+      } else if (html[pos] == '\r') {
+        plain += '\n';
+        ++pos;
+        if (pos < html.size() && html[pos] == '\n')
+          ++pos;
+      } else {
+        plain += html[pos++];
+      }
+    }
+    html.swap(plain);
     // Delete whitespace-only (but non-empty) lines left by pretty-printed
     // indentation between block tags. Single linear pass: a '\n' followed
     // by spaces/tabs and then another '\n' drops the indented line, and the
@@ -328,8 +320,14 @@ namespace {
     html = std::move(collapsed);
     // Trailing indentation before end-of-string (e.g. "\n  " after the
     // last </p>) is not between newlines - the final trim below removes it.
-    static const std::regex kThreeNl("\n{3,}");
-    html       = std::regex_replace(html, kThreeNl, "\n\n");
+    size_t written = 0;
+    for (char c : html) {
+      if (c == '\n' && written >= 2 && html[written - 1] == '\n' &&
+          html[written - 2] == '\n')
+        continue;
+      html[written++] = c;
+    }
+    html.resize(written);
     auto first = html.find_first_not_of(" \t\r\n");
     if (first == std::string::npos) {
       html.clear();
@@ -348,96 +346,71 @@ namespace {
   std::string extract_rich_description(const std::string &html_body) {
     if (html_body.empty())
       return {};
-    // Match either single- or double-quoted class attribute.
-    static const std::regex kOpen("<div\\b[^>]*\\bclass\\s*=\\s*[\"'][^\"']*"
-                                  "gray-box\\s+user-content[^\"']*[\"'][^>]*>",
-                                  std::regex::icase);
-    std::smatch m;
-    if (!std::regex_search(html_body, m, kOpen))
-      return {};
-    const size_t open_end = m.position() + m.length();
-    // Depth-aware walk to the matching </div>.
-    size_t depth = 1;
-    size_t pos   = open_end;
-    static const std::regex kDivOpen("<div\\b", std::regex::icase);
-    static const std::regex kDivClose("</div\\s*>", std::regex::icase);
-    while (depth > 0 && pos < html_body.size()) {
-      auto find_next = [&](const std::regex &re) -> size_t {
-        const std::string rest = html_body.substr(pos);
-        std::smatch r;
-        return std::regex_search(rest, r, re) ? size_t(r.position()) + pos
-                                              : std::string::npos;
-      };
-      const size_t next_open  = find_next(kDivOpen);
-      const size_t next_close = find_next(kDivClose);
-      if (next_close == std::string::npos)
-        break;  // malformed; bail out
-      if (next_open != std::string::npos && next_open < next_close) {
-        ++depth;
-        pos = next_open + std::strlen("<div");
-      } else {
-        --depth;
-        pos = next_close + std::strlen("</div");
-        if (depth == 0) {
-          std::string inner =
-              html_body.substr(open_end, (pos - std::strlen("</div")) - open_end);
-          while (convert_anchor_once(inner)) {
-          }
-          strip_unwanted_tags(inner);
-          return inner;
-        }
-      }
+    size_t open_end = 0;
+    while (auto div = HtmlScan::next(html_body, open_end, "div")) {
+      auto classes = div->attribute("class");
+      if (classes && HtmlScan::has_classes(*classes, "gray-box", "user-content"))
+        break;
     }
-    return {};
+    if (open_end >= html_body.size())
+      return {};
+    auto contents = HtmlScan::div_content(html_body, open_end);
+    if (!contents)
+      return {};
+    std::string inner(*contents);
+    convert_anchors(inner);
+    strip_unwanted_tags(inner);
+    return inner;
+  }
+
+  // Match the entire authority up to the path delimiter. Only user input
+  // may omit the scheme. Redirects must already be absolute HTTPS URLs.
+  std::string_view modpub_path(std::string_view url, bool allow_bare) {
+    for (unsigned char c : url) {
+      if (c < 0x20 || c == 0x7f || c == '\\')
+        return {};
+    }
+    const auto starts_with_ascii = [](std::string_view value, std::string_view prefix) {
+      if (value.size() < prefix.size())
+        return false;
+      for (std::size_t i = 0; i < prefix.size(); ++i) {
+        char c = value[i];
+        if (c >= 'A' && c <= 'Z')
+          c += 'a' - 'A';
+        if (c != prefix[i])
+          return false;
+      }
+      return true;
+    };
+    if (starts_with_ascii(url, "https://"))
+      url.remove_prefix(8);
+    else if (!allow_bare)
+      return {};
+    const auto slash = url.find_first_of("/?#");
+    if (slash == std::string_view::npos || url[slash] != '/')
+      return {};
+    const auto authority = url.substr(0, slash);
+    if (!starts_with_ascii(authority, "mod.pub") ||
+        (authority.size() != 7 && authority.substr(7) != ":443"))
+      return {};
+    url.remove_prefix(slash);
+    return url.substr(0, url.find_first_of("?#"));
   }
 
 }  // namespace
 
 bool Provider::is_modpub_url(const std::string &url) {
-  if (url.empty())
-    return false;
-  // Cheap pre-check before the more expensive host parse. The canonical
-  // path always includes /<game>/<id>-<slug> or /<game>/<id>, so a URL
-  // missing the second path segment is not a mod page.
-  const std::string marker = "://mod.pub/";
-  std::string low(url);
-  for (auto &c : low)
-    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-  if (low.find(marker) == std::string::npos) {
-    // Also accept bare "mod.pub/<slug>/<id>" pastes; the user might have
-    // dropped the scheme. Match "mod.pub/" exactly.
-    if (low.compare(0, 8, "mod.pub/") != 0)
-      return false;
-  }
-  // After the host the path must contain at least one slash.
-  const auto host_end = low.find("://");
-  const std::size_t path_start =
-      (host_end == std::string::npos) ? 8 : host_end + marker.size() - 1;
-  return low.find('/', path_start) != std::string::npos;
+  return !extract_game_slug(url).empty() && !extract_mod_id(url).empty();
 }
 
 std::string Provider::extract_game_slug(const std::string &url) {
-  if (url.empty())
+  auto path = modpub_path(url, true);
+  if (path.empty())
     return {};
-  // Path is everything after the host. Accept either scheme://mod.pub/...
-  // or bare mod.pub/... (the user-paste case).
-  std::size_t start = 0;
-  std::string low(url);
-  for (auto &c : low)
+  path.remove_prefix(1);
+  std::string slug(path.substr(0, path.find('/')));
+  for (auto &c : slug)
     c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-  const auto scheme = low.find("://");
-  if (scheme != std::string::npos) {
-    if (low.compare(scheme + 3, 8, "mod.pub/") != 0)
-      return {};
-    start = scheme + 3 + 8;
-  } else if (low.compare(0, 8, "mod.pub/") == 0) {
-    start = 8;
-  } else {
-    return {};
-  }
-  const auto end = low.find_first_of("/?#", start);
-  std::string slug =
-      low.substr(start, (end == std::string::npos) ? std::string::npos : end - start);
   // Reject empty / pure-separator / non-slug inputs. The slug must be
   // kebab-case ASCII; a path like "mod.pub//" or "mod.pub/files/..."
   // should return empty (the latter is a different route, not a mod page).
@@ -452,33 +425,12 @@ std::string Provider::extract_game_slug(const std::string &url) {
 }
 
 std::string Provider::extract_mod_id(const std::string &url) {
-  if (url.empty())
+  auto path = modpub_path(url, true);
+  const auto slug_end = path.find('/', 1);
+  if (slug_end == std::string_view::npos || slug_end == 1)
     return {};
-  std::size_t start = 0;
-  std::string low(url);
-  for (auto &c : low)
-    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-  const auto scheme = low.find("://");
-  if (scheme != std::string::npos) {
-    if (low.compare(scheme + 3, 8, "mod.pub/") != 0)
-      return {};
-    start = scheme + 3 + 8;
-  } else if (low.compare(0, 8, "mod.pub/") == 0) {
-    start = 8;
-  } else {
-    return {};
-  }
-  // Skip the game-slug (everything up to the next '/'), then read the
-  // numeric id up to the first non-digit (the slug suffix starts with
-  // '-' or the path ends). Accept a trailing '/' on the URL.
-  const auto slug_end = low.find('/', start);
-  if (slug_end == std::string::npos)
-    return {};
-  std::size_t id_start      = slug_end + 1;
-  const std::size_t seg_end = low.find_first_of("/?&", id_start);
-  std::string seg =
-      low.substr(id_start, (seg_end == std::string::npos) ? std::string::npos
-                                                          : seg_end - id_start);
+  path.remove_prefix(slug_end + 1);
+  const std::string seg(path.substr(0, path.find_first_of("/&")));
   // Drop the slug suffix after the first '-'.
   const auto dash = seg.find('-');
   std::string id  = (dash == std::string::npos) ? seg : seg.substr(0, dash);
@@ -492,8 +444,10 @@ std::string Provider::extract_mod_id(const std::string &url) {
 }
 
 std::string Provider::mod_page_url(const std::string &url) {
-  const auto cut   = url.find_first_of("?#");
-  std::string page = (cut == std::string::npos) ? url : url.substr(0, cut);
+  if (!is_modpub_url(url))
+    return {};
+  std::string page = "https://mod.pub";
+  page.append(modpub_path(url, true));
   // Always end with a trailing slash so the panel's "Open on ModPub"
   // builds a URL that matches what mod.pub itself renders.
   if (!page.empty() && page.back() != '/')
@@ -612,28 +566,19 @@ ModInfoResult Provider::fetch_mod_info(const std::string &url_or_id) const {
     // Looks like a path. Either a full URL or a "game/id" pair the user
     // typed in the AddSourceDialog. We accept both - is_modpub_url
     // gates the URL form.
-    if (is_modpub_url(url_or_id)) {
-      url = mod_page_url(url_or_id);
-      if (url.empty())
-        return result;
-      // Normalize bare-host pastes ("mod.pub/skyrim-se/22-foo") by
-      // prepending https:// - is_modpub_url accepts that form but
-      // libcurl would reject it as a relative URL otherwise.
-      if (url.compare(0, 7, "http://") != 0 && url.compare(0, 8, "https://") != 0) {
-        url = "https://" + url;
-      }
+    url = mod_page_url(url_or_id);
+    if (!url.empty()) {
       game_slug = extract_game_slug(url_or_id);
-      // mod_id is recoverable from the URL but we do not need it here
-      // - the URL is already the page the provider will GET. Kept for
-      // symmetry with the "game/id" branch (where the id is parsed
-      // back out of the second segment).
     } else {
       // "game/id" paste. Split on the slash.
       const auto slash = url_or_id.find('/');
       if (slash == std::string::npos || slash == 0 || slash + 1 >= url_or_id.size())
         return result;
       game_slug = url_or_id.substr(0, slash);
-      mod_id    = url_or_id.substr(slash + 1);
+      if (game_slug.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-") !=
+          std::string::npos)
+        return result;
+      mod_id = url_or_id.substr(slash + 1);
       // mod_id may carry a "-slug" suffix; strip it.
       const auto dash = mod_id.find('-');
       if (dash != std::string::npos)
@@ -687,13 +632,28 @@ ModInfoResult Provider::fetch_mod_info(const std::string &url_or_id) const {
   req.url             = Http::encode_url_path(url);
   req.caller          = NET_CALLER;
   req.timeout         = std::chrono::seconds(15);
-  req.follow_redirect = true;
+  req.follow_redirect = false;
   // Cap the response body. mod.pub mod pages are well under 100 KB; the
   // transfer aborts if it exceeds kMaxBodyBytes.
   req.max_bytes = static_cast<std::int64_t>(kMaxBodyBytes);
   req.headers.push_back("User-Agent: GameModManager/0.1 (ModPub Provider)");
 
-  auto resp = network::instance().request(req);
+  // libcurl resolves relative Location values, but never follows them here.
+  // Validate the actual wire URL before every hop, including the first.
+  network::Response resp;
+  constexpr int kMaxRedirects = 5;
+  for (int hop = 0; ; ++hop) {
+    if (modpub_path(req.url, false).empty())
+      return result;
+    resp = network::instance().request(req);
+    if (!resp.error.empty() ||
+        (resp.http_code != 301 && resp.http_code != 302 && resp.http_code != 303 &&
+         resp.http_code != 307 && resp.http_code != 308))
+      break;
+    if (hop == kMaxRedirects || resp.redirect_url.empty())
+      return result;
+    req.url = resp.redirect_url;
+  }
   if (!resp.error.empty()) {
     Logger::instance().debug("ModPubProvider: fetch_mod_info curl error: " +
                              resp.error);
@@ -860,8 +820,8 @@ SourceUpdateReport Provider::check_updates(const UpdateSweepContext &ctx) const 
     if (!dir.is_directory())
       continue;
     const std::string folder = dir.path().filename().string();
-    auto meta                = engine::ModMeta::load(ctx.mods_dir, folder);
-    if (meta.source_type() != "modpub")
+    const auto initial       = engine::ModMeta::load(ctx.mods_dir, folder);
+    if (initial.source_type() != "modpub")
       continue;
 
     // The page URL is the mod's provenance - the same match path Query Info
@@ -869,8 +829,8 @@ SourceUpdateReport Provider::check_updates(const UpdateSweepContext &ctx) const 
     // from the mod id alone (the game slug is part of the identity). A mod
     // without one has nothing to scrape and gets no verdict at all, the
     // way Query Info hides; it is not counted as checked either.
-    const std::string page_url = meta.get("ModPub", "page_url");
-    if (page_url.empty())
+    const std::string page_url = initial.get("ModPub", "page_url");
+    if (!is_modpub_url(page_url))
       continue;
 
     ++report.total;
@@ -894,31 +854,39 @@ SourceUpdateReport Provider::check_updates(const UpdateSweepContext &ctx) const 
       continue;
     }
 
-    const auto verdict =
-        compare_page_update(info.version, info.date_modified, known_newest(meta),
-                            meta.get("ModPub", "date_modified"),
-                            meta.get("General", "version"));
+    bool visible = false;
+    const auto merge = [&](engine::ModMeta &meta) {
+      if (meta.source_type() != initial.source_type() ||
+          meta.source_id() != initial.source_id() ||
+          meta.get("ModPub", "mod_id") != initial.get("ModPub", "mod_id") ||
+          meta.get("ModPub", "page_url") != initial.get("ModPub", "page_url") ||
+          meta.get("ModPub", "date_modified") != initial.get("ModPub", "date_modified") ||
+          known_newest(meta) != known_newest(initial))
+        return false;
 
-    // Record the page state so the NEXT check has a basis, whatever the
-    // verdict. NoBasis writes no verdict flag: the mod shows no badge, and
-    // nothing in meta.ini claims it was checked.
-    if (!info.version.empty())
-      meta.set("General", "newestversion", info.version);
-    if (!info.date_modified.empty())
-      meta.set("ModPub", "date_modified", info.date_modified);
-    if (verdict.outcome != PageUpdateOutcome::NoBasis) {
-      meta.set("General", "update_available",
-               verdict.outcome == PageUpdateOutcome::Update ? "true" : "false");
-      // The report counts what the user will SEE: an update the user has
-      // already ignored is stamped but not announced, exactly as the Nexus
-      // sweep counts.
-      const bool visible = Nexus::UpdateCheck::update_visible(
-          verdict.outcome == PageUpdateOutcome::Update, verdict.newest_version,
-          Nexus::UpdateCheck::read_ignored_version(meta));
-      if (verdict.outcome == PageUpdateOutcome::Update && visible)
+      const auto verdict =
+          compare_page_update(info.version, info.date_modified, known_newest(meta),
+                              meta.get("ModPub", "date_modified"),
+                              meta.get("General", "version"));
+
+      // NoBasis records the page state without claiming a verdict.
+      if (!info.version.empty())
+        meta.set("General", "newestversion", info.version);
+      if (!info.date_modified.empty())
+        meta.set("ModPub", "date_modified", info.date_modified);
+      if (verdict.outcome != PageUpdateOutcome::NoBasis) {
+        meta.set("General", "update_available",
+                 verdict.outcome == PageUpdateOutcome::Update ? "true" : "false");
+        visible = Nexus::UpdateCheck::update_visible(
+            verdict.outcome == PageUpdateOutcome::Update, verdict.newest_version,
+            Nexus::UpdateCheck::read_ignored_version(meta));
+      }
+      return true;
+    };
+    if (engine::ModMeta::update_existing(ctx.mods_dir, folder, merge)) {
+      if (visible)
         ++report.updates;
-    }
-    if (!meta.save(ctx.mods_dir, folder)) {
+    } else {
       ++unreachable;
       if (first_unreachable.empty())
         first_unreachable = folder + " (the verdict could not be written to its meta.ini)";

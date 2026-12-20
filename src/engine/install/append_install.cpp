@@ -10,12 +10,25 @@
 #include <vector>
 
 #include "engine/install/instance_router.h"
+#include "engine/modpack/ini_edits.h"
 
 namespace engine::Install {
 
 namespace {
 
   using ResolvedById = std::unordered_map<std::string, Pack::ResolvedMod>;
+
+  bool accepts_pack(const InstalledPackState &state, const std::string &id) {
+    if (state.load_failed() || id.empty())
+      return false;
+    if (state.has_pack())
+      return state.pack_id() == id;
+    // An interrupted fresh install can leave entries without an owner.
+    for (const auto &[mod_id, entry] : state.all_resolved_mods())
+      if (entry.origin == PackModOrigin::Pack)
+        return false;
+    return true;
+  }
 
   // Installable pack mods: pack order, minus state-skipped (manual/removed),
   // minus entries the adapter never resolved (reported, not installed).
@@ -78,8 +91,13 @@ plan_append_install(const gmmpack::Gmmpack &pack, const std::string &instance_ga
   if (!gate.ok)
     return {false, gate.error};
 
+  if (!accepts_pack(state, pack.manifest.id))
+    return {false, "append requires a single matching pack id"};
+
   AppendInstallPlan plan;
-  plan.ok = true;
+  plan.ok       = true;
+  plan.pack_id  = pack.manifest.id;
+  plan.revision = pack.manifest.revision;
 
   std::unordered_map<std::string, Pack::ResolvedMod> resolved_by_id;
   for (const auto &mod : pack_resolved)
@@ -117,27 +135,24 @@ plan_append_install(const gmmpack::Gmmpack &pack, const std::string &instance_ga
 
   // Step 7: INI edits - retract stale applied keys, apply new ones unless
   // the instance toggle owns them off.
-  std::vector<std::pair<std::string, std::string>> new_tweaks;  // key, tweak id
-  for (const auto &ini : pack.ini_edits)
-    for (const auto &tweak : ini.tweaks)
-      new_tweaks.emplace_back(
-          modpack::ini_key(ini.target_file, tweak.id, tweak.content), tweak.id);
+  const auto enabled_tweaks = modpack::ini_choices(pack, state);
   std::unordered_set<std::string> new_keys;
-  for (const auto &[key, _] : new_tweaks)
-    new_keys.insert(key);
+  std::unordered_set<std::string> applied(state.applied_ini_edits().begin(),
+                                          state.applied_ini_edits().end());
+  for (const auto &ini : pack.ini_edits) {
+    for (const auto &tweak : ini.tweaks) {
+      const auto key = modpack::ini_key(ini.target_file, tweak.id, tweak.content);
+      new_keys.insert(key);
+      if (!applied.contains(key) &&
+          enabled_tweaks.at(modpack::ini_tweak_key(ini.target_file, tweak.id)))
+        plan.ini_apply_keys.push_back(key);
+    }
+  }
   std::set<std::string> retract;
   for (const auto &key : state.applied_ini_edits())
     if (!new_keys.contains(key))
       retract.insert(key);
   plan.ini_retract_keys.assign(retract.begin(), retract.end());
-  std::unordered_set<std::string> applied(state.applied_ini_edits().begin(),
-                                          state.applied_ini_edits().end());
-  for (const auto &[key, tweak_id] : new_tweaks) {
-    if (applied.contains(key))
-      continue;
-    if (state.ini_tweak_enabled(tweak_id).value_or(true))
-      plan.ini_apply_keys.push_back(key);
-  }
 
   // Step 8: patches - fresh consent scoped to mods whose patch content is new.
   std::unordered_set<std::string> applied_patches(state.applied_patches().begin(),
@@ -157,8 +172,12 @@ plan_append_install(const gmmpack::Gmmpack &pack, const std::string &instance_ga
   return plan;
 }
 
-void apply_append_state(const AppendInstallPlan &plan, const gmmpack::Gmmpack &pack,
+bool apply_append_state(const AppendInstallPlan &plan, const gmmpack::Gmmpack &pack,
                         InstalledPackState &state) {
+  if (!plan.ok || !plan.unresolved_mods.empty() || !accepts_pack(state, plan.pack_id) ||
+      plan.pack_id != pack.manifest.id || plan.revision != pack.manifest.revision)
+    return false;
+
   if (!state.has_pack())
     state.set_pack(pack.manifest.id, pack.manifest.revision);
   for (const auto &entry : plan.mods_to_install) {
@@ -169,6 +188,7 @@ void apply_append_state(const AppendInstallPlan &plan, const gmmpack::Gmmpack &p
     // Newly installed: nothing resolved yet, so actuals stay empty.
     state.record_pack_version(id, 0, {}, {}, pack.manifest.revision);
   }
+  return true;
 }
 
 }  // namespace engine::Install

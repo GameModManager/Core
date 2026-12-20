@@ -10,6 +10,8 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
+#include <tuple>
 #include <utility>
 
 #include <nlohmann/json.hpp>
@@ -85,9 +87,16 @@ namespace {
       line.kind = IniLine::Kind::Blank;
     } else if (t[0] == ';' || t[0] == '#') {
       line.kind = IniLine::Kind::Comment;
-    } else if (t.front() == '[' && t.back() == ']') {
-      line.kind         = IniLine::Kind::Section;
-      line.section_name = trim(t.substr(1, t.size() - 2));
+    } else if (t.front() == '[') {
+      const auto close = t.find(']');
+      if (close == std::string::npos)
+        return line;
+      const auto tail = trim(t.substr(close + 1));
+      if (!tail.empty() && tail.front() != ';' && tail.front() != '#')
+        return line;
+      line.section_name = trim(t.substr(1, close - 1));
+      if (!line.section_name.empty())
+        line.kind = IniLine::Kind::Section;
     } else if (const size_t eq = raw.find('='); eq != std::string::npos) {
       line.kind       = IniLine::Kind::Key;
       line.eq_pos     = eq;
@@ -118,13 +127,17 @@ namespace {
   constexpr const char *kEolLf   = "\n";
   constexpr const char *kEolCrlf = "\r\n";
 
+  constexpr std::string_view bom = "\xef\xbb\xbf";
+
   struct IniDoc {
+    bool has_bom = false;
     std::vector<DocLine> lines;
     std::string eol = kEolLf;
   };
 
   IniDoc parse_doc(const std::string &text) {
     IniDoc doc;
+    doc.has_bom = text.starts_with(bom);
     doc.eol = text.find(kEolCrlf) != std::string::npos ? kEolCrlf : kEolLf;
     std::string cur;
     std::string section;
@@ -141,7 +154,7 @@ namespace {
         break;
       case IniLine::Kind::Section:
         line.kind = DocLine::Kind::Section;
-        section   = parsed.section_name;
+        section = line.section = parsed.section_name;
         break;
       case IniLine::Kind::Key:
         // An empty key name is not a setting (e.g. a stray "= x").
@@ -161,7 +174,7 @@ namespace {
       doc.lines.push_back(std::move(line));
       cur.clear();
     };
-    for (size_t begin = 0; begin < text.size();) {
+    for (size_t begin = doc.has_bom ? bom.size() : 0; begin < text.size();) {
       const auto end = text.find('\n', begin);
       const bool crlf = end != std::string::npos && end > begin && text[end - 1] == '\r';
       const auto length = end == std::string::npos ? end : end - begin - (crlf ? 1 : 0);
@@ -177,6 +190,8 @@ namespace {
 
   std::string render_doc(const IniDoc &doc) {
     std::string out;
+    if (doc.has_bom)
+      out += bom;
     for (const auto &line : doc.lines) {
       out += line.text;
       out += line.ending;
@@ -184,12 +199,12 @@ namespace {
     return out;
   }
 
-  // First key line in section (both case-insensitive), or npos.
+  // Apply and retract use the same last-wins rule as the parser.
   size_t find_key(const IniDoc &doc, const std::string &section,
                   const std::string &key) {
     const std::string want_s = norm_token(section);
     const std::string want_k = norm_token(key);
-    for (size_t i = 0; i < doc.lines.size(); ++i) {
+    for (size_t i = doc.lines.size(); i-- > 0;) {
       const auto &line = doc.lines[i];
       if (line.kind != DocLine::Kind::Key)
         continue;
@@ -219,22 +234,19 @@ namespace {
 
   // Insert "key=value" at the end of section (before the next section header
   // or EOF), creating the section header when missing.
-  void insert_key(IniDoc &doc, const std::string &section, const std::string &key,
+  bool insert_key(IniDoc &doc, const std::string &section, const std::string &key,
                   const std::string &value) {
     const std::string want = norm_token(section);
     size_t header          = std::string::npos;
     size_t insert_at       = doc.lines.size();
-    for (size_t i = 0; i < doc.lines.size(); ++i) {
+    for (size_t i = doc.lines.size(); i-- > 0;) {
       if (doc.lines[i].kind != DocLine::Kind::Section)
         continue;
-      const std::string t    = trim(doc.lines[i].text);
-      const std::string name = trim(t.substr(1, t.size() - 2));
-      if (norm_token(name) == want) {
+      if (norm_token(doc.lines[i].section) == want) {
         header = i;
-        insert_at = doc.lines.size();
-      } else if (header != std::string::npos && insert_at == doc.lines.size()) {
-        insert_at = i;
+        break;
       }
+      insert_at = i;
     }
     DocLine line;
     line.kind    = DocLine::Kind::Key;
@@ -243,27 +255,42 @@ namespace {
     line.value   = value;
     line.text    = make_key_line(key, value);
     line.ending  = doc.eol;
-    if (insert_at == doc.lines.size() && !doc.lines.empty() &&
+    if ((header == std::string::npos || insert_at == doc.lines.size()) && !doc.lines.empty() &&
         doc.lines.back().ending.empty()) {
       doc.lines.back().ending = doc.eol;
       line.ending.clear();
     }
     if (header == std::string::npos) {
-      if (!doc.lines.empty()) {
-        DocLine blank;
-        blank.ending = doc.eol;
-        blank.kind = DocLine::Kind::Blank;
-        doc.lines.push_back(blank);
-      }
       DocLine hdr;
       hdr.ending = doc.eol;
       hdr.kind = DocLine::Kind::Section;
+      hdr.section = section;
       hdr.text = "[" + section + "]";
       doc.lines.push_back(hdr);
       doc.lines.push_back(line);
     } else {
       doc.lines.insert(doc.lines.begin() + insert_at, line);
     }
+    return header == std::string::npos;
+  }
+
+  // Only restore raw spacing when the current line is exactly what applying
+  // the recorded value to the original would produce. Keep newer comments.
+  void restore_key(DocLine &line, const AppliedEdit &rec) {
+    if (rec.prior_line) {
+      auto original = parse_doc(*rec.prior_line);
+      if (original.lines.size() == 1 && original.lines.front().kind == DocLine::Kind::Key &&
+          original.lines.front().value == rec.prior_value) {
+        auto &candidate = original.lines.front();
+        set_key_line(candidate, rec.applied_value);
+        if (candidate.text == line.text) {
+          line.text = *rec.prior_line;
+          line.value = rec.prior_value;
+          return;
+        }
+      }
+    }
+    set_key_line(line, rec.prior_value);
   }
 
   // Shared retract core: removes every state entry matching pred, restoring
@@ -271,11 +298,27 @@ namespace {
   // and reported as skipped. Non-matching entries pass through untouched.
   template <typename Pred>
   RetractOutcome retract_matching(const std::string &current_text,
-                                  const std::vector<AppliedEdit> &state, Pred match) {
+                                  const std::vector<AppliedEdit> &state,
+                                  const std::string &target_file, Pred match) {
+    if (state.empty())
+      return {current_text, state, {}};
+    const auto target = norm_path(target_file.empty() ? state.front().target_file : target_file);
+    if (target_file.empty() && std::any_of(state.begin(), state.end(), [&](const auto &rec) {
+          return norm_path(rec.target_file) != target;
+        }))
+      return {current_text, state, {}};
+
     IniDoc doc = parse_doc(current_text);
+    const bool unterminated = !doc.lines.empty() && doc.lines.back().ending.empty();
+    std::set<std::string> headers;
+    std::map<std::string, size_t> section_counts;
+    for (const auto &line : doc.lines) {
+      if (line.kind == DocLine::Kind::Section)
+        ++section_counts[norm_token(line.section)];
+    }
     RetractOutcome out;
     for (const auto &rec : state) {
-      if (!match(rec)) {
+      if (norm_path(rec.target_file) != target || !match(rec)) {
         out.applied.push_back(rec);
         continue;
       }
@@ -289,20 +332,50 @@ namespace {
         continue;
       }
       if (rec.had_prior) {
-        set_key_line(doc.lines[at], rec.prior_value);
+        restore_key(doc.lines[at], rec);
       } else if (!doc.lines[at].comment.empty()) {
         // Keep a comment the user attached to a key we inserted.
         doc.lines[at].text = doc.lines[at].comment;
         doc.lines[at].kind = DocLine::Kind::Comment;
       } else {
+        if (!rec.created_header.empty())
+          headers.insert(rec.created_header);
         doc.lines.erase(doc.lines.begin() + at);
       }
     }
+    // Remove only an unchanged, now-empty generated header. An intervening
+    // comment, blank line or another writer's key keeps the section alive.
+    for (size_t i = doc.lines.size(); i-- > 0;) {
+      const auto &line = doc.lines[i];
+      if (line.kind == DocLine::Kind::Section && headers.contains(line.text) &&
+          section_counts.at(norm_token(line.section)) == 1 &&
+          (i + 1 == doc.lines.size() || doc.lines[i + 1].kind == DocLine::Kind::Section))
+        doc.lines.erase(doc.lines.begin() + i);
+    }
+    if (unterminated && !doc.lines.empty())
+      doc.lines.back().ending.clear();
     out.text = render_doc(doc);
     return out;
   }
 
 }  // namespace
+
+bool valid_ini_target(const std::string &name) {
+  const auto target = lower(name);
+  if (trim(name) != name || target.size() <= 4 || !target.ends_with(".ini") ||
+      target.front() == '.' || target.find_first_of("/\\:*?\"<>|") != std::string::npos ||
+      std::any_of(name.begin(), name.end(), [](unsigned char c) { return c < 32 || c == 127; }))
+    return false;
+  const auto stem = trim(target.substr(0, target.find('.')));
+  if (stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" ||
+      stem == "conin$" || stem == "conout$" ||
+      ((stem.starts_with("com") || stem.starts_with("lpt")) &&
+       ((stem.size() == 4 && stem.back() >= '0' && stem.back() <= '9') ||
+        stem.substr(3) == "¹" || stem.substr(3) == "²" || stem.substr(3) == "³")))
+    return false;
+  return target != "settings.ini" && target != "initweaks.ini" && target != "savepath.ini" &&
+         target != "desktop.ini" && target != "meta.ini";
+}
 
 std::string normalize_ini_target(const std::string &target) {
   return norm_path(target);
@@ -367,9 +440,11 @@ parse_ini_content(const std::string &content, std::string *error,
     }
     return true;
   };
-  for (size_t i = 0; i < content.size(); ++i) {
+  for (size_t i = content.starts_with(bom) ? bom.size() : 0; i < content.size(); ++i) {
     if (content[i] == '\r' && i + 1 < content.size() && content[i + 1] == '\n')
       continue;  // CRLF pair handled at '\n'
+    if (content[i] == '\r' || content[i] == '\0')
+      return fail("invalid INI control character");
     if (content[i] == '\n') {
       if (!flush())
         return std::nullopt;
@@ -386,17 +461,22 @@ parse_ini_content(const std::string &content, std::string *error,
 
 std::optional<IniEditFile> parse_ini_edit_file(const std::string &json_text,
                                                std::string *error) {
+  try {
+    return parse_ini_document(nlohmann::json::parse(json_text), error);
+  } catch (const std::exception &e) {
+    if (error)
+      *error = std::string("invalid JSON: ") + e.what();
+    return std::nullopt;
+  }
+}
+
+std::optional<IniEditFile> parse_ini_document(const nlohmann::json &doc,
+                                              std::string *error) {
   auto fail = [&](const std::string &msg) -> std::optional<IniEditFile> {
     if (error)
       *error = msg;
     return std::nullopt;
   };
-  nlohmann::json doc;
-  try {
-    doc = nlohmann::json::parse(json_text);
-  } catch (const std::exception &e) {
-    return fail(std::string("invalid JSON: ") + e.what());
-  }
   if (!doc.is_object())
     return fail("root must be an object");
   if (!doc.contains("targetFile") || !doc["targetFile"].is_string())
@@ -405,8 +485,10 @@ std::optional<IniEditFile> parse_ini_edit_file(const std::string &json_text,
     return fail("missing array 'tweaks'");
   IniEditFile file;
   file.target_file = doc["targetFile"].get<std::string>();
-  if (trim(file.target_file).empty())
-    return fail("'targetFile' must not be empty");
+  if (!valid_ini_target(file.target_file))
+    return fail("'targetFile' must be a single safe .ini filename");
+  if (doc["tweaks"].empty())
+    return fail("missing INI tweaks");
   std::map<std::string, size_t> seen_id;
   std::map<std::string, size_t> seen_name;
   size_t idx = 0;
@@ -431,6 +513,8 @@ std::optional<IniEditFile> parse_ini_edit_file(const std::string &json_text,
     IniTweak tweak;
     tweak.id   = t["id"].get<std::string>();
     tweak.name = t["name"].get<std::string>();
+    if (tweak.id.find('\0') != std::string::npos || tweak.name.find('\0') != std::string::npos)
+      return tfail("invalid INI tweak identity");
     if (trim(tweak.id).empty())
       return tfail("'id' must not be empty");
     if (trim(tweak.name).empty())
@@ -451,14 +535,23 @@ std::optional<IniEditFile> parse_ini_edit_file(const std::string &json_text,
     } else {
       return tfail("'status' must be 'required' or 'recommended'");
     }
-    tweak.enabled = t["enabled"].get<bool>();
+    tweak.enabled = tweak.status == TweakStatus::Required || t["enabled"].get<bool>();
     if (t["sourceModId"].is_string())
       tweak.source_mod_id = t["sourceModId"].get<std::string>();
+    if (tweak.source_mod_id &&
+        (trim(*tweak.source_mod_id).empty() || tweak.source_mod_id->find('\0') != std::string::npos))
+      return tfail("invalid sourceModId");
     tweak.content = t["content"].get<std::string>();
     if (tweak.content.empty())
       return tfail("'content' must not be empty");
     std::string content_err;
-    if (!parse_ini_content(tweak.content, &content_err)) {
+    std::vector<std::string> warnings;
+    const auto parsed = parse_ini_content(tweak.content, &content_err, &warnings);
+    if (!warnings.empty())
+      return tfail(warnings.front());
+    if (parsed && parsed->empty())
+      return tfail("no INI settings");
+    if (!parsed) {
       return tfail("tweak '" + tweak.id + "': " + content_err);
     }
     file.tweaks.push_back(std::move(tweak));
@@ -599,6 +692,10 @@ ApplyOutcome apply_ini_edits(const std::string &current_text,
   ApplyOutcome out;
   out.text = current_text;
 
+  if (!valid_ini_target(merged.target_file))
+    throw std::invalid_argument("Invalid INI target");
+  std::map<std::string, std::string> created;
+
   // Index this target's prior entries by (section, key).
   std::map<std::pair<std::string, std::string>, const AppliedEdit *> prior;
   // New state: start with all of this target's prior entries (skipped
@@ -608,6 +705,8 @@ ApplyOutcome apply_ini_edits(const std::string &current_text,
     if (norm_path(p.target_file) != norm_t)
       continue;
     const auto k = std::make_pair(norm_token(p.section), norm_token(p.key));
+    if (!p.created_header.empty())
+      created[k.first] = p.created_header;
     prior[k]     = &p;
     next[k]      = p;
   }
@@ -634,9 +733,12 @@ ApplyOutcome apply_ini_edits(const std::string &current_text,
     if (auto it = prior.find(k); it != prior.end()) {
       // Re-apply keeps the ORIGINAL pre-first-apply value so a later
       // retract restores what was there before us, not an intermediate.
-      rec.had_prior   = it->second->had_prior;
+      rec.prior_line = it->second->prior_line;
+      rec.had_prior = it->second->had_prior;
       rec.prior_value = it->second->prior_value;
     } else {
+      if (exists)
+        rec.prior_line = doc.lines[at].text;
       rec.had_prior   = exists;
       rec.prior_value = current;
     }
@@ -644,11 +746,17 @@ ApplyOutcome apply_ini_edits(const std::string &current_text,
     rec.source_mod_id = edit.source_mod_id;
     rec.tweak_id      = edit.tweak_id;
     if (exists) {
-      if (trim(current) != trim(edit.value))
+      if (trim(current) != trim(edit.value)) {
+        // Rebase on original spacing when transitioning through an empty value.
+        if (rec.prior_line && prior.contains(k))
+          restore_key(doc.lines[at], *prior.at(k));
         set_key_line(doc.lines[at], edit.value);
-    } else {
-      insert_key(doc, edit.section, edit.key, edit.value);
+      }
+    } else if (insert_key(doc, edit.section, edit.key, edit.value)) {
+      created[k.first] = "[" + edit.section + "]";
     }
+    if (!rec.had_prior && created.contains(k.first))
+      rec.created_header = created.at(k.first);
     next[k] = std::move(rec);
   }
   for (const auto &[k, rec] : next)
@@ -664,16 +772,18 @@ ApplyOutcome apply_ini_edits(const std::string &current_text,
 
 RetractOutcome retract_ini_edits(const std::string &current_text,
                                  const std::vector<AppliedEdit> &state,
-                                 const std::optional<std::string> &source) {
-  return retract_matching(current_text, state, [&](const AppliedEdit &rec) {
+                                 const std::optional<std::string> &source,
+                                 const std::string &target_file) {
+  return retract_matching(current_text, state, target_file, [&](const AppliedEdit &rec) {
     return same_source(rec.source_mod_id, source);
   });
 }
 
 RetractOutcome retract_ini_tweak(const std::string &current_text,
                                  const std::vector<AppliedEdit> &state,
-                                 const std::string &tweak_id) {
-  return retract_matching(current_text, state, [&](const AppliedEdit &rec) {
+                                 const std::string &tweak_id,
+                                 const std::string &target_file) {
+  return retract_matching(current_text, state, target_file, [&](const AppliedEdit &rec) {
     return rec.tweak_id.has_value() && *rec.tweak_id == tweak_id;
   });
 }
@@ -688,6 +798,10 @@ std::string applied_state_to_json(const std::vector<AppliedEdit> &state) {
     o["hadPrior"]     = r.had_prior;
     o["priorValue"]   = r.prior_value;
     o["appliedValue"] = r.applied_value;
+    if (r.prior_line)
+      o["priorLine"] = *r.prior_line;
+    if (!r.created_header.empty())
+      o["createdHeader"] = r.created_header;
     if (r.source_mod_id.has_value())
       o["sourceModId"] = *r.source_mod_id;
     else
@@ -717,6 +831,7 @@ std::vector<AppliedEdit> applied_state_from_json(const std::string &json_text,
   if (!arr.is_array())
     return fail("root must be an array");
   std::vector<AppliedEdit> out;
+  std::set<std::tuple<std::string, std::string, std::string>> seen;
   size_t idx = 0;
   for (const auto &o : arr) {
     if (!o.is_object())
@@ -729,6 +844,21 @@ std::vector<AppliedEdit> applied_state_from_json(const std::string &json_text,
       r.had_prior     = o.at("hadPrior").get<bool>();
       r.prior_value   = o.at("priorValue").get<std::string>();
       r.applied_value = o.at("appliedValue").get<std::string>();
+      if (!valid_ini_target(r.target_file) || trim(r.key).empty() || trim(r.section).empty() ||
+          r.prior_value.find_first_of("\r\n\0", 0, 3) != std::string::npos ||
+          r.applied_value.find_first_of("\r\n\0", 0, 3) != std::string::npos ||
+          !seen.emplace(norm_path(r.target_file), norm_token(r.section), norm_token(r.key)).second)
+        return fail("Invalid or duplicate INI history key");
+      if (o.contains("priorLine")) {
+        r.prior_line = o.at("priorLine").get<std::string>();
+        if (!r.had_prior || r.prior_line->find_first_of("\r\n\0", 0, 3) != std::string::npos ||
+            r.prior_line->starts_with(bom))
+          return fail("Invalid original INI line");
+      }
+      r.created_header = o.value("createdHeader", std::string{});
+      if (!r.created_header.empty() &&
+          (r.had_prior || lower(r.created_header) != "[" + lower(r.section) + "]"))
+        return fail("Invalid created INI section");
       const auto &src = o.at("sourceModId");
       if (src.is_string())
         r.source_mod_id = src.get<std::string>();
@@ -768,11 +898,7 @@ namespace {
         !fs::is_directory(fs::symlink_status(directory)) ||
         fs::canonical(directory) != directory ||
         !fs::is_regular_file(fs::symlink_status(directory / "settings.ini")) ||
-        name != trim(name) || target.size() <= 4 || !target.ends_with(".ini") ||
-        target.front() == '.' || target.find_first_of("/:") != std::string::npos ||
-        target == "settings.ini" || target == "initweaks.ini" || target == "savepath.ini" ||
-        target == "desktop.ini" || target == "meta.ini" ||
-        std::any_of(name.begin(), name.end(), [](unsigned char c) { return c < 32; }))
+        !valid_ini_target(name))
       throw std::runtime_error("Not an eligible profile INI");
 
     fs::path match;
@@ -807,7 +933,7 @@ namespace {
   }
 
   void check_document(const std::string &text) {
-    if (text.find('\0') != std::string::npos || text.starts_with("\xef\xbb\xbf"))
+    if (text.find('\0') != std::string::npos)
       throw std::runtime_error("Unsupported INI encoding");
     // parse_doc stores several strings per line. A byte limit alone
     // doesn't bound expansion of a file made mostly of blank lines.
@@ -817,8 +943,7 @@ namespace {
     const auto doc = parse_doc(text);
     for (const auto &line : doc.lines) {
       if (line.kind == DocLine::Kind::Other || line.text.find('\r') != std::string::npos ||
-          (line.kind == DocLine::Kind::Section &&
-           classify_ini_line(line.text).section_name.empty()) ||
+          (line.kind == DocLine::Kind::Section && line.section.empty()) ||
           (line.kind == DocLine::Kind::Key &&
            !keys.emplace(norm_token(line.section), norm_token(line.lhs)).second))
         throw std::runtime_error("Ambiguous INI syntax or duplicate key");
@@ -842,11 +967,12 @@ namespace {
     snap.record = directory / (".gmm-pack-ini-" + sha256_hex(target) + ".json");
     snap.text = read_regular(snap.preview.path, max_ini_bytes);
     check_document(snap.text);
-    std::set<std::string> ids;
+    std::set<std::string> ids, names;
     if (trim(pack_id).empty() || file.tweaks.empty())
       throw std::runtime_error("Missing pack or tweak identity");
     for (const auto &t : file.tweaks) {
-      if (trim(t.id).empty() || !ids.insert(t.id).second || t.content.size() > max_ini_bytes)
+      if (trim(t.id).empty() || !ids.insert(t.id).second || trim(t.name).empty() ||
+          !names.insert(t.name).second || t.content.size() > max_ini_bytes)
         throw std::runtime_error("Invalid or duplicate INI tweak");
       check_document(t.content);
       const auto edits = parse_ini_content(t.content);
@@ -893,18 +1019,14 @@ namespace {
     // Inactive packs keep their choices, never another pack's undo rights.
     if (!snap.applied.empty() && saved.at("packId") != pack_id)
       throw std::runtime_error("Another pack owns this INI");
-    std::set<Key> keys;
     for (const auto &r : snap.applied) {
       if (norm_path(r.target_file) != target || !r.tweak_id ||
-          !snap.preview.choices.at(*r.tweak_id) || trim(r.key).empty() ||
-          trim(r.section).empty() ||
-          !keys.emplace(norm_token(r.section), norm_token(r.key)).second ||
-          r.prior_value.find_first_of("\r\n\0", 0, 3) != std::string::npos ||
-          r.applied_value.find_first_of("\r\n\0", 0, 3) != std::string::npos)
+          !snap.preview.choices.at(*r.tweak_id))
         throw std::runtime_error("Invalid INI undo entry");
       if (!ids.contains(*r.tweak_id))
         throw std::runtime_error("Reopen the original pack to undo missing tweaks first");
     }
+    snap.preview.can_undo = !snap.applied.empty();
     return snap;
   }
 
@@ -922,9 +1044,9 @@ std::optional<ProfileIni> load_profile_ini(const fs::path &directory,
   }
 }
 
-bool save_profile_ini(const ProfileIni &preview, const std::string &pack_id,
-                      int revision, const IniEditFile &file, size_t &skipped,
-                      std::string &error) {
+static bool update_profile_ini(const ProfileIni &preview, const std::string &pack_id,
+                               int revision, const IniEditFile &file, bool undo_all,
+                               size_t &skipped, std::string &error) {
   try {
     error.clear();
     skipped = 0;
@@ -932,11 +1054,16 @@ bool save_profile_ini(const ProfileIni &preview, const std::string &pack_id,
     if (preview.path != snap.preview.path || preview.stamp != snap.preview.stamp)
       throw std::runtime_error("INI or undo file changed. Reopen to review it again");
 
+    if (undo_all && snap.applied.empty())
+      throw std::runtime_error("No saved edits to undo for this pack");
+
     auto selected = file;
     auto &choices = snap.choices_by_pack[pack_id];
     for (auto &tweak : selected.tweaks) {
-      if (tweak.status == TweakStatus::Required)
-        tweak.enabled = true;
+      if (undo_all)
+        tweak.enabled = false;
+      else if (tweak.status == TweakStatus::Required && !tweak.enabled)
+        throw std::runtime_error("Required tweaks must be enabled when saving");
       choices[tweak.id] = tweak.enabled;
     }
     auto targets = merge_ini_edits({selected});
@@ -978,14 +1105,12 @@ bool save_profile_ini(const ProfileIni &preview, const std::string &pack_id,
     });
     std::string text = snap.text;
     for (const auto &[id, entries] : retract)
-      text = retract_ini_tweak(text, entries, id).text;
+      text = retract_ini_tweak(text, entries, id, file.target_file).text;
     auto result = apply_ini_edits(text, desired, keep);
     if (result.text.size() > max_ini_bytes)
       throw std::runtime_error("Resulting INI is too large");
-    // Key undo intentionally leaves unrelated structure intact. When the
-    // last tweak goes away, remove any appended empty headers and separator
-    // newline only if that restores the exact original bytes. A user edit
-    // anywhere in the file permanently disables this optional cleanup.
+    // Legacy records lack header ownership. Only trim their leftover suffix
+    // when it restores the exact original bytes and no user edit intervened.
     Json original;
     if (snap.applied.empty()) {
       original = {{"size", snap.text.size()}, {"hash", sha256_hex(snap.text)}};
@@ -1045,6 +1170,18 @@ bool save_profile_ini(const ProfileIni &preview, const std::string &pack_id,
     error = e.what();
     return false;
   }
+}
+
+bool save_profile_ini(const ProfileIni &preview, const std::string &pack_id,
+                      int revision, const IniEditFile &file, size_t &skipped,
+                      std::string &error) {
+  return update_profile_ini(preview, pack_id, revision, file, false, skipped, error);
+}
+
+bool undo_profile_ini(const ProfileIni &preview, const std::string &pack_id,
+                      int revision, const IniEditFile &file, size_t &skipped,
+                      std::string &error) {
+  return update_profile_ini(preview, pack_id, revision, file, true, skipped, error);
 }
 
 }  // namespace engine::modpack

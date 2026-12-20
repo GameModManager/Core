@@ -13,7 +13,9 @@
 #include <QApplication>
 #include <QCheckBox>
 #include <QClipboard>
+#include <QDir>
 #include <QFile>
+#include <QTemporaryFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QHBoxLayout>
@@ -28,30 +30,33 @@
 #include <QProcess>
 #include <QPushButton>
 #include <QRegularExpression>
+#include <QScopedValueRollback>
+#include <QScrollBar>
+#include <QSet>
 #include <QStandardPaths>
+#include <QTreeWidgetItemIterator>
 #include <QTextStream>
+#include <QThread>
 #include <QTimer>
+#include <QUuid>
 #include <QToolButton>
 #include <QTreeWidget>
 #include <QVBoxLayout>
 #include <QWidget>
 #include <algorithm>
 #include <cctype>
-#include <chrono>
+#include <charconv>
 #include <cstdlib>
 #include <fstream>
+#include "engine/profile/profile.h"
+#include "engine/profile/profile_creation.h"
+#include <iomanip>
 #include <iterator>
+#include <memory>
 #include <sstream>
-#include <thread>
+#include <utility>
 
-#ifndef _WIN32
-#include <cerrno>
-#include <cstring>
-#include <dirent.h>
-#include <signal.h>
-#include <sys/types.h>
-#include <sys/wait.h>
-#endif
+#include <unordered_map>
 
 #include "engine/events/event_bus.h"
 #include "engine/instance/instance.h"
@@ -60,13 +65,10 @@
 #include "engine/log/logger.h"
 #include "engine/trace/trace_recorder.h"
 #include "engine/util/debug_env.h"
-#include "engine/util/fs_utils.h"
 #include "engine/deploy/interface.h"
 #include "engine/deploy/launch/proton_tools.h"
-#include "engine/game/detect/mod_scanner.h"
 #include "engine/game/esp/plugin_database.h"
 #include "engine/game/registry/game_knowledge.h"
-#include "engine/mod/meta/mod_meta.h"
 #include "engine/mod/overwrite/overwrite_utils.h"
 #include "engine/plugin_host/plugin_loader.h"
 #include "ui/instance_options/instance_options_panel.h"
@@ -84,37 +86,32 @@ namespace ui {
 
 namespace {
 
-  // Reap the subreaper supervisor forked by engine::launcher_game(). It never
-  // execs (stays "[gamemodmanager]"), so if the watchdog stops without
-  // waitpid()ing it, it remains a zombie forever. A cgroup-empty result means
-  // the game and its descendants are gone, so the supervisor exits as soon as
-  // its reap loop hits ECHILD; poll briefly so a stray reparented daemon can't
-  // hang the UI thread. Returns the supervisor's exit code (WEXITSTATUS), or -1
-  // when it could not be reaped.
-  int reap_supervisor(pid_t pid) {
-    if (pid <= 0)
-      return -1;
-    using namespace std::chrono;
-    for (int attempt = 0; attempt < 20; ++attempt) {
-      int status;
-      pid_t r = waitpid(pid, &status, WNOHANG);
-      if (r == pid)
-        return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-      if (r < 0 && errno == ECHILD)
-        return -1;
-      std::this_thread::sleep_for(milliseconds(100));
-    }
-    engine::Logger::instance().warn("Watchdog: supervisor " + std::to_string(pid) +
-                                    " not reaped after 2s (stray child?)");
-    return -1;
+  void release_output_session(std::shared_ptr<engine::OutputDirectory> &handle,
+                              const std::filesystem::path &scratch) {
+    // Drop the Windows handle before removing only our own empty directory.
+    // Leave anything the failed launch wrote available for recovery.
+    if (!handle || !handle->matches(scratch))
+      return;
+    handle.reset();
+    if (!engine::OutputDirectory::remove_empty(scratch))
+      engine::Logger::instance().warn("Launch output retained at " + scratch.string());
   }
 
-  int exit_code_from_status(int status) {
-    if (WIFEXITED(status))
-      return WEXITSTATUS(status);
-    if (WIFSIGNALED(status))
-      return 128 + WTERMSIG(status);
-    return -1;
+  uint32_t launch_steam_appid(const engine::Instance::Info &info,
+                              const engine::GameKnowledge *knowledge) {
+    // Respect the instance edition, including stale Steam IDs on Epic/GOG.
+    // Only Steam and legacy instances may inherit a catalog ID.
+    if (info.steam_appid || !knowledge ||
+        (!info.game_variant.empty() &&
+         QString::fromStdString(info.game_variant).compare(
+             QStringLiteral("steam"), Qt::CaseInsensitive) != 0))
+      return engine::instance_steam_appid(info, nullptr);
+
+    const auto text = knowledge->get(info.game_id, "steam_appid", "");
+    uint32_t id = 0;
+    const auto *end = text.data() + text.size();
+    const auto result = std::from_chars(text.data(), end, id);
+    return result.ec == std::errc{} && result.ptr == end ? id : 0;
   }
 
   bool contains_ci(const std::string &text, const std::string &needle) {
@@ -125,10 +122,25 @@ namespace {
                        }) != text.end();
   }
 
+  // Preserve the ABI's string field and round-trip through split_launch_arguments.
+  std::string event_arguments(const std::vector<std::string> &args) {
+    std::ostringstream out;
+    bool first = true;
+    for (const auto &arg : args) {
+      if (!first)
+        out << ' ';
+      first = false;
+      if (arg.empty() || arg.find_first_of(" \t\r\n\v\f'\"\\") != std::string::npos)
+        out << std::quoted(arg);
+      else
+        out << arg;
+    }
+    return out.str();
+  }
+
   // Emit the captured game stderr as ordinary log messages, each with the
   // severity its own text declares, instead of flattening it into one error.
-  void log_game_session_end(int code, const std::filesystem::path &cache_dir,
-                            std::filesystem::file_time_type launch_time) {
+  void log_game_session_end(std::int64_t code, const std::filesystem::path &chosen) {
     auto &log = engine::Logger::instance();
     if (code == 0)
       log.info("game exited code 0");
@@ -137,27 +149,27 @@ namespace {
     else
       log.error("game exited code " + std::to_string(code));
 
-    std::filesystem::path chosen;
-    std::filesystem::file_time_type chosen_mtime{};
-    for (const char *name : {".gmm_overlay_stderr.log", ".gmm_proton_stderr.log"}) {
-      auto p = cache_dir / name;
-      std::error_code lec;
-      if (!std::filesystem::exists(p, lec))
-        continue;
-      auto mt = std::filesystem::last_write_time(p, lec);
-      if (lec || mt < launch_time)
-        continue;
-      if (chosen.empty() || mt > chosen_mtime) {
-        chosen       = p;
-        chosen_mtime = mt;
-      }
-    }
-    if (chosen.empty())
+    std::error_code ec;
+    if (chosen.empty() ||
+        !std::filesystem::is_regular_file(std::filesystem::symlink_status(chosen, ec)))
       return;
 
-    std::ifstream f(chosen);
+    // Debug Wine traces can be large. Keep the complete file on disk and
+    // limit work on the UI thread to a snapshot of its final 16 KiB.
+    std::ifstream f(chosen, std::ios::binary | std::ios::ate);
+    const std::streamoff size = f.tellg();
+    if (size <= 0)
+      return;
+    constexpr std::streamoff limit = 16 * 1024;
+    if (size > limit)
+      log.info("Showing the last 16 KiB of " + chosen.string());
+    f.seekg(size > limit ? size - limit : 0);
+    std::string tail(static_cast<std::size_t>(std::min(size, limit)), '\0');
+    f.read(tail.data(), static_cast<std::streamsize>(tail.size()));
+    tail.resize(static_cast<std::size_t>(f.gcount()));
+    std::istringstream lines(tail);
     std::string line;
-    while (std::getline(f, line)) {
+    while (std::getline(lines, line)) {
       if (line.empty())
         continue;
       const std::string msg = "[game] " + line;
@@ -209,39 +221,45 @@ std::filesystem::path resolve_start_in(const std::filesystem::path &game_dir,
                                        const QString &start_in) {
   if (start_in.isEmpty())
     return {};
-  std::filesystem::path p(start_in.toStdString());
+  auto p = QFileInfo(start_in).filesystemFilePath();
   if (!p.is_absolute())
     p = game_dir / p;
   return p;
 }
 
-// Quotes a value for the .desktop Exec= line. The XDG spec field-splits the
-// line on spaces, so a path containing spaces must be double-quoted
-// (backslash escapes inside the quotes). % escaping (field-code expansion) is
-// applied by the caller. Unquoted values are left untouched.
-QString quote_for_desktop(const QString &s) {
-  if (!s.contains(' ') && !s.contains('\t') && !s.contains('"'))
-    return s;
-  QString q = s;
-  q.replace("\\", "\\\\");
-  q.replace("\"", "\\\"");
-  return "\"" + q + "\"";
+// Desktop readers decode string escapes before tokenizing Exec.
+static QString desktop_string(QString value) {
+  value.replace("\\", "\\\\");
+  value.replace("\n", "\\n");
+  value.replace("\r", "\\r");
+  value.replace("\t", "\\t");
+  if (value.startsWith(' '))
+    value.replace(0, 1, "\\s");
+  if (value.endsWith(' '))
+    value.replace(value.size() - 1, 1, "\\s");
+  return value;
 }
 
-// Quotes a value for the shell wrapper script generated by
-// write_desktop_wrapper: double quotes with backslash escapes for the shell
-// metacharacters that can appear inside a path.
-QString shell_quote(const QString &s) {
-  QString q = s;
-  q.replace("\\", "\\\\");
-  q.replace("\"", "\\\"");
-  q.replace("$", "\\$");
-  q.replace("`", "\\`");
-  return "\"" + q + "\"";
+static QString quote_for_desktop(QString value) {
+  value.replace("\\", "\\\\");
+  value.replace("\"", "\\\"");
+  value.replace("$", "\\$");
+  value.replace("`", "\\`");
+  value.replace("%", "%%");
+  return desktop_string("\"" + value + "\"");
 }
 
 LaunchController::LaunchController(MainWindow *w, QObject *parent)
     : QObject(parent), w_(w) {}
+
+LaunchController::~LaunchController() {
+  // QObject deletes child threads after our members. Finish the handshake
+  // first so shutdown cannot release session handles while setup uses them.
+  if (launch_worker_)
+    launch_worker_->wait();
+  if (!session_.scratch.empty())
+    engine::Logger::instance().warn("Launch output retained at " + session_.scratch.string());
+}
 
 // ---------------------------------------------------------------------------
 // Executables persistence (instance.toml `executables` array)
@@ -277,10 +295,12 @@ std::string toml_table_to_json(const toml::table &t) {
     const auto key = QString::fromStdString(std::string(k.str()));
     if (auto s = v.value<std::string>()) {
       obj[key] = QString::fromStdString(*s);
-    } else if (auto b = v.value<bool>()) {
-      obj[key] = *b;
-    } else if (auto i = v.value<int64_t>()) {
-      obj[key] = static_cast<double>(*i);
+    } else if (auto b = v.as_boolean()) {
+      obj[key] = b->get();
+    } else if (auto i = v.as_integer()) {
+      const auto number = static_cast<qint64>(i->get());
+      obj[key] = key == "steam" ? QJsonValue(QString::number(number))
+                                : QJsonValue(number);
     } else if (auto d = v.value<double>()) {
       obj[key] = *d;
     } else if (auto arr = v.as_array()) {
@@ -294,6 +314,11 @@ std::string toml_table_to_json(const toml::table &t) {
   }
   return QString::fromUtf8(QJsonDocument(obj).toJson(QJsonDocument::Compact))
       .toStdString();
+}
+
+static std::string legacy_executable_json(const std::string &path) {
+  const QJsonObject obj{{"path", QString::fromStdString(path)}};
+  return QJsonDocument(obj).toJson(QJsonDocument::Compact).toStdString();
 }
 
 // Parses the `executables` array from instance.toml content and returns each
@@ -315,7 +340,7 @@ std::vector<std::string> extract_executables(const std::string &content) {
       out.push_back(toml_table_to_json(*entry));
     } else if (auto s = elem.value<std::string>()) {
       // Legacy plain string -> wrap in JSON {"path": "..."}.
-      out.push_back("{\"path\":\"" + *s + "\"}");
+      out.push_back(legacy_executable_json(*s));
     }
   }
   return out;
@@ -345,30 +370,24 @@ seed_executable_candidates(const std::filesystem::path &game_dir,
   return names;
 }
 
-void LaunchController::save_executables() {
-  if (w_->current_instance_root_.empty())
-    return;
+bool LaunchController::save_executables() {
+  if (w_->current_instance_root_.empty()) {
+    QMessageBox::warning(w_, tr("Executables"), tr("No instance selected."));
+    return false;
+  }
 
-  auto toml_path = w_->current_instance_root_ / "instance.toml";
-
-  // Read-modify-write: preserve every other key in the file.
-  auto tbl = engine::parse_instance_toml(toml_path);
-  if (!tbl)
-    tbl = toml::table{};
-
-  // Collect JSON objects from the combo
-  auto entries = w_->right_panel_->exec_controls()->executable_entries();
-  auto arr     = toml::array{};
-  for (const auto &e : entries)
-    arr.push_back(exec_entry_to_toml(e));
-  tbl->insert_or_assign("executables", std::move(arr));
-
-  std::ofstream out(toml_path);
-  if (!out)
-    return;
-  out << engine::serialize_instance_toml(*tbl);
-  out.flush();
-  engine::invalidate_instance_toml_cache(toml_path);
+  const auto toml_path = w_->current_instance_root_ / "instance.toml";
+  const bool saved = engine::mutate_instance_toml(toml_path, [&](toml::table &tbl) {
+    toml::array arr;
+    for (const auto &e : w_->right_panel_->exec_controls()->executable_entries())
+      arr.push_back(exec_entry_to_toml(e));
+    tbl.insert_or_assign("executables", std::move(arr));
+  });
+  if (!saved)
+    QMessageBox::warning(w_, tr("Executables"),
+                         tr("Could not confirm saving executables. Check that "
+                            "instance.toml is valid and writable."));
+  return saved;
 }
 
 void LaunchController::load_executables() {
@@ -391,7 +410,7 @@ void LaunchController::load_executables() {
       w_->saved_executables_.push_back(toml_table_to_json(*entry));
     } else if (auto s = elem.value<std::string>()) {
       // Legacy plain string -> wrap in JSON {"path": "..."}.
-      w_->saved_executables_.push_back("{\"path\":\"" + *s + "\"}");
+      w_->saved_executables_.push_back(legacy_executable_json(*s));
     }
   }
 }
@@ -416,11 +435,7 @@ void LaunchController::populate_executables() {
     // scanned as fallbacks and their hits stored as absolute paths.
     const std::string declared =
         w_->knowledge_->get(w_->current_game_id_, "executables", "");
-    std::vector<std::filesystem::path> fallback_roots;
-#ifdef __APPLE__
-    fallback_roots.push_back(engine::safe_home_dir() / "Applications");
-    fallback_roots.push_back("/Applications");
-#endif
+    const auto fallback_roots = engine::executable_fallback_roots();
     for (const auto &name : seed_executable_candidates(
              w_->current_game_dir_, declared, fallback_roots,
              Settings::instance().executables_blacklist().toStdString()))
@@ -432,16 +447,18 @@ void LaunchController::populate_executables() {
   // instance the selection is empty - just populate the list and let the
   // user pick. Staging is passed so merged-view (mod-provided) executables
   // still get icons after a deploy.
-  auto staging = w_->current_instance_root_.empty()
-                     ? std::filesystem::path()
-                     : w_->current_instance_root_ / ".gmm_staging";
+  std::filesystem::path staging;
+  std::error_code ec;
+  if (staging_ && std::filesystem::equivalent(staging_->root().parent_path().parent_path(),
+                                             w_->current_instance_root_, ec))
+    staging = staging_->root();
   w_->right_panel_->exec_controls()->set_executables(
       exec_list, w_->pending_exec_selection_, w_->current_game_dir_, icon_cache,
       staging);
 
   // Persist immediately on first run so future launches use the saved list
-  if (w_->saved_executables_.empty())
-    save_executables();
+  if (w_->saved_executables_.empty() && !save_executables())
+    return;
 
   // Toolbar shortcuts reference executables by path (Issue #34): pins that
   // have no matching entry yet get a minimal entry materialized so the
@@ -460,7 +477,7 @@ void LaunchController::materialize_toolbar_shortcuts() {
   for (const auto &rel_path : w_->toolbar_shortcut_paths_) {
     bool found = false;
     for (auto &e : entries) {
-      if (e.path.compare(rel_path, Qt::CaseInsensitive) != 0)
+      if (e.path != rel_path)
         continue;
       found = true;
       // Fold a legacy per-shortcut icon (pre-#34 instance.toml) into the
@@ -471,7 +488,8 @@ void LaunchController::materialize_toolbar_shortcuts() {
         e.icon_path = lit.value();
         changed     = true;
       }
-      pending_toolbar_icons_.erase(lit);
+      if (lit != pending_toolbar_icons_.end())
+        pending_toolbar_icons_.erase(lit);
       break;
     }
     if (!found) {
@@ -498,26 +516,33 @@ void LaunchController::materialize_toolbar_shortcuts() {
     bar->add_entry(e);
   if (!prev.isEmpty())
     bar->select_executable(prev);
-  save_executables();
+  if (!save_executables())
+    return;
   engine::Logger::instance().debug(
       "Toolbar shortcuts: materialized executable entries from pins");
 }
 
-void LaunchController::launch_game() {
-  // Re-entry guard: a fast double-click / Enter on the focused Run button can
-  // fire run_clicked twice while the first launch is still in flight. The
-  // overlay covers the mouse but not the keyboard, so guard explicitly.
-  if (w_->running_process_pid_ > 0) {
-    engine::Logger::instance().debug("Launch skipped - game already running (pid " +
-                                     std::to_string(w_->running_process_pid_) + ")");
-    // Say so: a Run click that does nothing looks like a hang. (A repeated
-    // click while the deploy is still preparing stays silent below - that one
-    // is a double-click, and the progress UI already shows the launch.)
-    QMessageBox::information(w_, tr("Launch"),
-                             tr("The game is already running. Close it before "
-                                "launching again."));
-    return;
+bool LaunchController::launch_busy() const {
+  if (launch_unconfirmed_) {
+    QMessageBox::warning(w_, tr("Launch"), tr("Cannot verify the previous launch. Close "
+        "the game and all helpers manually before restarting GMM."));
+    return true;
   }
+  if (launching_ || checking_process_ || capture_pending_ || w_->launch_prep_pending_ ||
+      w_->locked_pid_ == 0)
+    return true;
+  if (w_->running_process_pid_ <= 0)
+    return false;
+  QMessageBox::information(w_, tr("Launch"),
+                           tr("The game is already running. Close it before "
+                              "launching again."));
+  return true;
+}
+
+void LaunchController::launch_game() {
+  if (launch_busy())
+    return;
+  QScopedValueRollback<bool> guard(launching_, true);
 
   // Game-less instance (Workspace-wk8): prompt for the path BEFORE the
   // executable check - the exec combo is empty without a game dir, so the
@@ -548,33 +573,71 @@ void LaunchController::launch_game() {
   // Output-to-mod routing: resolve the target mod folder, auto-creating it
   // (when it doesn't exist yet).
   const auto output_mod_dir = ensure_output_mod_dir(entry.output_mod);
+  if (!entry.output_mod.isEmpty() && output_mod_dir.empty())
+    return;
   // Full Executables::Entry config (args, cwd, env) rides along with the launch
   // so the game receives the exact command line the user configured (Issue
   // #34).
-  launch_with_executable(QString::fromStdString(exec_path.string()), output_mod_dir,
-                         entry.arguments, entry.start_in, entry.environment);
+  start_launch(QString::fromStdString(exec_path.string()), output_mod_dir,
+               entry.arguments, entry.start_in, entry.environment);
 }
 
 std::filesystem::path LaunchController::ensure_output_mod_dir(const QString &mod_name) {
   if (mod_name.isEmpty())
     return {};
-  auto output_mod_dir = w_->mods_dir_path() / mod_name.toStdString();
+  const auto root = w_->mods_dir_path();
+  if (!mod_name.isValidUtf16()) {
+    engine::Logger::instance().error("Invalid Unicode in output mod name");
+    return {};
+  }
+  const std::filesystem::path name(mod_name.toStdU16String());
+  const auto output_mod_dir = engine::output_mod_path(root, name);
+  if (output_mod_dir.empty()) {
+    QMessageBox::warning(w_, tr("Launch"),
+                         tr("Choose a single output mod folder inside the mods "
+                            "directory. Linked folders are not supported."));
+    return {};
+  }
+  engine::OutputDirectory directory;
+  bool created = false;
   std::error_code ec;
-  if (!std::filesystem::is_directory(output_mod_dir, ec)) {
-    std::filesystem::create_directories(output_mod_dir, ec);
-    if (ec) {
-      engine::Logger::instance().error("Failed to create output mod folder " +
-                                       output_mod_dir.string() + ": " + ec.message());
-      return {};
-    }
+  const bool missing = std::filesystem::symlink_status(output_mod_dir, ec).type() ==
+                       std::filesystem::file_type::not_found;
+  if (!directory.open_tree(missing ? root : output_mod_dir, missing, created)) {
+    engine::Logger::instance().error("Failed to prepare output mod folder " +
+                                     mod_name.toStdString());
+    QMessageBox::warning(w_, tr("Launch"),
+                         tr("Cannot safely open the output mod folder."));
+    return {};
+  }
+  if (missing) {
     auto metadata_file =
         w_->knowledge_
             ? w_->knowledge_->get(w_->current_game_id_, "metadata_file", "meta.ini")
             : "meta.ini";
-    engine::ModMeta::write_game_metadata(output_mod_dir, metadata_file,
-                                         mod_name.toStdString(), "1.0", "");
+    if (metadata_file.empty())
+      metadata_file = "meta.ini";
+    const std::filesystem::path metadata(
+        std::u8string(metadata_file.begin(), metadata_file.end()));
+    // Match ModMeta::write_game_metadata for a new, local version 1.0 mod.
+    // Its path-based writer would reopen the directory after validation.
+    const std::string contents =
+        metadata_file == "meta.ini"
+            ? "[General]\nmodid=0\nversion=1.0\nnewestVersion=1.0\ncategory=0\n"
+            : "<?xml version=\"1.0\"?>\n<mod>\n  <name>" +
+                  mod_name.toHtmlEscaped().toStdString() +
+                  "</name>\n  <version>1.0</version>\n</mod>\n";
+    const auto temp = ".gmm-output-" +
+                      QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+    if (engine::output_mod_path(output_mod_dir, metadata).empty() ||
+        !directory.create_mod(name, temp, metadata, contents)) {
+      engine::Logger::instance().error("Failed to create output mod metadata for " +
+                                       mod_name.toStdString());
+      QMessageBox::warning(w_, tr("Launch"), tr("Cannot create output mod metadata."));
+      return {};
+    }
     engine::Logger::instance().debug("Output-to-mod: created mod folder " +
-                                     output_mod_dir.string());
+                                     mod_name.toStdString());
   }
   return output_mod_dir;
 }
@@ -582,24 +645,28 @@ std::filesystem::path LaunchController::ensure_output_mod_dir(const QString &mod
 void LaunchController::launch_with_executable(
     const QString &full_path, const std::filesystem::path &output_mod_dir,
     const QString &arguments, const QString &start_in, const QStringList &environment) {
-  // Re-entry guard (also covers toolbar shortcuts, which call this directly).
-  if (w_->running_process_pid_ > 0) {
-    engine::Logger::instance().debug("Launch skipped - game already running (pid " +
-                                     std::to_string(w_->running_process_pid_) + ")");
-    // Say so: a Run click that does nothing looks like a hang. (A repeated
-    // click while the deploy is still preparing stays silent below - that one
-    // is a double-click, and the progress UI already shows the launch.)
-    QMessageBox::information(w_, tr("Launch"),
-                             tr("The game is already running. Close it before "
-                                "launching again."));
+  if (launch_busy())
+    return;
+  QScopedValueRollback<bool> guard(launching_, true);
+  start_launch(full_path, output_mod_dir, arguments, start_in, environment);
+}
+
+void LaunchController::start_launch(
+    const QString &full_path, const std::filesystem::path &output_mod_dir,
+    const QString &arguments, const QString &start_in, const QStringList &environment) {
+  auto parsed = engine::parse_launch_arguments(arguments.toStdString());
+  if (!parsed.error.empty()) {
+    QMessageBox::warning(w_, tr("Launch"), QString::fromStdString(parsed.error));
     return;
   }
-  // A previous launch's deploy is still running (P8.4: the deploy now runs
-  // on the worker thread). The continuation will launch or clean up.
-  if (w_->launch_prep_pending_) {
-    engine::Logger::instance().debug("Launch skipped - deploy already in progress");
-    return;
-  }
+
+  session_ = {};
+  session_.instance_root = w_->current_instance_root_;
+  session_.game_dir = w_->current_game_dir_;
+  session_.game_id = w_->current_game_id_;
+  session_.overwrite_dir = w_->overwrite_dir_path();
+  session_.mods_dir = w_->mods_dir_path();
+  session_.cache_dir = w_->cache_dir_path();
 
   auto &trace = engine::TraceRecorder::instance();
   trace.begin_flow("launch");
@@ -627,10 +694,10 @@ void LaunchController::launch_with_executable(
   // matters for the prompt itself - the launch child has no session bus and
   // its stdio is /dev/null, so the desktop environment's authorisation dialog
   // can only ever be raised from here, not from the child.
+  const auto entries = w_->right_panel_->exec_controls()->executable_entries();
   std::string elevation_value;
   if (const auto *match = Executables::entry_for_path(
-          w_->right_panel_->exec_controls()->executable_entries(),
-          w_->current_game_dir_, full_path)) {
+          entries, w_->current_game_dir_, full_path)) {
     elevation_value = match->elevation.toStdString();
   }
   const auto elevation = engine::parse_elevation(elevation_value);
@@ -655,13 +722,23 @@ void LaunchController::launch_with_executable(
   std::filesystem::path effective_output = output_mod_dir;
   if (effective_output.empty() && !w_->current_game_dir_.empty()) {
     const QString mod_name = Executables::output_mod_for_path(
-        w_->right_panel_->exec_controls()->executable_entries(), w_->current_game_dir_,
-        full_path);
-    if (!mod_name.isEmpty())
+        entries, w_->current_game_dir_, full_path);
+    if (!mod_name.isEmpty()) {
       effective_output = ensure_output_mod_dir(mod_name);
+      if (effective_output.empty()) {
+        trace.end_flow("launch", false, "Invalid output mod");
+        return;
+      }
+    }
   }
   if (!effective_output.empty()) {
-    const QString folder = QString::fromStdString(effective_output.filename().string());
+    if (engine::output_mod_path(session_.mods_dir, effective_output.filename()) !=
+        effective_output) {
+      trace.end_flow("launch", false, "Invalid output mod path");
+      return;
+    }
+    const QString folder =
+        QString::fromStdU16String(effective_output.filename().u16string());
     bool disabled        = false;
     for (const auto &m : w_->mod_model_->mods()) {
       if (m.id.compare(folder, Qt::CaseInsensitive) == 0) {
@@ -681,6 +758,35 @@ void LaunchController::launch_with_executable(
     }
   }
 
+  if (w_->active_profile_ && !w_->active_profile_->settings_readable()) {
+    trace.end_flow("launch", false, "Cannot read profile settings");
+    QMessageBox::warning(w_, tr("Launch"), tr("Cannot read the selected profile's settings.ini."));
+    return;
+  }
+  if (w_->loading_ ||
+      (w_->active_profile_ && !w_->current_instance_root_.empty() &&
+       engine::profile::profile_needs_recreate(
+           w_->active_profile_.get(), w_->profiles_dir_path() / w_->current_profile_name_))) {
+    trace.end_flow("launch", false, "Mod profile not ready");
+    QMessageBox::information(w_, tr("Launch"),
+                             tr("Wait for the mod scan to finish before launching."));
+    return;
+  }
+
+  if (!w_->mod_list_->retry_plugin_save()) {
+    trace.end_flow("launch", false, "Unsaved plugin changes");
+    return;
+  }
+
+  // Priority synchronization pumps events. Guard re-entry and snapshot the
+  // launch context before the first nested event loop.
+  w_->launch_prep_pending_ = true;
+  pending_generation_ = w_->launch_context_generation_;
+  pending_scan_generation_ = w_->mod_scan_generation_;
+  launch_plugin_generation_ = w_->mod_list_->plugin_generation();
+  pending_instance_ = w_->current_instance_root_;
+  pending_profile_ = w_->current_profile_name_;
+
   // Show the lock overlay before launching - the game must not outrun it
   auto binary_name = QString::fromStdString(exec_path.filename().string());
   show_game_lock_overlay(binary_name, 0);
@@ -690,30 +796,51 @@ void LaunchController::launch_with_executable(
   w_->mod_list_->sync_priorities_now();
   trace.end_stage("launch", true, "Disk order matches UI");
 
-  // Delayed disable (plugin-declared capability): apply any deferred
-  // disable/enable operations to disk NOW, synchronously on the UI thread,
-  // before the DeployWorker starts. The deploy reads on-disk sentinels, so it
-  // must see the reconciled state; the flush completing before the worker
-  // starts means there is no concurrency issue.
-  flush_deferred_disable_queue();
-
-  // Read steam_appid from game plugin hooks - 0 if not registered. A
-  // per-executable override (MO2 Executable::steamAppID) wins over it; a
-  // non-numeric one falls back rather than failing the launch (the resolver
-  // says so in the log).
-  uint32_t game_steam_appid = 0;
-  if (w_->knowledge_) {
-    auto id_str = w_->knowledge_->get(w_->current_game_id_, "steam_appid", "");
-    if (!id_str.empty()) {
-      try {
-        game_steam_appid = std::stoul(id_str);
-      } catch (...) {
-      }
-    }
+  const auto context_changed = [this] {
+    return w_->loading_ || pending_generation_ != w_->launch_context_generation_ ||
+           pending_scan_generation_ != w_->mod_scan_generation_ ||
+           launch_plugin_generation_ != w_->mod_list_->plugin_generation() ||
+           pending_profile_ != w_->current_profile_name_ || !matches_instance(session_);
+  };
+  if (context_changed()) {
+    preparation_failed(tr("Instance or profile changed during launch preparation."));
+    return;
   }
+
+  launch_profile_ = w_->active_profile_ ? w_->active_profile_->name()
+                                        : engine::PluginDb::Database::kDefaultProfile;
+  if (w_->active_profile_ && !w_->active_profile_->flush_modlist_checked()) {
+    preparation_failed(tr("Could not save the selected profile's mod list."));
+    return;
+  }
+
+  // Keep the launch guard set through synchronous queue callbacks.
+  if (!apply_deferred_queue()) {
+    preparation_failed(tr("Could not apply deferred mod changes."));
+    return;
+  }
+  if (context_changed()) {
+    preparation_failed(tr("Instance or profile changed during launch preparation."));
+    return;
+  }
+  if (w_->active_profile_ && !w_->mod_list_->reconcile_profile_for_launch()) {
+    preparation_failed(tr("Could not apply the selected profile. Check the mod "
+                          "list and log before retrying."));
+    return;
+  }
+
+  if (context_changed()) {
+    preparation_failed(tr("Instance or profile changed during launch preparation."));
+    return;
+  }
+
+  // An explicit per-executable override still wins over the instance edition.
+  auto launch_instance = engine::Instance::from_root(w_->current_instance_root_);
+  launch_instance.read_toml();
+  const auto game_steam_appid =
+      launch_steam_appid(launch_instance.info(), w_->knowledge_);
   const uint32_t steam_appid = Executables::steam_app_id_for_path(
-      w_->right_panel_->exec_controls()->executable_entries(), w_->current_game_dir_,
-      full_path, game_steam_appid);
+      entries, w_->current_game_dir_, full_path, game_steam_appid);
 
   // Build a launch-prep snapshot and run the deploy on the worker thread
   // (P8.4). engine::prepare_launch_params deploys all enabled mods into
@@ -723,14 +850,27 @@ void LaunchController::launch_with_executable(
   // tree is complete.
   trace.begin_stage("launch", "Prepare launch environment");
   engine::LaunchPrepRequest req;
-  req.instance_root       = w_->current_instance_root_;
+  req.instance_root       = pending_instance_;
+  req.overwrite_dir       = w_->overwrite_dir_path();
   req.game_dir            = w_->current_game_dir_;
   req.executable          = exec_path;
   req.knowledge           = w_->knowledge_ ? *w_->knowledge_ : engine::GameKnowledge();
   req.game_id             = w_->current_game_id_;
   req.steam_appid         = steam_appid;
+  // The local saves resolver reads its prefix ID from this private snapshot.
+  req.knowledge.set(req.game_id, "steam_appid", std::to_string(steam_appid));
   req.is_windows_exe      = engine::is_windows_executable(exec_path);
-  req.local_saves_enabled = Settings::instance().local_saves();
+  if (w_->active_profile_) {
+    req.profile_dir = w_->active_profile_->directory();
+    req.local_saves_enabled = w_->active_profile_->local_saves();
+  } else {
+    req.local_saves_enabled = Settings::instance().local_saves();
+  }
+  req.profile_name = launch_profile_;
+  pending_profile_dir_ = req.profile_dir;
+  req.plugin_settings = engine::PluginDb::discovery_settings(
+      req.knowledge, req.game_id, Settings::instance().force_enable_core_files());
+  req.plugin_profile = launch_profile_;
   req.platform            = w_->platform_;
 
   // Per-executable config (Issue #34): args/cwd/env ride on the launch-prep
@@ -738,7 +878,7 @@ void LaunchController::launch_with_executable(
   // leaves cwd empty -> the engine defaults to game_dir.
   for (const auto &e : environment)
     req.environment.push_back(e.toStdString());
-  req.args = engine::split_launch_arguments(arguments.toStdString());
+  req.args = std::move(parsed.values);
   if (!start_in.isEmpty())
     req.cwd = resolve_start_in(w_->current_game_dir_, start_in);
 
@@ -752,69 +892,82 @@ void LaunchController::launch_with_executable(
             &LaunchController::on_deploy_progress);
     connect(w_->launch_deploy_thread_->worker(), &ui::DeployWorker::prepared, this,
             &LaunchController::on_launch_params_prepared);
+    auto *deploy = w_->launch_deploy_thread_;
+    connect(deploy, &ui::DeployThread::operation_finished, this, [this, deploy]() {
+      if (w_->launch_deploy_thread_ != deploy)
+        return;
+      w_->launch_deploy_thread_ = nullptr;
+      deploy->deleteLater();
+      if (w_->launch_prep_pending_ && pending_plugin_writer_)
+        preparation_failed(tr("The deployment worker stopped. Please retry."));
+    });
   }
 
-  w_->launch_prep_pending_ = true;
-  w_->output_mod_dir_      = effective_output;
-  w_->output_session_scratch_.clear();
-  w_->launch_deploy_thread_->start(std::move(req));
+  session_.output_mod = effective_output;
+  if (w_->knowledge_) {
+    session_.case_insensitive =
+        w_->knowledge_->get(session_.game_id, "case_sensitive", "true") == "false";
+    session_.mods_subpath = w_->knowledge_->get(session_.game_id, "mods_subpath", "");
+    session_.include_mod_id =
+        w_->knowledge_->get(session_.game_id, "deploy_include_mod_id", "false") == "true";
+  }
+  pending_plugin_writer_ = std::make_shared<std::function<bool()>>();
+  // Configured requests prepare LaunchOrder inside prepare_launch_params.
+  // Reserve the legacy writer for requests without discovery settings.
+  const auto writer = req.plugin_settings ? ui::PluginWriter{} : pending_plugin_writer_;
+  if (!w_->launch_deploy_thread_->try_start(std::move(req), launch_profile_, writer)) {
+    w_->launch_deploy_thread_->deleteLater();
+    w_->launch_deploy_thread_ = nullptr;
+    preparation_failed(tr("Could not queue launch preparation. Please retry."));
+  }
   // Returns immediately; the launch continues in on_launch_params_prepared.
 }
 
+void LaunchController::preparation_failed(const QString &message) {
+  w_->launch_prep_pending_ = false;
+  pending_plugin_writer_.reset();
+  w_->had_lock_overlay_ = false;
+  session_ = {};
+  engine::TraceRecorder::instance().end_flow("launch", false, message.toStdString());
+  hide_game_lock_overlay();
+  ui::report_error(tr("Launch blocked"), w_, message);
+}
+
 void LaunchController::flush_deferred_disable_queue() {
+  if (!w_->launch_prep_pending_ && !launching_ && w_->running_process_pid_ <= 0)
+    (void)apply_deferred_queue();
+}
+
+bool LaunchController::apply_deferred_queue() {
+  if (w_->active_profile_) {
+    // Replay the profile journal first. Never retry a rejected marker via
+    // the legacy in-memory queue, which lacks the journal's safety checks.
+    return w_->queue_->flush_before_launch();
+  }
   if (w_->deferred_disable_queue_.empty())
-    return;
+    return true;
   if (!w_->knowledge_ || w_->current_game_id_.empty() || w_->current_game_dir_.empty())
-    return;
+    return false;
 
-  auto mods_subpath = w_->knowledge_->get(w_->current_game_id_, "mods_subpath", "");
-  if (mods_subpath.empty()) {
-    engine::Logger::instance().warn(
-        "Cannot flush deferred disable queue: mods_subpath is empty");
-    w_->deferred_disable_queue_.clear();
-    return;
-  }
-
-  engine::Logger::instance().debug("Flushing " +
-                                   std::to_string(w_->deferred_disable_queue_.size()) +
-                                   " deferred disable/enable operations before launch");
-
-  // Apply the queued toggles (latest state per mod wins - already deduplicated
-  // by sync_mod_enable_state / switch_profile). The deploy worker starts only
-  // after this returns, so it reads the reconciled on-disk sentinels.
+  std::vector<DeferredDisable> failed;
   for (const auto &op : w_->deferred_disable_queue_) {
-    auto mod_folder = w_->resolve_mod_folder(op.mod_id, mods_subpath, op.content_dir);
-    std::string reason;
-    const bool ok =
-        op.enabled
-            ? engine::ModScanner::enable_mod(*w_->knowledge_, w_->current_game_id_,
-                                             mod_folder, &reason)
-            : engine::ModScanner::disable_mod(*w_->knowledge_, w_->current_game_id_,
-                                              mod_folder, &reason);
-    if (ok || reason.empty()) {
-      // ok, or the sentinel was already in the requested state - a false
-      // return with no reason, so it is not worth a warning.
-      w_->mod_model_->set_toggle_error(QString::fromStdString(op.mod_id), QString());
-      if (!ok)
-        engine::Logger::instance().debug("Deferred toggle: '" + op.mod_id +
-                                         "' had no sentinel to remove in " +
-                                         mod_folder.string());
-    } else {
-      // A sentinel that fails to write here ships to the deploy worker as a
-      // mod that is still active, which is the state the queue asked to undo.
-      engine::Logger::instance().warn("Deferred toggle: " + reason + " for '" +
-                                      op.mod_id +
-                                      "' - the mod is still active on disk");
-      w_->mod_model_->set_toggle_error(
-          QString::fromStdString(op.mod_id),
-          ui::toggle_badge_reason(
-              engine::game_native_disable_for(*w_->knowledge_, w_->current_game_id_),
-              reason));
+    const auto folder = op.content_dir.empty()
+                            ? w_->mods_dir_path() / op.mod_id
+                            : std::filesystem::path(op.content_dir);
+    const auto reason = engine::PluginDb::reconcile_mod_sentinel(
+        *w_->knowledge_, w_->current_game_id_, folder, op.enabled);
+    if (!reason.empty()) {
+      failed.push_back(op);
+      engine::Logger::instance().warn("Deferred toggle: " + reason);
     }
+    w_->mod_model_->set_toggle_error(
+        QString::fromStdString(op.mod_id),
+        ui::toggle_badge_reason(
+            engine::game_native_disable_for(*w_->knowledge_, w_->current_game_id_),
+            reason));
   }
-
-  w_->deferred_disable_queue_.clear();
-  engine::Logger::instance().debug("Deferred disable queue flushed");
+  w_->deferred_disable_queue_ = std::move(failed);
+  return w_->deferred_disable_queue_.empty();
 }
 
 void LaunchController::on_deploy_progress(int files_done, int files_total) {
@@ -827,25 +980,50 @@ void LaunchController::on_deploy_progress(int files_done, int files_total) {
 }
 
 void LaunchController::on_launch_params_prepared(engine::LaunchParams lparams) {
-  if (!w_->launch_prep_pending_)
+  if (!w_->launch_prep_pending_ || !pending_plugin_writer_ || launch_worker_)
     return;
+  QScopedValueRollback<bool> guard(launching_, true);
   w_->launch_prep_pending_ = false;
+  auto writer = std::move(pending_plugin_writer_);
 
   auto &trace      = engine::TraceRecorder::instance();
   auto exec_path   = lparams.executable;
-  auto binary_name = QString::fromStdString(exec_path.filename().string());
-
   // The user may have switched instances while the deploy ran: the staging
   // tree belongs to the OLD instance. Drop the stale result - never launch
   // into the wrong game.
-  if (lparams.game_dir != w_->current_game_dir_) {
+  const auto current_profile_dir =
+      w_->active_profile_ ? w_->active_profile_->directory() : std::filesystem::path{};
+  if (w_->loading_ || pending_generation_ != w_->launch_context_generation_ ||
+      pending_scan_generation_ != w_->mod_scan_generation_ ||
+      pending_instance_ != w_->current_instance_root_ ||
+      pending_profile_ != w_->current_profile_name_ ||
+      pending_profile_dir_ != current_profile_dir ||
+      lparams.game_dir != session_.game_dir || !matches_instance(session_) ||
+      (!lparams.launch_blocked &&
+       (lparams.instance_root != pending_instance_ ||
+        (!pending_instance_.empty() && lparams.overwrite_dir != w_->overwrite_dir_path())))) {
     engine::Logger::instance().warn(
-        "Launch abandoned - instance changed while mods were deploying");
-    trace.end_flow("launch", false, "Instance changed mid-deploy");
+        "Launch abandoned - instance or profile changed while mods were deploying");
+    trace.end_flow("launch", false, "Instance or profile changed mid-deploy");
+    session_ = {};
+    w_->had_lock_overlay_ = false;
     hide_game_lock_overlay();
     return;
   }
+  const auto &order = lparams.plugin_order;
+  const auto profile = w_->active_profile_ ? w_->active_profile_->name()
+                                           : engine::PluginDb::Database::kDefaultProfile;
+  if (!lparams.launch_blocked &&
+      (profile != launch_profile_ ||
+       launch_plugin_generation_ != w_->mod_list_->plugin_generation() ||
+       (order && (order->game_id != w_->current_game_id_ || order->profile != profile)))) {
+    lparams.launch_blocked = true;
+    lparams.launch_block_reason = "The profile or plugins changed during launch. Retry.";
+  }
   if (lparams.launch_blocked) {
+    lparams.launch_block_reason += lparams.rollback_local_saves();
+    session_ = {};
+    w_->had_lock_overlay_ = false;
     engine::Logger::instance().error("Launch blocked: " + lparams.launch_block_reason);
     trace.end_flow("launch", false, lparams.launch_block_reason);
     hide_game_lock_overlay();
@@ -856,79 +1034,175 @@ void LaunchController::on_launch_params_prepared(engine::LaunchParams lparams) {
   trace.end_stage("launch", true, "Launch environment prepared");
 
   lparams.platform      = w_->platform_;
-  lparams.overwrite_dir = w_->overwrite_dir_path();
-  lparams.cache_dir     = w_->cache_dir_path();
+  lparams.overwrite_dir = session_.overwrite_dir;
+  lparams.cache_dir     = session_.cache_dir;
 
-  // MO2-equivalent plugin order: build + write the game's Plugins.txt (and
-  // the instance profile) right before launch. No-op for games without
-  // plugin support (no localappdata_folder hook).
+  // Discovery ran on the worker. Only commit the order for the checked context.
   trace.begin_stage("launch", "Sync plugin order");
-  engine::PluginDb::Database::write_plugins_txt_for_launch(
-      w_->current_game_dir_, w_->current_instance_root_, w_->current_game_id_,
-      lparams.steam_appid, w_->knowledge_ ? *w_->knowledge_ : engine::GameKnowledge(),
-      w_->platform_,
-      w_->active_profile_ ? w_->active_profile_->name()
-                          : engine::PluginDb::Database::kDefaultProfile);
-  trace.end_stage("launch", true, "Plugin order synced");
+  std::string plugin_error;
+  bool synced = false;
+  try {
+    // Use the configured order when present. The legacy worker callback
+    // must never overwrite that order with a second discovery result.
+    if (order)
+      synced = order->commit(plugin_error);
+    else if (writer && *writer)
+      synced = (*writer)();
+  } catch (const std::exception &error) {
+    preparation_failed(QString::fromUtf8(error.what()) +
+                       QString::fromStdString(lparams.rollback_local_saves()));
+    return;
+  }
+  if (!synced && (order || (writer && *writer))) {
+    if (plugin_error.empty())
+      plugin_error = "Could not sync Plugins.txt. Check the prefix and destination permissions.";
+    plugin_error += lparams.rollback_local_saves();
+    engine::Logger::instance().error("Launch blocked: " + plugin_error);
+    trace.end_stage("launch", false, plugin_error);
+    trace.end_flow("launch", false, plugin_error);
+    session_ = {};
+    hide_game_lock_overlay();
+    w_->had_lock_overlay_ = false;
+    ui::report_error(tr("Launch blocked"), w_, QString::fromStdString(plugin_error));
+    return;
+  }
+  trace.end_stage("launch", true,
+                  synced ? "Plugin order synced" : "No plugin list required");
 
   // Output-to-mod: capture into a per-launch scratch dir, relay on exit.
-  // Empty output_mod_dir_ = default Overwrite capture (toolbar shortcuts).
-  w_->output_session_scratch_.clear();
-  if (!w_->output_mod_dir_.empty()) {
-    auto scratch_base = w_->cache_dir_path();
-    if (scratch_base.empty())
-      scratch_base = w_->current_game_dir_ / "cache";
-    auto session = std::chrono::duration_cast<std::chrono::milliseconds>(
-                       std::chrono::steady_clock::now().time_since_epoch())
-                       .count();
-    w_->output_session_scratch_ =
-        scratch_base / "exec-output" / ("sess-" + std::to_string(session));
-    std::error_code ec;
-    std::filesystem::create_directories(w_->output_session_scratch_, ec);
-    if (ec) {
-      engine::Logger::instance().error("Failed to create output scratch dir: " +
-                                       ec.message());
-      w_->output_session_scratch_.clear();
-      w_->output_mod_dir_.clear();
-    } else {
-      lparams.output_capture_dir = w_->output_session_scratch_;
-      engine::Logger::instance().debug("Output-to-mod: capturing to " +
-                                       w_->output_session_scratch_.string());
+  // Reserve a fresh, owned directory outside the game. A direct launch
+  // never authorizes collecting files from an existing shared directory.
+  if (lparams.use_overlay && !session_.output_mod.empty()) {
+    const auto sessions = session_.instance_root.empty()
+                              ? std::filesystem::path{}
+                              : w_->current_instance_.output_sessions_dir(session_.game_dir);
+    if (sessions.empty()) {
+      preparation_failed(tr("Could not reserve an instance output folder outside the "
+                            "game directory. Check the instance location and permissions.") +
+                         QString::fromStdString(lparams.rollback_local_saves()));
+      return;
     }
+    const auto id = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+    session_.scratch = sessions / ("sess-" + id);
+    auto target = std::make_shared<engine::OutputDirectory>();
+    auto scratch = std::make_shared<engine::OutputDirectory>();
+    bool created = false;
+    if (!target->open_tree(session_.output_mod, false, created) ||
+        !scratch->open_tree(session_.scratch, true, created) || !created ||
+        sessions != w_->current_instance_.output_sessions_dir(session_.game_dir)) {
+      preparation_failed(tr("Cannot reserve a new output capture directory.") +
+                         QString::fromStdString(lparams.rollback_local_saves()));
+      return;
+    }
+    session_.mod_handle = std::move(target);
+    session_.scratch_handle = std::move(scratch);
+    lparams.output_capture_dir = session_.scratch;
   }
 
-  if (!lparams.extra_lowerdirs.empty())
-    w_->staging_dir_ = lparams.extra_lowerdirs.back();
+  const auto staging = !lparams.use_overlay || lparams.extra_lowerdirs.empty()
+                           ? std::filesystem::path{}
+                           : lparams.extra_lowerdirs.back();
 
   // Merged-view existence check, AFTER deploy so staging is populated: the
   // file may be game-native (physical), live-overlay (mounted), or a
   // deployed mod file under .gmm_staging. Entries are kept either way - a
   // "missing" file usually just means its mod is disabled.
-  if (!engine::merged_view_file_exists(w_->current_game_dir_, w_->staging_dir_,
+  if (!engine::merged_view_file_exists(w_->current_game_dir_, staging,
                                        exec_path)) {
+    release_output_session(session_.scratch_handle, session_.scratch);
+    session_ = {};
     trace.end_flow("launch", false, "Executable not found");
     hide_game_lock_overlay();
-    if (!w_->output_session_scratch_.empty()) {
-      std::error_code ec;
-      std::filesystem::remove_all(w_->output_session_scratch_, ec);
-      w_->output_session_scratch_.clear();
-    }
-    w_->output_mod_dir_.clear();
+    w_->had_lock_overlay_ = false;
     // Workspace-t373: spawn-failure acknowledgment via the shared TaskDialog
     // (executable path in the expandable details pane).
     TaskDialog dlg(w_);
     configure_executable_unreachable_dialog(dlg,
-                                            QString::fromStdString(exec_path.string()));
+        QString::fromStdString(exec_path.string() + lparams.rollback_local_saves()));
     dlg.exec();
     return;
   }
   trace.end_stage("launch", true, "Overlay/staging paths ready");
 
   trace.begin_stage("launch", "Launch executable");
-  w_->launch_time_ = std::filesystem::file_time_type::clock::now();
-  auto lresult     = engine::launch_game(lparams);
+  // Hold the owned lowerdir across both the worker handoff and the game.
+  staging_ = lparams.overlay_staging;
+  session_.launch_time = std::filesystem::file_time_type::clock::now();
+  // Both stderr writers use fixed names. Give this launch its own cache
+  // directory, even when two instances share the same configured cache.
+  session_stderr_.clear();
+  if (lparams.is_windows_exe || lparams.use_overlay) {
+    std::error_code ec;
+    if (lparams.cache_dir.empty())
+      lparams.cache_dir = std::filesystem::temp_directory_path(ec);
+    if (!ec) {
+      const auto id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+      lparams.cache_dir /= "launch-" + id.toStdString();
+      std::filesystem::create_directories(lparams.cache_dir, ec);
+    }
+    if (ec)
+      engine::Logger::instance().warn("Could not create session log directory: " + ec.message());
+  }
+  if (!engine::uses_launch_supervisor) {
+    auto result = [&] {
+      engine::GameProcessCapture capture;
+      auto launched = engine::launch_game(lparams);
+      game_process_ = capture.take(launched.pid);
+      return launched;
+    }();
+    finish_launch(lparams, result);
+    return;
+  }
+  // Keep the deploy guard through the supervisor reply. Only the value
+  // snapshot crosses to the worker. All UI/session updates stay on this
+  // object's thread, including failure cleanup.
+  w_->launch_prep_pending_ = true;
+  // Neither action has a tracked PID yet. In particular, Kill would
+  // otherwise just dismiss the overlay while the game continues starting.
+  w_->unlock_button_->setEnabled(false);
+  w_->kill_button_->setEnabled(false);
+  auto params = std::make_shared<const engine::LaunchParams>(std::move(lparams));
+  auto result = std::make_shared<engine::LaunchResult>();
+  auto *worker = QThread::create([params, result] {
+    try {
+      *result = engine::launch_game(*params);
+    } catch (const std::exception &) {
+      result->ownership_uncertain = true;
+      result->error = "Cannot verify game exit. Close the game and all helpers manually "
+                      "before restarting GMM.";
+    }
+  });
+  worker->setParent(this);
+  launch_worker_ = worker;
+  connect(worker, &QThread::finished, this, [this, params, result] {
+    QScopedValueRollback<bool> launch_guard(launching_, true);
+    launch_worker_ = nullptr;
+    // Keep queued mod changes on hold if we have neither a tracked PID nor
+    // confirmation that the supervisor stopped all of its descendants.
+    w_->launch_prep_pending_ = result->ownership_uncertain;
+    w_->unlock_button_->setEnabled(true);
+    w_->kill_button_->setEnabled(true);
+    finish_launch(*params, *result);
+  });
+  connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+  worker->start();
+}
+
+void LaunchController::finish_launch(const engine::LaunchParams &lparams,
+                                     const engine::LaunchResult &lresult) {
+  const auto &exec_path = lparams.executable;
+  auto &trace = engine::TraceRecorder::instance();
+  const auto binary_name = QString::fromStdString(exec_path.filename().string());
 
   if (lresult.pid <= 0) {
+    launch_unconfirmed_ = lresult.ownership_uncertain;
+    if (!launch_unconfirmed_) {
+      staging_.reset();
+      release_output_session(session_.scratch_handle, session_.scratch);
+      session_ = {};
+    }
+    game_process_.reset();
+    w_->had_lock_overlay_ = false;
     trace.end_stage("launch", false, "launch_game returned no PID");
     hide_game_lock_overlay();
     // Workspace-t373: spawn-failure acknowledgment via the shared TaskDialog
@@ -936,14 +1210,10 @@ void LaunchController::on_launch_params_prepared(engine::LaunchParams lparams) {
     TaskDialog dlg(w_);
     configure_launch_failed_dialog(dlg, QString::fromStdString(exec_path.string()),
                                    QString::fromStdString(lresult.error));
+    if (launch_unconfirmed_)
+      dlg.main(tr("Could not confirm whether the game started."));
     dlg.exec();
     trace.end_flow("launch", false, "Failed to launch game");
-    if (!w_->output_session_scratch_.empty()) {
-      std::error_code ec;
-      std::filesystem::remove_all(w_->output_session_scratch_, ec);
-      w_->output_session_scratch_.clear();
-    }
-    w_->output_mod_dir_.clear();
     return;
   }
   trace.end_stage("launch", true,
@@ -951,18 +1221,50 @@ void LaunchController::on_launch_params_prepared(engine::LaunchParams lparams) {
                       ? "Launched via OverlayFS / LD_PRELOAD overlay"
                       : "Launched via Native/Proton runtime");
 
-  w_->overlay_launched_         = lresult.overlay_launched;
-  w_->running_process_pid_      = lresult.pid;
-  w_->running_root_wait_status_ = -1;
-  w_->cgroup_path_              = lresult.cgroup_path;
+  if ((lresult.overlay_launched || lparams.is_windows_exe) && !lparams.cache_dir.empty()) {
+    const char *name = lresult.overlay_launched ? ".gmm_overlay_stderr.log"
+                                                : ".gmm_proton_stderr.log";
+    session_stderr_ = lparams.cache_dir / name;
+  }
+  if (w_->process_tree_)
+    w_->process_tree_->clear();
+  session_.overlay = lresult.overlay_launched;
+  if (!lresult.overlay_launched) {
+    // Plain launches record no writes. Leave even unexpected scratch contents
+    // intact, and never relay them into the selected mod.
+    if (!session_.output_mod.empty() && session_.scratch.empty())
+      engine::Logger::instance().warn("Output-to-mod unavailable without write redirection");
+    if (!session_.scratch.empty()) {
+      engine::Logger::instance().warn(
+          "Output-to-mod unavailable without write redirection. Scratch left at " +
+          session_.scratch.string());
+    }
+    session_.scratch_handle.reset();
+    session_.mod_handle.reset();
+    session_.scratch.clear();
+    session_.output_mod.clear();
+    engine::Logger::instance().debug("Fallback launch: no game files will be copied");
+  }
+
+  w_->running_process_pid_ = lresult.pid;
+  w_->cgroup_path_ = lresult.cgroup_path;
+  exit_code_.reset();
+  empty_group_timer_.invalidate();
+  tracking_error_ = false;
+  w_->kill_button_->setText(tr("Kill"));
 
   // P1.3 event bus: mirror MO2 onAboutToRun - emitted only once the launch
   // actually succeeded (a PID exists) so a failed launch is not reported.
   engine::EventBus::instance().dispatch(engine::events::kGameLaunched,
                                         engine::json_obj({
                                             {"exe", exec_path.string()},
-                                            {"args", ""},
+                                            {"args", event_arguments(lparams.args)},
                                         }));
+
+  // Unlock and Kill become available once there is a tracked process.
+  w_->locked_pid_ = lresult.pid;
+  w_->unlock_button_->setEnabled(true);
+  w_->kill_button_->setEnabled(true);
 
   // Update overlay with actual PID now that we have it
   w_->game_lock_label_->setText(
@@ -982,6 +1284,10 @@ void LaunchController::on_launch_params_prepared(engine::LaunchParams lparams) {
 }
 
 void LaunchController::check_running_process() {
+  if (checking_process_ || capture_pending_ || launching_)
+    return;
+  // Flushing the queue temporarily clears the PID and can reenter the UI.
+  QScopedValueRollback<bool> guard(checking_process_, true);
   auto &trace = engine::TraceRecorder::instance();
   if (w_->running_process_pid_ <= 0) {
     engine::Logger::instance().warn("Watchdog: pid <= 0, stopping timer");
@@ -990,215 +1296,123 @@ void LaunchController::check_running_process() {
     return;
   }
 
-#ifdef _WIN32
-  HANDLE proc = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE,
-                            static_cast<DWORD>(w_->running_process_pid_));
-  bool alive  = false;
-  if (proc) {
-    DWORD exit_code;
-    if (GetExitCodeProcess(proc, &exit_code) && exit_code == STILL_ACTIVE)
-      alive = true;
-    CloseHandle(proc);
-  }
-  if (!alive) {
-    w_->running_process_pid_ = -1;
-    if (w_->process_watch_timer_)
-      w_->process_watch_timer_->stop();
-    w_->queue_->flush_pending_changes();
-    hide_game_lock_overlay();
-    trace.end_stage("launch", true, "Game exited");
-    trace.end_flow("launch", true, "Game session finished");
-    engine::EventBus::instance().dispatch(engine::events::kGameFinished,
-                                          engine::json_obj({{"exit_code", "0"}}));
-    // Workspace-k53a: refresh the Saves tab now that the game has written
-    // a new save. Only fires if the lock overlay actually showed (the
-    // had_lock_overlay_ latch is set in show_game_lock_overlay, cleared
-    // inside trigger_saves_rescan_if_locked so a normal launch produces
-    // exactly one rescan).
-    trigger_saves_rescan_if_locked();
-    if (!w_->staging_dir_.empty()) {
-      std::error_code ec;
-      std::filesystem::remove_all(w_->staging_dir_, ec);
-      w_->staging_dir_.clear();
-    }
-    // Delay capture so any child/spawned processes finish writing
-    auto t = w_->launch_time_;
-    QTimer::singleShot(Settings::instance().overlay_capture_delay_ms(), this,
-                       [this, t]() {
-                         do_capture_overwrite(t);
-                       });
-  }
-#else
-  // ---- cgroup v2 path (primary) ----
-  if (!w_->cgroup_path_.empty()) {
-    if ((w_->process_tree_checkbox_ && w_->process_tree_checkbox_->isChecked()) &&
-        !engine::cgroup_is_empty({w_->cgroup_path_}))
-      refresh_process_tree();
-
-    if (engine::cgroup_is_empty({w_->cgroup_path_})) {
-      // A Steam handoff reparents the game's processes to the subreaper
-      // supervisor, which stays alive until its last child exits.  The
-      // cgroup can be empty in that window while the game still runs.
-      // Don't declare the game exited while the supervisor is waiting on
-      // reparented children - that would hide the lock overlay and clear
-      // the launch guard mid-session.
-      //
-      // But early-reap the supervisor first: once its last child is
-      // reaped it _exit(0)s, and a zombie supervisor still answers
-      // kill(pid,0)==0 - which would misclassify a cleanly-exited game
-      // as "reparented" forever, leaving the lock overlay up with zero
-      // processes.  Same rule as the PGID zombie-gate war story:
-      // waitpid(WNOHANG) before trusting kill() liveness.
-      bool supervisor_gone   = false;
-      int supervisor_status  = -1;
-      bool supervisor_reaped = false;
-      if (w_->running_process_pid_ > 0) {
-        int st;
-        pid_t r = waitpid(static_cast<pid_t>(w_->running_process_pid_), &st, WNOHANG);
-        if (r == static_cast<pid_t>(w_->running_process_pid_)) {
-          supervisor_gone   = true;
-          supervisor_status = st;
-          supervisor_reaped = true;
-        } else if (r < 0 && errno == ECHILD) {
-          supervisor_gone = true;
-        }
+  bool supervisor_failed = false;
+  if (engine::uses_launch_supervisor) {
+    // The subreaper owns every descendant, including separate sessions.
+    // Never infer completion from a numeric PGID or a snapshot of /proc.
+    const auto supervisor = engine::supervisor_state(w_->running_process_pid_);
+    supervisor_failed = supervisor == engine::SupervisorState::Signaled;
+    const auto members = engine::session_membership(supervisor, {w_->cgroup_path_});
+    if (members == engine::Membership::Unknown) {
+      empty_group_timer_.invalidate();
+      if (!tracking_error_) {
+        tracking_error_ = true;
+        engine::Logger::instance().error("Watchdog: unable to verify launch session");
+        w_->game_lock_label_->setText(
+            tr("Cannot verify game exit. Changes are on hold.\n"
+               "Close the game and all helpers manually before restarting GMM."));
       }
-      if (!supervisor_gone && w_->running_process_pid_ > 0 &&
-          (kill(static_cast<pid_t>(w_->running_process_pid_), 0) == 0 ||
-           errno == EPERM)) {
-        engine::Logger::instance().debug(
-            "Watchdog: cgroup empty but supervisor alive (reparented game) - "
-            "continuing");
+      return;
+    }
+    if (tracking_error_) {
+      tracking_error_ = false;
+      w_->game_lock_label_->setText(tr("Monitoring game session"));
+    }
+    if (supervisor == engine::SupervisorState::Running ||
+        members == engine::Membership::Populated) {
+      if (w_->process_tree_checkbox_ && w_->process_tree_checkbox_->isChecked())
+        refresh_process_tree();
+      if (supervisor_failed) {
+        empty_group_timer_.invalidate();
+        w_->game_lock_label_->setText(
+            tr("Launch supervisor failed. Waiting for remaining game processes to exit."));
+      } else if (!w_->cgroup_path_.empty() && members == engine::Membership::Empty) {
+        if (!empty_group_timer_.isValid())
+          empty_group_timer_.start();
+        // Steam handoffs can legitimately outlive the group. Offer recovery
+        // without silently terminating them or releasing queued changes.
+        if (empty_group_timer_.elapsed() >= 60000) {
+          w_->game_lock_label_->setText(
+              tr("The game group is empty. Other launch processes are still running."));
+          w_->kill_button_->setText(tr("Stop remaining processes"));
+        }
+      } else if (empty_group_timer_.isValid()) {
+        empty_group_timer_.invalidate();
+        w_->kill_button_->setText(tr("Kill"));
+        w_->game_lock_label_->setText(tr("Monitoring game session"));
+      }
+      return;
+    }
+    // Only reap after the supervisor and any known group have finished.
+    int code = -1;
+    if (!engine::poll_game_exit(w_->running_process_pid_, code) || code < 0)
+      return;
+    exit_code_ = code;
+  } else {
+    // Reap the root once, retaining its status while descendants exit.
+    const auto pgid = w_->running_process_pid_;
+    if (!exit_code_) {
+      int code = -1;
+      if (!engine::poll_game_exit(pgid, code)) {
         if (w_->process_tree_checkbox_ && w_->process_tree_checkbox_->isChecked())
           refresh_process_tree();
         return;
       }
-      engine::Logger::instance().debug("Watchdog: cgroup empty, game fully exited");
-      const int supervisor_exit =
-          supervisor_reaped
-              ? exit_code_from_status(supervisor_status)
-              : reap_supervisor(static_cast<pid_t>(w_->running_process_pid_));
-      log_game_session_end(supervisor_exit, w_->cache_dir_path(), w_->launch_time_);
-      w_->queue_->flush_pending_changes();
-      hide_game_lock_overlay();
-      trace.end_stage("launch", true, "Game exited");
-      trace.end_flow("launch", true, "Game session finished");
-      engine::cgroup_remove({w_->cgroup_path_});
-      w_->running_process_pid_ = -1;
-      w_->cgroup_path_.clear();
-      if (w_->process_watch_timer_)
-        w_->process_watch_timer_->stop();
-      // P1.3 event bus: mirror MO2 onFinishedRun.
-      engine::EventBus::instance().dispatch(
-          engine::events::kGameFinished,
-          engine::json_obj({{"exit_code", std::to_string(supervisor_exit)}}));
-      // Workspace-k53a: see the Windows branch for the rationale.
-      trigger_saves_rescan_if_locked();
-      if (!w_->staging_dir_.empty()) {
-        std::error_code ec;
-        std::filesystem::remove_all(w_->staging_dir_, ec);
-        w_->staging_dir_.clear();
-      }
-      auto t = w_->launch_time_;
-      QTimer::singleShot(Settings::instance().overlay_capture_delay_ms(), this,
-                         [this, t]() {
-                           do_capture_overwrite(t);
-                         });
+      exit_code_ = code;
     }
-    return;
-  }
-
-  // ---- fallback: subreaper + PGID / PPID walk ----
-  // Try to reap the root child on every tick.  is_process_group_alive()
-  // / kill(-pgid,0) considers zombie processes "alive" (they still have
-  // a task_struct entry), which would gate cleanup and cause a permanent
-  // zombie.  Early-reaping prevents that.
-  int reap_status = 0;
-  pid_t early_reaped =
-      waitpid(static_cast<pid_t>(w_->running_process_pid_), &reap_status, WNOHANG);
-  if (early_reaped > 0) {
-    w_->running_root_wait_status_ = reap_status;
-    engine::Logger::instance().debug("Watchdog: early-reaped child PID " +
-                                     std::to_string(early_reaped));
-  }
-
-  // Linux: track the entire process group (PGID), not a single PID.
-  int64_t pgid = w_->running_process_pid_;
-
-  if (engine::is_process_group_alive(pgid)) {
-    if (w_->process_tree_checkbox_ && w_->process_tree_checkbox_->isChecked())
-      refresh_process_tree();
-    return;
-  }
-
-  // PGID scan found nothing - try PPID descendant walk.
-  // This finds processes that created new sessions via setsid().
-  {
-    auto descendants = engine::get_process_descendants(pgid);
-    bool found_alive = false;
-    for (int64_t dpid : descendants) {
-      if (dpid == pgid)
-        continue;
-      if (kill(static_cast<pid_t>(dpid), 0) == 0 || errno == EPERM) {
-        found_alive = true;
-        break;
-      }
-    }
-
-    if (w_->process_tree_checkbox_ && w_->process_tree_checkbox_->isChecked())
-      refresh_process_tree();
-
-    if (found_alive)
+    if (engine::is_process_group_alive(pgid)) {
+      if (w_->process_tree_checkbox_ && w_->process_tree_checkbox_->isChecked())
+        refresh_process_tree();
       return;
+    }
+    for (auto pid : engine::get_process_descendants(pgid)) {
+      if (pid != pgid && engine::process_alive(pid))
+        return;
+    }
   }
 
-  engine::Logger::instance().debug("Watchdog: process group " + std::to_string(pgid) +
-                                   " fully exited, scheduling capture in 3s");
-
-  // Safety reap - covers the case where the root PID was already collected
-  // above but a second waitpid on the same PID is harmless (returns ECHILD).
-  pid_t reap_result = waitpid(static_cast<pid_t>(pgid), &reap_status, WNOHANG);
-  if (reap_result == pgid) {
-    w_->running_root_wait_status_ = reap_status;
-    engine::Logger::instance().debug("Watchdog: reaped child PID " +
-                                     std::to_string(pgid));
-  } else if (reap_result < 0 && errno != ECHILD) {
-    engine::Logger::instance().error("Watchdog: waitpid(" + std::to_string(pgid) +
-                                     ") failed: " + std::strerror(errno));
+  std::int64_t code = *exit_code_;
+  // The retained Windows handle pins the PID through the last poll.
+  // poll_game_exit maps high DWORD statuses to 1. Recover the full value
+  // for the log, event and dialog before releasing that handle.
+  if (game_process_ && code == 1) {
+    int status = -1;
+    if (engine::poll_process_exit(w_->running_process_pid_, status))
+      code = static_cast<std::uint32_t>(status);
   }
-
+  game_process_.reset();
+  const bool success = !supervisor_failed && code == 0;
+  const std::string reason = supervisor_failed ? "Launch supervisor failed"
+                             : code < 0 ? "Game exit status unavailable"
+                                        : "Game exited with code " + std::to_string(code);
+  log_game_session_end(code, session_stderr_);
+  if (!w_->cgroup_path_.empty())
+    engine::cgroup_remove({w_->cgroup_path_});
+  w_->running_process_pid_ = -1;
   w_->queue_->flush_pending_changes();
   hide_game_lock_overlay();
-  trace.end_stage("launch", true, "Game exited");
-  trace.end_flow("launch", true, "Game session finished");
-  w_->running_process_pid_ = -1;
+  trace.end_stage("launch", success, reason);
+  trace.end_flow("launch", success, reason);
+  if (staging_)
+    staging_->cleanup();
+  staging_.reset();
   w_->cgroup_path_.clear();
   if (w_->process_watch_timer_)
     w_->process_watch_timer_->stop();
-  // The root was usually reaped on an earlier tick (the status is kept in
-  // running_root_wait_status_); the second waitpid above only returns ECHILD.
-  const int ws   = w_->running_root_wait_status_;
-  const int code = ws < 0 ? -1 : exit_code_from_status(ws);
-  log_game_session_end(code, w_->cache_dir_path(), w_->launch_time_);
-  // P1.3 event bus: mirror MO2 onFinishedRun (fallback PGID path).
+  // Publish the command status retained across descendant cleanup.
   engine::EventBus::instance().dispatch(
       engine::events::kGameFinished,
-      engine::json_obj({{"exit_code", WIFEXITED(reap_status)
-                                          ? std::to_string(WEXITSTATUS(reap_status))
-                                          : "-1"}}));
-  // Workspace-k53a: see the Windows branch for the rationale.
+      engine::json_obj({{"exit_code", std::to_string(code)}}));
   trigger_saves_rescan_if_locked();
-  if (!w_->staging_dir_.empty()) {
-    std::error_code ec;
-    std::filesystem::remove_all(w_->staging_dir_, ec);
-    w_->staging_dir_.clear();
-  }
-  auto t = w_->launch_time_;
-  QTimer::singleShot(Settings::instance().overlay_capture_delay_ms(), this,
-                     [this, t]() {
-                       do_capture_overwrite(t);
-                     });
-#endif
+  schedule_capture();
+  if (supervisor_failed)
+    QMessageBox::warning(w_, tr("Launch supervisor failed"),
+                         tr("The launch supervisor exited unexpectedly. "
+                            "See the log for details."));
+  else if (code > 0)
+    QMessageBox::warning(w_, tr("Game exited unexpectedly"),
+                         tr("The game exited with code %1. See the log for details.")
+                             .arg(static_cast<qlonglong>(code)));
 }
 
 void LaunchController::copy_process_tree() {
@@ -1222,115 +1436,32 @@ void LaunchController::copy_process_tree() {
 }
 
 void LaunchController::refresh_process_tree() {
-  if (!w_->process_tree_)
+  auto *tree = w_->process_tree_;
+  if (!tree || !w_->process_tree_checkbox_ || !w_->process_tree_checkbox_->isChecked())
     return;
-  w_->process_tree_->clear();
+
+  const int vertical = tree->verticalScrollBar()->value();
+  const int horizontal = tree->horizontalScrollBar()->value();
+  QSet<QString> collapsed;
+  for (QTreeWidgetItemIterator it(tree); *it; ++it) {
+    if ((*it)->childCount() && !(*it)->isExpanded())
+      collapsed.insert((*it)->text(1));
+  }
+  tree->clear();
 
   if (w_->running_process_pid_ <= 0)
     return;
 
-  struct ProcInfo {
-    pid_t pid;
-    pid_t ppid;
-    std::string name;
-    char state;
-  };
-  std::vector<ProcInfo> procs;
-
-  // When cgroup is available, restrict the scan to its members only.
-  // Otherwise scan all of /proc and use PPID walk from the root PID.
-  std::unordered_set<pid_t> cgroup_set;
-  bool use_cgroup = !w_->cgroup_path_.empty();
-  if (use_cgroup) {
-    for (int64_t p : engine::cgroup_members({w_->cgroup_path_}))
-      cgroup_set.insert(static_cast<pid_t>(p));
-  }
-
-  DIR *dir = opendir("/proc");
-  if (!dir)
-    return;
-  struct dirent *entry;
-  while ((entry = readdir(dir))) {
-    if (entry->d_type != DT_DIR)
-      continue;
-    pid_t pid = atol(entry->d_name);
-    if (pid <= 0)
-      continue;
-
-    if (use_cgroup && !cgroup_set.count(pid))
-      continue;
-
-    std::string spath = "/proc/" + std::to_string(pid) + "/stat";
-    FILE *f           = fopen(spath.c_str(), "r");
-    if (!f)
-      continue;
-    char buf[4096] = {};
-    size_t n       = fread(buf, 1, sizeof(buf) - 1, f);
-    fclose(f);
-    buf[n] = '\0';
-
-    char *open_paren  = strchr(buf, '(');
-    char *close_paren = strrchr(buf, ')');
-    if (!open_paren || !close_paren)
-      continue;
-
-    std::string comm(open_paren + 1, close_paren - open_paren - 1);
-    char *p = close_paren + 1;
-    while (*p == ' ')
-      ++p;
-    char state = *p;
-
-    while (*p && *p != ' ')
-      ++p;
-    while (*p == ' ')
-      ++p;
-    pid_t ppid = static_cast<pid_t>(atol(p));
-
-    procs.push_back({pid, ppid, comm, state});
-  }
-  closedir(dir);
-
-  if (procs.empty())
-    return;
-
-  // When using cgroup, the PID list is already complete (no PPID walk needed).
-  // Otherwise, run PPID descendant walk from the root PID.
-  if (!use_cgroup) {
-    pid_t root_pid = static_cast<pid_t>(w_->running_process_pid_);
-    if (root_pid <= 0)
-      return;
-
-    std::unordered_set<pid_t> descendants;
-    descendants.insert(root_pid);
-    bool changed = true;
-    while (changed) {
-      changed = false;
-      for (const auto &pr : procs) {
-        if (descendants.count(pr.pid))
-          continue;
-        if (descendants.count(pr.ppid)) {
-          descendants.insert(pr.pid);
-          changed = true;
-        }
-      }
-    }
-
-    procs.erase(std::remove_if(procs.begin(), procs.end(),
-                               [&](const ProcInfo &pr) {
-                                 return !descendants.count(pr.pid);
-                               }),
-                procs.end());
-
-    if (procs.empty())
-      return;
-  }
-
-  std::unordered_map<pid_t, QTreeWidgetItem *> items;
+  const auto pids = w_->cgroup_path_.empty()
+                        ? engine::get_process_descendants(w_->running_process_pid_)
+                        : engine::cgroup_members({w_->cgroup_path_});
+  const auto procs = engine::game_process_info(pids);
+  std::unordered_map<std::int64_t, QTreeWidgetItem *> items;
 
   for (const auto &pr : procs) {
     auto *item = new QTreeWidgetItem;
     item->setText(0, QString::fromStdString(pr.name));
-    item->setText(1, QString::number(pr.pid));
+    item->setText(1, QString::number(static_cast<qlonglong>(pr.pid)));
     item->setText(2, QString(QChar(pr.state)));
     items[pr.pid] = item;
   }
@@ -1345,63 +1476,115 @@ void LaunchController::refresh_process_tree() {
     }
   }
 
-  w_->process_tree_->expandAll();
+  const bool animated = tree->isAnimated();
+  tree->setAnimated(false);
+  for (const auto &entry : items) {
+    auto *item = entry.second;
+    item->setExpanded(!collapsed.contains(item->text(1)));
+  }
+  tree->doItemsLayout();
+  tree->verticalScrollBar()->setValue(vertical);
+  tree->horizontalScrollBar()->setValue(horizontal);
+  tree->setAnimated(animated);
 }
 
-void LaunchController::do_capture_overwrite(
-    std::filesystem::file_time_type capture_time) {
-  if (w_->current_instance_root_.empty() || w_->current_game_dir_.empty())
+bool LaunchController::matches_instance(const CaptureSession &session) const {
+  return session.instance_root == w_->current_instance_root_ &&
+         session.game_dir == w_->current_game_dir_ && session.game_id == w_->current_game_id_ &&
+         session.overwrite_dir == w_->overwrite_dir_path() &&
+         session.mods_dir == w_->mods_dir_path();
+}
+
+void LaunchController::do_capture_overwrite(std::filesystem::file_time_type) {
+  // Retain the old slot without allowing a stale caller to consume live state.
+  engine::Logger::instance().debug("Ignoring timestamp-only capture request");
+}
+
+void LaunchController::schedule_capture() {
+  if (!session_.overlay)
     return;
+  capture_pending_ = true;
+  QTimer::singleShot(Settings::instance().overlay_capture_delay_ms(), this,
+                     [this, session = std::move(session_)]() mutable {
+                       try {
+                         finish_capture(std::move(session));
+                       } catch (const std::filesystem::filesystem_error &e) {
+                         engine::Logger::instance().error(
+                             std::string("Capture failed: ") + e.what());
+                       }
+                       capture_pending_ = false;
+                     });
+}
 
-  bool case_insensitive =
-      w_->knowledge_ &&
-      w_->knowledge_->get(w_->current_game_id_, "case_sensitive", "true") == "false";
-
-  bool session_active =
-      !w_->output_session_scratch_.empty() && !w_->output_mod_dir_.empty();
-  auto capture_dir =
-      session_active ? w_->output_session_scratch_ : w_->overwrite_dir_path();
-
-  // When launched via overlay, all writes already went directly into the
-  // capture dir (upperdir = session scratch for output-mod, Overwrite
-  // otherwise).
-  if (w_->overlay_launched_) {
-    w_->overlay_launched_ = false;
-    engine::Logger::instance().debug("Overlay launched: writes already in " +
-                                     capture_dir.string());
-  } else {
-    engine::capture_overwrite(w_->current_game_dir_, capture_dir, capture_time,
-                              case_insensitive);
+void LaunchController::finish_capture(CaptureSession session) {
+  if (session.instance_root.empty() || session.game_dir.empty() ||
+      !matches_instance(session)) {
+    engine::Logger::instance().warn("Capture skipped - instance changed; scratch retained: " +
+                                    session.scratch.string());
+    return;
   }
 
-  // Fold CI-duplicate directories (Meshes/ + meshes/ split by the game's raw
-  // case-insensitive writes) back together, for both capture paths. The
-  // capture already normalizes internally; this covers the overlay upperdir
-  // and the output-session scratch (so relayed mods are merged too).
-  if (case_insensitive && engine::normalize_overwrite_casing(capture_dir) > 0) {
-    engine::Logger::instance().debug(
-        "Overwrite: merged case-insensitive directory duplicates in " +
-        capture_dir.string());
+  const bool session_active = !session.scratch.empty() && !session.output_mod.empty();
+  const auto &capture_dir = session_active ? session.scratch : session.overwrite_dir;
+  if (session_active &&
+      (!session.scratch_handle || !session.scratch_handle->matches(session.scratch) ||
+       !session.mod_handle || !session.mod_handle->matches(session.output_mod))) {
+    const auto location = QString::fromStdU16String(session.scratch.u16string());
+    engine::Logger::instance().warn("Capture skipped - output paths changed: " +
+                                    location.toStdString());
+    QMessageBox::warning(w_, tr("Output to mod"),
+                         tr("The output folders changed. No files were moved. "
+                            "Check the capture folder at %1.").arg(location));
+    return;
+  }
+
+  engine::Logger::instance().debug("Overlay launched: writes already in " +
+                                   capture_dir.string());
+
+  // Only session scratch is known to be ours. Shared Overwrite may also
+  // contain unrelated files and pre-existing folders.
+  if (session_active && session.case_insensitive) {
+    std::size_t merged = 0;
+    if (!engine::try_normalize_overwrite_casing(capture_dir, merged) ||
+        !session.scratch_handle->matches(capture_dir)) {
+      const auto location = QString::fromStdU16String(capture_dir.u16string());
+      engine::Logger::instance().warn("Output normalization failed; retained capture at " +
+                                      location.toStdString());
+      QMessageBox::warning(w_, tr("Output to mod"),
+                           tr("Could not safely merge output folders. Check the capture "
+                              "folder at %1.").arg(location));
+      return;
+    }
+    if (merged > 0)
+      engine::Logger::instance().debug(
+          "Overwrite: merged case-insensitive directory duplicates in " +
+          capture_dir.string());
   }
 
   if (session_active) {
-    auto mods_subpath =
-        w_->knowledge_ ? w_->knowledge_->get(w_->current_game_id_, "mods_subpath", "")
-                       : std::string();
-    auto inc_id =
-        w_->knowledge_->get(w_->current_game_id_, "deploy_include_mod_id", "false");
-    auto overwrite_dir = w_->overwrite_dir_path();
-    auto relayed       = engine::relay_output_to_mod(
-        w_->output_session_scratch_, w_->output_mod_dir_, overwrite_dir, mods_subpath,
-        inc_id == "true", w_->output_mod_dir_.filename().string());
-    engine::Logger::instance().debug(
-        "Output-to-mod: relayed " + std::to_string(relayed) + " file(s) to " +
-        w_->output_mod_dir_.string() +
-        " (P2: the mod is the full write target, Overwrite untouched)");
-    std::error_code ec;
-    std::filesystem::remove_all(w_->output_session_scratch_, ec);
-    w_->output_session_scratch_.clear();
-    w_->output_mod_dir_.clear();
+    const auto name = session.output_mod.filename();
+    const auto target = engine::output_mod_path(session.mods_dir, name);
+    const bool valid_target = !target.empty() && target == session.output_mod &&
+                              session.mod_handle->matches(target);
+    if (valid_target) {
+      const auto mod_id = QString::fromStdU16String(name.u16string()).toStdString();
+      const auto relayed = engine::relay_output_to_mod(
+          capture_dir, target, session.overwrite_dir, session.mods_subpath,
+          session.include_mod_id, mod_id);
+      engine::Logger::instance().debug("Output-to-mod: relayed " +
+                                       std::to_string(relayed) + " file(s) to " + mod_id);
+    }
+    // Release the directory handle before removing an empty scratch on Windows.
+    const bool owned = session.scratch_handle->matches(capture_dir);
+    session.scratch_handle.reset();
+    if (!valid_target || !owned || !engine::OutputDirectory::remove_empty(capture_dir)) {
+      const auto location = QString::fromStdU16String(capture_dir.u16string());
+      engine::Logger::instance().error("Output-to-mod: retained capture at " +
+                                       location.toStdString());
+      QMessageBox::warning(w_, tr("Output to mod"),
+                           tr("Could not finish saving mod output. Check the capture "
+                              "folder at %1.").arg(location));
+    }
   }
 
   // Reload mod list so the mod / Overwrite contents become visible
@@ -1427,9 +1610,26 @@ void LaunchController::add_shortcut_to_toolbar() {
   add_toolbar_shortcut_from_path(entry.path, entry.icon_path);
 }
 
+static bool valid_toolbar_pin(const QString &path) {
+  if (path.isEmpty() || path.contains(QChar::Null))
+    return false;
+  // External tools and macOS bundles can be absolute legacy pins. Preserve
+  // that explicit form, but never let a relative join escape the game root.
+  const std::filesystem::path pin(path.toStdString());
+  if (pin.is_absolute())
+    return pin.has_filename() && pin == pin.lexically_normal();
+  if (pin.has_root_path() || path.contains('\\') || path.contains(':'))
+    return false;
+  for (const auto &part : path.split('/')) {
+    if (part.isEmpty() || part == "." || part == "..")
+      return false;
+  }
+  return true;
+}
+
 void LaunchController::add_toolbar_shortcut_from_path(const QString &rel_path,
                                                       const QString &legacy_icon) {
-  if (w_->toolbar_shortcut_paths_.contains(rel_path))
+  if (!valid_toolbar_pin(rel_path) || w_->toolbar_shortcut_paths_.contains(rel_path))
     return;
 
   // Resolve the referenced Executables::Entry for the icon/tooltip. During
@@ -1438,7 +1638,7 @@ void LaunchController::add_toolbar_shortcut_from_path(const QString &rel_path,
   // extraction.
   Executables::Entry entry;
   for (const auto &e : w_->right_panel_->exec_controls()->executable_entries()) {
-    if (e.path.compare(rel_path, Qt::CaseInsensitive) == 0) {
+    if (e.path == rel_path) {
       entry = e;
       break;
     }
@@ -1486,10 +1686,16 @@ void LaunchController::add_toolbar_shortcut_from_path(const QString &rel_path,
     launch_toolbar_shortcut(rel_path);
   });
   w_->toolbar_shortcut_paths_.append(rel_path);
-  w_->mod_list_->save_order();
+  if (!w_->loading_)
+    w_->mod_list_->save_order();
 }
 
 void LaunchController::launch_toolbar_shortcut(const QString &rel_path) {
+  if (!valid_toolbar_pin(rel_path))
+    return;
+  if (launch_busy())
+    return;
+  QScopedValueRollback<bool> guard(launching_, true);
   if (w_->current_game_dir_.empty()) {
     engine::Logger::instance().warn(
         "Toolbar shortcut: no game directory set, launch skipped");
@@ -1501,7 +1707,7 @@ void LaunchController::launch_toolbar_shortcut(const QString &rel_path) {
   // a path-only launch - the same behavior as before the reference schema.
   Executables::Entry entry;
   for (const auto &e : w_->right_panel_->exec_controls()->executable_entries()) {
-    if (e.path.compare(rel_path, Qt::CaseInsensitive) == 0) {
+    if (e.path == rel_path) {
       entry = e;
       break;
     }
@@ -1520,8 +1726,10 @@ void LaunchController::launch_toolbar_shortcut(const QString &rel_path) {
   // game's metadata file when it doesn't exist yet); the full args/cwd/env
   // config rides along so the toolbar launch is identical to the list + Run.
   const auto output_mod_dir = ensure_output_mod_dir(entry.output_mod);
-  launch_with_executable(QString::fromStdString(exec_path.string()), output_mod_dir,
-                         entry.arguments, entry.start_in, entry.environment);
+  if (!entry.output_mod.isEmpty() && output_mod_dir.empty())
+    return;
+  start_launch(QString::fromStdString(exec_path.string()), output_mod_dir,
+               entry.arguments, entry.start_in, entry.environment);
 }
 
 void LaunchController::add_shortcut_to_desktop() {
@@ -1542,24 +1750,32 @@ void LaunchController::add_shortcut_to_desktop() {
   std::error_code ce;
   auto canon_game = std::filesystem::weakly_canonical(w_->current_game_dir_, ce);
   auto exec_path  = (ce || canon_game.empty() ? w_->current_game_dir_ : canon_game) /
-                    entry.path.toStdString();
-  if (!std::filesystem::exists(exec_path)) {
+                    QFileInfo(entry.path).filesystemFilePath();
+  if (!std::filesystem::exists(exec_path, ce)) {
     QMessageBox::warning(w_, tr("Shortcut"),
                          tr("Executable not found:\n%1\n\n"
                             "Mod-provided executables can only be launched from within "
                             "GameModManager.")
-                             .arg(QString::fromStdString(exec_path.string())));
+                             .arg(QFileInfo(exec_path).filePath()));
     return;
   }
 
   // Find the user's desktop directory (XDG or fallback to ~/Desktop)
   auto desktop = QStandardPaths::writableLocation(QStandardPaths::DesktopLocation);
   if (desktop.isEmpty()) {
-    desktop = QString::fromStdString(engine::safe_home_dir().string()) + "/Desktop";
+    const auto home = engine::safe_home_dir();
+    if (!home.empty())
+      desktop = QFileInfo(home / "Desktop").filePath();
   }
   if (desktop.isEmpty()) {
     QMessageBox::warning(w_, tr("Shortcut"),
                          tr("Could not determine desktop directory."));
+    return;
+  }
+
+  if (!QDir().mkpath(desktop)) {
+    QMessageBox::warning(w_, tr("Shortcut"),
+                         tr("Could not create desktop directory %1").arg(desktop));
     return;
   }
 
@@ -1581,9 +1797,8 @@ void LaunchController::add_shortcut_to_desktop() {
     return;
   }
   auto instance_name =
-      QString::fromStdString(w_->current_instance_root_.filename().string());
-  auto exec_qstr = quote_for_desktop(QString::fromStdString(
-                       QCoreApplication::applicationFilePath().toStdString())) +
+      QFileInfo(w_->current_instance_root_).fileName();
+  auto exec_qstr = quote_for_desktop(QCoreApplication::applicationFilePath()) +
                    " --cli --launcher --instance " + quote_for_desktop(instance_name) +
                    " --exe " + quote_for_desktop(entry.path);
 
@@ -1603,79 +1818,50 @@ void LaunchController::add_shortcut_to_desktop() {
     ++suffix;
   }
 
-  // Escape % for the .desktop Exec line (field-code expansion).
-  auto exec_line = exec_qstr;
-  exec_line.replace("%", "%%");
-
-  QFile f(desktop_file);
-  if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+  // Stage beside the destination, then publish without replacing a file
+  // created after the name check (including a dangling symlink).
+  QTemporaryFile f(desktop + "/.gmm-shortcut-XXXXXX");
+  const auto failed = [&] {
     QMessageBox::warning(w_, tr("Shortcut"),
                          tr("Failed to create desktop file:\n%1").arg(desktop_file));
+  };
+  if (!f.open()) {
+    failed();
     return;
   }
-
+  const auto name = desktop_string(display_name);
+  const auto icon = entry.icon_path.isEmpty() ? QStringLiteral("applications-games")
+                                              : entry.icon_path;
   QTextStream out(&f);
   out << "[Desktop Entry]\n";
   out << "Type=Application\n";
-  out << "Name=" << display_name << "\n";
-  out << "Exec=" << exec_line << "\n";
-  out << "Path=" << QString::fromStdString(work_dir.string()) << "\n";
-  {
-    auto icon_for_desktop = entry.icon_path.isEmpty()
-                                ? QString::fromStdString(exec_path.string())
-                                : entry.icon_path;
-    out << "Icon=" << icon_for_desktop << "\n";
-  }
+  out << "Name=" << name << "\n";
+  out << "Exec=" << exec_qstr << "\n";
+  out << "Path=" << desktop_string(QFileInfo(work_dir).filePath()) << "\n";
+  out << "Icon=" << desktop_string(icon) << "\n";
   out << "Terminal=false\n";
   out << "Categories=Game;\n";
-  out << "Comment=Launch " << display_name << " via GameModManager\n";
+  out << "Comment=Launch " << name << " via GameModManager\n";
+  out.flush();
+  if (out.status() != QTextStream::Ok || !f.flush() ||
+      !f.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner |
+                        QFile::ReadGroup | QFile::ExeGroup | QFile::ReadOther |
+                        QFile::ExeOther)) {
+    failed();
+    return;
+  }
+  const auto staged = f.fileName();
   f.close();
-
-  // Make it executable
-  QFile::setPermissions(desktop_file, QFile::ReadOwner | QFile::WriteOwner |
-                                          QFile::ExeOwner | QFile::ReadGroup |
-                                          QFile::ExeGroup | QFile::ReadOther |
-                                          QFile::ExeOther);
+  if (f.error() != QFileDevice::NoError ||
+      engine::rename_no_replace(QFileInfo(staged).filesystemFilePath(),
+                                QFileInfo(desktop_file).filesystemFilePath())) {
+    failed();
+    return;
+  }
+  f.setAutoRemove(false);
 
   engine::Logger::instance().info("Desktop shortcut created: " +
                                   desktop_file.toStdString());
-}
-
-QString LaunchController::write_desktop_wrapper(const Executables::Entry &entry,
-                                                const std::filesystem::path &exec_path,
-                                                const std::filesystem::path &work_dir,
-                                                const QString &base_name) {
-  auto cache_dir = w_->cache_dir_path();
-  if (cache_dir.empty())
-    return {};
-  auto dir = cache_dir / "desktop-shortcuts";
-  std::error_code ec;
-  std::filesystem::create_directories(dir, ec);
-  if (ec)
-    return {};
-  auto script = dir / (base_name.toStdString() + ".sh");
-  QFile f(QString::fromStdString(script.string()));
-  if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate))
-    return {};
-
-  auto display_name = Executables::exec_entry_display_name(entry);
-  QTextStream out(&f);
-  out << "#!/bin/sh\n";
-  out << "# GameModManager desktop wrapper for " << display_name << "\n";
-  for (const auto &var : entry.environment)
-    out << "export \"" << var << "\"\n";
-  out << "cd " << shell_quote(QString::fromStdString(work_dir.string())) << "\n";
-  auto exec_line = shell_quote(QString::fromStdString(exec_path.string()));
-  if (!entry.arguments.isEmpty())
-    exec_line += " " + entry.arguments;
-  out << "exec " << exec_line << "\n";
-  f.close();
-
-  QFile::setPermissions(QString::fromStdString(script.string()),
-                        QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner |
-                            QFile::ReadGroup | QFile::ExeGroup | QFile::ReadOther |
-                            QFile::ExeOther);
-  return QString::fromStdString(script.string());
 }
 
 void LaunchController::on_add_entry_requested() {
@@ -1709,6 +1895,67 @@ QVector<QPair<QString, QString>> LaunchController::output_mod_list() const {
 }
 
 void LaunchController::apply_exec_entries(const QVector<Executables::Entry> &entries) {
+  (void)apply_exec_entries_checked(entries);
+}
+
+// Update only saved output references. Rebuilding the array from the combo
+// would discard entries not currently displayed and unrecognized fields.
+bool LaunchController::prepare_output_rename(const engine::profile::ModRename &rename,
+                                             engine::profile::ModRenamePlan &plan) const {
+  namespace fs = std::filesystem;
+  const auto path = w_->current_instance_root_ / "instance.toml";
+  std::error_code ec;
+  const auto status = fs::symlink_status(path, ec);
+  if (status.type() == fs::file_type::not_found)
+    return true;
+  if (ec || !fs::is_regular_file(status))
+    return false;
+  const auto size = fs::file_size(path, ec);
+  if (ec || size > 16 * 1024 * 1024)
+    return false;
+  std::ifstream input(path, std::ios::binary);
+  std::string bytes(size, '\0');
+  if (!input.read(bytes.data(), static_cast<std::streamsize>(size)) ||
+      input.peek() != std::char_traits<char>::eof() || input.bad())
+    return false;
+  auto table = engine::parse_instance_toml_content(bytes);
+  if (!table)
+    return false;
+  auto *entries = (*table)["executables"].as_array();
+  if (!entries)
+    return !table->contains("executables");
+  bool changed = false;
+  for (auto &entry : *entries) {
+    auto *item = entry.as_table();
+    if (!item)
+      continue;
+    const auto output = (*item)["mod"].value<std::string>();
+    if (!output)
+      continue;
+    const auto match = rename.match(*output);
+    if (match == engine::profile::ModRename::Match::Conflict)
+      return false;
+    if (match == engine::profile::ModRename::Match::Source) {
+      item->insert_or_assign("mod", rename.to);
+      changed = true;
+    }
+  }
+  if (changed) {
+    std::fstream writable(path, std::ios::in | std::ios::out | std::ios::binary);
+    auto after = engine::serialize_instance_toml(*table);
+    if (!writable || after.empty() || !engine::parse_instance_toml_content(after))
+      return false;
+    plan.edits.push_back({path, std::move(bytes), std::move(after)});
+  }
+  return true;
+}
+
+bool LaunchController::apply_exec_entries_checked(const QVector<Executables::Entry> &entries) {
+  publish_exec_entries(entries);
+  return save_executables();
+}
+
+void LaunchController::publish_exec_entries(const QVector<Executables::Entry> &entries) {
   // Replace the entire combo content, then re-apply the selection the user
   // had before opening the editor. Editing must not move the combo to the
   // first or last entry - the selection follows the user until app close.
@@ -1720,7 +1967,6 @@ void LaunchController::apply_exec_entries(const QVector<Executables::Entry> &ent
   }
   if (!prev_selection.isEmpty())
     bar->select_executable(prev_selection);
-  save_executables();
 }
 
 void LaunchController::create_game_lock_overlay() {
@@ -1813,91 +2059,30 @@ void LaunchController::create_game_lock_overlay() {
   w_->kill_button_ = new QPushButton(tr("Kill"), w_->game_lock_overlay_);
   w_->kill_button_->setObjectName("killBtn");
   QObject::connect(w_->kill_button_, &QPushButton::clicked, this, [this]() {
-    if (w_->running_process_pid_ <= 0) {
-      w_->queue_->flush_pending_changes();
-      hide_game_lock_overlay();
+    if (checking_process_ || launching_ || w_->launch_prep_pending_)
       return;
-    }
-
-    // ---- cgroup v2 kill (primary) ----
-    if (!w_->cgroup_path_.empty()) {
-      engine::cgroup_kill({w_->cgroup_path_});
-      engine::Logger::instance().debug("Kill: cgroup.kill written for " +
-                                       w_->cgroup_path_);
-      reap_supervisor(static_cast<pid_t>(w_->running_process_pid_));
-      engine::cgroup_remove({w_->cgroup_path_});
-      w_->running_process_pid_ = -1;
-      w_->cgroup_path_.clear();
-      if (w_->process_watch_timer_)
-        w_->process_watch_timer_->stop();
-      w_->queue_->flush_pending_changes();
-      hide_game_lock_overlay();
+    // A stale click is not evidence that the game exited.
+    if (w_->running_process_pid_ <= 0)
       return;
-    }
 
-    // ---- fallback: process group kill ----
-    pid_t pgid = static_cast<pid_t>(w_->running_process_pid_);
-    if (pgid <= 0) {
-      w_->queue_->flush_pending_changes();
-      hide_game_lock_overlay();
-      return;
-    }
-
-    auto reap_or_schedule = [this](pid_t pid) {
-      int status;
-      pid_t ret = waitpid(pid, &status, WNOHANG);
-      if (ret == pid) {
-        engine::Logger::instance().debug("Kill: reaped child " + std::to_string(pid));
-        return true;
-      }
-      if (ret == 0) {
-        QTimer::singleShot(3000, this, [this, pid]() {
-          int s;
-          waitpid(pid, &s, WNOHANG);
-        });
-        return false;
-      }
-      return true;
-    };
-
-    int ret = kill(-pgid, SIGTERM);
-    if (ret != 0) {
-      int err = errno;
-      if (err == ESRCH) {
-        engine::Logger::instance().debug("Kill: process group " + std::to_string(pgid) +
-                                         " already empty");
-        reap_or_schedule(pgid);
-        w_->running_process_pid_ = -1;
-        if (w_->process_watch_timer_)
-          w_->process_watch_timer_->stop();
-        w_->queue_->flush_pending_changes();
-        hide_game_lock_overlay();
+    if (engine::uses_launch_supervisor) {
+      const auto error = engine::request_launch_stop(w_->running_process_pid_,
+                                                     {w_->cgroup_path_});
+      if (!error.empty()) {
+        engine::Logger::instance().error(error);
+        ui::report_error(QString::fromStdString(error), w_);
         return;
       }
-      engine::Logger::instance().error("Kill: kill(-" + std::to_string(pgid) +
-                                       ", SIGTERM) failed: " + std::strerror(err) +
-                                       " (" + std::to_string(err) + ")");
-      ret = kill(-pgid, SIGKILL);
-      if (ret != 0) {
-        err = errno;
-        engine::Logger::instance().error("Kill: kill(-" + std::to_string(pgid) +
-                                         ", SIGKILL) failed: " + std::strerror(err) +
-                                         " (" + std::to_string(err) + ")");
-        ui::report_error(tr("Failed to terminate process group %1: %2")
-                             .arg(static_cast<long long>(pgid))
-                             .arg(std::strerror(err)),
-                         w_);
-        return;
-      }
+      w_->game_lock_label_->setText(tr("Waiting for game processes to exit…"));
+      // The watchdog alone owns reaping, queue flush and capture.
+      return;
     }
-    engine::Logger::instance().debug("Kill: terminated process group " +
-                                     std::to_string(pgid));
-    reap_or_schedule(pgid);
-    w_->running_process_pid_ = -1;
-    if (w_->process_watch_timer_)
-      w_->process_watch_timer_->stop();
-    w_->queue_->flush_pending_changes();
-    hide_game_lock_overlay();
+    if (!engine::terminate_game_group(w_->running_process_pid_)) {
+      ui::report_error(tr("Failed to terminate process group %1")
+                           .arg(static_cast<long long>(w_->running_process_pid_)), w_);
+      return;
+    }
+    check_running_process();
   });
   btn_layout->addWidget(w_->kill_button_);
 
@@ -1907,11 +2092,14 @@ void LaunchController::create_game_lock_overlay() {
 }
 
 void LaunchController::show_game_lock_overlay(const QString &binary_name, int64_t pid) {
+  // MainWindow creates the overlay and its controls before wiring Run.
+  Q_ASSERT(w_->game_lock_overlay_);
   w_->locked_pid_       = pid;
   w_->had_lock_overlay_ = true;
-  w_->pending_changes_.clear();
-  if (w_->pending_queue_label_)
-    w_->pending_queue_label_->hide();
+  // The exit handler owns queued toggles. Showing the overlay is presentation only.
+  w_->queue_->update_queue_label();
+  w_->unlock_button_->setEnabled(pid > 0);
+  w_->kill_button_->setEnabled(pid > 0);
   if (pid > 0) {
     w_->game_lock_label_->setText(
         tr("The game is running: %1 (%2)").arg(binary_name).arg(pid));
@@ -1922,18 +2110,19 @@ void LaunchController::show_game_lock_overlay(const QString &binary_name, int64_
   w_->game_lock_overlay_->setGeometry(w_->rect());
   w_->game_lock_overlay_->raise();
   w_->game_lock_overlay_->show();
-  // Grab keyboard focus so Space/Enter can't re-activate the still-focused
-  // Run button while the game is starting. The overlay covers the mouse but
-  // not the keyboard without this.
+  // The launch guard handles repeated Run even where grabs are unsupported.
   w_->game_lock_overlay_->setFocus();
-  w_->game_lock_overlay_->grabKeyboard();
+  if (!QApplication::platformName().startsWith(QStringLiteral("wayland")))
+    w_->game_lock_overlay_->grabKeyboard();
   if (pid > 0 && w_->process_tree_checkbox_ && w_->process_tree_checkbox_->isChecked())
     refresh_process_tree();
 }
 
 void LaunchController::hide_game_lock_overlay() {
   w_->locked_pid_ = -1;
-  if (w_->game_lock_overlay_ && w_->game_lock_overlay_->isVisible())
+  if (!w_->game_lock_overlay_)
+    return;
+  if (QWidget::keyboardGrabber() == w_->game_lock_overlay_)
     w_->game_lock_overlay_->releaseKeyboard();
   w_->game_lock_overlay_->hide();
   // had_lock_overlay_ stays latched until the game-finished dispatch
@@ -1948,6 +2137,37 @@ void LaunchController::trigger_saves_rescan_if_locked() {
   w_->had_lock_overlay_ = false;
   if (w_->downloads_)
     w_->downloads_->on_saves_refresh_requested();
+}
+
+engine::ArchiveInvalidationResult LaunchController::profile_archive_invalidation(
+    const engine::profile::ProfileManager &profile, bool apply) const {
+  if (!w_->knowledge_ || !w_->right_panel_ || !w_->right_panel_->exec_controls() ||
+      w_->current_game_id_.empty() || w_->current_instance_root_.empty())
+    return {};
+  auto instance = engine::Instance::from_root(w_->current_instance_root_);
+  if (!instance.read_toml())
+    return {false, "Cannot read instance settings for archive invalidation."};
+  const auto *bar = w_->right_panel_->exec_controls();
+  const auto entry = bar->current_entry();
+  const auto executable = w_->current_game_dir_ / entry.path.toStdString();
+  if (entry.path.isEmpty() && !profile.local_settings())
+    return {};
+  const auto steam_id = Executables::steam_app_id_for_path(
+      bar->executable_entries(), w_->current_game_dir_,
+      QString::fromStdString(executable.string()),
+      launch_steam_appid(instance.info(), w_->knowledge_));
+  auto knowledge = *w_->knowledge_;
+  knowledge.set(w_->current_game_id_, "steam_appid", std::to_string(steam_id));
+  const bool windows = engine::is_windows_executable(executable);
+  std::optional<std::filesystem::path> compat_data;
+  if (windows && w_->platform_ && !profile.local_settings()) {
+    auto environment = instance.info().environment;
+    for (const auto &value : entry.environment)
+      environment.push_back(value.toStdString());
+    compat_data = w_->platform_->launch_proton_prefix(steam_id, environment);
+  }
+  return engine::archive_invalidation(profile, w_->current_game_id_, knowledge,
+                                      w_->platform_, windows, apply, compat_data);
 }
 
 InstanceOptionsParams LaunchController::instance_options_params() const {
@@ -1965,29 +2185,17 @@ InstanceOptionsParams LaunchController::instance_options_params() const {
   p.instance_root  = w_->current_instance_root_;
   p.current_runner = inst.info().proton_runner;
 
-  uint32_t steam_appid = inst.info().steam_appid;
-  if (steam_appid == 0 && w_->knowledge_) {
-    auto id_str = w_->knowledge_->get(w_->current_game_id_, "steam_appid", "");
-    if (!id_str.empty()) {
-      try {
-        steam_appid = std::stoul(id_str);
-      } catch (...) {
-      }
-    }
-  }
-  p.steam_appid = steam_appid;
+  p.steam_appid = launch_steam_appid(inst.info(), w_->knowledge_);
 
-  // Snapshot the game knowledge (read-only after plugin registration) so the
-  // panel's deploy management section uses the exact same effective strategy
-  // and DeployConfig as the launch path (instance_utils: single source of
-  // truth for direct-symlink deploys).
-  engine::GameKnowledge knowledge =
-      w_->knowledge_ ? *w_->knowledge_ : engine::GameKnowledge();
+  const engine::GameKnowledge empty_knowledge;
+  const auto &knowledge = w_->knowledge_ ? *w_->knowledge_ : empty_knowledge;
   p.deploy_strategy = engine::effective_deploy_strategy(
       w_->current_instance_root_, knowledge, w_->current_game_id_);
   p.deploy_config =
       engine::deploy_config_for(w_->current_instance_root_, w_->current_game_dir_,
                                 knowledge, w_->current_game_id_);
+  if (!p.deploy_config.error.empty())
+    return p;
   const auto current_entry = w_->right_panel_->exec_controls()->current_entry();
   p.selected_executable_is_windows =
       engine::is_windows_executable(current_entry.path.toStdString());
@@ -2000,6 +2208,11 @@ InstanceOptionsParams LaunchController::instance_options_params() const {
 void LaunchController::show_instance_options() {
   InstanceOptionsParams p = instance_options_params();
   if (!p.valid) {
+    if (!p.deploy_config.error.empty()) {
+      QMessageBox::warning(w_, tr("Instance Options"),
+                           QString::fromStdString(p.deploy_config.error));
+      return;
+    }
     QMessageBox::information(w_, tr("Instance Options"),
                              tr("No instance is currently loaded."));
     return;
@@ -2013,6 +2226,12 @@ void LaunchController::show_instance_options() {
   if (p.game_dir.empty())
     p = instance_options_params();  // re-read with the freshly picked dir
 
+  if (!p.valid) {
+    QMessageBox::warning(w_, tr("Instance Options"),
+                         QString::fromStdString(p.deploy_config.error));
+    return;
+  }
+
   ui::InstanceOptionsDialog dlg(
       w_->platform_, w_->plugin_loader_, p.game_id, p.game_name, p.game_dir,
       p.steam_appid, p.instance_root, p.current_runner, p.deploy_strategy,
@@ -2024,44 +2243,60 @@ void LaunchController::show_instance_options() {
     flush_deferred_disable_queue();
   });
   if (dlg.exec() == QDialog::Accepted) {
-    auto runner            = dlg.selected_runner();
-    engine::Instance write = engine::Instance::from_root(p.instance_root);
-    write.read_toml();
-    write.write_key("proton_runner", runner);
-    w_->current_instance_ = write;
+    const auto runner = dlg.selected_runner();
+    if (runner == p.current_runner || p.instance_root != w_->current_instance_root_)
+      return;
+    auto updated = engine::Instance::from_root(p.instance_root);
+    if (!updated.write_key("proton_runner", runner)) {
+      ui::report_error(tr("Instance Options"), w_,
+                       tr("Could not save or reload the Proton runner."));
+      return;
+    }
+    w_->current_instance_ = std::move(updated);
   }
 }
 
-engine::ProtonToolRequest LaunchController::current_proton_request() const {
-  engine::ProtonToolRequest request;
-  if (w_->current_instance_root_.empty())
+static engine::ProtonLaunchRequest proton_launch_request(
+    const std::filesystem::path &root, const std::filesystem::path &game_dir,
+    const engine::Platform *platform, const engine::GameKnowledge *knowledge) {
+  engine::ProtonLaunchRequest request;
+  if (root.empty())
     return request;
-  request.platform = w_->platform_;
-  request.game_dir = w_->current_game_dir_;
+  request.platform = platform;
+  request.game_dir = game_dir;
 
-  engine::Instance inst = engine::Instance::from_root(w_->current_instance_root_);
+  engine::Instance inst = engine::Instance::from_root(root);
   if (inst.read_toml()) {
     request.runner_override = inst.info().proton_runner;
-    request.steam_appid     = inst.info().steam_appid;
-  }
-  if (request.steam_appid == 0 && w_->knowledge_) {
-    auto id_str = w_->knowledge_->get(w_->current_game_id_, "steam_appid", "");
-    if (!id_str.empty()) {
-      try {
-        request.steam_appid = std::stoul(id_str);
-      } catch (...) {
-      }
+    request.steam_appid     = launch_steam_appid(inst.info(), knowledge);
+    // Use only instance settings, never the manager's inherited prefix.
+    std::filesystem::path compat;
+    for (const auto &entry : inst.info().environment) {
+      if (entry.starts_with("WINEPREFIX="))
+        request.prefix = entry.substr(sizeof("WINEPREFIX=") - 1);
+      if (entry.starts_with("STEAM_COMPAT_DATA_PATH="))
+        compat = entry.substr(sizeof("STEAM_COMPAT_DATA_PATH=") - 1);
     }
+    if (request.prefix.empty() && !compat.empty())
+      request.prefix = compat / "pfx";
   }
   return request;
 }
 
+engine::ProtonToolRequest LaunchController::current_proton_request() const {
+  return proton_launch_request(
+      w_->current_instance_root_, w_->current_game_dir_, w_->platform_,
+      w_->knowledge_);
+}
+
 void LaunchController::run_prefix_tool(const QStringList &args) {
-  auto request = current_proton_request();
-  if (request.platform == nullptr || request.steam_appid == 0) {
+  auto request = proton_launch_request(
+      w_->current_instance_root_, w_->current_game_dir_, w_->platform_,
+      w_->knowledge_);
+  if (!engine::has_initialized_prefix(request)) {
     QMessageBox::information(
         w_, tr("Proton Tools"),
-        tr("No Steam game is loaded - a Proton prefix is required."));
+        tr("Select an initialized Wine prefix or run the game once through Proton."));
     return;
   }
 
@@ -2069,35 +2304,33 @@ void LaunchController::run_prefix_tool(const QStringList &args) {
   for (const auto &a : args)
     argv.push_back(a.toStdString());
 
-  int64_t pid = engine::run_proton_tool(request, argv);
-  if (pid < 0) {
-    QMessageBox::warning(
-        w_, tr("Proton Tools"),
-        tr("No protontricks / winetricks / Wine available to run this tool."));
-  }
+  const auto result = engine::launch_proton_tool(request, argv);
+  if (result.pid < 0)
+    QMessageBox::warning(w_, tr("Proton Tools"), QString::fromStdString(result.error));
 }
 
 void LaunchController::run_exe_in_prefix() {
-  auto request = current_proton_request();
-  if (request.platform == nullptr || request.steam_appid == 0) {
+  auto request = proton_launch_request(
+      w_->current_instance_root_, w_->current_game_dir_, w_->platform_,
+      w_->knowledge_);
+  if (!engine::has_initialized_prefix(request)) {
     QMessageBox::information(
         w_, tr("Proton Tools"),
-        tr("No Steam game is loaded - a Proton prefix is required."));
+        tr("Select an initialized Wine prefix or run the game once through Proton."));
     return;
   }
 
   const QString file = FileDialogMemory::get_open_file_name(
       "proton-run-exe", w_, tr("Run an .exe in this prefix"),
       QString::fromStdString(w_->current_game_dir_.string()),
-      tr("Windows executables (*.exe);;All files (*)"));
+      tr("Windows executables (*.exe *.EXE);;All files (*)"));
   if (file.isEmpty())
     return;
 
-  int64_t pid =
-      engine::run_proton_exe(request, std::filesystem::path(file.toStdString()));
-  if (pid < 0) {
-    ui::report_error(tr("Failed to run:\n%1").arg(file), w_);
-  }
+  const auto result = engine::launch_proton_exe(request, file.toStdString());
+  if (result.pid < 0)
+    ui::report_error(
+        tr("Failed to run %1\n%2").arg(file, QString::fromStdString(result.error)), w_);
 }
 
 }  // namespace ui

@@ -1,6 +1,7 @@
 #include "engine/mod/archive/sevenzip_backend.h"
 
 #include "engine/util/fs_utils.h"
+#include "platform/platform.h"
 
 // 7-Zip's own COM-style interfaces. These are confined to this file: the header
 // and everything above the engine layer stay free of 7-Zip types, which is what
@@ -12,10 +13,10 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <fstream>
 #include <map>
 #include <new>
-#include <set>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -32,6 +33,9 @@ HRESULT CreateObject(const GUID *clsID, const GUID *iid, void **outObject);
 
 namespace engine {
 
+using archive_detail::Output;
+using archive_detail::utf8;
+
 namespace {
 
   // A BSTR out of 7-Zip is `wchar_t *` and this build does not pass
@@ -43,7 +47,13 @@ namespace {
     if (!s)
       return out;
     for (; *s; ++s) {
-      const uint32_t c = static_cast<uint32_t>(*s);
+      uint32_t c = static_cast<uint32_t>(*s);
+      if constexpr (sizeof(wchar_t) == 2) {
+        if (c >= 0xd800 && c <= 0xdbff && s[1] >= 0xdc00 && s[1] <= 0xdfff)
+          c = 0x10000 + ((c - 0xd800) << 10) + (*++s - 0xdc00);
+      }
+      if ((c >= 0xd800 && c <= 0xdfff) || c > 0x10ffff)
+        return {};
       if (c < 0x80) {
         out.push_back(static_cast<char>(c));
       } else if (c < 0x800) {
@@ -88,6 +98,13 @@ namespace {
       ++i;
       for (size_t k = 0; k < extra && i < utf8.size(); ++k, ++i)
         cp = (cp << 6) | (static_cast<unsigned char>(utf8[i]) & 0x3Fu);
+      if constexpr (sizeof(wchar_t) == 2) {
+        if (cp >= 0x10000) {
+          cp -= 0x10000;
+          wide.push_back(static_cast<wchar_t>(0xd800 + (cp >> 10)));
+          cp = 0xdc00 + (cp & 0x3ff);
+        }
+      }
       wide.push_back(static_cast<wchar_t>(cp));
     }
     return SysAllocString(wide.c_str());
@@ -158,10 +175,11 @@ namespace {
         whence = SEEK_CUR;
       else if (origin == 2)
         whence = SEEK_END;
-      if (std::fseek(file_, static_cast<long>(offset), whence) != 0)
+      const auto position = seek_archive_input(file_, offset, whence);
+      if (position < 0)
         return E_FAIL;
       if (newPos)
-        *newPos = static_cast<UInt64>(std::ftell(file_));
+        *newPos = static_cast<UInt64>(position);
       return S_OK;
     }
 
@@ -189,9 +207,9 @@ namespace {
     // The one reference here is the one 7-Zip takes ownership of: it adopts
     // this stream from GetStream and releases it when the entry is written,
     // which is also what closes the handle in the destructor below.
-    FileOutStream(std::FILE *f, int64_t &written, int64_t total,
+    FileOutStream(std::FILE *f, Output &output, int64_t total,
                   const ExtractProgressFn &on_progress, bool &close_failed)
-        : file_(f), written_(written), total_(total), on_progress_(on_progress),
+        : file_(f), output_(output), total_(total), on_progress_(on_progress),
           close_failed_(close_failed) {
       AddRef();
     }
@@ -221,20 +239,23 @@ namespace {
         *processed = 0;
       if (size == 0)
         return S_OK;
+      if (!output_.fits(size))
+        return E_FAIL;
       const size_t n = std::fwrite(data, 1, size, file_);
       if (processed)
         *processed = static_cast<UInt32>(n);
       if (n != size)
         return E_FAIL;
-      written_ += static_cast<int64_t>(size);
+      auto &written = output_.written;
+      written += static_cast<int64_t>(size);
       // Throttled to roughly one report per 128 KiB: a solid archive delivers
       // data in small blocks and an unthrottled callback would flood the UI
       // thread. The same threshold the libarchive path uses.
       if (on_progress_ && total_ > 0) {
         const int64_t step = 128 * 1024;
-        if (written_ - last_reported_ >= step) {
-          last_reported_ = written_;
-          on_progress_(written_, total_);
+        if (written - last_reported_ >= step) {
+          last_reported_ = written;
+          on_progress_(written, total_);
         }
       }
       return S_OK;
@@ -242,7 +263,7 @@ namespace {
 
   private:
     std::FILE *file_;
-    int64_t &written_;
+    Output &output_;
     int64_t total_;
     const ExtractProgressFn &on_progress_;
     bool &close_failed_;
@@ -304,7 +325,7 @@ namespace {
     // caller's own retry loop decides whether to ask again.
     HRESULT CryptoGetTextPassword(BSTR *password) noexcept override {
       std::string answer;
-      if (!ask_ || !ask_(path_.filename().string(), answer) || answer.empty()) {
+      if (!ask_ || !ask_(utf8(path_.filename()), answer) || answer.empty()) {
         refused = true;
         return E_ABORT;
       }
@@ -318,7 +339,7 @@ namespace {
 
     HRESULT GetProperty(PROPID propID, PROPVARIANT *value) noexcept override {
       if (propID == kpidName) {
-        const BSTR b = widen_to_bstr(path_.filename().string());
+        const BSTR b = widen_to_bstr(utf8(path_.filename()));
         if (!b)
           return E_OUTOFMEMORY;
         value->bstrVal = b;
@@ -335,8 +356,12 @@ namespace {
       *inStream = nullptr;
       if (!name)
         return S_FALSE;
-      const std::filesystem::path sibling = path_.parent_path() / to_utf8(name);
-      std::FILE *f                        = std::fopen(sibling.c_str(), "rb");
+      const auto volume = to_utf8(name);
+      if (!archive_detail::valid_component(volume))
+        return S_FALSE;
+      const auto sibling = path_.parent_path() /
+                           std::filesystem::path(std::u8string(volume.begin(), volume.end()));
+      std::FILE *f = open_archive_input(sibling);
       if (!f)
         return S_FALSE;  // no such volume: S_FALSE is how the search stops
       FileInStream *stream = new (std::nothrow) FileInStream(f);
@@ -363,11 +388,11 @@ namespace {
                                 public ICryptoGetTextPassword,
                                 public CMyUnknownImp {
   public:
-    ExtractCallback(IInArchive *archive, const std::filesystem::path &dest,
+    ExtractCallback(IInArchive *archive, Output &output,
                     const std::string &archive_name,
                     const std::function<bool(const std::string &, std::string &)> &ask,
                     const ExtractProgressFn &on_progress)
-        : archive_(archive), dest_(dest), archive_name_(archive_name), ask_(ask),
+        : archive_(archive), output_(output), archive_name_(archive_name), ask_(ask),
           on_progress_(on_progress) {}
 
     Z7_COM_QI_BEGIN
@@ -414,60 +439,26 @@ namespace {
         set_error("cannot read the name of entry " + std::to_string(index));
         return S_FALSE;
       }
+      if (!pv.bstrVal || std::wcslen(pv.bstrVal) != SysStringLen(pv.bstrVal)) {
+        VariantClear(&pv);
+        set_error("archive entry has an unsafe path");
+        return E_FAIL;
+      }
       std::string raw = to_utf8(pv.bstrVal);
       VariantClear(&pv);
 
-      // The path-traversal guard. Entry names are Windows-native, so they are
-      // normalized the same way engine::resolve_path does - which is also what
-      // makes a Windows-authored "dir\\" entry count as a directory. An
-      // absolute path or a ".." component is refused outright: a single hostile
-      // entry must not escape dest_dir, so the whole extraction fails.
-      std::string name = engine::normalize_separators(raw);
-      if (name.empty())
-        return S_OK;  // nothing to write
-
-      const std::filesystem::path rel(name);
-      if (rel.is_absolute() ||
-          std::any_of(rel.begin(), rel.end(), [](const auto &part) {
-            return part == "..";
-          })) {
-        set_error("archive entry has an unsafe path: " + name);
+      const auto name = normalize_separators(raw);
+      if (name.empty()) {
+        set_error("cannot read archive entry name");
         return S_FALSE;
       }
-
-      const bool is_dir = is_directory(index) || (!name.empty() && name.back() == '/');
-      const std::filesystem::path dest_path = dest_ / rel;
-      const std::string key = engine::toLower(dest_path.lexically_normal().string());
-      if (!extracted_paths_.insert(key).second) {
-        set_error("archive contains duplicate or case-colliding entry: " + name);
-        return S_FALSE;
-      }
-      if (is_dir) {
-        std::error_code ec;
-        std::filesystem::create_directories(dest_path, ec);
-        if (ec) {
-          set_error("cannot create directory " + dest_path.string() + ": " +
-                    ec.message());
-          return S_FALSE;
-        }
-        return S_OK;
-      }
-
-      std::error_code ec;
-      std::filesystem::create_directories(dest_path.parent_path(), ec);
-      if (ec) {
-        set_error("cannot create parent directory " + dest_path.parent_path().string() +
-                  ": " + ec.message());
-        return S_FALSE;
-      }
-
-      std::FILE *f = std::fopen(dest_path.c_str(), "wb");
-      if (!f) {
-        set_error("cannot open for writing " + dest_path.string());
-        return S_FALSE;
-      }
+      const bool is_dir = is_directory(index) || name.back() == '/';
+      std::filesystem::path dest_path;
+      auto *f = output_.open(name, is_dir, dest_path);
+      if (!f)
+        return output_.error.empty() ? S_OK : E_FAIL;
       FileOutStream *stream = new (std::nothrow)
-          FileOutStream(f, bytes_written_, total_, on_progress_, close_failed_);
+          FileOutStream(f, output_, total_, on_progress_, close_failed_);
       if (!stream) {
         std::fclose(f);
         return E_OUTOFMEMORY;
@@ -477,7 +468,6 @@ namespace {
       // over. A non-OK opRes later fails the whole extraction anyway, so a
       // half-written entry never reaches the caller.
       entries_[index] = ExtractedFile{name, dest_path};
-      created_.push_back(dest_path);
       return S_OK;
     }
 
@@ -508,16 +498,36 @@ namespace {
 
     void set_total(int64_t t) { total_ = t; }
 
-    // 7-Zip asks for the password partway through an entry - after the output
-    // stream has been handed over and the file created - so a wrong password or
-    // a dismissed prompt leaves a truncated file behind. Nothing on disk is
-    // better than a half-written mod, and the caller only ever sees a staging
-    // directory it created, so removing exactly what this run created is safe.
-    void remove_created() {
-      std::error_code ec;
-      for (auto it = created_.rbegin(); it != created_.rend(); ++it)
-        std::filesystem::remove(*it, ec);
-      created_.clear();
+    // Read properties while the archive is still open, after streams close.
+    void restore_metadata() {
+      using namespace std::chrono;
+      for (const auto &[index, file] : entries_) {
+        PROPVARIANT pv{};
+        bool executable = false;
+        if (archive_->GetProperty(index, kpidPosixAttrib, &pv) == S_OK && pv.vt == VT_UI4)
+          executable = (pv.ulVal & 0111) != 0;
+        else {
+          // 7z also stores Unix mode in the high word of Windows attributes.
+          VariantClear(&pv);
+          if (archive_->GetProperty(index, kpidAttrib, &pv) == S_OK && pv.vt == VT_UI4 &&
+              (pv.ulVal & 0x8000) != 0)
+            executable = ((pv.ulVal >> 16) & 0111) != 0;
+        }
+        VariantClear(&pv);
+        std::optional<sys_time<nanoseconds>> mtime;
+        if (archive_->GetProperty(index, kpidMTime, &pv) == S_OK && pv.vt == VT_FILETIME) {
+          // FILETIME counts 100 ns ticks since 1601.
+          const uint64_t ticks = (uint64_t{pv.filetime.dwHighDateTime} << 32) |
+                                 pv.filetime.dwLowDateTime;
+          constexpr uint64_t epoch = 116444736000000000ULL;
+          constexpr uint64_t range = 85000000000000000ULL;
+          if (ticks >= epoch - range && ticks <= epoch + range)
+            mtime = sys_time<nanoseconds>{nanoseconds{
+                (static_cast<int64_t>(ticks) - static_cast<int64_t>(epoch)) * 100}};
+        }
+        VariantClear(&pv);
+        output_.metadata(file.dest_path, executable, mtime);
+      }
     }
 
     const std::string &error() const { return error_; }
@@ -541,35 +551,31 @@ namespace {
     }
 
     IInArchive *archive_;
-    std::filesystem::path dest_;
+    Output &output_;
     std::string archive_name_;
     const std::function<bool(const std::string &, std::string &)> &ask_;
     const ExtractProgressFn &on_progress_;
     bool close_failed_     = false;
-    int64_t bytes_written_ = 0;
     int64_t total_         = 0;
     std::string error_;
     std::map<UInt32, ExtractedFile> entries_;
-    std::vector<std::filesystem::path> created_;
-    std::set<std::string> extracted_paths_;
   };
 
   // The declared total, summed from the entry headers the same way the
   // libarchive path sums them: a header walk, no data read, so a solid or
   // multi-gigabyte archive costs a few milliseconds.
-  int64_t sum_entry_sizes(IInArchive *archive) {
-    UInt32 count = 0;
-    if (FAILED(archive->GetNumberOfItems(&count)))
-      return -1;
-    int64_t total = 0;
+  bool read_sizes(IInArchive *archive, UInt32 count, Output &output) {
     for (UInt32 i = 0; i < count; ++i) {
-      PROPVARIANT pv;
-      pv.vt = VT_EMPTY;
-      if (SUCCEEDED(archive->GetProperty(i, kpidSize, &pv)) && pv.vt == VT_UI8)
-        total += static_cast<int64_t>(pv.uhVal.QuadPart);
+      PROPVARIANT pv{};
+      if (archive->GetProperty(i, kpidSize, &pv) == S_OK && pv.vt == VT_UI8)
+        output.declare_size(pv.uhVal.QuadPart);
+      else
+        output.known = false;
       VariantClear(&pv);
+      if (!output.error.empty())
+        return false;
     }
-    return total;
+    return true;
   }
 
   // The GUID that identifies a registered handler, found by its 7-Zip name.
@@ -712,12 +718,23 @@ bool extract_with_sevenzip(
     const ExtractProgressFn &on_progress,
     const std::function<bool(const std::string &archive_name, std::string &passphrase)>
         &ask_password) {
+  Output output(dest_dir);
+  if (archive_detail::sevenzip(archive, output, out_files, error, on_progress, ask_password))
+    return true;
+  output.rollback(error);
+  return false;
+}
+
+bool archive_detail::sevenzip(const std::filesystem::path &archive, Output &output,
+                              std::vector<ExtractedFile> &out_files, std::string &error,
+                              const ExtractProgressFn &on_progress,
+                              const PassphraseFn &ask_password) {
   error.clear();
   out_files.clear();
 
   const std::string handler_name = sevenzip_handler_for(archive);
   if (handler_name.empty()) {
-    error = "7-Zip has no handler for " + archive.filename().string();
+    error = "7-Zip has no handler for " + utf8(archive.filename());
     return false;
   }
 
@@ -735,19 +752,19 @@ bool extract_with_sevenzip(
     return false;
   }
 
-  std::FILE *f = std::fopen(archive.c_str(), "rb");
+  std::FILE *f = open_archive_input(archive);
   if (!f) {
     in_archive->Release();
-    error = "cannot open " + archive.string();
+    error = "cannot open " + utf8(archive);
     return false;
   }
 
-  const std::string archive_name = archive.filename().string();
+  const std::string archive_name = utf8(archive.filename());
   ComHolder<OwnedFileInStream> in_stream(new OwnedFileInStream(f));
   ComHolder<OpenCallback> open_cb(new OpenCallback(archive, ask_password));
 
   HRESULT hr = in_archive->Open(in_stream.get(), nullptr, open_cb.get());
-  if (FAILED(hr)) {
+  if (hr != S_OK) {
     in_archive->Release();
     // A refusal always yields a reason. A dismissed prompt is a cancel and the
     // caller drops the reason; a spent attempt budget is a real failure and has
@@ -761,7 +778,7 @@ bool extract_with_sevenzip(
   if (FAILED(in_archive->GetNumberOfItems(&num_items))) {
     in_archive->Close();
     in_archive->Release();
-    error = "7-Zip could not enumerate " + archive.string();
+    error = "7-Zip could not enumerate " + utf8(archive);
     out_files.clear();
     return false;
   }
@@ -774,7 +791,7 @@ bool extract_with_sevenzip(
     in_archive->Close();
     in_archive->Release();
     error =
-        archive.filename().string() + " contains no entries - it is empty or corrupt";
+        utf8(archive.filename()) + " contains no entries - it is empty or corrupt";
     out_files.clear();
     return false;
   }
@@ -786,33 +803,31 @@ bool extract_with_sevenzip(
     return false;
   }
 
-  // Header walk for the progress total, the same shape as the libarchive
-  // pre-pass: it costs one property read per entry and no data.
-  const int64_t total = on_progress ? sum_entry_sizes(in_archive) : -1;
-  if (total > 100LL * 1024 * 1024 * 1024) {
+  if (!read_sizes(in_archive, num_items, output) || !output.preflight()) {
     in_archive->Close();
     in_archive->Release();
-    error = "archive is too large to extract safely";
-    out_files.clear();
+    error = output.error;
     return false;
   }
 
+  const int64_t total = output.known ? output.declared : -1;
   ComHolder<ExtractCallback> extract_cb(new ExtractCallback(
-      in_archive, dest_dir, archive_name, ask_password, on_progress));
+      in_archive, output, archive_name, ask_password, on_progress));
   extract_cb->set_total(total);
   hr = in_archive->Extract(nullptr, static_cast<UInt32>(-1), 0, extract_cb.get());
 
+  const bool ok = hr == S_OK && output.error.empty() && extract_cb->error().empty() &&
+                  !extract_cb->close_failed() && !extract_cb->refused &&
+                  extract_cb->operation_result == NArchive::NExtract::NOperationResult::kOK;
+  if (ok)
+    extract_cb->restore_metadata();
   in_archive->Close();
   in_archive->Release();
 
-  // Every exit below this point is a failure, and all of them look the same
-  // from the caller's point of view: the entries written so far are removed and
-  // the file list is dropped, so a failed extraction never leaves a partially
-  // written mod behind or reports files that are not there.
-  if (!extract_cb->error().empty() || extract_cb->close_failed() ||
-      extract_cb->operation_result != NArchive::NExtract::NOperationResult::kOK ||
-      extract_cb->refused || FAILED(hr)) {
-    if (!extract_cb->error().empty())
+  if (!ok) {
+    if (!output.error.empty())
+      error = output.error;
+    else if (!extract_cb->error().empty())
       error = extract_cb->error();
     else if (extract_cb->close_failed())
       error = "7-Zip output flush/close failed";
@@ -828,16 +843,14 @@ bool extract_with_sevenzip(
       // so this is a failure and the reason names which one it was.
       error = operation_result_text(extract_cb->operation_result);
     else
-      error = "7-Zip could not extract " + archive.string();
-    extract_cb->remove_created();
+      error = "7-Zip could not extract " + utf8(archive);
     out_files.clear();
     return false;
   }
 
-  // Final tick so a small archive still reaches 100%. A total that could not be
-  // determined reports (0, 0), which is the caller's indeterminate signal.
+  // Report actual bytes even if an entry had no declared size.
   if (on_progress)
-    on_progress(total > 0 ? total : 0, total > 0 ? total : 0);
+    on_progress(output.written, total);
   out_files = extract_cb->take_entries();
   return true;
 }

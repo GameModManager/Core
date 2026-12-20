@@ -44,9 +44,10 @@ struct FreshInstallPlan {
 [[nodiscard]] FreshInstallPlan plan_fresh_install(const gmmpack::Gmmpack &pack,
                                                   const std::string &instance_game_id);
 
-// Seeds state for a fresh instance: pack identity plus one
-// conforming/installed/pack entry per mod with lastAppliedRevision set.
-// Entries are new by construction, so presence/placement defaults hold.
-void apply_fresh_state(const gmmpack::Gmmpack &pack, InstalledPackState &state);
+// Finalize only after every successful install has called record_pack_version
+// with its actuals and the incoming revision. An interrupted install leaves
+// the pack identity and installed revision unset. Returns false unchanged on
+// incomplete or incompatible state.
+bool apply_fresh_state(const gmmpack::Gmmpack &pack, InstalledPackState &state);
 
 }  // namespace engine::Install

@@ -13,7 +13,7 @@
 // - origin manual, or presence removed -> untouched, always
 // - pinned source fields (file id / version / hash) differ from what the
 //   state recorded at apply time -> re-resolve + reinstall
-// - updatePolicy latest -> reinstall (re-check upstream; there is no pin)
+// - updatePolicy latest -> check upstream or embedded files before reinstall
 // - patch set changed for the mod -> reinstall
 // - placement diverged never blocks a version/source update (tree step only)
 // - otherwise -> skip, zero network calls
@@ -43,13 +43,12 @@
 // payloads need fresh consent, scoped to those mods.
 //
 // Key formats owned by this module (the install widget records them):
-// - appliedPatches entries: patch_key() -> "<mod>[#seq]:<hash8>" where the
-//   hash covers target path + base sha + algorithm + payload.
-// - appliedIniEdits entries: ini_key() -> "<lower target>::<tweak>::<hash8>"
-//   where the hash covers the tweak content. Keys without a hash suffix
-//   still parse (treated as unknown content, never a reapply). Ambiguous
-//   delimiters require a unique match in the incoming pack. Unresolved
-//   identities stop planning before any action is emitted.
+// - appliedPatches: "<mod>[#seq]:v2:<token>" over path, base SHA,
+//   algorithm and payload. Legacy keys require fresh patch consent.
+// - appliedIniEdits: "v2:<target byte count>:<lower target><tweak>:<token>".
+//   Legacy eight-digit hashes cannot prove equality. Hashless keys retain
+//   unknown content. Ambiguous legacy identities stop planning.
+// - Tokens use length-framed FNV-1a 64, never for integrity verification.
 // - treeSnapshot: raw tree.json text, re-parsed here with parse_tree().
 
 #include <cstdint>
@@ -67,6 +66,11 @@ namespace engine::modpack {
 [[nodiscard]] std::string patch_base(const gmmpack::PatchEntry &patch);
 // Full appliedPatches key: base + content hash (see header docs).
 [[nodiscard]] std::string patch_key(const gmmpack::PatchEntry &patch);
+
+// Resolve target-specific preferences, accepting legacy bare IDs only
+// when the pack identifies a single target for that ID.
+[[nodiscard]] std::unordered_map<std::string, bool>
+ini_choices(const gmmpack::Gmmpack &pack, const InstalledPackState &state);
 
 // Full appliedIniEdits key: lower(target) + tweak id + content hash.
 [[nodiscard]] std::string ini_key(const std::string &target_file,
@@ -122,6 +126,7 @@ struct UpdatePlan {
   std::vector<PatchChange> patch_changes;
   std::vector<std::string> patch_consent_mods;  // sorted, newly-patched mods
   std::vector<gmmpack::Diagnostic> diagnostics;
+  std::vector<std::string> latest_checks;  // pack order, no reinstall yet
 };
 
 // Diffs new_pack (already unpacked + validated) against the installed state.
