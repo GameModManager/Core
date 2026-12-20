@@ -7,6 +7,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #ifdef _WIN32
@@ -269,14 +270,27 @@ public:
 // cgroup names), not any signal or wait semantics.
 [[nodiscard]] long current_process_id();
 
-// Rename `from` over `to`, replacing an existing `to`, atomically with
-// respect to a reader of `to`: it sees either the whole old file or the whole
-// new one, never a mix. POSIX rename() is already that; Windows needs
-// MoveFileExW with MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH, which
-// additionally forces the rename out to disk before returning - so a power
-// loss right after this call cannot resurrect the old contents.
+enum class ExclusiveWriteResult { Written, Exists, Failed };
+
+// Create exclusively, write, sync and close. On failure only a file created
+// by this call may be removed. Access bits apply on POSIX only.
+[[nodiscard]] ExclusiveWriteResult write_exclusive_file(
+    const std::filesystem::path &path, const std::string &content,
+    std::filesystem::perms access);
+
+// Sync the containing directory after atomic_replace. Windows requests
+// write-through during the move itself.
+[[nodiscard]] bool sync_replacement_directory(const std::filesystem::path &directory);
+
+// Atomically rename `from` over `to`. Readers see the whole old or new file.
 [[nodiscard]] bool atomic_replace(const std::filesystem::path &from,
                                   const std::filesystem::path &to);
+
+// Atomically rename a file or directory on the same filesystem. An existing
+// destination (even a dangling symlink) blocks the move. On failure, including
+// lack of native support, leave the source in place.
+[[nodiscard]] std::error_code rename_no_replace(const std::filesystem::path &from,
+                                                const std::filesystem::path &to);
 
 // Create `path` as an empty file, truncating an existing one. Reports why it
 // failed through `ec` (std::generic_category): std::filesystem has no

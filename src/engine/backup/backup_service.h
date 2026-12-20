@@ -134,7 +134,8 @@ struct RestoreResult {
   // Stamp of the pre-restore safety backup, taken before the first write.
   // Empty when no copy was made at all.
   std::string safety_stamp;
-  // True when the safety copy succeeded for EVERY file. Per-file truth lives in
+  // True when the safety copy succeeded for EVERY file. Recreating an absent
+  // file leaves this false even on success. Per-file failures appear in
   // files[] (RestoreFailure::SafetyBackupFailed), not here: a set-wide flag
   // cannot describe a set where one file's copy failed and another's did not,
   // and a UI that turns it into "nothing was overwritten" would then be lying
@@ -197,7 +198,8 @@ list_backups(const std::filesystem::path &anchor);
 //      the point is to capture the on-disk bytes as they are;
 //   3. write each file independently and report every failure by name.
 //
-// A file whose safety copy FAILED is not overwritten: writing it would destroy
+// An absent live file can be recreated from a readable backup without a
+// safety copy. Overwriting an existing file after a failed copy would destroy
 // a state there is no copy of, which is the one outcome the safety backup
 // exists to prevent. Its siblings still restore. Both facts are reported per
 // file, so no report can claim a blanket "nothing was overwritten" over a set
@@ -253,14 +255,13 @@ struct ModBackupResult {
 
 // `<name>_backup`, or `<name>_backupN` for the first free N >= 2.
 // MO2 InstallationManager::generateBackupName (installationmanager.cpp:361-374):
-// the bare suffix first, then 2, 3, ... while the directory exists.
+// skip occupied and in-progress names. Empty on a lookup error.
 [[nodiscard]] std::filesystem::path
 generate_backup_name(const std::filesystem::path &mod_dir);
 
-// Copy `mod_dir` to the name generate_backup_name picks, next to it. The copy
-// is a plain recursive copy - MO2's copyDir(path, backupDirectory, false), the
-// false being "do not overwrite", which is redundant here because the
-// destination was just proved absent.
+// Copy a mod (never another backup) through a scanner-excluded sibling.
+// Publish only after all regular files and directories have been copied.
+// Links and special entries fail the backup.
 [[nodiscard]] ModBackupResult create_mod_backup(const std::filesystem::path &mod_dir);
 
 // The mod name a backup directory restores INTO: "SkyUI_backup2" -> "SkyUI",
@@ -274,10 +275,9 @@ generate_backup_name(const std::filesystem::path &mod_dir);
 // Rename the backup directory `backup_dir` back over the mod name it restores
 // into, inside `mods_dir`.
 //
-// When a mod of that name already exists it is REMOVED first (MO2 asks, the UI
-// asks here - this function does not), because a rename cannot overwrite a
-// non-empty directory. MO2 does exactly this order (shellDelete, then rename,
-// modlistviewactions.cpp:1330-1338) and each step reports its own failure.
+// The caller confirms overwrite. Stage an existing mod until the backup
+// takes its place. On failure, restore the original or report its recovery
+// path. A cleanup warning in error after a successful restore leaves ok true.
 [[nodiscard]] ModBackupResult
 restore_mod_backup(const std::filesystem::path &mods_dir,
                    const std::filesystem::path &backup_dir,
