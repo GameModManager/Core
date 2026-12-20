@@ -73,7 +73,8 @@ public:
   // Validates all entries. Returns list of entries with problems.
   [[nodiscard]] std::vector<ValidatedEntry> validate_all() const;
 
-  // Validate a single entry
+  // Validate the instance files. Callers with a populated plugin loader
+  // can additionally check game registration.
   [[nodiscard]] ValidationStatus validate(const Entry &entry) const;
 
   // Handle a missing instance - called by UI when validation finds MissingRoot

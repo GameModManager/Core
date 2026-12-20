@@ -89,7 +89,8 @@ public:
   explicit LaunchController(MainWindow *w, QObject *parent = nullptr);
 
 public slots:
-  void save_executables();
+  // Reports failures to the user and returns true only on confirmed save.
+  bool save_executables();
   void load_executables();
   void populate_executables();
   void launch_game();

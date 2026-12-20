@@ -50,11 +50,11 @@ public:
   // Create a tracker for the given instance root.
   explicit ModStateTracker(std::filesystem::path instance_root);
 
-  // Load state from mod_state.json. Returns false on I/O/parse error.
+  // A failed load preserves current entries and blocks saves until a successful load.
   // A missing file is treated as empty state (returns true).
   bool load();
 
-  // Save state to mod_state.json atomically. Returns false on I/O error.
+  // Save atomically, validating the destination first if load was never called.
   bool save() const;
 
   // Get or create a mutable entry for a mod folder name.
@@ -97,6 +97,8 @@ public:
   [[nodiscard]] const std::filesystem::path &instance_root() const;
 
 private:
+  enum class LoadState { Unchecked, Loaded, Failed };
+  LoadState load_state_ = LoadState::Unchecked;
   std::filesystem::path instance_root_;
   std::unordered_map<std::string, ModTrackingEntry> entries_;
 };

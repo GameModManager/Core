@@ -266,6 +266,7 @@ private:
                                  const QString &relative_path) const;
 
   MainWindow *w_ = nullptr;
+  std::filesystem::path failed_order_load_;
 
   // Extracted sub-controllers for mod actions and context menu.
   struct PriorityJob;
