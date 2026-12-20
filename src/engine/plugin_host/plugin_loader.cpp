@@ -270,8 +270,8 @@ static void cb_register_diagnostics(GmmRegistrationCtx *ctx, GmmDiagnosticsFn fn
   if (!bridge || !bridge->current_plugin)
     return;
 
-  DiagnosticsRegistry::instance().register_provider(bridge->current_plugin->game_id, fn,
-                                                    user_data);
+  DiagnosticsRegistry::instance().register_provider(
+      bridge->current_plugin->game_id, fn, user_data, bridge->current_plugin->path);
 }
 
 static void cb_register_save_parser(GmmRegistrationCtx *ctx, const char *game_id,
@@ -1807,8 +1807,8 @@ void PluginLoader::unload_all() {
     // Clear v2 preview generators registered by this plugin so the
     // Registry never holds a dangling function pointer.
     ui::preview::Registry::instance().clear_plugin(p.path);
-    // Clear v2 diagnose providers registered by this plugin so the
-    // DiagnoseRegistry never holds a dangling function pointer.
+    // Drop both diagnostic callback versions before unloading native code.
+    DiagnosticsRegistry::instance().clear_plugin(p.path);
     DiagnoseRegistry::instance().clear_plugin(p.path);
     // Clear v2 file mappers registered by this plugin so the
     // FileMapperRegistry never holds a dangling function pointer.

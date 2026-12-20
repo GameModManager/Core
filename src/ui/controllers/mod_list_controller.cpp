@@ -1,5 +1,6 @@
 #include "ui/controllers/mod_list_controller.h"
 #include "engine/deploy/deploy_utils.h"
+#include "engine/plugin_host/diagnostics_registry.h"
 #include "engine/plugin_host/plugin_loader.h"
 #include "engine/profile/profile_creation.h"
 #include "engine/source/nexus/auth.h"
@@ -34,6 +35,10 @@
 #include <QPalette>
 #include <QRegularExpression>
 #include <QSet>
+#include <QFutureWatcher>
+#include <QPromise>
+#include <QScrollBar>
+#include <QSignalBlocker>
 #include <QTableWidget>
 #include <QTimer>
 #include <QEventLoop>
@@ -3654,10 +3659,108 @@ void ModListController::refresh_conflicts_tab() {
                      w_->mod_model_->is_conflict_order_reversed());
 }
 
+void ModListController::queue_diagnostics() {
+  using Registry = engine::DiagnosticsRegistry;
+  using Messages = Registry::Messages;
+  auto &registry = Registry::instance();
+  auto job = registry.prepare(w_->current_game_id_, w_->plugins_db_);
+  if (!job)
+    return;
+
+  // Keep one running collection and only the newest pending refresh.
+  auto cancelled = std::make_shared<std::atomic_bool>(false);
+  diagnostics_cancelled_ = cancelled;
+  std::vector<std::string> names;
+  for (const auto &plugin : w_->plugins_db_.plugins())
+    names.push_back(plugin.name);
+  auto start = [this, job = std::move(job), cancelled, names = std::move(names),
+                game = w_->current_game_id_, dir = w_->current_game_dir_,
+                profile = w_->current_profile_name_, generation = registry.generation(),
+                preload = w_->plugin_db_generation_]() mutable {
+    diagnostics_running_ = true;
+    auto *watcher = new QFutureWatcher<Messages>(this);
+    connect(watcher, &QObject::destroyed, [cancelled]() { *cancelled = true; });
+    connect(watcher, &QFutureWatcher<Messages>::finished, this,
+            [this, watcher, cancelled, names = std::move(names), game, dir,
+             profile, generation, preload]() {
+      watcher->deleteLater();
+      diagnostics_running_ = false;
+      if (pending_diagnostics_) {
+        auto next = std::move(pending_diagnostics_);
+        pending_diagnostics_ = {};
+        next();
+        return;
+      }
+      if (*cancelled || w_->loading_ || game != w_->current_game_id_ ||
+          dir != w_->current_game_dir_ || profile != w_->current_profile_name_ ||
+          preload != w_->plugin_db_generation_ ||
+          generation != Registry::instance().generation())
+        return;
+
+      auto rows = watcher->future().takeResult();
+      auto &plugins = w_->plugins_db_.plugins_mutable();
+      if (rows.size() != plugins.size() || names.size() != plugins.size())
+        return;
+      for (size_t i = 0; i < names.size(); ++i)
+        if (names[i] != plugins[i].name)
+          return;
+      bool changed = false;
+      for (size_t i = 0; i < rows.size(); ++i) {
+        changed |= plugins[i].messages != rows[i];
+        plugins[i].messages = std::move(rows[i]);
+      }
+
+      auto *pt = w_->right_panel_ ? w_->right_panel_->plugins_tab() : nullptr;
+      if (!changed || !pt || pt != w_->plugins_tab_widget_)
+        return;
+      // PluginView renders tooltips and flags together during set_plugins.
+      auto *table = pt->table();
+      const auto selected = pt->selected_plugin_names();
+      const int y = table->verticalScrollBar()->value();
+      const int x = table->horizontalScrollBar()->value();
+      {
+        QSignalBlocker block(table);
+        pt->set_plugins(plugins);
+        for (int i = 0; i < table->rowCount(); ++i) {
+          auto *item = table->item(i, 0);
+          if (item && selected.contains(item->text()))
+            table->selectionModel()->select(table->model()->index(i, 0),
+                QItemSelectionModel::Select | QItemSelectionModel::Rows);
+        }
+      }
+      w_->right_panel_->reapply_current_filter();
+      table->verticalScrollBar()->setValue(y);
+      table->horizontalScrollBar()->setValue(x);
+      rebuild_plugin_highlight_index();
+      on_mod_selection_changed();
+      on_plugin_selection_changed();
+    });
+    auto promise = std::make_shared<QPromise<Messages>>();
+    promise->start();
+    watcher->setFuture(promise->future());
+    QThreadPool::globalInstance()->start([promise, job = std::move(job), cancelled]() {
+      try {
+        promise->addResult(job(*cancelled));
+      } catch (const std::exception &e) {
+        engine::Logger::instance().warn(std::string("Plugin diagnostics failed: ") + e.what());
+        promise->addResult(Messages{});
+      }
+      promise->finish();
+    });
+  };
+  if (diagnostics_running_)
+    pending_diagnostics_ = std::move(start);
+  else
+    start();
+}
+
 void ModListController::refresh_plugins_tab(bool write_back) {
   if (w_->loading_)
     return;
   ++plugin_generation_;
+  if (diagnostics_cancelled_)
+    *diagnostics_cancelled_ = true;
+  pending_diagnostics_ = {};
   if (!w_->knowledge_ || w_->current_game_id_.empty() ||
       w_->current_game_dir_.empty()) {
     w_->plugins_tab_widget_ = nullptr;
@@ -3717,7 +3820,7 @@ void ModListController::refresh_plugins_tab(bool write_back) {
   }
   w_->plugins_db_.generate_mod_indexes();
   if (w_->plugin_loader_)  // plugin-supplied diagnostics land in the tooltip
-    w_->plugin_loader_->collect_diagnostics(w_->current_game_id_, w_->plugins_db_);
+    queue_diagnostics();
 
   // The Archives tab is a peek, not a work surface: only materialize it once
   // the user has actually opened it, so a game that never shows the tab pays

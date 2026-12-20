@@ -94,6 +94,30 @@ def register(plugin: type[Plugin] | Plugin) -> None:
 
 # -- RegistrationContext -------------------------------------------------------
 
+class StageMod(int):
+    @property
+    def id(self) -> str: ...
+    @property
+    def name(self) -> str: ...
+    @property
+    def version(self) -> str: ...
+
+class StageInstance(int):
+    @property
+    def game_id(self) -> str: ...
+    @property
+    def display_name(self) -> str: ...
+
+class StageConflicts(int):
+    @property
+    def conflict_count(self) -> int: ...
+
+class StageProfile(int):
+    @property
+    def enabled_mods(self) -> tuple[str, ...]: ...
+
+_StageCallback = Callable[[StageMod, StageInstance, StageConflicts, StageProfile], bool]
+
 class RegistrationContext:
     """Context passed to a plugin's ``register()`` function (or
     :meth:`Plugin.features` / ``hooks`` / ``events``).
@@ -220,13 +244,15 @@ class RegistrationContext:
     # -- Stage / animation claims ----------------------------------------------
 
     def register_stage_claim(
-        self, stage_name: str, fn: Callable[..., bool], priority: int = 100,
+        self, stage_name: str, fn: _StageCallback, priority: int = 100,
     ) -> Self:
         """Claim exclusive ownership of a pipeline stage for this plugin's game.
 
-        ``fn`` is the bridge to the host stage pipeline. It receives opaque
-        integer handles (mod/instance/conflict_index/profile); see the
-        stage-claim bridge docs for the ABI. Highest priority wins for a
+        ``fn(mod, instance, conflicts, profile)`` runs synchronously. Views
+        are opaque integers with read-only fields. Check truthiness before
+        reading optional inputs (all except mod). Missing inputs and expired
+        views raise ValueError on field access. Copy needed values before
+        returning. Never dereference a token. Highest priority wins for a
         given (stage, game_id) pair. The engine falls back to generic
         logic if nothing claims it.
         """
@@ -236,7 +262,7 @@ class RegistrationContext:
         self,
         game_id: str = "",
         stage_name: str = "",
-        fn: Callable[..., bool] = ...,
+        fn: _StageCallback = ...,
         priority: int = 100,
     ) -> Self:
         """Claim exclusive ownership of a pipeline stage for any / specific game.
@@ -296,13 +322,13 @@ class RegistrationContext:
     ) -> Self:
         """Register a diagnostics provider.
 
-        The v1 tab calls ``fn(plugin_name)`` and v2 calls ``fn()``. Use an
-        optional parameter to support both. Return either:
-          - a string / list[str] of short problem messages, or
-          - a list of problems, each a (short, full) tuple or a dict with
-            keys "short_description", "full_description",
-            "has_guided_fix" (int 0/1), and optionally "start_guided_fix"
-            (a callable invoked to fix it).
+        The Plugins tab calls ``fn(plugin_name)`` on a worker. Do not access
+        widgets or wait for the UI thread. The v2 registry calls ``fn()``.
+        Use an optional parameter to support both. Return a string, a list
+        of strings, or a list of problems. Each problem is a (short, full)
+        tuple or a dict with keys "short_description", "full_description",
+        "has_guided_fix" (int 0/1), and optionally "start_guided_fix"
+        (a callable invoked to fix it).
 
         ``game_id`` scopes the provider to one game ("" = this plugin's
         game). Registered into both the v1 DiagnosticsRegistry and the v2
@@ -311,7 +337,8 @@ class RegistrationContext:
         ...
 
     def subscribe_event(
-        self, event_id: str, fn: Callable[[str, dict[str, str]], None]
+        self, event_id: str, fn: Callable[[str, dict[str, str]], None], *,
+        background: bool = False,
     ) -> Self:
         """Subscribe to a host event bus event (MO2 signal analogue).
 
@@ -338,8 +365,11 @@ class RegistrationContext:
           game_launched      {"exe", "args"}
           game_finished      {"exit_code"}
 
-        Handlers run on the emitting thread; keep them short and
-        non-blocking.
+        By default handlers run inline on the emitting thread. For slow,
+        thread-safe observers use background=True. One worker delivers these
+        in enqueue order. At 256 pending deliveries the host warns and drops
+        new observations. Do not access widgets or rely on completion before
+        dispatch returns. Pending work may be cancelled during unload.
         """
         ...
 
