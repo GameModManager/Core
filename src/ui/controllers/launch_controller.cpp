@@ -62,10 +62,8 @@
 #include "engine/log/logger.h"
 #include "engine/trace/trace_recorder.h"
 #include "engine/util/debug_env.h"
-#include "engine/util/fs_utils.h"
 #include "engine/deploy/interface.h"
 #include "engine/deploy/launch/proton_tools.h"
-#include "engine/game/detect/mod_scanner.h"
 #include "engine/game/esp/plugin_database.h"
 #include "engine/game/registry/game_knowledge.h"
 #include "engine/mod/meta/mod_meta.h"
@@ -679,6 +677,21 @@ void LaunchController::launch_with_executable(
     }
   }
 
+  if (w_->active_profile_ && !w_->active_profile_->settings_readable()) {
+    trace.end_flow("launch", false, "Cannot read profile settings");
+    QMessageBox::warning(w_, tr("Launch"), tr("Cannot read the selected profile's settings.ini."));
+    return;
+  }
+  if (w_->loading_ ||
+      (w_->active_profile_ && !w_->current_instance_root_.empty() &&
+       engine::profile::profile_needs_recreate(
+           w_->active_profile_.get(), w_->profiles_dir_path() / w_->current_profile_name_))) {
+    trace.end_flow("launch", false, "Mod profile not ready");
+    QMessageBox::information(w_, tr("Launch"),
+                             tr("Wait for the mod scan to finish before launching."));
+    return;
+  }
+
   // Show the lock overlay before launching - the game must not outrun it
   auto binary_name = QString::fromStdString(exec_path.filename().string());
   show_game_lock_overlay(binary_name, 0);
@@ -688,12 +701,25 @@ void LaunchController::launch_with_executable(
   w_->mod_list_->sync_priorities_now();
   trace.end_stage("launch", true, "Disk order matches UI");
 
-  // Delayed disable (plugin-declared capability): apply any deferred
-  // disable/enable operations to disk NOW, synchronously on the UI thread,
-  // before the DeployWorker starts. The deploy reads on-disk sentinels, so it
-  // must see the reconciled state; the flush completing before the worker
-  // starts means there is no concurrency issue.
-  flush_deferred_disable_queue();
+  // Pin the same profile for deployment and subsequent plugin discovery.
+  launch_profile_ = w_->active_profile_ ? w_->active_profile_->name()
+                                        : engine::PluginDb::Database::kDefaultProfile;
+  if (w_->active_profile_) {
+    w_->active_profile_->write_modlist_now();
+    if (!apply_deferred_queue() || !w_->mod_list_->reconcile_profile_for_launch()) {
+      trace.end_flow("launch", false, "Cannot apply profile mod state");
+      hide_game_lock_overlay();
+      QMessageBox::warning(w_, tr("Launch"),
+                           tr("Could not apply the selected profile. Check the mod "
+                              "list and log before retrying."));
+      return;
+    }
+  } else if (!apply_deferred_queue()) {
+    trace.end_flow("launch", false, "Cannot apply deferred mod changes");
+    hide_game_lock_overlay();
+    QMessageBox::warning(w_, tr("Launch"), tr("Could not apply deferred mod changes."));
+    return;
+  }
 
   // Read steam_appid from game plugin hooks - 0 if not registered. A
   // per-executable override (MO2 Executable::steamAppID) wins over it; a
@@ -728,7 +754,15 @@ void LaunchController::launch_with_executable(
   req.game_id             = w_->current_game_id_;
   req.steam_appid         = steam_appid;
   req.is_windows_exe      = engine::is_windows_executable(exec_path);
-  req.local_saves_enabled = Settings::instance().local_saves();
+  if (w_->active_profile_) {
+    req.profile_dir = w_->active_profile_->directory();
+    req.local_saves_enabled = w_->active_profile_->local_saves();
+  } else {
+    req.local_saves_enabled = Settings::instance().local_saves();
+  }
+  req.profile_name = launch_profile_;
+  pending_profile_dir_ = req.profile_dir;
+  pending_instance_root_ = req.instance_root;
   req.platform            = w_->platform_;
 
   // Per-executable config (Issue #34): args/cwd/env ride on the launch-prep
@@ -760,7 +794,41 @@ void LaunchController::launch_with_executable(
 }
 
 void LaunchController::flush_deferred_disable_queue() {
-  w_->queue_->flush_before_launch();
+  (void)apply_deferred_queue();
+}
+
+bool LaunchController::apply_deferred_queue() {
+  if (w_->active_profile_) {
+    // Replay the profile journal first. Never retry a rejected marker via
+    // the legacy in-memory queue, which lacks the journal's safety checks.
+    w_->queue_->flush_before_launch();
+    return w_->deferred_disable_queue_.empty() && w_->pending_changes_.empty();
+  }
+  if (w_->deferred_disable_queue_.empty())
+    return true;
+  if (!w_->knowledge_ || w_->current_game_id_.empty() || w_->current_game_dir_.empty())
+    return false;
+
+  bool ok = true;
+  for (const auto &op : w_->deferred_disable_queue_) {
+    const auto folder = op.content_dir.empty()
+                            ? w_->mods_dir_path() / op.mod_id
+                            : std::filesystem::path(op.content_dir);
+    const auto reason = engine::PluginDb::reconcile_mod_sentinel(
+        *w_->knowledge_, w_->current_game_id_, folder, op.enabled);
+    if (!reason.empty()) {
+      ok = false;
+      engine::Logger::instance().warn("Deferred toggle: " + reason);
+    }
+    w_->mod_model_->set_toggle_error(
+        QString::fromStdString(op.mod_id),
+        ui::toggle_badge_reason(
+            engine::game_native_disable_for(*w_->knowledge_, w_->current_game_id_),
+            reason));
+  }
+  if (ok)
+    w_->deferred_disable_queue_.clear();
+  return ok;
 }
 
 void LaunchController::on_deploy_progress(int files_done, int files_total) {
@@ -784,10 +852,14 @@ void LaunchController::on_launch_params_prepared(engine::LaunchParams lparams) {
   // The user may have switched instances while the deploy ran: the staging
   // tree belongs to the OLD instance. Drop the stale result - never launch
   // into the wrong game.
-  if (lparams.game_dir != w_->current_game_dir_) {
+  const auto current_profile_dir =
+      w_->active_profile_ ? w_->active_profile_->directory() : std::filesystem::path{};
+  if (lparams.game_dir != w_->current_game_dir_ ||
+      pending_instance_root_ != w_->current_instance_root_ ||
+      pending_profile_dir_ != current_profile_dir) {
     engine::Logger::instance().warn(
-        "Launch abandoned - instance changed while mods were deploying");
-    trace.end_flow("launch", false, "Instance changed mid-deploy");
+        "Launch abandoned - instance or profile changed while mods were deploying");
+    trace.end_flow("launch", false, "Instance or profile changed mid-deploy");
     hide_game_lock_overlay();
     return;
   }
@@ -813,12 +885,10 @@ void LaunchController::on_launch_params_prepared(engine::LaunchParams lparams) {
   const bool synced = engine::PluginDb::Database::write_plugins_txt_for_launch(
       w_->current_game_dir_, w_->current_instance_root_, w_->current_game_id_,
       lparams.steam_appid, w_->knowledge_ ? *w_->knowledge_ : engine::GameKnowledge(),
-      w_->platform_,
-      w_->active_profile_ ? w_->active_profile_->name()
-                          : engine::PluginDb::Database::kDefaultProfile,
-      &plugin_error);
+      w_->platform_, launch_profile_, &plugin_error);
   if (!synced && !plugin_error.empty()) {
     engine::Logger::instance().error("Launch blocked: " + plugin_error);
+    trace.end_stage("launch", false, plugin_error);
     trace.end_flow("launch", false, plugin_error);
     w_->output_mod_dir_.clear();
     hide_game_lock_overlay();

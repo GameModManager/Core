@@ -6,6 +6,7 @@
 #include <QString>
 
 #include <algorithm>
+#include <charconv>
 #include <fstream>
 #include <sstream>
 #include <system_error>
@@ -29,107 +30,87 @@ namespace {
     return s.substr(first, last - first + 1);
   }
 
-  std::string read_file(const std::filesystem::path &path) {
+  bool missing(const std::filesystem::path &path) {
+    std::error_code ec;
+    const auto status = std::filesystem::symlink_status(path, ec);
+    if (status.type() == std::filesystem::file_type::not_found)
+      return true;
+    if (ec)
+      Logger::instance().error("Cannot inspect " + path.string() + ": " + ec.message());
+    return false;
+  }
+
+  bool read_file(const std::filesystem::path &path, std::string &content) {
+    if (missing(path))
+      return true;
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec)) {
+      Logger::instance().error("Cannot read profile file " + path.string());
+      return false;
+    }
     std::ifstream in(path, std::ios::binary);
-    if (!in) {
-      return {};
+    char buffer[8192];
+    while (in) {
+      in.read(buffer, sizeof(buffer));
+      content.append(buffer, static_cast<size_t>(in.gcount()));
     }
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    return ss.str();
+    if (in.eof() && !in.bad())
+      return true;
+    Logger::instance().error("Cannot read " + path.string());
+    return false;
   }
 
-  // Parse a decimal integer without exceptions (malformed input -> false).
   bool parse_int(const std::string &s, int &out) {
-    if (s.empty()) {
+    if (s.empty())
       return false;
-    }
-    size_t i = 0;
-    bool neg = false;
-    if (s[0] == '-') {
-      neg = true;
-      i   = 1;
-    } else if (s[0] == '+') {
-      i = 1;
-    }
-    if (i >= s.size()) {
-      return false;
-    }
-    long long v = 0;
-    for (; i < s.size(); ++i) {
-      if (s[i] < '0' || s[i] > '9') {
+    const auto *begin = s.data();
+    const auto *end = begin + s.size();
+    if (*begin == '+') {
+      ++begin;
+      if (begin == end || *begin == '-')
         return false;
-      }
-      v = v * 10 + (s[i] - '0');
-      if (v > 1000000) {
-        return false;  // sanity bound
-      }
     }
-    out = neg ? static_cast<int>(-v) : static_cast<int>(v);
-    return true;
+    const auto result = std::from_chars(begin, end, out);
+    return result.ec == std::errc{} && result.ptr == end;
   }
 
-  // ---------------------------------------------------------------------------
-  // settings.ini - minimal QSettings-compatible INI model
-  // ---------------------------------------------------------------------------
-  // QSettings IniFormat writes root-section keys at the top of the file (no
-  // [header]), then [Section] blocks. Comments start with ';' (QSettings also
-  // accepts '#'). Keys are preserved in file order so a save never reorders or
-  // drops keys the profile manager does not own (read-before-write).
+  // Root keys only. Stop at the first header so named (including repeated)
+  // sections, comments, unknown lines and quoted text survive byte-for-byte.
+  struct RootValue {
+    size_t offset;
+    size_t length;
+    bool found;
+  };
 
-  std::vector<IniSection> parse_ini(const std::string &content) {
-    std::vector<IniSection> sections;
-    IniSection *current = nullptr;
-    std::istringstream stream(content);
-    std::string line;
-    while (std::getline(stream, line)) {
-      if (!line.empty() && line.back() == '\r') {
-        line.pop_back();
-      }
-      const std::string t = trim(line);
-      if (t.empty() || t[0] == ';' || t[0] == '#') {
-        continue;
-      }
-      if (t[0] == '[') {
-        const auto end = t.find(']');
-        if (end == std::string::npos) {
-          continue;  // malformed header, skip
+  RootValue root_value(const std::string &ini, const std::string &key) {
+    size_t pos = ini.compare(0, 3, "\xEF\xBB\xBF") == 0 ? 3 : 0;
+    while (pos < ini.size()) {
+      const auto newline = ini.find('\n', pos);
+      const auto line = ini.substr(pos, newline - pos);
+      const auto first = line.find_first_not_of(" \t\r");
+      if (first != std::string::npos && line[first] == '[')
+        break;
+      const auto sep = line.find_first_of("=:");
+      if (sep != std::string::npos && line[first] != ';' && line[first] != '#' &&
+          trim(line.substr(0, sep)) == key) {
+        size_t start = sep + 1;
+        while (start < line.size() && (line[start] == ' ' || line[start] == '\t'))
+          ++start;
+        bool quoted = false;
+        size_t end = start;
+        for (; end < line.size(); ++end) {
+          if (quoted && line[end] == '\\' && end + 1 < line.size())
+            ++end;
+          else if (line[end] == '"')
+            quoted = !quoted;
+          else if (!quoted && (line[end] == ';' || line[end] == '#'))
+            break;
         }
-        sections.push_back({trim(t.substr(1, end - 1)), {}});
-        current = &sections.back();
-        continue;
+        return {pos + start, trim(line.substr(start, end - start)).size(), true};
       }
-      auto sep = t.find('=');
-      if (sep == std::string::npos) {
-        sep = t.find(':');  // QSettings also accepts "key: value"
-      }
-      if (sep == std::string::npos) {
-        continue;  // malformed line, skip
-      }
-      const std::string key = trim(t.substr(0, sep));
-      if (key.empty()) {
-        continue;
-      }
-      if (current == nullptr) {
-        sections.push_back({"", {}});
-        current = &sections.back();
-      }
-      current->entries.emplace_back(key, trim(t.substr(sep + 1)));
+      pos = newline == std::string::npos ? ini.size() : newline + 1;
     }
-    return sections;
-  }
-
-  std::string serialize_ini(const std::vector<IniSection> &sections) {
-    std::string out;
-    for (const auto &section : sections) {
-      if (!section.name.empty()) {
-        out += "[" + section.name + "]\n";
-      }
-      for (const auto &[key, value] : section.entries) {
-        out += key + "=" + value + "\n";
-      }
-    }
-    return out;
+    return {pos, 0, false};
   }
 
   // ---------------------------------------------------------------------------
@@ -188,10 +169,10 @@ namespace {
 
   std::vector<std::string> read_lines(const std::filesystem::path &path) {
     std::vector<std::string> lines;
-    if (!std::filesystem::exists(path)) {
+    std::string content;
+    if (!read_file(path, content))
       return lines;
-    }
-    std::istringstream stream(read_file(path));
+    std::istringstream stream(content);
     std::string line;
     while (std::getline(stream, line)) {
       if (!line.empty() && line.back() == '\r') {
@@ -226,7 +207,6 @@ namespace {
   // Keep managers alive for the duration of a path-based flush.
   struct WriterState {
     bool crlf = true;
-    bool failed = false;
   };
 
   struct LiveProfiles {
@@ -237,7 +217,7 @@ namespace {
     std::unordered_map<ProfileManager *, WriterState> managers;
 
     // References survive rehash. The destructor drains the writer before
-    // erasing its entry. The manager's mods_mutex_ guards the flags.
+    // erasing its entry. The manager's mods_mutex_ guards the line ending.
     WriterState &state(ProfileManager *manager) {
       std::lock_guard lock(lookup);
       return managers.at(manager);
@@ -252,18 +232,18 @@ namespace {
 
 ProfileManager::ProfileManager(std::filesystem::path directory,
                                std::chrono::milliseconds modlist_delay)
-    : directory_(std::move(directory)), modlist_writer_(
-                                            [this] {
-                                              do_write_modlist();
-                                            },
-                                            modlist_delay) {
-  // Load settings.ini into the ordered INI model (missing file -> empty).
-  if (std::filesystem::exists(settings_path())) {
-    const std::string content = read_file(settings_path());
-    if (!content.empty()) {
-      ini_ = parse_ini(content);
-    }
-  }
+    : directory_(std::move(directory)), modlist_writer_([this] {
+        try {
+          do_write_modlist();
+        } catch (...) {
+          // DelayedFileWriter logs exceptions. Copies and launches also need
+          // to see the failure before they consume the on-disk state.
+          std::lock_guard lock(mods_mutex_);
+          write_failed_ = true;
+          throw;
+        }
+      }, modlist_delay) {
+  settings_readable_ = read_file(settings_path(), ini_);
   auto &profiles = live_profiles();
   std::lock_guard lock(profiles.lifetime);
   std::lock_guard guard(profiles.lookup);
@@ -281,7 +261,8 @@ ProfileManager::~ProfileManager() {
 bool ProfileManager::flush_for_copy(const std::filesystem::path &directory) {
   auto &profiles = live_profiles();
   std::lock_guard lock(profiles.lifetime);
-  for (auto &[profile, state] : profiles.managers) {
+  for (const auto &entry : profiles.managers) {
+    auto *profile = entry.first;
     std::error_code ec;
     if (!std::filesystem::equivalent(profile->directory_, directory, ec)) {
       if (ec && ec != std::errc::no_such_file_or_directory)
@@ -290,7 +271,7 @@ bool ProfileManager::flush_for_copy(const std::filesystem::path &directory) {
     }
     profile->write_modlist_now();
     std::lock_guard mods_lock(profile->mods_mutex_);
-    if (state.failed)
+    if (profile->write_failed_)
       return false;
   }
   return true;
@@ -314,7 +295,7 @@ ProfileRemoveResult ProfileManager::remove(bool is_active) {
 
   // Cancel any pending delayed modlist write: the writer thread must never
   // recreate files inside a directory that is being deleted.
-  modlist_writer_.cancel();
+  cancel_modlist_write();
 
   std::error_code ec;
   if (!std::filesystem::exists(directory_, ec)) {
@@ -349,7 +330,7 @@ std::vector<std::string> ProfileManager::repair() {
   // settings.ini - create with defaults when missing. save_settings()
   // logs its own failure; the file is only reported as generated on
   // success.
-  if (!std::filesystem::exists(settings_path())) {
+  if (missing(settings_path())) {
     set_local_saves(false);
     set_local_settings(false);
     set_automatic_archive_invalidation(false);
@@ -359,7 +340,7 @@ std::vector<std::string> ProfileManager::repair() {
   }
 
   // modlist.txt - create empty when missing.
-  if (!std::filesystem::exists(modlist_path())) {
+  if (missing(modlist_path())) {
     if (safe_write_file(modlist_path(), "")) {
       generated.push_back("modlist.txt");
     } else {
@@ -369,7 +350,7 @@ std::vector<std::string> ProfileManager::repair() {
   }
 
   // archives.txt - create empty when missing.
-  if (!std::filesystem::exists(archives_path())) {
+  if (missing(archives_path())) {
     if (safe_write_file(archives_path(), "")) {
       generated.push_back("archives.txt");
     } else {
@@ -384,35 +365,24 @@ std::vector<std::string> ProfileManager::repair() {
 // --- settings.ini ----------------------------------------------------------
 
 std::string ProfileManager::get_setting(const std::string &key) const {
-  for (const auto &section : ini_) {
-    if (!section.name.empty()) {
-      continue;  // root section only
-    }
-    for (const auto &[k, v] : section.entries) {
-      if (k == key) {
-        return v;
-      }
-    }
-  }
-  return {};
+  const auto field = root_value(ini_, key);
+  auto value = ini_.substr(field.offset, field.length);
+  if (value.size() >= 2 && value.front() == '"' && value.back() == '"')
+    return value.substr(1, value.size() - 2);
+  return value;
 }
 
 void ProfileManager::set_setting(const std::string &key, const std::string &value) {
-  for (auto &section : ini_) {
-    if (!section.name.empty()) {
-      continue;
-    }
-    for (auto &[k, v] : section.entries) {
-      if (k == key) {
-        v = value;
-        return;
-      }
-    }
-    section.entries.emplace_back(key, value);
+  const auto field = root_value(ini_, key);
+  if (field.found) {
+    if (get_setting(key) != value)
+      ini_.replace(field.offset, field.length, value);
     return;
   }
-  // No root section yet - it must serialize before any [Section] block.
-  ini_.insert(ini_.begin(), IniSection{"", {{key, value}}});
+  const std::string eol = ini_.find("\r\n") == std::string::npos ? "\n" : "\r\n";
+  const bool needs_break = field.offset && ini_[field.offset - 1] != '\n' &&
+                           ini_.compare(0, field.offset, "\xEF\xBB\xBF") != 0;
+  ini_.insert(field.offset, (needs_break ? eol : "") + key + "=" + value + eol);
 }
 
 bool ProfileManager::get_setting_bool(const std::string &key) const {
@@ -439,7 +409,15 @@ void ProfileManager::set_local_settings(bool value) {
 }
 
 bool ProfileManager::automatic_archive_invalidation() const {
-  return get_setting_bool("AutomaticArchiveInvalidation");
+  return archive_invalidation_preference().value_or(false);
+}
+std::optional<bool> ProfileManager::archive_invalidation_preference() const {
+  const auto value = get_setting("AutomaticArchiveInvalidation");
+  if (value == "true" || value == "1")
+    return true;
+  if (value == "false" || value == "0")
+    return false;
+  return std::nullopt;
 }
 void ProfileManager::set_automatic_archive_invalidation(bool value) {
   set_setting_bool("AutomaticArchiveInvalidation", value);
@@ -451,7 +429,7 @@ void ProfileManager::set_root_setting(const std::string &key,
 }
 
 bool ProfileManager::save_settings() {
-  if (!safe_write_file(settings_path(), serialize_ini(ini_))) {
+  if (!settings_readable_ || !safe_write_file(settings_path(), ini_)) {
     Logger::instance().error("failed to write settings.ini: " +
                              settings_path().string());
     return false;
@@ -479,37 +457,61 @@ ModRename::Match ModRename::match(const std::string &id) const {
 
 void ProfileManager::refresh_mod_status(const std::vector<std::string> &known_mods,
                                         const std::vector<std::string> &foreign_mods) {
-  std::lock_guard lock(mods_mutex_);
+  import_modlist(known_mods, foreign_mods, true);
+}
 
+void ProfileManager::load_for_launch(const std::vector<std::string> &known_mods) {
+  import_modlist(known_mods, {}, false);
+}
+
+void ProfileManager::import_modlist(const std::vector<std::string> &known_mods,
+                                    const std::vector<std::string> &foreign_mods,
+                                    bool persist) {
+  write_modlist_now();
+  std::lock_guard io(modlist_io_mutex_);
+  {
+    std::lock_guard lock(mods_mutex_);
+    if (write_failed_)
+      return;  // Keep the unsaved choices available for retry.
+  }
   std::string content;
-  if (std::filesystem::exists(modlist_path())) {
-    content = read_file(modlist_path());
+  if (!read_file(modlist_path(), content)) {
+    std::lock_guard lock(mods_mutex_);
+    modlist_loaded_ = false;
+    return;
   }
-  const auto newline = content.find('\n');
-  live_profiles().state(this).crlf = newline == std::string::npos ||
-                  (newline > 0 && content[newline - 1] == '\r');
   auto file_entries = parse_modlist(content);
-  // A unique spelling correction must retain the saved priority and toggle.
-  // Never collapse distinct file entries or guess between installed siblings.
-  std::unordered_map<std::string, std::string> installed;
-  for (const auto &id : known_mods) {
-    auto [it, added] = installed.emplace(folded_mod_id(id), id);
-    if (!added && it->second != id)
-      it->second.clear();
-  }
-  std::unordered_set<std::string> seen, duplicates;
-  for (const auto &entry : file_entries) {
-    const auto key = folded_mod_id(entry.mod_id);
-    if (!seen.insert(key).second)
-      duplicates.insert(key);
-  }
+  std::unordered_set<std::string> foreign_set(foreign_mods.begin(), foreign_mods.end());
+  std::unordered_set<std::string> installed(known_mods.begin(), known_mods.end());
+  // Only rename a one-to-one managed match. Never merge two distinct
+  // folders on a case-sensitive filesystem or guess between saved choices.
+  std::unordered_map<std::string, std::vector<std::string>> candidates;
+  std::unordered_map<std::string, size_t> saved;
+  for (const auto &id : installed)
+    candidates[folded_mod_id(id)].push_back(id);
+  for (const auto &entry : file_entries)
+    ++saved[folded_mod_id(entry.mod_id)];
+  bool modified = false;
   for (auto &entry : file_entries) {
+    if (entry.foreign || installed.count(entry.mod_id))
+      continue;
     const auto key = folded_mod_id(entry.mod_id);
-    const auto it = installed.find(key);
-    if (it != installed.end() && !it->second.empty() && !duplicates.count(key))
-      entry.mod_id = it->second;
+    const auto it = candidates.find(key);
+    if (it == candidates.end())
+      continue;  // Uninstalled. Keep its saved state and relative priority.
+    const auto &matches = it->second;
+    if (matches.size() != 1 || saved[key] != 1) {
+      Logger::instance().warn("Ambiguous modlist case match for " + entry.mod_id);
+      std::lock_guard lock(mods_mutex_);
+      modlist_loaded_ = false;
+      return;
+    }
+    if (!foreign_set.count(matches.front())) {
+      entry.mod_id = matches.front();
+      modified = true;
+    }
   }
-  const int num_file      = static_cast<int>(file_entries.size());
+  const int num_file = static_cast<int>(file_entries.size());
 
   // File order -> priority. The file's first line is the highest priority
   // mod (MO2 writes the list in reverse priority order and inverts on
@@ -543,10 +545,8 @@ void ProfileManager::refresh_mod_status(const std::vector<std::string> &known_mo
   // do_write_modlist() emits every foreign entry as '*', never '+' or '-', and
   // ModList::set_mod_enabled returns early for a game-native row, so there is
   // no persisted profile state for them to converge onto.
-  std::unordered_set<std::string> foreign_set(foreign_mods.begin(), foreign_mods.end());
   int next_high = num_file;
   int next_low  = -1;
-  bool modified = false;
   for (const auto &id : known_mods) {
     if (priority.count(id) != 0) {
       continue;
@@ -572,7 +572,13 @@ void ProfileManager::refresh_mod_status(const std::vector<std::string> &known_mo
     }
   }
 
+  const auto newline = content.find('\n');
+
   // Rebuild mods_ sorted by priority ascending.
+  std::lock_guard lock(mods_mutex_);
+  live_profiles().state(this).crlf =
+      newline == std::string::npos || (newline > 0 && content[newline - 1] == '\r');
+  modlist_loaded_ = true;
   mods_.clear();
   mods_.reserve(priority.size());
   for (const auto &[id, p] : priority) {
@@ -584,9 +590,14 @@ void ProfileManager::refresh_mod_status(const std::vector<std::string> &known_mo
             });
 
   // Persist newly added mods (delayed, batched) so the file converges.
-  if (modified) {
+  if (modified && persist) {
     modlist_writer_.write();
   }
+}
+
+bool ProfileManager::modlist_ready() const {
+  std::lock_guard lock(mods_mutex_);
+  return modlist_loaded_ && !write_failed_;
 }
 
 std::vector<ModListEntry> ProfileManager::mods() const {
@@ -635,22 +646,19 @@ void ProfileManager::rename_cached_mod(const std::string &old_id,
 }
 
 void ProfileManager::set_mod_enabled(const std::string &mod_id, bool enabled) {
-  bool changed = false;
   {
     std::lock_guard lock(mods_mutex_);
     for (auto &m : mods_) {
       if (m.mod_id == mod_id) {
         if (m.enabled != enabled) {
           m.enabled = enabled;
-          changed   = true;
+          modlist_writer_.write();
         }
-        break;
+        return;
       }
     }
   }
-  if (changed) {
-    modlist_writer_.write();
-  }
+  Logger::instance().warn("Unknown profile mod: " + mod_id);
 }
 
 void ProfileManager::publish_order(const std::filesystem::path &dir,
@@ -716,37 +724,53 @@ void ProfileManager::write_modlist() {
   modlist_writer_.write();
 }
 void ProfileManager::write_modlist_now() {
+  {
+    std::lock_guard lock(mods_mutex_);
+    if (write_failed_)
+      modlist_writer_.write();
+  }
   modlist_writer_.write_immediately();
 }
 bool ProfileManager::flush_modlist_checked() {
   write_modlist_now();
   std::lock_guard lock(mods_mutex_);
-  return !live_profiles().state(this).failed;
+  return !write_failed_;
 }
 void ProfileManager::cancel_modlist_write() {
   modlist_writer_.cancel();
+  std::lock_guard lock(mods_mutex_);
+  write_failed_ = false;
 }
 
 void ProfileManager::do_write_modlist() {
-  std::lock_guard lock(mods_mutex_);
-  auto &state = live_profiles().state(this);
-  state.failed = true;
-  std::error_code ec;
-  if (!std::filesystem::is_directory(directory_, ec))
-    return;
+  std::lock_guard io(modlist_io_mutex_);
+  std::vector<ModListEntry> snapshot;
+  const char *newline;
+  {
+    std::lock_guard lock(mods_mutex_);
+    if (!modlist_loaded_)
+      return;
+    snapshot = mods_;
+    newline = live_profiles().state(this).crlf ? "\r\n" : "\n";
+  }
 
-  const char *newline = state.crlf ? "\r\n" : "\n";
   std::string content = "# This file was automatically generated by GameModManager.";
   content += newline;
   // mods_ is sorted ascending by priority; the file's first line must be the
   // highest priority mod, so iterate in reverse.
-  for (auto it = mods_.rbegin(); it != mods_.rend(); ++it) {
+  for (auto it = snapshot.rbegin(); it != snapshot.rend(); ++it) {
     content += it->foreign ? '*' : (it->enabled ? '+' : '-');
     content += it->mod_id;
     content += newline;
   }
-  state.failed = !safe_write_file(modlist_path(), content);
-  if (state.failed) {
+  std::error_code ec;
+  const bool ok = std::filesystem::is_directory(directory_, ec) &&
+                  safe_write_file(modlist_path(), content);
+  {
+    std::lock_guard lock(mods_mutex_);
+    write_failed_ = !ok;
+  }
+  if (!ok) {
     Logger::instance().error("failed to write modlist: " + modlist_path().string());
   }
 }

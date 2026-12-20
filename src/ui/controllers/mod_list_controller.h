@@ -171,6 +171,7 @@ public slots:
   // Reconcile game-visible markers only after the scan resolved external rows.
   void publish_profile_order();
   void apply_profile_deploy_state();
+  [[nodiscard]] bool reconcile_profile_for_launch();
   // Plugin-DB preload (THREADING.md §3.5, P8.5/T6).
   void launch_plugin_db_preload();
   void on_plugin_db_preloaded(engine::PluginDb::Database db, quint64 generation);

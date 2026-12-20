@@ -6,6 +6,7 @@
 #include "engine/profile/profile_creation.h"
 #include "engine/profile/safe_write_file.h"
 
+#include <optional>
 #include <system_error>
 
 namespace engine::profile {
@@ -151,12 +152,17 @@ ProfileSwitchResult switch_profile(const std::filesystem::path &profiles_dir,
   // mirrors the new profile, and the UI rebuilds its ModList in the
   // refresh_directory_structure callback.
   new_profile->refresh_mod_status(current_state.known_mods, current_state.foreign_mods);
+  if (!new_profile->modlist_ready()) {
+    result.error = "Cannot read an unambiguous mod list in " + profile_dir.string();
+    return result;
+  }
 
-  // Restore plugin state (plugins.txt / loadorder.txt / lockedorder.txt)
-  // into the live plugin database.
+  // Stage the incoming order until the last fallible switch operation succeeds.
+  std::optional<engine::PluginDb::Database> incoming;
   if (plugin_db != nullptr) {
     bool repaired = false;
-    if (plugin_db->load_profile_checked(profiles_dir, new_profile->name(), &repaired) ==
+    incoming.emplace(*plugin_db);
+    if (incoming->load_profile_checked(profiles_dir, new_profile->name(), &repaired) ==
         engine::PluginDb::Database::ProfileLoad::Error) {
       result.error = "failed to load plugin state in " + profile_dir.string();
       return result;
@@ -167,9 +173,14 @@ ProfileSwitchResult switch_profile(const std::filesystem::path &profiles_dir,
     }
   }
 
-  // Activate/deactivate archive invalidation per the new profile's
-  // AutomaticArchiveInvalidation setting (MO2's activateInvalidation /
-  // deactivateInvalidation).
+  if (callbacks.apply_archive_invalidation) {
+    result.error = callbacks.apply_archive_invalidation(*new_profile);
+    if (!result.error.empty())
+      return result;
+  }
+  if (incoming)
+    *plugin_db = std::move(*incoming);
+
   if (callbacks.set_archive_invalidation) {
     callbacks.set_archive_invalidation(new_profile->automatic_archive_invalidation());
   }

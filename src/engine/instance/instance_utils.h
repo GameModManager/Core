@@ -178,7 +178,7 @@ struct LaunchPrepRequest {
   // rewrites the game INI to save under __MO_Saves and installs the profile
   // dir bind mount into LaunchParams. Only honored for Windows executables
   // when the overlay launcher is available (a bind mount needs the mount
-  // namespace). Empty platform = skipped.
+  // namespace). Unsupported redirects block launch.
   bool local_saves_enabled       = false;
   const class Platform *platform = nullptr;
   // Per-executable environment overrides ("KEY=VALUE"), forwarded verbatim to
@@ -193,6 +193,10 @@ struct LaunchPrepRequest {
   // Per-executable extra privilege, forwarded verbatim to LaunchParams.
   // Fakeroot is the usual choice on Linux and macOS; Root is discouraged.
   Elevation elevation = Elevation::None;
+  // GUI snapshots the selected directory. Headless callers can select a name
+  // under the instance profiles override, defaulting to the persisted selection.
+  std::filesystem::path profile_dir;
+  std::string profile_name;
 };
 
 // THE launch-argument splitter (GUI, CLI and the executables-entry lookup all

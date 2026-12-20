@@ -15,6 +15,12 @@ class Platform;
 
 namespace PluginDb {
 
+  // Reconcile one installed folder before discovery/deploy. An empty
+  // result means the requested state was verified on disk.
+  [[nodiscard]] std::string reconcile_mod_sentinel(
+      const GameKnowledge &knowledge, const std::string &game_id,
+      const std::filesystem::path &folder, bool enabled);
+
   class Database {
   public:
     // Discover + parse all plugins from the game's merged Data view.

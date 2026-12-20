@@ -960,6 +960,14 @@ void ModListController::switch_profile(const QString &profile) {
     w_->active_profile_->refresh_mod_status(state.known_mods, state.foreign_mods);
   }
 
+  w_->active_profile_->write_modlist_now();
+  if (!w_->active_profile_->modlist_ready()) {
+    QMessageBox::warning(w_, tr("Switch Profile"),
+                         tr("Could not save the current mod list. Check the log "
+                            "before switching profiles."));
+    return;
+  }
+
   engine::profile::ProfileSwitchCallbacks callbacks;
   // Scan after adopting the profile. Plugin discovery follows the scan.
   // These callbacks run before the window owns the incoming profile.
@@ -1043,7 +1051,8 @@ void ModListController::publish_profile_order() {
 }
 
 void ModListController::apply_profile_deploy_state() {
-  if (!w_->active_profile_ || !w_->knowledge_ || w_->current_game_id_.empty())
+  if (!w_->active_profile_ || !w_->active_profile_->modlist_ready() ||
+      !w_->knowledge_ || w_->current_game_id_.empty())
     return;
   const auto &knowledge = *w_->knowledge_;
   const auto &game = w_->current_game_id_;
@@ -1052,6 +1061,22 @@ void ModListController::apply_profile_deploy_state() {
       w_->status_bar_->set_status(tr("Could not save pending profile changes."));
     return;
   }
+  (void)reconcile_profile_for_launch();
+}
+
+bool ModListController::reconcile_profile_for_launch() {
+  if (w_->running_process_pid_ > 0 || !w_->active_profile_ ||
+      !w_->active_profile_->modlist_ready())
+    return false;
+  if (!w_->knowledge_ || w_->current_game_id_.empty() || w_->mods_dir_path().empty())
+    return w_->mod_model_->mods().empty();
+
+  // Only scanned rows supply paths. Retained profile entries can be absent
+  // or refer to a mod this instance has never installed.
+  std::unordered_map<std::string, engine::profile::ModListEntry> desired;
+  for (const auto &pm : w_->active_profile_->mods())
+    desired.emplace(pm.mod_id, pm);
+
   // A scan only restores pending edits. The queue checks their identity
   // and applies them at game exit or launch.
   QSet<QString> pending;
@@ -1059,33 +1084,45 @@ void ModListController::apply_profile_deploy_state() {
     pending.insert(change.mod_id);
   for (const auto &change : w_->deferred_disable_queue_)
     pending.insert(QString::fromStdString(change.mod_id));
-  std::unordered_set<std::string> managed;
-  for (const auto &pm : w_->active_profile_->mods())
-    if (!pm.foreign)
-      managed.insert(pm.mod_id);
+  // At launch, any edit still pending after the queue flush failed its
+  // checks. Do not retry it through the ordinary profile write path.
+  bool ok = pending.isEmpty();
   for (const auto &row : w_->mod_model_->mods()) {
+    if (row.is_game_native || row.is_separator || row.is_overwrite || row.is_merged ||
+        pending.contains(row.id))
+      continue;
     const auto id = row.id.toStdString();
-    if (row.is_separator || row.is_game_native || row.is_overwrite || row.is_merged ||
-        !managed.count(id) || pending.contains(row.id))
+    const auto it = desired.find(id);
+    if (it == desired.end()) {
+      engine::Logger::instance().warn("No managed profile entry for " + id);
+      ok = false;
+      continue;
+    }
+    if (it->second.foreign)
       continue;
     const auto folder = row.content_dir.isEmpty()
                             ? w_->mods_dir_path() / id
                             : std::filesystem::path(row.content_dir.toStdString());
-    std::error_code ec;
-    std::string reason;
-    if (!folder.is_absolute() || !std::filesystem::is_directory(folder, ec)) {
-      reason = "mod directory unavailable: " + folder.string();
+    // A vanished mirror source leaves a disabled backup until the user
+    // explicitly checks the row again.
+    const bool enabled =
+        it->second.enabled && (!row.mirror_source_missing || row.enabled);
+    const auto reason = engine::PluginDb::reconcile_mod_sentinel(
+        *w_->knowledge_, w_->current_game_id_, folder, enabled);
+    if (reason.empty()) {
+      if (!row.toggle_error.isEmpty())
+        w_->mod_model_->set_toggle_error(row.id, QString());
     } else {
-      if (row.enabled)
-        (void)engine::ModScanner::enable_mod(knowledge, game, folder, &reason);
-      else
-        (void)engine::ModScanner::disable_mod(knowledge, game, folder, &reason);
-    }
-    if (!reason.empty()) {
-      engine::Logger::instance().warn("Profile marker for " + id + ": " + reason);
-      w_->mod_model_->set_toggle_error(row.id, QString::fromStdString(reason));
+      ok = false;
+      engine::Logger::instance().warn("Cannot apply profile to " + id + ": " + reason);
+      w_->mod_model_->set_toggle_error(
+          row.id, ui::toggle_badge_reason(
+                      engine::game_native_disable_for(*w_->knowledge_,
+                                                      w_->current_game_id_),
+                      reason));
     }
   }
+  return ok;
 }
 
 void ModListController::update_status_bar_for_game() {

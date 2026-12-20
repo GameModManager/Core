@@ -177,6 +177,9 @@ public:
   void flush_deferred_disable_queue();
 
 private:
+  [[nodiscard]] bool apply_deferred_queue();
+  std::string launch_profile_;
+
   // Migration + materialization for toolbar shortcuts (Issue #34): after the
   // executables combo is populated, every pinned path that has no matching
   // Executables::Entry gets a minimal path-only entry materialized so the reference
@@ -194,6 +197,8 @@ private:
                                 const std::filesystem::path &work_dir,
                                 const QString &base_name);
   MainWindow *w_ = nullptr;
+  std::filesystem::path pending_profile_dir_;
+  std::filesystem::path pending_instance_root_;
   // Transient legacy-icon handoff between load_order() (toolbar restore runs
   // before load_executables/populate_executables) and materialization. Keyed
   // by the game-relative path; cleared after populate_executables.

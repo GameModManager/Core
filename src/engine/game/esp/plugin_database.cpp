@@ -1,6 +1,7 @@
 #include "engine/game/esp/plugin_database.h"
 
 #include "engine/instance/instance.h"
+#include "engine/game/detect/mod_scanner.h"
 #include "engine/log/logger.h"
 #include "engine/util/fs_utils.h"
 #include "engine/vfs/path_resolver.h"
@@ -23,6 +24,39 @@
 #include <sstream>
 
 namespace engine::PluginDb {
+
+std::string reconcile_mod_sentinel(const GameKnowledge &knowledge,
+                                   const std::string &game_id,
+                                   const std::filesystem::path &folder, bool enabled) {
+  namespace fs = std::filesystem;
+  const fs::path marker = disable_mechanism_for(knowledge, game_id);
+  if (marker.empty() || marker.has_parent_path() || marker == "." || marker == "..")
+    return "Invalid disable marker";
+  std::error_code ec;
+  if (!folder.is_absolute() || !fs::is_directory(folder, ec))
+    return "Cannot access mod directory " + folder.string();
+  const auto path = folder / marker;
+  const auto status = fs::symlink_status(path, ec);
+  const bool absent = status.type() == fs::file_type::not_found;
+  if (!absent && !fs::is_regular_file(status))
+    return "Cannot safely update " + path.string();
+  if (absent == enabled)
+    return {};
+  if (fs::is_symlink(folder, ec) || ec)
+    return "Cannot safely update mod directory " + folder.string();
+
+  std::string reason;
+  if (enabled)
+    (void)ModScanner::enable_mod(knowledge, game_id, folder, &reason);
+  else
+    (void)ModScanner::disable_mod(knowledge, game_id, folder, &reason);
+  if (!reason.empty())
+    return reason;
+  const bool exists = fs::exists(path, ec);
+  if (ec || exists == enabled)
+    return "Cannot verify " + path.string();
+  return {};
+}
 
 namespace {
 
@@ -1340,11 +1374,14 @@ bool Database::write_plugins_txt_for_launch(
 
   Instance inst = Instance::from_root(instance_root);
   std::filesystem::path override_path;
-  if (inst.read_toml())
+  if (inst.read_toml()) {
     override_path = inst.info().plugins_txt_path;
-  else if (std::filesystem::exists(inst.toml_path()))
-    return fail("Cannot read " + inst.toml_path().string() +
-                ". Restore the instance settings and retry.");
+  } else {
+    std::error_code ec;
+    if (std::filesystem::exists(inst.toml_path(), ec) || ec)
+      return fail("Cannot read " + inst.toml_path().string() +
+                  ". Restore the instance settings and retry.");
+  }
 
   const auto target = resolve_plugins_txt_target(knowledge, game_id, steam_appid,
                                                  platform, override_path);
@@ -1383,6 +1420,12 @@ bool Database::write_plugins_txt_for_launch(
       return fail("Expected a regular plugin profile file at " + path.string() +
                   ". Check the profile path and retry.");
   }
+  std::error_code ec;
+  if (!target.parent_path().empty())
+    std::filesystem::create_directories(target.parent_path(), ec);
+  if (ec)
+    return fail("Cannot create " + target.parent_path().string() + ". " + ec.message());
+
   std::filesystem::path read_error;
   if (!db.load_profile(profiles_dir, active_profile, nullptr, &read_error)) {
     if (!read_error.empty())
