@@ -58,6 +58,16 @@ ModStore::RemoveResult ModStore::remove(const QStringList &ids) {
           {id, QCoreApplication::translate("ModStore", "There is no mods directory.")});
       continue;
     }
+    // The running game holds the deployed links/files of its mods open;
+    // trashing the folder under it leaves dangling links and a ledger that
+    // still points at them. Separators have no files, so they are fine.
+    if (!it->is_separator && w_->running_process_pid_ > 0) {
+      result.failed.append(
+          {id, QCoreApplication::translate(
+                   "ModStore", "\"%1\" cannot be removed while the game is running.")
+                   .arg(it->name)});
+      continue;
+    }
 
     // MO2's MainWindow::modRemoved marks the mod's source download as
     // Uninstalled. The meta.ini that names it lives in the folder, so read it
