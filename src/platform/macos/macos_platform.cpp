@@ -21,6 +21,7 @@
 
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <signal.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -406,6 +407,19 @@ bool atomic_replace(const std::filesystem::path &from,
   std::error_code ec;
   std::filesystem::rename(from, to, ec);
   return !ec;
+}
+
+std::error_code rename_no_replace(const std::filesystem::path &from,
+                                  const std::filesystem::path &to) {
+#ifdef RENAME_EXCL
+  if (::renamex_np(from.c_str(), to.c_str(), RENAME_EXCL) == 0)
+    return {};
+  return {errno, std::generic_category()};
+#else
+  (void)from;
+  (void)to;
+  return std::make_error_code(std::errc::operation_not_supported);
+#endif
 }
 
 bool create_truncated_file(const std::filesystem::path &path, std::error_code &ec) {

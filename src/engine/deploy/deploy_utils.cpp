@@ -10,6 +10,7 @@
 #include "engine/mod/filetree/dir_file_tree.h"
 #include "engine/mod/meta/mod_meta.h"
 #include "engine/mod/meta/priority_store.h"
+#include "platform/platform.h"
 
 #include <ctime>
 #include <algorithm>
@@ -18,7 +19,6 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
-#include <set>
 #include <exception>
 #include <mutex>
 #include <system_error>
@@ -186,6 +186,7 @@ namespace {
       const std::filesystem::path &target, const std::filesystem::path &deploy_root,
       const std::filesystem::path &backup_root,
       const std::map<std::filesystem::path, std::filesystem::path> &old_ledger,
+      std::filesystem::path &parked,
       std::string *why = nullptr) {
     if (backup_root.empty() || is_within(target, backup_root))
       return true;
@@ -227,6 +228,7 @@ namespace {
             *why = "could not remove the duplicate of the parked original: " + ec.message();
           return false;
         }
+        parked = backup;
         return true;
       }
       backup = backup_root / "_drift" / drift_stamp() / rel;
@@ -250,6 +252,7 @@ namespace {
                ec.message();
       return false;
     }
+    parked = backup;
     return true;
   }
 
@@ -679,6 +682,7 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
     std::filesystem::path target;
     std::filesystem::path source;
     bool remove;
+    bool succeeded = false;
   };
   std::vector<WorkItem> work;
   const DeployLedger old_full = DeployLedger::load(ledger_file);
@@ -721,7 +725,7 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
     std::atomic<int> failed{0};
     const int total = static_cast<int>(work.size());
     run_parallel(work.size(), num_threads, [&](size_t i) {
-      const WorkItem &w = work[i];
+      WorkItem &w = work[i];
       bool ok;
       if (w.remove) {
         // Unlink the deployed artifact and, in direct mode with a
@@ -736,17 +740,26 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
         // Direct mode: park any real game file at the target before the
         // strategy overwrites it, so original files are never deleted.
         std::string why;
-        ok = backup_original(w.target, deploy_root, backup_root, old_ledger, &why);
+        std::filesystem::path parked;
+        ok = backup_original(w.target, deploy_root, backup_root, old_ledger, parked, &why);
         if (ok) {
           ok = strategy.deploy(w.source, w.target);
-          if (!ok)
+          if (!ok) {
             why = "could not place the mod file (link/copy failed)";
+            // A partial copy or another writer may now occupy the target.
+            if (!parked.empty()) {
+              if (auto ec = rename_no_replace(parked, w.target))
+                why += ". Could not restore original from " + parked.string() +
+                       ": " + ec.message();
+            }
+          }
         }
         if (!ok) {
           std::lock_guard<std::mutex> lock(failures_mutex);
           failures.push_back({w.target, w.source, why});
         }
       }
+      w.succeeded = ok;
       if (!ok && w.remove) {
         std::lock_guard<std::mutex> lock(failed_removals_mutex);
         failed_removals[w.target] = w.source;
@@ -768,15 +781,20 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
   // did not touch this run keep their recorded entry (so a copy that changed
   // on disk stays recognisable as changed); entries it just created are
   // described from what is on disk now.
-  std::set<std::filesystem::path> touched;
+  std::map<std::filesystem::path, bool> placements;
   for (const auto &w : work)
     if (!w.remove)
-      touched.insert(w.target);
+      placements.emplace(w.target, w.succeeded);
   DeployLedger new_ledger;
   for (const auto &[target, source] : winners) {
     const auto old_it = old_full.entries.find(target);
-    if (old_it != old_full.entries.end() && old_it->second.source == source &&
-        !touched.count(target)) {
+    const auto placement = placements.find(target);
+    if (placement != placements.end() && !placement->second) {
+      // A failed placement proves nothing about what now occupies the target.
+      if (old_it != old_full.entries.end())
+        new_ledger.entries.emplace(target, old_it->second);
+    } else if (placement == placements.end() && old_it != old_full.entries.end() &&
+               old_it->second.source == source) {
       LedgerEntry e = old_it->second;
       // A legacy (kind unknown) symlink that still points at its source is
       // upgraded; anything else stays as recorded.

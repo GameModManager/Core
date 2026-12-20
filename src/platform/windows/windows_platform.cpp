@@ -585,6 +585,16 @@ bool atomic_replace(const std::filesystem::path &from,
                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
 }
 
+std::error_code rename_no_replace(const std::filesystem::path &from,
+                                  const std::filesystem::path &to) {
+  if (::MoveFileExW(from.c_str(), to.c_str(), 0))
+    return {};
+  const DWORD error = ::GetLastError();
+  if (error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS)
+    return std::make_error_code(std::errc::file_exists);
+  return {static_cast<int>(error), std::system_category()};
+}
+
 bool create_truncated_file(const std::filesystem::path &path, std::error_code &ec) {
   ec.clear();
   const std::wstring w = path.wstring();

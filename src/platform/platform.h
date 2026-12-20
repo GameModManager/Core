@@ -7,6 +7,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #ifdef _WIN32
@@ -277,6 +278,12 @@ public:
 // loss right after this call cannot resurrect the old contents.
 [[nodiscard]] bool atomic_replace(const std::filesystem::path &from,
                                   const std::filesystem::path &to);
+
+// Atomically rename a file or directory on the same filesystem. An existing
+// destination (even a dangling symlink) blocks the move. On failure, including
+// lack of native support, leave the source in place.
+[[nodiscard]] std::error_code rename_no_replace(const std::filesystem::path &from,
+                                                const std::filesystem::path &to);
 
 // Create `path` as an empty file, truncating an existing one. Reports why it
 // failed through `ec` (std::generic_category): std::filesystem has no
