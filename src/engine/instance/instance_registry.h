@@ -62,7 +62,7 @@ public:
   find_by_root(const std::filesystem::path &root) const;
   [[nodiscard]] std::string active_name() const;  // name of active entry
 
-  // Mutations return false on load/save failure and retain the prior entries.
+  // Mutations return false on load/save failure and roll back to the last successful load.
   bool register_instance(const std::string &name, const std::filesystem::path &root,
                          const std::string &type, const std::string &game_id,
                          const std::string &display_name);
@@ -88,6 +88,8 @@ public:
   RepairResult repair_missing(const std::string &name);
 
 private:
+  bool save_locked() const;
+  mutable std::optional<std::string> loaded_bytes_;
   bool commit(std::vector<Entry> previous);
   std::vector<Entry> entries_;
   std::filesystem::path path_;

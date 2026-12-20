@@ -6,6 +6,9 @@
 #include "engine/profile/safe_write_file.h"
 #include "platform/platform.h"
 
+#include <QLockFile>
+#include <QString>
+#include <set>
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
@@ -21,6 +24,51 @@ namespace engine {
 
 namespace {
   constexpr int kRegistryVersion = 1;
+
+  // Lock a stable sibling because atomic replacement changes the registry inode.
+  class RegistryLock {
+    QLockFile lock_;
+
+  public:
+    explicit RegistryLock(const fs::path &path)
+        : lock_(QString::fromStdU16String(path.u16string()) + ".lock") {
+      std::error_code ec;
+      fs::create_directories(path.parent_path(), ec);
+      if (!ec && fs::is_directory(fs::symlink_status(path.parent_path(), ec))) {
+        lock_.setStaleLockTime(0);
+        lock_.tryLock(5000);
+      }
+    }
+
+    bool acquired() const { return lock_.isLocked(); }
+  };
+
+  bool valid_entries(const std::vector<InstanceRegistry::Entry> &entries) {
+    std::set<std::string> names;
+    std::set<fs::path> roots;
+    bool active = false;
+    for (const auto &entry : entries) {
+      if (entry.name.empty() || entry.name.find('\0') != std::string::npos ||
+          !names.insert(entry.name).second || (active && entry.is_active) ||
+          entry.root.find('\0') != std::string::npos || !fs::path(entry.root).is_absolute())
+        return false;
+      active |= entry.is_active;
+      // Retain disconnected portable instances, but reject aliases.
+      std::error_code ec;
+      auto root = fs::weakly_canonical(entry.root, ec);
+      if (ec)
+        return false;
+      if (!root.has_filename() && root != root.root_path())
+        root = root.parent_path();
+      for (const auto &other : roots) {
+        if (fs::equivalent(root, other, ec))
+          return false;
+      }
+      if (!roots.insert(root).second)
+        return false;
+    }
+    return true;
+  }
 
   // A missing file is a successful read with no previous bytes.
   bool read_registry(const fs::path &path, std::optional<std::string> &bytes) {
@@ -81,6 +129,7 @@ bool InstanceRegistry::load() {
   }
   if (!content) {
     entries_.clear();
+    loaded_bytes_ = std::move(content);
     load_failed_ = false;
     return true;
   }
@@ -114,6 +163,7 @@ bool InstanceRegistry::load() {
     return false;
   if (!instances) {
     entries_.clear();
+    loaded_bytes_ = std::move(content);
     load_failed_ = false;
     return true;
   }
@@ -141,11 +191,12 @@ bool InstanceRegistry::load() {
     if (auto v = (*tbl_item)["is_active"].value<bool>())
       entry.is_active = *v;
 
-    if (entry.name.empty())
-      return false;
     loaded.push_back(std::move(entry));
   }
+  if (!valid_entries(loaded))
+    return false;
   entries_.swap(loaded);
+  loaded_bytes_ = std::move(content);
   load_failed_ = false;
 
   Logger::instance().debug("InstanceRegistry: loaded " +
@@ -154,11 +205,18 @@ bool InstanceRegistry::load() {
 }
 
 bool InstanceRegistry::save() const {
+  RegistryLock lock(path_);
+  return lock.acquired() && save_locked();
+}
+
+bool InstanceRegistry::save_locked() const {
   if (load_failed_) {
     Logger::instance().error("InstanceRegistry: refusing to write because the existing "
                              "registry could not be loaded");
     return false;
   }
+  if (!valid_entries(entries_))
+    return false;
   toml::table tbl;
   tbl.emplace("version", kRegistryVersion);
 
@@ -177,9 +235,9 @@ bool InstanceRegistry::save() const {
   }
   tbl.emplace("instances", std::move(instances_arr));
 
-  const auto content = serialize_instance_toml(tbl);
+  auto content = serialize_instance_toml(tbl);
   std::optional<std::string> previous;
-  if (content.empty() || !read_registry(path_, previous))
+  if (content.empty() || !read_registry(path_, previous) || previous != loaded_bytes_)
     return false;
   const auto result = profile::safe_write_file_result(path_, content);
   if (result == profile::SafeWriteResult::ReplacedSyncFailed) {
@@ -196,6 +254,7 @@ bool InstanceRegistry::save() const {
     return false;
   }
 
+  loaded_bytes_ = std::move(content);
   return true;
 }
 
@@ -250,7 +309,7 @@ std::string InstanceRegistry::active_name() const {
 // --- Mutations ---
 
 bool InstanceRegistry::commit(std::vector<Entry> previous) {
-  if (save())
+  if (save_locked())
     return true;
   entries_.swap(previous);
   return false;
@@ -260,9 +319,10 @@ bool InstanceRegistry::register_instance(const std::string &name, const fs::path
                                          const std::string &type,
                                          const std::string &game_id,
                                          const std::string &display_name) {
-  auto previous = entries_;
-  if (!load())
+  RegistryLock lock(path_);
+  if (!lock.acquired() || !load())
     return false;
+  auto previous = entries_;
   // Check if already registered - update if so
   for (auto &e : entries_) {
     if (e.name == name) {
@@ -291,9 +351,10 @@ bool InstanceRegistry::register_instance(const std::string &name, const fs::path
 }
 
 bool InstanceRegistry::unregister_instance(const std::string &name) {
-  auto previous = entries_;
-  if (!load())
+  RegistryLock lock(path_);
+  if (!lock.acquired() || !load())
     return false;
+  auto previous = entries_;
   auto it = std::remove_if(entries_.begin(), entries_.end(), [&name](const Entry &e) {
     return e.name == name;
   });
@@ -305,9 +366,12 @@ bool InstanceRegistry::unregister_instance(const std::string &name) {
 }
 
 bool InstanceRegistry::set_active(const std::string &name) {
-  auto previous = entries_;
-  if (!load())
+  RegistryLock lock(path_);
+  if (!lock.acquired() || !load())
     return false;
+  if (!name.empty() && !find_by_name(name))
+    return false;
+  auto previous = entries_;
   for (auto &e : entries_) {
     e.is_active = (e.name == name);
   }
@@ -315,9 +379,10 @@ bool InstanceRegistry::set_active(const std::string &name) {
 }
 
 bool InstanceRegistry::update_last_used(const std::string &name) {
-  auto previous = entries_;
-  if (!load())
+  RegistryLock lock(path_);
+  if (!lock.acquired() || !load())
     return false;
+  auto previous = entries_;
   for (auto &e : entries_) {
     if (e.name == name) {
       e.last_used_at = now_iso8601();
@@ -328,9 +393,10 @@ bool InstanceRegistry::update_last_used(const std::string &name) {
 }
 
 bool InstanceRegistry::update_root(const std::string &name, const fs::path &new_root) {
-  auto previous = entries_;
-  if (!load())
+  RegistryLock lock(path_);
+  if (!lock.acquired() || !load())
     return false;
+  auto previous = entries_;
   for (auto &e : entries_) {
     if (e.name == name) {
       e.root = new_root.string();
@@ -376,17 +442,14 @@ InstanceRegistry::validate(const Entry &entry) const {
 
 InstanceRegistry::RepairResult
 InstanceRegistry::repair_missing(const std::string &name) {
-  // This method is called by the UI when validation finds MissingRoot.
-  // The UI handles the dialog - this just provides the mutation methods.
-  // For now, we just check if the entry exists and return a result.
-  auto entry = find_by_name(name);
-  if (!entry)
+  // A portable root may have reappeared or been relocated by another writer.
+  // Never remove a disconnected instance without an explicit user choice.
+  if (!load())
     return {};
-
-  RepairResult result;
-  // The actual repair logic will be handled by the UI layer.
-  // This method exists as the registry-side API for future UI integration.
-  return result;
+  const auto entry = find_by_name(name);
+  if (!entry || validate(*entry) != ValidationStatus::Valid)
+    return {};
+  return {true, false, entry->root};
 }
 
 // --- Helpers ---

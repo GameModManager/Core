@@ -1,23 +1,25 @@
 #include "engine/instance/masterlist_fetch.h"
-
-#include "engine/instance/instance_utils.h"
-#include "engine/log/logger.h"
 #include "engine/source/download/curl_download.h"
-#include "engine/network/network_manager.h"
 
-#include <filesystem>
+#include <yaml-cpp/yaml.h>
+
+#include <cstdint>
 #include <fstream>
+#include <string_view>
 
 namespace fs = std::filesystem;
 
 namespace engine {
 
 fs::path masterlist_cache_dir() {
-  return default_instances_dir().parent_path() / "masterlists";
+  return download::game_cache_root() / "masterlists";
 }
 
 fs::path cached_masterlist_path(const std::string &game_id) {
-  return masterlist_cache_dir() / game_id / kMasterlistFilename;
+  if (!download::valid_game_component(game_id))
+    return {};
+  const auto path = masterlist_cache_dir() / game_id / kMasterlistFilename;
+  return download::safe_cache_path(path) ? path : fs::path{};
 }
 
 std::string masterlist_url_for(const GameKnowledge &knowledge,
@@ -25,62 +27,69 @@ std::string masterlist_url_for(const GameKnowledge &knowledge,
   return knowledge.get(game_id, kMasterlistUrlKey, "");
 }
 
+static std::string read_masterlist(const fs::path &path) {
+  std::error_code ec;
+  if (!fs::is_regular_file(path, ec))
+    return {};
+  std::ifstream input(path, std::ios::binary);
+  std::string content;
+  char buffer[8192];
+  while (input) {
+    input.read(buffer, sizeof(buffer));
+    content.append(buffer, static_cast<size_t>(input.gcount()));
+  }
+  if (input.bad() || !input.eof())
+    return {};
+
+  try {
+    const auto docs = YAML::LoadAll(content);
+    if (docs.size() != 1 || !docs.front().IsMap())
+      return {};
+    const auto &root = docs.front();
+    bool recognized = false;
+    for (const auto *key : {"groups", "mods", "plugins"}) {
+      const auto entries = root[key];
+      if (!entries)
+        continue;
+      if (!entries.IsSequence())
+        return {};
+      for (const auto &entry : entries) {
+        if (!entry.IsMap())
+          return {};
+        const auto has_text = [&](const char *field) {
+          const auto value = entry[field];
+          return value && value.IsScalar() && !value.Scalar().empty();
+        };
+        if (!has_text("name") &&
+            (std::string_view(key) != "mods" ||
+             (!has_text("id") && !has_text("pattern") && !has_text("tag"))))
+          return {};
+        if (std::string_view(key) == "groups" && entry["priority"])
+          (void)entry["priority"].as<int>();
+        if (std::string_view(key) == "mods" && entry["id"])
+          (void)entry["id"].as<int64_t>();
+      }
+      recognized = true;
+    }
+    if (recognized)
+      return content;
+  } catch (const YAML::Exception &) {
+    return {};
+  }
+  return {};
+}
+
 bool ensure_masterlist_cached(const std::string &game_id, const std::string &url,
                               std::string &error) {
-  error.clear();
-
-  if (url.empty()) {
-    error = "no masterlist URL declared";
-    return false;
-  }
-
-  auto path = cached_masterlist_path(game_id);
-
-  // Already cached (non-empty)?
-  std::error_code ec;
-  bool cached_ok = false;
-  if (fs::is_regular_file(path, ec) && !ec) {
-    std::uintmax_t sz = fs::file_size(path, ec);
-    cached_ok         = !ec && sz > 0;
-  }
-  if (cached_ok)
-    return true;
-
-  // A zero-byte leftover from a previously aborted transfer would be treated
-  // as "cached" by the size check - clear it so the download starts fresh.
-  fs::remove(path, ec);
-
-  std::error_code mk;
-  fs::create_directories(path.parent_path(), mk);
-
-  long http_code = 0;
-  if (!engine::download::curl_download(url, path, http_code, {}, nullptr, 0, nullptr,
-                                       NET_CALLER)) {
-    error = "download failed (HTTP " + std::to_string(http_code) + ")";
-    return false;
-  }
-  if (!fs::is_regular_file(path, ec) || ec || fs::file_size(path, ec) == 0) {
-    error = "download produced no data";
-    return false;
-  }
-  return true;
+  // Called once at startup. Refresh even a valid hit so upstream revisions land.
+  return download::refresh_game_asset(url, cached_masterlist_path(game_id),
+                                      [](const fs::path &path) {
+                                        return !read_masterlist(path).empty();
+                                      }, error);
 }
 
 std::string read_cached_masterlist(const std::string &game_id) {
-  auto path = cached_masterlist_path(game_id);
-
-  std::error_code ec;
-  if (!fs::is_regular_file(path, ec) || ec) {
-    return {};
-  }
-
-  std::ifstream ifs(path);
-  if (!ifs.is_open()) {
-    return {};
-  }
-
-  return std::string((std::istreambuf_iterator<char>(ifs)),
-                     std::istreambuf_iterator<char>());
+  return read_masterlist(cached_masterlist_path(game_id));
 }
 
 }  // namespace engine

@@ -2,20 +2,13 @@
 
 #include <QDialog>
 
-class QKeyEvent;
+class QPushButton;
 class QLabel;
 class QProgressBar;
 
 namespace ui {
 
-// MO2-style install progress popup. Shown modelessly with ApplicationModal
-// window modality: the rest of the app is blocked (matching MO2's modal
-// install), but the event loop keeps spinning so the worker's progress
-// signals and the marshaled interactive install dialogs still arrive. No
-// buttons - cancellation stays at the FOMOD wizard / overwrite steps, exactly
-// like MO2. MainWindow shows it with a ~300ms delay so quick installs never
-// flash it, hides it before each interactive install dialog, and closes it on
-// install completion/cancel/failure.
+// Non-blocking modal progress. Cancel requests wait for a staging checkpoint.
 class InstallProgressDialog : public QDialog {
   Q_OBJECT
 public:
@@ -27,11 +20,16 @@ public:
   // the indeterminate (busy) animation; a determinate update switches back.
   void set_status(const QString &status, int percent);
 
+  void set_cancel_enabled(bool enabled);
+
+signals:
+  void cancel_requested();
+
 protected:
-  // No cancel: Escape must not dismiss the popup mid-install.
-  void keyPressEvent(QKeyEvent *event) override;
+  void reject() override;
 
 private:
+  QPushButton *cancel_button_ = nullptr;
   QLabel *status_label_       = nullptr;
   QProgressBar *progress_bar_ = nullptr;
 };

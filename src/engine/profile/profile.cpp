@@ -409,7 +409,15 @@ void ProfileManager::set_local_settings(bool value) {
 }
 
 bool ProfileManager::automatic_archive_invalidation() const {
-  return get_setting_bool("AutomaticArchiveInvalidation");
+  return archive_invalidation_preference().value_or(false);
+}
+std::optional<bool> ProfileManager::archive_invalidation_preference() const {
+  const auto value = get_setting("AutomaticArchiveInvalidation");
+  if (value == "true" || value == "1")
+    return true;
+  if (value == "false" || value == "0")
+    return false;
+  return std::nullopt;
 }
 void ProfileManager::set_automatic_archive_invalidation(bool value) {
   set_setting_bool("AutomaticArchiveInvalidation", value);
@@ -653,6 +661,41 @@ void ProfileManager::set_mod_enabled(const std::string &mod_id, bool enabled) {
   Logger::instance().warn("Unknown profile mod: " + mod_id);
 }
 
+void ProfileManager::publish_order(const std::filesystem::path &dir,
+                                   ActiveModOrder order) {
+  if (dir.empty())
+    return;
+  auto snapshot = std::make_shared<const ActiveModOrder>(std::move(order));
+  std::lock_guard lock(ActiveModOrder::mutex_);
+  published_ = std::make_shared<ActiveModOrder::Binding>(std::move(snapshot));
+  ActiveModOrder::bindings_[dir.lexically_normal()] = published_;
+}
+
+void ProfileManager::set_visible_order(const std::vector<std::string> &ids) {
+  std::unordered_map<std::string, size_t> ranks;
+  for (size_t i = 0; i < ids.size(); ++i)
+    ranks.emplace(ids[i], i);
+  std::lock_guard lock(mods_mutex_);
+  std::vector<ModListEntry> visible;
+  for (const auto &mod : mods_)
+    if (!mod.foreign && ranks.count(mod.mod_id))
+      visible.push_back(mod);
+  auto before = [&](const auto &a, const auto &b) {
+    return ranks.at(a.mod_id) < ranks.at(b.mod_id);
+  };
+  if (std::is_sorted(visible.begin(), visible.end(), before))
+    return;
+  std::sort(visible.begin(), visible.end(), before);
+  auto next = visible.begin();
+  for (auto &mod : mods_) {
+    if (mod.foreign || !ranks.count(mod.mod_id))
+      continue;
+    next->priority = mod.priority;
+    mod = std::move(*next++);
+  }
+  modlist_writer_.write();
+}
+
 bool ProfileManager::set_mod_priority(const std::string &mod_id, int new_priority) {
   std::lock_guard lock(mods_mutex_);
   auto it = std::find_if(mods_.begin(), mods_.end(), [&](const ModListEntry &m) {
@@ -687,6 +730,11 @@ void ProfileManager::write_modlist_now() {
       modlist_writer_.write();
   }
   modlist_writer_.write_immediately();
+}
+bool ProfileManager::flush_modlist_checked() {
+  write_modlist_now();
+  std::lock_guard lock(mods_mutex_);
+  return !write_failed_;
 }
 void ProfileManager::cancel_modlist_write() {
   modlist_writer_.cancel();

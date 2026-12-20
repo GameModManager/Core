@@ -33,8 +33,7 @@
 // path on macOS (readlink on /proc/self/exe is Linux-only).
 #include <mach-o/dyld.h>
 
-// LaunchServices + the CoreFoundation string/URL wrappers it takes. These are
-// the only macOS frameworks the adaptor needs.
+#import <Foundation/Foundation.h>
 #include <CoreFoundation/CFString.h>
 #include <CoreFoundation/CFURL.h>
 #include <CoreServices/CoreServices.h>
@@ -42,6 +41,10 @@
 extern char **environ;
 
 namespace engine {
+
+std::filesystem::path application_data_dir() {
+  return safe_home_dir() / ".local/share/GameModManager";
+}
 
 namespace {
 
@@ -113,6 +116,13 @@ bool MacOSPlatform::launch_executable(const std::filesystem::path &executable,
   if (!std::filesystem::exists(executable))
     return false;
 
+  std::vector<char *> argv;
+  argv.push_back(const_cast<char *>(executable.c_str()));
+  for (const auto &arg : args) {
+    argv.push_back(const_cast<char *>(arg.c_str()));
+  }
+  argv.push_back(nullptr);
+
   // Double-fork so the game process is reparented to launchd and never
   // becomes a zombie of this long-lived GUI process.
   pid_t pid = fork();
@@ -122,12 +132,6 @@ bool MacOSPlatform::launch_executable(const std::filesystem::path &executable,
     setsid();
     pid_t inner = fork();
     if (inner == 0) {
-      std::vector<char *> argv;
-      argv.push_back(const_cast<char *>(executable.c_str()));
-      for (const auto &arg : args) {
-        argv.push_back(const_cast<char *>(arg.c_str()));
-      }
-      argv.push_back(nullptr);
       execvp(executable.c_str(), argv.data());
       _exit(127);  // exec failed
     }
@@ -135,7 +139,11 @@ bool MacOSPlatform::launch_executable(const std::filesystem::path &executable,
   }
 
   int status = 0;
-  if (waitpid(pid, &status, 0) != pid)
+  pid_t waited;
+  do {
+    waited = ::waitpid(pid, &status, 0);
+  } while (waited < 0 && errno == EINTR);
+  if (waited != pid)
     return false;
   return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
@@ -468,6 +476,29 @@ DirectoryMatch pin_directory(const std::filesystem::path &path) {
   };
 }
 
+bool create_private_directory(const std::filesystem::path &path) {
+  return ::mkdir(path.c_str(), 0700) == 0;
+}
+
+std::FILE *open_archive_input(const std::filesystem::path &path) {
+  return std::fopen(path.c_str(), "rb");
+}
+
+std::FILE *create_archive_output(const std::filesystem::path &path) {
+  return std::fopen(path.c_str(), "wbx");
+}
+
+int64_t seek_archive_input(std::FILE *file, int64_t offset, int origin) {
+  if (::fseeko(file, offset, origin) != 0)
+    return -1;
+  return ::ftello(file);
+}
+
+std::size_t filename_limit(const std::filesystem::path &directory) {
+  const long limit = ::pathconf(directory.c_str(), _PC_NAME_MAX);
+  return limit > 0 ? static_cast<std::size_t>(limit) : 0;
+}
+
 std::error_code rename_no_replace(const std::filesystem::path &from,
                                   const std::filesystem::path &to) {
 #ifdef RENAME_EXCL
@@ -493,62 +524,30 @@ bool create_truncated_file(const std::filesystem::path &path, std::error_code &e
 }
 
 bool move_to_recycle_bin(const std::filesystem::path &path) {
-  // macOS has no freedesktop trash: the Trash is a per-volume .Trashes
-  // directory that Finder owns, and moving a file into it by rename is what
-  // NSFileManager's trashItemAtURL does under the hood. .Trashes/501 is the
-  // user (uid 501 on a stock macOS account) case Finder itself uses; the uid
-  // is read rather than assumed so a non-501 account still lands correctly.
-  const uid_t uid = getuid();
-  const auto home = home_dir();
-  if (home.empty())
+  if (path.empty() || path.native().find('\0') != std::string::npos)
+    return false;
+  const auto leaf = path.filename().empty() ? path.parent_path() : path;
+  if (leaf.filename().empty() || leaf.filename() == "." || leaf.filename() == "..")
+    return false;
+  std::error_code ec;
+  const auto parent = std::filesystem::canonical(
+      leaf.has_parent_path() ? leaf.parent_path() : ".", ec);
+  if (ec)
+    return false;
+  const auto absolute = parent / leaf.filename();
+  struct stat entry {};
+  if (::lstat(absolute.c_str(), &entry) != 0)
     return false;
 
-  // A volume-local trash is preferred (it is where Finder puts the file, so
-  // "Put Back" and the Trash count in Finder both work), but it must be
-  // writable by the user and the sticky-bit set, which only root can arrange
-  // at the volume root. ~/ .Trash is always ours, so it is the fallback.
-  std::vector<std::filesystem::path> candidates = {
-      path.parent_path() / ".Trashes" / std::to_string(uid),
-      home / ".Trash",
-  };
-
-  for (const auto &trash : candidates) {
-    std::error_code ec;
-    if (!std::filesystem::is_directory(trash, ec))
-      continue;
-    if (::access(trash.c_str(), W_OK) != 0)
-      continue;
-
-    // Collision-free name, same shape as the Linux side.
-    const auto base = path.filename();
-    auto target     = trash / base;
-    int n           = 0;
-    for (;;) {
-      ec.clear();
-      if (!std::filesystem::exists(target, ec))
-        break;
-      target = trash / (base.string() + "." + std::to_string(++n));
-    }
-
-    ec.clear();
-    std::filesystem::rename(path, target, ec);
-    if (!ec)
-      return true;
-
-    // Cross-device (the volume-local trash lives on another filesystem than
-    // a home-directory path): copy then remove.
-    ec.clear();
-    std::filesystem::copy(path, target,
-                          std::filesystem::copy_options::recursive |
-                              std::filesystem::copy_options::copy_symlinks,
-                          ec);
-    if (ec)
-      continue;
-    std::filesystem::remove_all(path, ec);
-    if (!ec)
-      return true;
+  // Let the system select the volume's Trash and handle collisions.
+  @autoreleasepool {
+    NSURL *url = [NSURL fileURLWithFileSystemRepresentation:absolute.c_str()
+                                               isDirectory:S_ISDIR(entry.st_mode)
+                                             relativeToURL:nil];
+    return url && [[NSFileManager defaultManager] trashItemAtURL:url
+                                               resultingItemURL:nullptr
+                                                          error:nullptr];
   }
-  return false;
 }
 
 bool path_is_executable(const std::filesystem::path &path) {
@@ -559,14 +558,9 @@ bool open_with_default_handler(const std::filesystem::path &path) {
   std::error_code ec;
   if (!std::filesystem::exists(path, ec))
     return false;
-  // `open` delegates to LaunchServices' default handler for the file type and
-  // returns once the handler is started, so the detached spawn never waits on
-  // the opened application. /usr/bin/open ships with the OS, so no PATH
-  // resolution is needed.
-  // REVIEW-ONLY (macOS): compiles on this tree but cannot be run-verified
-  // without an SDK; the shape mirrors the Linux adaptor.
-  return spawn_detached_process("/usr/bin/open", {"open", path.string()}, {}, false) >
-         0;
+  // No caller tracks this child. Reap the intermediate process and let
+  // launchd reap open, leaving tracked launches available to their pollers.
+  return MacOSPlatform().launch_executable("/usr/bin/open", {"--", path.string()});
 }
 
 bool filesystem_is_case_insensitive(const std::filesystem::path &root) {
@@ -709,10 +703,18 @@ const char *dlerror_message() {
 }
 
 bool poll_process_exit(std::int64_t pid, int &status) {
-  if (pid <= 0)
-    return true;
-  const pid_t r = ::waitpid(static_cast<pid_t>(pid), &status, WNOHANG);
-  return r == static_cast<pid_t>(pid) || (r < 0 && errno == ECHILD);
+  pid_t r = -1;
+  if (pid > 0) {
+    do {
+      r = ::waitpid(static_cast<pid_t>(pid), &status, WNOHANG);
+    } while (r < 0 && errno == EINTR);
+  }
+  if (r < 0) {
+    if (pid > 0 && errno != ECHILD)
+      return false;
+    status = -1;
+  }
+  return r != 0;
 }
 
 void terminate_process(std::int64_t pid) {
@@ -916,14 +918,17 @@ std::int64_t spawn_detached_process_with_env(
       ::close(pid_pipe[1]);
       exec_child();
     }
-    (void)::write(pid_pipe[1], &child2, sizeof(child2));
+    write_raw_fd(pid_pipe[1], reinterpret_cast<const char *>(&child2), sizeof(child2));
     ::close(pid_pipe[1]);
     ::_exit(0);
   }
 
   ::close(pid_pipe[1]);
   pid_t grandchild_pid = -1;
-  const ssize_t got    = ::read(pid_pipe[0], &grandchild_pid, sizeof(grandchild_pid));
+  ssize_t got;
+  do {
+    got = ::read(pid_pipe[0], &grandchild_pid, sizeof(grandchild_pid));
+  } while (got < 0 && errno == EINTR);
   ::close(pid_pipe[0]);
 
   int status = 0;
@@ -960,6 +965,8 @@ int open_truncated_write_fd(const std::string &path) {
 void write_raw_fd(int fd, const char *data, std::size_t size) {
   while (size > 0) {
     const auto n = ::write(fd, data, size);
+    if (n < 0 && errno == EINTR)
+      continue;
     if (n <= 0)
       return;
     data += n;

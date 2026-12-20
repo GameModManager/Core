@@ -9,6 +9,7 @@
 #include "engine/source/http_util.h"
 #include "engine/source/nexus/update_check.h"
 #include "engine/source/page_update.h"
+#include "engine/util/fs_utils.h"
 
 #include <chrono>
 #include <cctype>
@@ -20,49 +21,19 @@ namespace engine::Source::LoversLab {
 
 namespace {
 
-  struct Probe {
-    std::string content_disposition;
-    std::string effective_url;
-    long http_code = 0;
-  };
-
-  // Header-only GET via Network:: - we want only the Content-Disposition
-  // header (and the final URL after redirects), so we cap the body to 1 byte
-  // to abort after the headers. Network:: applies redaction + logging
-  // automatically; the cookie is sent as a regular Cookie header and never
-  // reaches the log.
-  Probe probe_download(const std::string &url, const std::string &cookie) {
-    Probe p;
+  // Both callers need a filename before opening the destination. If HEAD
+  // is unsupported, leave the signed link's GET to the actual download.
+  network::Response probe_download(const std::string &url, const std::string &cookie) {
     network::Request req;
+    req.method          = network::Method::Head;
     req.url             = Http::encode_url_path(url);
     req.caller          = NET_CALLER;
     req.timeout         = std::chrono::seconds(30);
     req.follow_redirect = true;
-    req.max_bytes       = 1;  // abort the body, headers already captured
     if (!cookie.empty())
       req.headers.push_back("Cookie: " + cookie);
 
-    auto r                = network::instance().request(req);
-    p.http_code           = r.http_code;
-    p.effective_url       = r.effective_url;
-    p.content_disposition = r.content_disposition;
-    return p;
-  }
-
-  // "https://host/a/b/file.7z?x=1" -> "file.7z"
-  std::string url_path_basename(const std::string &url) {
-    const std::size_t scheme = url.find("://");
-    const std::size_t start  = (scheme == std::string::npos) ? 0 : scheme + 3;
-    const std::size_t slash  = url.find('/', start);
-    if (slash == std::string::npos)
-      return {};
-    const std::size_t q = url.find_first_of("?#", slash);
-    std::string path    = url.substr(
-        slash + 1, (q == std::string::npos) ? std::string::npos : q - slash - 1);
-    const std::size_t last = path.find_last_of('/');
-    if (last != std::string::npos)
-      path = path.substr(last + 1);
-    return engine::download::percent_decode(path);
+    return network::instance().request(req);
   }
 
   std::string to_lower(const std::string &in) {
@@ -197,7 +168,7 @@ SourceDownloadInfo Provider::resolve_download_info(const Mod &mod) const {
   if (cookie.empty())
     return info;
 
-  const Probe p = probe_download(mod.download_url, cookie);
+  const auto p = probe_download(mod.download_url, cookie);
   if (p.http_code == 401 || p.http_code == 403) {
     Logger::instance().warn(
         "LoversLabProvider: download-link probe rejected (HTTP " +
@@ -205,7 +176,7 @@ SourceDownloadInfo Provider::resolve_download_info(const Mod &mod) const {
         ") - the session cookie is expired or does not match the link");
     return info;
   }
-  if (p.http_code >= 400) {
+  if (!p.error.empty() || p.http_code < 200 || p.http_code >= 300) {
     Logger::instance().debug("LoversLabProvider: download-link probe failed (HTTP " +
                              std::to_string(p.http_code) + "), using default names");
     return info;
@@ -214,8 +185,16 @@ SourceDownloadInfo Provider::resolve_download_info(const Mod &mod) const {
   std::string fname =
       engine::download::parse_content_disposition_filename(p.content_disposition);
   if (fname.empty())
-    fname = url_path_basename(p.effective_url);
-  if (fname.empty())
+    fname = engine::download::url_path_basename(p.effective_url);
+  if (fname.empty() || fname.find('\0') != std::string::npos)
+    return info;
+
+  fname = sanitize_directory_name(fname);
+  // Device names are reserved even with one or more extensions.
+  auto base = fname.substr(0, fname.find('.'));
+  while (!base.empty() && base.back() == ' ')
+    base.pop_back();
+  if (base.empty() || sanitize_directory_name(base) != base)
     return info;
 
   info.archive_name = fname;
@@ -225,7 +204,8 @@ SourceDownloadInfo Provider::resolve_download_info(const Mod &mod) const {
   // display_name -> mod.name -> download_complete rename chain the Nexus
   // provider uses; when nothing resolves here, info stays empty and the
   // placeholder remains as the last-resort fallback.
-  info.display_name = std::filesystem::path(fname).stem().string();
+  info.display_name =
+      sanitize_directory_name(std::filesystem::path(fname).stem().string());
   return info;
 }
 
@@ -268,6 +248,11 @@ DownloadInfoResult Provider::query_info(const DownloadInfoQuery &query) const {
 bool Provider::can_check_updates() const { return true; }
 
 SourceUpdateReport Provider::check_updates(const UpdateSweepContext &ctx) const {
+  return check_updates(ctx, [] { return false; });
+}
+
+SourceUpdateReport Provider::check_updates(
+    const UpdateSweepContext &ctx, const std::function<bool()> &cancelled) const {
   SourceUpdateReport report;
   std::error_code ec;
   if (!std::filesystem::is_directory(ctx.mods_dir, ec))
@@ -290,21 +275,23 @@ SourceUpdateReport Provider::check_updates(const UpdateSweepContext &ctx) const 
   bool first_entry                = true;
 
   for (const auto &dir : std::filesystem::directory_iterator(ctx.mods_dir, ec)) {
+    if (cancelled())
+      return report;
     if (ec)
       break;
     if (!dir.is_directory())
       continue;
     const std::string folder = dir.path().filename().string();
-    auto meta                = engine::ModMeta::load(ctx.mods_dir, folder);
-    if (meta.source_type() != "loverslab")
+    const auto initial       = engine::ModMeta::load(ctx.mods_dir, folder);
+    if (initial.source_type() != "loverslab")
       continue;
 
     // The page URL is the mod's provenance - the same match path Query Info
     // uses. A mod without one has nothing to scrape and gets no verdict at
     // all, the way Query Info hides; it is not counted as checked either.
-    std::string page_url = meta.get("LoversLab", "page_url");
+    std::string page_url = initial.get("LoversLab", "page_url");
     if (page_url.empty()) {
-      const std::string file_id = meta.get("LoversLab", "fileid");
+      const std::string file_id = initial.get("LoversLab", "fileid");
       if (!file_id.empty())
         page_url = "https://www.loverslab.com/files/file/" + file_id + "/";
     }
@@ -315,11 +302,22 @@ SourceUpdateReport Provider::check_updates(const UpdateSweepContext &ctx) const 
     // LoversLab rate limits aggressively and has no API budget to read, so
     // the only pacing is ours: space the scrapes out rather than firing one
     // GET per mod back to back. The first scrape is immediate.
-    if (!first_entry)
-      std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+    if (!first_entry) {
+      using namespace std::chrono_literals;
+      const auto deadline = std::chrono::steady_clock::now() + 1200ms;
+      while (std::chrono::steady_clock::now() < deadline) {
+        if (cancelled())
+          return report;
+        std::this_thread::sleep_for(50ms);
+      }
+    }
     first_entry = false;
 
-    const ModInfoResult info = fetch_mod_info(page_url);
+    if (cancelled())
+      return report;
+    const ModInfoResult info = fetch_mod_info(page_url, cancelled);
+    if (cancelled())
+      return report;
     if (!info.available) {
       // A failed scrape writes NOTHING - the same rule the Nexus sweep
       // obeys: "could not check" must never be recorded as "up to date".
@@ -332,31 +330,39 @@ SourceUpdateReport Provider::check_updates(const UpdateSweepContext &ctx) const 
       continue;
     }
 
-    const auto verdict =
-        compare_page_update(info.version, info.date_modified, known_newest(meta),
-                            meta.get("LoversLab", "date_modified"),
-                            meta.get("General", "version"));
+    bool visible = false;
+    const auto merge = [&](engine::ModMeta &meta) {
+      if (meta.source_type() != initial.source_type() ||
+          meta.source_id() != initial.source_id() ||
+          meta.get("LoversLab", "fileid") != initial.get("LoversLab", "fileid") ||
+          meta.get("LoversLab", "page_url") != initial.get("LoversLab", "page_url") ||
+          meta.get("LoversLab", "date_modified") != initial.get("LoversLab", "date_modified") ||
+          known_newest(meta) != known_newest(initial))
+        return false;
 
-    // Record the page state so the NEXT check has a basis, whatever the
-    // verdict. NoBasis writes no verdict flag: the mod shows no badge, and
-    // nothing in meta.ini claims it was checked.
-    if (!info.version.empty())
-      meta.set("General", "newestversion", info.version);
-    if (!info.date_modified.empty())
-      meta.set("LoversLab", "date_modified", info.date_modified);
-    if (verdict.outcome != PageUpdateOutcome::NoBasis) {
-      meta.set("General", "update_available",
-               verdict.outcome == PageUpdateOutcome::Update ? "true" : "false");
-      // The report counts what the user will SEE: an update the user has
-      // already ignored is stamped but not announced, exactly as the Nexus
-      // sweep counts.
-      const bool visible = Nexus::UpdateCheck::update_visible(
-          verdict.outcome == PageUpdateOutcome::Update, verdict.newest_version,
-          Nexus::UpdateCheck::read_ignored_version(meta));
-      if (verdict.outcome == PageUpdateOutcome::Update && visible)
+      const auto verdict =
+          compare_page_update(info.version, info.date_modified, known_newest(meta),
+                              meta.get("LoversLab", "date_modified"),
+                              meta.get("General", "version"));
+
+      // NoBasis records the page state without claiming a verdict.
+      if (!info.version.empty())
+        meta.set("General", "newestversion", info.version);
+      if (!info.date_modified.empty())
+        meta.set("LoversLab", "date_modified", info.date_modified);
+      if (verdict.outcome != PageUpdateOutcome::NoBasis) {
+        meta.set("General", "update_available",
+                 verdict.outcome == PageUpdateOutcome::Update ? "true" : "false");
+        visible = Nexus::UpdateCheck::update_visible(
+            verdict.outcome == PageUpdateOutcome::Update, verdict.newest_version,
+            Nexus::UpdateCheck::read_ignored_version(meta));
+      }
+      return true;
+    };
+    if (engine::ModMeta::update_existing(ctx.mods_dir, folder, merge)) {
+      if (visible)
         ++report.updates;
-    }
-    if (!meta.save(ctx.mods_dir, folder)) {
+    } else {
       ++unreachable;
       if (first_unreachable.empty())
         first_unreachable = folder + " (the verdict could not be written to its meta.ini)";

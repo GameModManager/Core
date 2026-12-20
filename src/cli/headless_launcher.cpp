@@ -240,13 +240,14 @@ HeadlessLauncher::StartedLaunch HeadlessLauncher::start() {
   // MO2-equivalent plugin order: build + write the game's Plugins.txt (and
   // the instance profile) right before launch. No-op for games without
   // plugin support (no localappdata_folder hook).
+  std::string plugin_error;
   const bool sync_plugins = !inst.info().plugins_txt_path.empty() ||
       !req.knowledge.get(req.game_id, "localappdata_folder", "").empty();
   if (sync_plugins && !engine::PluginDb::Database::write_plugins_txt_for_launch(
           req.game_dir, req.instance_root, req.game_id, req.steam_appid,
-          req.knowledge, platform_, active_profile)) {
+          req.knowledge, platform_, active_profile, &plugin_error)) {
     engine::Logger::instance().error("Headless: could not sync Plugins.txt for " +
-                                     active_profile);
+                                     active_profile + (plugin_error.empty() ? "" : ": " + plugin_error));
     return started;
   }
 
@@ -272,21 +273,23 @@ HeadlessLauncher::StartedLaunch HeadlessLauncher::start() {
   return started;
 }
 
-int HeadlessLauncher::finish(const StartedLaunch &started) {
-  int status = 0;
+int HeadlessLauncher::finish(const StartedLaunch &started,
+                             std::optional<int> polled_status) {
 #ifndef _WIN32
-  int ret = 0;
-  if (started.pid > 0) {
+  int status = polled_status.value_or(-1);
+  if (!polled_status && started.pid > 0) {
+    pid_t ret;
     do {
       ret = waitpid(static_cast<pid_t>(started.pid), &status, 0);
     } while (ret == -1 && errno == EINTR);
+    if (ret <= 0)
+      status = -1;
   }
   // Remove the launch cgroup now that every process has exited (best-effort;
   // empty cgroup v2 dirs otherwise accumulate).
   engine::cgroup_remove({started.cgroup_path});
 #else
-  int ret = 0;
-  (void)status;
+  (void)polled_status;
 #endif
 
   engine::Logger::instance().info(
@@ -305,7 +308,7 @@ int HeadlessLauncher::finish(const StartedLaunch &started) {
 
   engine::Logger::instance().debug("Headless: done");
 #ifndef _WIN32
-  return (ret > 0 && WIFEXITED(status)) ? WEXITSTATUS(status) : 1;
+  return (status != -1 && WIFEXITED(status)) ? WEXITSTATUS(status) : 1;
 #else
   return 0;
 #endif

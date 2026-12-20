@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -63,10 +64,11 @@ public:
   // Spawn phase: same shared prep as the GUI Run path. pid <= 0 on failure.
   StartedLaunch start();
   // Post-exit phase: cgroup cleanup, delayed-write grace and overwrite capture.
-  int finish(const StartedLaunch &started);
+  // Omit polled_status to wait synchronously for the child.
+  int finish(const StartedLaunch &started,
+             std::optional<int> polled_status = std::nullopt);
 
-  // Non-blocking waitpid wrapper for UI callers, so OS headers stay out of
-  // app/ and cli/. Returns true once the process has been reaped.
+  // When polling completes (including ECHILD), pass status to finish().
   static bool poll_for_exit(int64_t pid, int &status);
   // Best-effort SIGTERM for a launched PID (used by the popup Kill button).
   static void kill_process(int64_t pid);

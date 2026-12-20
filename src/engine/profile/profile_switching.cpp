@@ -6,6 +6,7 @@
 #include "engine/profile/profile_creation.h"
 #include "engine/profile/safe_write_file.h"
 
+#include <optional>
 #include <system_error>
 
 namespace engine::profile {
@@ -44,9 +45,14 @@ bool save_current_profile(ProfileManager &profile, const ProfileSaveState &state
   if (profile.mods().empty() && std::filesystem::exists(profile.modlist_path())) {
     profile.refresh_mod_status(state.known_mods, state.foreign_mods);
   }
-  if (!ProfileManager::flush_for_copy(profile.directory())) {
+  const bool saved = profile.flush_modlist_checked();
+  if (!saved || !ProfileManager::flush_for_copy(profile.directory())) {
+    const auto message = "failed to save " + profile.modlist_path().string();
     if (error)
-      *error = "failed to flush modlist.txt in " + profile.directory().string();
+      *error = message;
+    Logger::instance().error(message);
+    if (!saved)
+      profile.write_modlist();  // retain the pending edit for a retry
     return false;
   }
 
@@ -65,19 +71,13 @@ bool save_current_profile(ProfileManager &profile, const ProfileSaveState &state
     }
   }
 
-  // 3. archives.txt (always written; an empty list is a valid state).
-  //
-  //    Same defensive guard as modlist.txt above, and for the same reason. The
-  //    Archives tab holds no state yet, so archives.txt on disk is the only
-  //    truth there is; a caller that never fills state.archives would
-  //    otherwise truncate a populated file to nothing on every switch and
-  //    destroy the enabled-archive set for good. state is const, so fold the
-  //    file in locally rather than through the caller's copy.
-  std::vector<std::string> archives = state.archives;
-  if (archives.empty() && std::filesystem::exists(profile.archives_path())) {
-    archives = profile.read_archives();
-  }
-  if (!profile.write_archives(archives)) {
+  // The read-only Archives tab supplies no edits. Leave an existing file
+  // intact, including when a failed read would look like an empty list.
+  std::error_code archive_error;
+  const bool create = state.archives.empty() &&
+                      !std::filesystem::exists(profile.archives_path(), archive_error);
+  if (archive_error || ((!state.archives.empty() || create) &&
+                        !profile.write_archives(state.archives))) {
     const std::string message =
         "failed to write archives.txt in " + profile.directory().string();
     if (error) {
@@ -152,12 +152,17 @@ ProfileSwitchResult switch_profile(const std::filesystem::path &profiles_dir,
   // mirrors the new profile, and the UI rebuilds its ModList in the
   // refresh_directory_structure callback.
   new_profile->refresh_mod_status(current_state.known_mods, current_state.foreign_mods);
+  if (!new_profile->modlist_ready()) {
+    result.error = "Cannot read an unambiguous mod list in " + profile_dir.string();
+    return result;
+  }
 
-  // Restore plugin state (plugins.txt / loadorder.txt / lockedorder.txt)
-  // into the live plugin database.
+  // Stage the incoming order until the last fallible switch operation succeeds.
+  std::optional<engine::PluginDb::Database> incoming;
   if (plugin_db != nullptr) {
     bool repaired = false;
-    if (plugin_db->load_profile_checked(profiles_dir, new_profile->name(), &repaired) ==
+    incoming.emplace(*plugin_db);
+    if (incoming->load_profile_checked(profiles_dir, new_profile->name(), &repaired) ==
         engine::PluginDb::Database::ProfileLoad::Error) {
       result.error = "failed to load plugin state in " + profile_dir.string();
       return result;
@@ -168,9 +173,14 @@ ProfileSwitchResult switch_profile(const std::filesystem::path &profiles_dir,
     }
   }
 
-  // Activate/deactivate archive invalidation per the new profile's
-  // AutomaticArchiveInvalidation setting (MO2's activateInvalidation /
-  // deactivateInvalidation).
+  if (callbacks.apply_archive_invalidation) {
+    result.error = callbacks.apply_archive_invalidation(*new_profile);
+    if (!result.error.empty())
+      return result;
+  }
+  if (incoming)
+    *plugin_db = std::move(*incoming);
+
   if (callbacks.set_archive_invalidation) {
     callbacks.set_archive_invalidation(new_profile->automatic_archive_invalidation());
   }

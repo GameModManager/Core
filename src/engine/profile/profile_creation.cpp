@@ -669,6 +669,7 @@ ModRenamePlan prepare_mod_rename(const std::filesystem::path &profiles_dir,
     }
     if (!fs::is_directory(status))
       continue;
+    result.profile_dirs.push_back(it->path());
     const auto modlist = it->path() / "modlist.txt";
     const auto file = fs::symlink_status(modlist, ec);
     if (file.type() == fs::file_type::not_found) {

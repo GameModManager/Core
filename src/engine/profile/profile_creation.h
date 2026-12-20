@@ -128,6 +128,8 @@ struct ModRenameEdit {
 struct ModRenamePlan {
   std::vector<ModRenameEdit> edits;
   std::vector<std::string> failed;
+  // Profile-scoped journals can outlive a missing or empty modlist.
+  std::vector<std::filesystem::path> profile_dirs;
   [[nodiscard]] ProfileModRenameResult apply() const;
 };
 

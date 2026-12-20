@@ -62,7 +62,6 @@
 #include "engine/log/logger.h"
 #include "engine/trace/trace_recorder.h"
 #include "engine/util/debug_env.h"
-#include "engine/util/fs_utils.h"
 #include "engine/deploy/interface.h"
 #include "engine/deploy/launch/proton_tools.h"
 #include "engine/game/esp/plugin_database.h"
@@ -707,7 +706,7 @@ void LaunchController::launch_with_executable(
                                         : engine::PluginDb::Database::kDefaultProfile;
   if (w_->active_profile_) {
     w_->active_profile_->write_modlist_now();
-    if (!w_->mod_list_->reconcile_profile_for_launch()) {
+    if (!apply_deferred_queue() || !w_->mod_list_->reconcile_profile_for_launch()) {
       trace.end_flow("launch", false, "Cannot apply profile mod state");
       hide_game_lock_overlay();
       QMessageBox::warning(w_, tr("Launch"),
@@ -715,7 +714,6 @@ void LaunchController::launch_with_executable(
                               "list and log before retrying."));
       return;
     }
-    w_->deferred_disable_queue_.clear();
   } else if (!apply_deferred_queue()) {
     trace.end_flow("launch", false, "Cannot apply deferred mod changes");
     hide_game_lock_overlay();
@@ -800,6 +798,12 @@ void LaunchController::flush_deferred_disable_queue() {
 }
 
 bool LaunchController::apply_deferred_queue() {
+  if (w_->active_profile_) {
+    // Replay the profile journal first. Never retry a rejected marker via
+    // the legacy in-memory queue, which lacks the journal's safety checks.
+    w_->queue_->flush_before_launch();
+    return w_->deferred_disable_queue_.empty() && w_->pending_changes_.empty();
+  }
   if (w_->deferred_disable_queue_.empty())
     return true;
   if (!w_->knowledge_ || w_->current_game_id_.empty() || w_->current_game_dir_.empty())
@@ -877,25 +881,23 @@ void LaunchController::on_launch_params_prepared(engine::LaunchParams lparams) {
   // the instance profile) right before launch. No-op for games without
   // plugin support (no localappdata_folder hook).
   trace.begin_stage("launch", "Sync plugin order");
-  auto instance = engine::Instance::from_root(w_->current_instance_root_);
-  const bool explicit_target =
-      instance.read_toml() && !instance.info().plugins_txt_path.empty();
-  const bool sync_plugins = explicit_target ||
-      (w_->knowledge_ &&
-       !w_->knowledge_->get(w_->current_game_id_, "localappdata_folder", "").empty());
-  if (sync_plugins && !engine::PluginDb::Database::write_plugins_txt_for_launch(
-          w_->current_game_dir_, w_->current_instance_root_, w_->current_game_id_,
-          lparams.steam_appid, w_->knowledge_ ? *w_->knowledge_ : engine::GameKnowledge(),
-          w_->platform_, launch_profile_)) {
-    trace.end_stage("launch", false, "Plugin order sync failed");
-    trace.end_flow("launch", false, "Plugin order sync failed");
+  std::string plugin_error;
+  const bool synced = engine::PluginDb::Database::write_plugins_txt_for_launch(
+      w_->current_game_dir_, w_->current_instance_root_, w_->current_game_id_,
+      lparams.steam_appid, w_->knowledge_ ? *w_->knowledge_ : engine::GameKnowledge(),
+      w_->platform_, launch_profile_, &plugin_error);
+  if (!synced && !plugin_error.empty()) {
+    engine::Logger::instance().error("Launch blocked: " + plugin_error);
+    trace.end_stage("launch", false, plugin_error);
+    trace.end_flow("launch", false, plugin_error);
+    w_->output_mod_dir_.clear();
     hide_game_lock_overlay();
-    ui::report_error(tr("Launch blocked"), w_,
-                     tr("Could not sync Plugins.txt. Check the prefix and destination "
-                        "permissions, then retry launch."));
+    w_->had_lock_overlay_ = false;
+    ui::report_error(tr("Launch blocked"), w_, QString::fromStdString(plugin_error));
     return;
   }
-  trace.end_stage("launch", true, sync_plugins ? "Plugin order synced" : "No plugin list");
+  trace.end_stage("launch", true,
+                  synced ? "Plugin order synced" : "No plugin list required");
 
   // Output-to-mod: capture into a per-launch scratch dir, relay on exit.
   // Empty output_mod_dir_ = default Overwrite capture (toolbar shortcuts).
@@ -1105,12 +1107,12 @@ void LaunchController::check_running_process() {
               ? exit_code_from_status(supervisor_status)
               : reap_supervisor(static_cast<pid_t>(w_->running_process_pid_));
       log_game_session_end(supervisor_exit, w_->cache_dir_path(), w_->launch_time_);
+      w_->running_process_pid_ = -1;
       w_->queue_->flush_pending_changes();
       hide_game_lock_overlay();
       trace.end_stage("launch", true, "Game exited");
       trace.end_flow("launch", true, "Game session finished");
       engine::cgroup_remove({w_->cgroup_path_});
-      w_->running_process_pid_ = -1;
       w_->cgroup_path_.clear();
       if (w_->process_watch_timer_)
         w_->process_watch_timer_->stop();
@@ -1193,11 +1195,11 @@ void LaunchController::check_running_process() {
                                      ") failed: " + std::strerror(errno));
   }
 
+  w_->running_process_pid_ = -1;
   w_->queue_->flush_pending_changes();
   hide_game_lock_overlay();
   trace.end_stage("launch", true, "Game exited");
   trace.end_flow("launch", true, "Game session finished");
-  w_->running_process_pid_ = -1;
   w_->cgroup_path_.clear();
   if (w_->process_watch_timer_)
     w_->process_watch_timer_->stop();
@@ -1995,9 +1997,7 @@ void LaunchController::create_game_lock_overlay() {
 void LaunchController::show_game_lock_overlay(const QString &binary_name, int64_t pid) {
   w_->locked_pid_       = pid;
   w_->had_lock_overlay_ = true;
-  w_->pending_changes_.clear();
-  if (w_->pending_queue_label_)
-    w_->pending_queue_label_->hide();
+  w_->queue_->update_queue_label();
   if (pid > 0) {
     w_->game_lock_label_->setText(
         tr("The game is running: %1 (%2)").arg(binary_name).arg(pid));
