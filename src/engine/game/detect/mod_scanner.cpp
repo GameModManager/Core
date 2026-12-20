@@ -1,6 +1,7 @@
 #include "engine/game/detect/mod_scanner.h"
 #include "engine/instance/mod_state.h"
 #include "engine/log/logger.h"
+#include "engine/util/file_time.h"
 #include "engine/util/fs_utils.h"
 #include "engine/game/registry/game_features/game_feature_registry.h"
 #include "engine/game/registry/game_knowledge.h"
@@ -10,7 +11,6 @@
 #include "platform/platform.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cstdio>
 #include <fstream>
 #include <mutex>
@@ -105,13 +105,7 @@ static void folder_timestamps(const std::filesystem::path &dir, int64_t &install
   auto mtime = std::filesystem::last_write_time(dir, ec);
   if (ec)
     return;
-  // last_write_time runs on the filesystem clock, whose epoch is NOT the
-  // Unix epoch on libstdc++ (__file_clock). Convert explicitly via the
-  // standard to_sys()/from_sys() pair, or the raw duration is garbage.
-  const int64_t mtime_sec = static_cast<int64_t>(
-      std::chrono::duration_cast<std::chrono::seconds>(
-          std::chrono::clock_cast<std::chrono::system_clock>(mtime).time_since_epoch())
-          .count());
+  const int64_t mtime_sec = file_epoch_seconds(mtime);
   changed = mtime_sec;
 
   if (const auto btime = engine::file_birth_time(dir); btime && *btime > 0)

@@ -15,9 +15,8 @@
 # sandboxes QSettings (IniFormat + process-unique temp dir + XDG_CONFIG_HOME)
 # before QApplication exists, so no test can read or write the user's real
 # config. Linking it instead of Catch2WithMain is what makes the isolation
-# automatic - see tests/support/test_main.cpp. A test that must exercise
-# NativeFormat opts in with GMM_TEST_NATIVE_QSETTINGS=1 in its CTest
-# ENVIRONMENT (documented there); none does today.
+# automatic - see tests/support/test_main.cpp.
+# Native backend tests would require a separate, explicitly isolated runner.
 # Qt6::Core is PRIVATE: test sources still cannot include Qt headers unless
 # they link Qt themselves (gmm_ui / Qt6::Core in LIBS), so the Qt-free engine
 # tests stay Qt-free at compile time.
@@ -94,6 +93,7 @@ add_test(NAME windows_syntax_check
         ${CMAKE_CURRENT_SOURCE_DIR}/mingw_windows_syntax_check.py
         --root ${PROJECT_SOURCE_DIR}
         --skip-if-missing)
+set_tests_properties(windows_syntax_check PROPERTIES SKIP_RETURN_CODE 77)
 
 #
 # Builds a Catch2 test executable and registers every TEST_CASE with CTest.
@@ -145,17 +145,22 @@ gmm_catch2_test(conflict_resolver_test engine/conflict_resolver_test.cpp)
 # reading the dump back. dladdr() (inside backtrace_symbols) only sees .dynsym,
 # so the test can only assert on the crashing function's NAME when the
 # executable exports its symbols - the same reason the app links -rdynamic.
-gmm_catch2_test(crash_handler_test engine/crash_handler_test.cpp)
-if(NOT WIN32 AND NOT APPLE)
-    target_link_options(crash_handler_test PRIVATE -rdynamic)
+if(UNIX)
+    gmm_catch2_test(crash_handler_test engine/crash_handler_test.cpp)
+    if(NOT APPLE)
+        target_link_options(crash_handler_test PRIVATE -rdynamic)
+    endif()
 endif()
 gmm_catch2_test(instance_router_test engine/instance_router_test.cpp)
 gmm_catch2_test(fresh_install_test engine/fresh_install_test.cpp)
-gmm_catch2_test(pipeline_test engine/pipeline_test.cpp)
-# A Replace overwrite keeps the mod's load-order position (priority +
-# separator_id) across the folder delete. Filesystem only, no UI.
-gmm_catch2_test(install_overwrite_order_test engine/install_overwrite_order_test.cpp
-    PROPERTIES TIMEOUT 120)
+# These fixtures include unistd.h for getpid().
+if(UNIX)
+    gmm_catch2_test(pipeline_test engine/pipeline_test.cpp)
+    # A Replace overwrite keeps the mod's load-order position (priority +
+    # separator_id) across the folder delete. Filesystem only, no UI.
+    gmm_catch2_test(install_overwrite_order_test engine/install_overwrite_order_test.cpp
+        PROPERTIES TIMEOUT 120)
+endif()
 gmm_catch2_test(plugin_database_test engine/plugin_database_test.cpp)
 gmm_catch2_test(instance_path_test engine/instance_path_test.cpp)
 # Per-game category sets: the Skyrim-shows-Isaac regression, and the Nexus
@@ -171,14 +176,17 @@ gmm_catch2_test(instance_path_test engine/instance_path_test.cpp)
 # for the same reason as the sweep test above.
 # A digest mismatch must discard the bad bytes, not leave a resumable orphan
 # (Workspace-wrx7). TIMEOUT for the same reason as the three above.
-gmm_catch2_test(profile_test engine/profile_test.cpp)
-gmm_catch2_test(profile_switching_test engine/profile_switching_test.cpp)
+# Profile fixtures use unistd.h, and backup timestamps use localtime_r().
+if(UNIX)
+    gmm_catch2_test(profile_test engine/profile_test.cpp)
+    gmm_catch2_test(profile_switching_test engine/profile_switching_test.cpp)
 
-# Workspace-czc0: timestamped backup / restore points of a profile's load order
-# and mod list. Qt-free, so the whole of the feature's risk (stamp naming, the
-# keep-10 eviction, the unconditional pre-restore safety backup and the
-# per-file restore reporting) is covered here without a GUI.
-gmm_catch2_test(backup_service_test engine/backup_service_test.cpp)
+    # Workspace-czc0: timestamped backup / restore points of a profile's load order
+    # and mod list. Qt-free, so the whole of the feature's risk (stamp naming, the
+    # keep-10 eviction, the unconditional pre-restore safety backup and the
+    # per-file restore reporting) is covered here without a GUI.
+    gmm_catch2_test(backup_service_test engine/backup_service_test.cpp)
+endif()
 # gmm_platform/gmm_runtime as well as gmm_engine: the Proton precedence cases
 # below drive the real LinuxPlatform and ProtonRuntime rather than a double, so
 # the defaults under test are the ones production computes from a real Steam
@@ -194,7 +202,10 @@ gmm_catch2_test(backup_service_test engine/backup_service_test.cpp)
 # from a mod folder under a game path containing spaces. A pure file read, so
 # this runs whether or not git is installed.
 gmm_catch2_test(uri_router_test engine/uri_router_test.cpp)
-gmm_catch2_test(scanner_test engine/scanner_test.cpp)
+# Redirects XDG_DATA_HOME with setenv()/unsetenv().
+if(UNIX)
+    gmm_catch2_test(scanner_test engine/scanner_test.cpp)
+endif()
 # The enable/disable sentinel reason: a refused write has to report what the
 # OS said, and a successful one has to report nothing. Runs against a game
 # with no plugin so the engine default sentinel is the code under test.
@@ -202,12 +213,18 @@ gmm_catch2_test(scanner_test engine/scanner_test.cpp)
 # unparseable env entry must not reach gamemodmanager.log with its secret.
 gmm_catch2_test(redaction_callsite_test engine/redaction_callsite_test.cpp)
 gmm_catch2_test(conflict_test engine/conflict_test.cpp)
-gmm_catch2_test(fs_utils_test engine/fs_utils_test.cpp)
-gmm_catch2_test(local_saves_test engine/local_saves_test.cpp)
-# Settings > Workarounds: the QSettings read reaching the engine predicates.
-gmm_catch2_test(deploy_case_insensitive_test engine/deploy_case_insensitive_test.cpp)
-gmm_catch2_test(deploy_parallel_test engine/deploy_parallel_test.cpp)
-gmm_catch2_test(deploy_direct_test engine/deploy_direct_test.cpp)
+# Redirects XDG_DATA_HOME with setenv()/unsetenv().
+if(UNIX)
+    gmm_catch2_test(fs_utils_test engine/fs_utils_test.cpp)
+endif()
+# These fixtures include unistd.h for getpid().
+if(UNIX)
+    gmm_catch2_test(local_saves_test engine/local_saves_test.cpp)
+    # Settings > Workarounds: the QSettings read reaching the engine predicates.
+    gmm_catch2_test(deploy_case_insensitive_test engine/deploy_case_insensitive_test.cpp)
+    gmm_catch2_test(deploy_parallel_test engine/deploy_parallel_test.cpp)
+    gmm_catch2_test(deploy_direct_test engine/deploy_direct_test.cpp)
+endif()
 gmm_catch2_test(deploy_ledger_test engine/deploy_ledger_test.cpp)
 gmm_catch2_test(priority_store_test engine/priority_store_test.cpp)
 gmm_catch2_test(split_launch_arguments_test engine/split_launch_arguments_test.cpp)
@@ -218,7 +235,10 @@ gmm_catch2_test(split_launch_arguments_test engine/split_launch_arguments_test.c
 
 # 7-Zip IArchive backend: the RAR routing table and the large-dictionary and
 # encrypted-RAR cases libarchive's RAR5 reader refuses outright.
-gmm_catch2_test(sevenzip_archive_test engine/sevenzip_archive_test.cpp)
+# The archive fixture includes unistd.h for getpid().
+if(UNIX)
+    gmm_catch2_test(sevenzip_archive_test engine/sevenzip_archive_test.cpp)
+endif()
 
 # Tests that include third-party headers directly need those include dirs at
 # compile time (the engine library's PRIVATE deps only propagate to the link
@@ -241,8 +261,11 @@ gmm_catch2_test(save_parser_test engine/save_parser_test.cpp
 # each one reaches a real consumer rather than just returning a value. Needs
 # gmm_platform because the functions under test are free functions defined in
 # the adaptor for the OS being built.
-gmm_catch2_test(platform_primitives_test engine/platform_primitives_test.cpp
-    LIBS gmm_platform)
+# The test harness itself uses sys/resource.h, sys/time.h and unistd.h.
+if(UNIX)
+    gmm_catch2_test(platform_primitives_test engine/platform_primitives_test.cpp
+        LIBS gmm_platform)
+endif()
 
 # Linux platform module (mimeapps / XDG handling).
 if(GMM_PLATFORM STREQUAL "linux")
@@ -266,15 +289,18 @@ set_target_properties(gmm_override_mod_data_checker PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/test_plugins"
 )
 
-add_library(gmm_fomod_stage_plugin MODULE
-    engine/plugins/fomod_stage_plugin.cpp
-)
-target_include_directories(gmm_fomod_stage_plugin PRIVATE
-    ${PROJECT_SOURCE_DIR}/external/abi/include)
-set_target_properties(gmm_fomod_stage_plugin PROPERTIES
-    PREFIX ""
-    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/test_plugins"
-)
+# This module resolves host accessors at load time without an import library.
+if(UNIX)
+    add_library(gmm_fomod_stage_plugin MODULE
+        engine/plugins/fomod_stage_plugin.cpp
+    )
+    target_include_directories(gmm_fomod_stage_plugin PRIVATE
+        ${PROJECT_SOURCE_DIR}/external/abi/include)
+    set_target_properties(gmm_fomod_stage_plugin PROPERTIES
+        PREFIX ""
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/test_plugins"
+    )
+endif()
 
 add_library(gmm_settings_tab_plugin MODULE
     engine/plugins/settings_tab_plugin.cpp
@@ -379,12 +405,15 @@ endif()
 # P1.2 GameFeatureRegistry — priority + replace registration, combined
 # ModDataChecker, and the exit criterion (a test plugin overrides the Skyrim
 # plugin's data-checker).
-gmm_catch2_test(game_feature_registry_test engine/game_feature_registry_test.cpp
-    DEFINES
-        GMM_OVERRIDE_PLUGIN_PATH="$<TARGET_FILE:gmm_override_mod_data_checker>"
-        GMM_SKYRIM_PLUGIN_PATH="$<TARGET_FILE:SkyrimSpecialEdition>"
-)
-add_dependencies(game_feature_registry_test SkyrimSpecialEdition gmm_override_mod_data_checker)
+# The event log fixture calls setenv() with a native path.
+if(UNIX)
+    gmm_catch2_test(game_feature_registry_test engine/game_feature_registry_test.cpp
+        DEFINES
+            GMM_OVERRIDE_PLUGIN_PATH="$<TARGET_FILE:gmm_override_mod_data_checker>"
+            GMM_SKYRIM_PLUGIN_PATH="$<TARGET_FILE:SkyrimSpecialEdition>"
+    )
+    add_dependencies(game_feature_registry_test SkyrimSpecialEdition gmm_override_mod_data_checker)
+endif()
 
 # v3 P0 RegistrationSink parity - the real Skyrim plugin through the ABI
 # bridge (route A) must produce the same engine state as a direct
@@ -690,24 +719,7 @@ gmm_catch2_test(instance_options_environment_test
 # per-dialog geometry keys the dialogs restore from, not the unrelated
 # center_dialogs boolean that shared the group it used to remove.
 
-# Workspace-2zm: QSettings isolation. Two halves of the same proof.
-#   qsettings_sandbox_test       - the production QSettings objects land in a
-#     temp ini when the shared runner has flipped the default format, and
-#     cannot touch the user's real config.
-#   qsettings_native_format_test - the same production objects with the sandbox
-#     opted out (GMM_TEST_NATIVE_QSETTINGS=1), i.e. the real native store, and
-#     the constructor they replaced reads back everything they wrote.
-# Both are non-UI (no widget, no event loop).
-#
-# The native target WRITES, so it must not be able to reach a real config. It
-# relocates the native store root itself, with QSettings::setPath, before it
-# constructs anything - see ui/qsettings_native_format_test.cpp. It is NOT done
-# with a fake HOME env var here: ENVIRONMENT_MODIFICATION takes a ';' list, and
-# an escaped list does not survive catch_discover_tests' -D hand-off (the values
-# arrive as separate arguments and become bogus property names - the same
-# failure mode as the ENVIRONMENT note above), while a single HOME override
-# would not be enough anyway: a developer machine with XDG_CONFIG_HOME set
-# resolves the native store from that, not from HOME.
+# Workspace-2zm: verify production settings use the shared runner's temp INI.
 gmm_catch2_test(qsettings_sandbox_test ui/qsettings_sandbox_test.cpp
     LIBS gmm_ui Qt6::Core)
 
@@ -836,13 +848,52 @@ if(UNIX AND NOT APPLE)
     # standalone LSan; `-fsanitize=address` enables LSan by default on Linux.
     # Without either, the binary leaks silently and exits 0, so registering
     # the test unconditionally leaves it permanently red in a default build.
-    # CMAKE_C_FLAGS is what compiles this target, but a project-wide sanitizer
-    # is often set through CXX-only flags, so accept either.
-    if(CMAKE_C_FLAGS MATCHES "fsanitize=(address|leak)"
-       OR CMAKE_CXX_FLAGS MATCHES "fsanitize=(address|leak)")
+    # CMake passes the C flags to both compilation and linking of this
+    # pure-C executable. Later driver flags can disable a sanitizer again.
+    function(lsan_enabled config result)
+        string(TOUPPER "${config}" config)
+        set(active "")
+        set(c_flags "${CMAKE_C_FLAGS} ${CMAKE_C_FLAGS_${config}}")
+        set(link_flags "${CMAKE_EXE_LINKER_FLAGS} ${CMAKE_EXE_LINKER_FLAGS_${config}}")
+        foreach(flags IN ITEMS "${c_flags}" "${link_flags}")
+            separate_arguments(options UNIX_COMMAND "${flags}")
+            foreach(option IN LISTS options)
+                if(option MATCHES "^-f(no-)?sanitize=(.+)$")
+                    string(REPLACE "," ";" sanitizers "${CMAKE_MATCH_2}")
+                    if(CMAKE_MATCH_1 AND "all" IN_LIST sanitizers)
+                        set(active "")
+                    elseif(CMAKE_MATCH_1)
+                        list(REMOVE_ITEM active ${sanitizers})
+                    else()
+                        list(APPEND active ${sanitizers})
+                    endif()
+                endif()
+            endforeach()
+            if(NOT "address" IN_LIST active AND NOT "leak" IN_LIST active)
+                set(${result} OFF PARENT_SCOPE)
+                return()
+            endif()
+        endforeach()
+        set(${result} ON PARENT_SCOPE)
+    endfunction()
+
+    set(lsan_configurations)
+    if(CMAKE_CONFIGURATION_TYPES)
+        foreach(config IN LISTS CMAKE_CONFIGURATION_TYPES)
+            lsan_enabled("${config}" enabled)
+            if(enabled)
+                list(APPEND lsan_configurations "${config}")
+            endif()
+        endforeach()
+        set(register_lsan "${lsan_configurations}")
+        list(PREPEND lsan_configurations CONFIGURATIONS)
+    else()
+        lsan_enabled("${CMAKE_BUILD_TYPE}" register_lsan)
+    endif()
+    if(register_lsan)
         add_executable(lsan_selftest engine/lsan_selftest.c
             support/lsan_suppressions.c)
-        add_test(NAME lsan_selftest COMMAND lsan_selftest)
+        add_test(NAME lsan_selftest COMMAND lsan_selftest ${lsan_configurations})
         set_tests_properties(lsan_selftest PROPERTIES
             ENVIRONMENT "TZ=UTC"
             PASS_REGULAR_EXPRESSION "detected memory leaks")

@@ -155,7 +155,8 @@ if ($UpdateSubmodules) {
 }
 
 # CMake configure — use the preset which already has MSVC flags
-$CMakeArgs = @("--preset", $PresetName)
+$BuildTests = if ($RunTests) { "ON" } else { "OFF" }
+$CMakeArgs = @("--preset", $PresetName, "-DGMM_BUILD_TESTS=$BuildTests")
 
 # Qt6 prefix path - auto-detect
 $cmakePrefixPath = ""
@@ -204,7 +205,7 @@ if ($LASTEXITCODE -ne 0) {
 # Tests
 if ($RunTests) {
     Write-Host "==> Running test suite..."
-    & ctest --test-dir $BuildDir --output-on-failure --build-config $BuildType
+    & ctest --test-dir $BuildDir --no-tests=error --output-on-failure --build-config $BuildType
     if ($LASTEXITCODE -ne 0) {
         Write-Host "ERROR: Tests failed" -ForegroundColor Red
         exit 1

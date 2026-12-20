@@ -29,7 +29,7 @@ enum class NameCompare {
 //
 // Platform split lives at the bottom: on Windows the OS already resolves both
 // separators and case, so resolve() is a lexical normalize + exists() (no scan,
-// no index). On case-sensitive platforms each component is matched
+// no index). On Linux and macOS each component is matched
 // case-insensitively against a directory_iterator and the result is cached.
 class PathResolver {
 public:
@@ -74,9 +74,8 @@ public:
   // Drop the entire cache (e.g. after a bulk mod install/remove).
   void invalidate_all();
 
-  // True when the backend resolves case-insensitively for free because the
-  // filesystem is natively CI (Windows). False on Linux/macOS where the index
-  // does the work.
+  // Whether native lookup at this root can handle case variants without
+  // aliases. This is independent of the resolver's directory cache.
   [[nodiscard]] bool is_native_ci() const;
 
   [[nodiscard]] const std::filesystem::path &root() const;

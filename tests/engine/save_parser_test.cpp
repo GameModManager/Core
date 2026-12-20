@@ -26,6 +26,7 @@
 #include "engine/game/saves/save_reader.h"
 #include "engine/game/saves/save_scanner.h"
 #include "engine/plugin_host/save_parser_registry.h"
+#include "engine/util/file_time.h"
 
 #include <zlib.h>
 
@@ -173,11 +174,7 @@ TEST_CASE("scan_saves: extension filter + sort + error swallow", "[engine]") {
     std::error_code ec;
     auto mtime = std::filesystem::last_write_time(p, ec);
     if (!ec) {
-      g.creation_time = static_cast<SaveEpochSeconds>(
-          std::chrono::duration_cast<std::chrono::seconds>(
-              std::chrono::clock_cast<std::chrono::system_clock>(mtime)
-                  .time_since_epoch())
-              .count());
+      g.creation_time = static_cast<SaveEpochSeconds>(file_epoch_seconds(mtime));
     }
     return g;
   };
@@ -230,11 +227,7 @@ TEST_CASE("save parser fallback: stub lists files when no parser registered",
     std::error_code ec;
     auto mtime = std::filesystem::last_write_time(p, ec);
     if (!ec) {
-      stub.creation_time = static_cast<SaveEpochSeconds>(
-          std::chrono::duration_cast<std::chrono::seconds>(
-              std::chrono::clock_cast<std::chrono::system_clock>(mtime)
-                  .time_since_epoch())
-              .count());
+      stub.creation_time = static_cast<SaveEpochSeconds>(file_epoch_seconds(mtime));
     }
     return stub;
   };

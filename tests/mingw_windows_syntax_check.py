@@ -18,8 +18,8 @@ it, and windows_file_type_dispatch.cpp relies on windows.h pulling in
 ShellExecuteW transitively; with the flag the check fails for a reason that is
 an artefact of the harness rather than a defect in the code.
 
-Exits 0 when every file checks clean (or the compiler is absent, which is a
-skip), 1 on a compile error, 2 on a usage error.
+Exits 0 when every file checks clean, 1 on a compile error, 2 on a setup or
+usage error, and 77 when --skip-if-missing permits skipping a missing compiler.
 """
 
 import argparse
@@ -67,7 +67,7 @@ def main():
     parser.add_argument(
         "--skip-if-missing",
         action="store_true",
-        help="exit 0 with a SKIP notice when the compiler is absent (for ctest)",
+        help="exit 77 with a SKIP notice when the compiler is absent (for CTest)",
     )
     args = parser.parse_args()
 
@@ -79,10 +79,8 @@ def main():
     if shutil.which(args.compiler) is None:
         notice = "mingw cross compiler not found: %s" % args.compiler
         if args.skip_if_missing:
-            # A machine without mingw is not a failure; it is a machine that
-            # cannot run this check. Same convention as the rest of the suite.
             print("SKIP: %s" % notice)
-            return 0
+            return 77
         sys.stderr.write(notice + "\n")
         return 2
 

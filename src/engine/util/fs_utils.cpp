@@ -316,24 +316,21 @@ size_t relay_output_to_mod(const std::filesystem::path &scratch_dir,
   return relayed;
 }
 
-// One shared snapshot of the Workarounds lists. An atomic shared_ptr (not a
-// plain global) because a conflict scan reads it from worker threads while the
-// settings tab may be writing it; readers get a consistent snapshot for the
-// duration of one call and never see a half-updated list.
-static std::atomic<std::shared_ptr<const Workarounds>> &workarounds_slot() {
-  static std::atomic<std::shared_ptr<const Workarounds>> slot;
+// Settings can change during a conflict scan. Access the slot atomically and
+// keep each snapshot alive until the worker finishes iterating its list.
+static std::shared_ptr<const Workarounds> &workarounds_slot() {
+  static auto slot = std::make_shared<const Workarounds>();
   return slot;
 }
 
 void set_workarounds(Workarounds workarounds) {
-  workarounds_slot().store(std::make_shared<const Workarounds>(std::move(workarounds)),
-                           std::memory_order_release);
+  std::atomic_store_explicit(&workarounds_slot(),
+                             std::make_shared<const Workarounds>(std::move(workarounds)),
+                             std::memory_order_release);
 }
 
-static const Workarounds &workarounds() {
-  static const auto empty = std::make_shared<const Workarounds>();
-  const auto held         = workarounds_slot().load(std::memory_order_acquire);
-  return held ? *held : *empty;
+static std::shared_ptr<const Workarounds> workarounds() {
+  return std::atomic_load_explicit(&workarounds_slot(), std::memory_order_acquire);
 }
 
 bool is_blacklisted_executable(const std::string &name, const std::string &blacklist) {
@@ -369,7 +366,8 @@ bool is_hidden_file(const std::filesystem::path &path) {
   // lowercased name because the entry comes from a free-text field and a
   // Windows-authored mod folder can spell the suffix any way it likes.
   const auto lower = toLower(name);
-  for (const auto &raw : workarounds().hidden_suffixes) {
+  const auto snapshot = workarounds();
+  for (const auto &raw : snapshot->hidden_suffixes) {
     if (raw.empty())
       continue;
     const auto suffix = toLower(raw.front() == '.' ? raw.substr(1) : raw);
@@ -386,7 +384,8 @@ bool is_skipped_directory(const std::string &name) {
       name.find('\\') != std::string::npos)
     return false;
   const auto lower = toLower(name);
-  for (const auto &raw : workarounds().skipped_dirs) {
+  const auto snapshot = workarounds();
+  for (const auto &raw : snapshot->skipped_dirs) {
     if (raw.empty())
       continue;
     // Tolerate a trailing separator so ".git/" reads the same as ".git".
