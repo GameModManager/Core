@@ -1,6 +1,7 @@
 #include "engine/modpack/model.h"
 
 #include <algorithm>
+#include <map>
 
 namespace engine::modpack {
 
@@ -61,13 +62,13 @@ build_patch_chains(const std::vector<PatchEntry> &patches) {
   std::vector<PatchChain> chains;
   Diagnostics diag;
 
-  // Group by mod_id
-  std::unordered_map<std::string, std::vector<const PatchEntry *>> groups;
-  for (const auto &p : patches) {
-    groups[p.mod_id].push_back(&p);
-  }
+  // Match group_patches in the binary patch executor.
+  std::map<std::pair<std::string, std::string>, std::vector<const PatchEntry *>> groups;
+  for (const auto &p : patches)
+    groups[{p.mod_id, p.target_path}].push_back(&p);
 
-  for (auto &[mod_id, entries] : groups) {
+  for (auto &[key, entries] : groups) {
+    const auto path = "patches/" + key.first + "/" + key.second;
     // Separate sequenced from non-sequenced
     std::vector<PatchEntry> chained;
     std::vector<PatchEntry> unsequenced;
@@ -85,17 +86,19 @@ build_patch_chains(const std::vector<PatchEntry> &patches) {
                 return a.sequence.value_or(0) < b.sequence.value_or(0);
               });
 
-    // A mod has either one single patch or a chain, never both
     if (!chained.empty() && !unsequenced.empty()) {
-      diag.push_back({Diagnostic::Severity::Error, "patches/" + mod_id,
-                      "mod has both a single patch and chained patches"});
+      diag.push_back({Diagnostic::Severity::Error, path,
+                      "cannot mix sequenced and unsequenced patches"});
+    } else if (unsequenced.size() > 1) {
+      diag.push_back({Diagnostic::Severity::Error, path,
+                      "multiple unsequenced patches for one target"});
     }
 
     // Validate contiguity for chained patches
     for (size_t i = 0; i < chained.size(); ++i) {
       int expected = static_cast<int>(i + 1);
       if (chained[i].sequence.value_or(0) != expected) {
-        diag.push_back({Diagnostic::Severity::Error, "patches/" + mod_id,
+        diag.push_back({Diagnostic::Severity::Error, path,
                         "non-contiguous sequence: expected " +
                             std::to_string(expected) + ", got " +
                             std::to_string(chained[i].sequence.value_or(0))});
@@ -104,7 +107,7 @@ build_patch_chains(const std::vector<PatchEntry> &patches) {
 
     // Build chain: unsequenced first (single patches), then sorted chained
     PatchChain chain;
-    chain.mod_id = mod_id;
+    chain.mod_id = key.first;
     for (auto &p : unsequenced)
       chain.patches.push_back(std::move(p));
     for (auto &p : chained)
@@ -112,11 +115,6 @@ build_patch_chains(const std::vector<PatchEntry> &patches) {
 
     chains.push_back(std::move(chain));
   }
-
-  // Sort chains by mod_id for deterministic output
-  std::sort(chains.begin(), chains.end(), [](const PatchChain &a, const PatchChain &b) {
-    return a.mod_id < b.mod_id;
-  });
 
   return {std::move(chains), std::move(diag)};
 }

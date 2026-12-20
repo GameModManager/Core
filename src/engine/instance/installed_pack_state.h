@@ -67,10 +67,13 @@ public:
 
   // Load state from installed_pack.json. Returns false on I/O/parse error
   // (in-memory state left untouched). A missing file is valid empty state
-  // (returns true).
+  // (returns true). A failed load blocks saves until a successful load,
+  // even if the caller clears or edits the in-memory state.
   bool load();
+  [[nodiscard]] bool load_failed() const { return load_failed_; }
 
-  // Save state to installed_pack.json atomically. Returns false on I/O error.
+  // Save state to installed_pack.json atomically. Returns false on blocked writes,
+  // invalid UTF-8 or I/O error.
   bool save() const;
 
   // Forget everything: pack identity, resolved mods, tree snapshot,
@@ -135,6 +138,7 @@ public:
 
 private:
   std::filesystem::path instance_root_;
+  bool load_failed_ = false;
   std::string pack_id_;
   int64_t installed_revision_ = 0;
   std::unordered_map<std::string, ResolvedModEntry> resolved_mods_;

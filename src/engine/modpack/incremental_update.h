@@ -45,9 +45,11 @@
 // Key formats owned by this module (the install widget records them):
 // - appliedPatches entries: patch_key() -> "<mod>[#seq]:<hash8>" where the
 //   hash covers target path + base sha + algorithm + payload.
-// - appliedIniEdits entries: ini_key() -> "<lower target>::<tweak>:<hash8>"
+// - appliedIniEdits entries: ini_key() -> "<lower target>::<tweak>::<hash8>"
 //   where the hash covers the tweak content. Keys without a hash suffix
-//   still parse (treated as unknown content, never a reapply).
+//   still parse (treated as unknown content, never a reapply). Ambiguous
+//   delimiters require a unique match in the incoming pack. Unresolved
+//   identities stop planning before any action is emitted.
 // - treeSnapshot: raw tree.json text, re-parsed here with parse_tree().
 
 #include <cstdint>
@@ -123,6 +125,8 @@ struct UpdatePlan {
 };
 
 // Diffs new_pack (already unpacked + validated) against the installed state.
+// Only strictly newer revisions qualify. Repairing the installed revision
+// or downgrading requires a separate operation outside this planner.
 // current_ini_text maps INI target files (any casing) to their current
 // on-disk text; it only enables user-modified flagging and may be empty.
 [[nodiscard]] UpdatePlan
