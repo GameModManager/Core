@@ -308,11 +308,10 @@ void DownloadsController::setup_pipeline() {
   engine::Source::Registry::instance().register_provider(
       std::make_unique<engine::Source::ModPub::Provider>());
 
-  std::string ws_db = engine::safe_home_dir().string() +
-                      "/.local/share/GameModManager/workshop_cache.db";
   engine::Source::Registry::instance().register_provider(
       std::make_unique<engine::Source::Steam::Provider>(
-          ws_db, Settings::instance().workshop_rate_limit_per_hour()));
+          engine::workshop_cache_path(),
+          Settings::instance().workshop_rate_limit_per_hour()));
 }
 
 void DownloadsController::setup_nxm_ipc() {
