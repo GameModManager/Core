@@ -258,6 +258,14 @@ struct PipelineContext {
   std::function<bool(const std::filesystem::path &)> payload_matches;
   bool owns_payload() const;
   bool cleanup_extraction_scratch();
+
+  bool case_sensitive = true;
+  // Look up the final folder after any Rename. No verdict preserves disk state.
+  std::function<std::optional<bool>(const std::string &)> profile_enabled;
+
+  // Per-run result of hashing alongside extraction. Empty means the archive
+  // changed or could not be verified and must not be used for an exact pin.
+  std::function<std::string(const std::string &, std::uintmax_t)> archive_digest;
 };
 
 class Pipeline {

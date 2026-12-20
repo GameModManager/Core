@@ -2,6 +2,7 @@
 #include "engine/pipeline/pipeline.h"
 #include "engine/pipeline/fetch_stage.h"
 #include "engine/pipeline/stage.h"
+#include "engine/source/update_policy.h"
 #include "engine/mod/model/mod.h"
 #include "engine/source/download/manager.h"
 #include "engine/source/modpub/provider.h"
@@ -10,6 +11,7 @@
 #include "ui/settings/settings.h"
 
 #include <filesystem>
+#include <future>
 
 namespace ui {
 
@@ -214,7 +216,34 @@ void PipelineWorker::install_mod(const std::string &id, const std::string &zip_p
   pipeline_->ctx().low_priority_extraction =
       Settings::instance().extraction_low_priority();
 
+  // Overlap the archive read with extraction. Never reuse a result across
+  // runs, even if a later download has the same name.
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const auto size = fs::file_size(zip_path, ec);
+  if (!ec && size > 0) {
+    const auto time = fs::last_write_time(zip_path, ec);
+    if (!ec) {
+      auto digest = std::async(std::launch::async | std::launch::deferred,
+                               [path = std::string(zip_path)] {
+                                 return engine::Source::compute_file_sha256(path);
+                               }).share();
+      pipeline_->ctx().archive_digest =
+          [path = std::string(zip_path), size, time, digest](
+              const std::string &archive, std::uintmax_t bytes) -> std::string {
+        if (path != archive || size != bytes)
+          return {};
+        const auto &hash = digest.get();
+        std::error_code error;
+        if (fs::last_write_time(path, error) != time || error ||
+            fs::file_size(path, error) != size || error)
+          return {};
+        return hash;
+      };
+    }
+  }
   auto result = pipeline_->run(mod);
+  pipeline_->ctx().archive_digest = {};
 
   if (result == engine::PipelineResult::Success) {
     engine::Logger::instance().debug(

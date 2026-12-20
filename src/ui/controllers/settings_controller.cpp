@@ -5,7 +5,10 @@
 #include "ui/controllers/tab_mode_controller.h"
 #include "ui/widgets/error_popup.h"
 
+#include "engine/profile/profile.h"
+
 #include <QApplication>
+#include <QThread>
 #include <QCheckBox>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -455,6 +458,28 @@ void SettingsController::set_game_info(const std::string &game_id,
     ctx.deploy_include_mod_id = (inc_id == "true");
     bool case_sensitive =
         knowledge.get(w_->current_game_id_, "case_sensitive", "true") != "false";
+    ctx.case_sensitive = case_sensitive;
+    ctx.profile_enabled = [this, root = w_->current_instance_root_](
+                              const std::string &folder) {
+      std::optional<bool> enabled;
+      // The active profile can change while the overwrite dialog is open.
+      // Resolve it on the GUI thread, including any pending modlist writes.
+      auto lookup = [&] {
+        if (w_->current_instance_root_ != root || !w_->active_profile_)
+          return;
+        for (const auto &entry : w_->active_profile_->mods()) {
+          if (!entry.foreign && entry.mod_id == folder) {
+            enabled = entry.enabled;
+            return;
+          }
+        }
+      };
+      if (QThread::currentThread() == w_->thread())
+        lookup();
+      else
+        QMetaObject::invokeMethod(w_, lookup, Qt::BlockingQueuedConnection);
+      return enabled;
+    };
     std::unique_ptr<Deploy::Interface> deploy_strategy;
     std::string deploy_strategy_label;
 #ifdef GMM_PLATFORM_LINUX
