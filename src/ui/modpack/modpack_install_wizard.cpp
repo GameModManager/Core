@@ -2,6 +2,7 @@
 #include "ui/widgets/web_link.h"
 
 #include <algorithm>
+#include <map>
 #include <memory>
 #include <variant>
 
@@ -18,6 +19,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QLockFile>
 #include <QMessageBox>
 #include <QProgressBar>
 #include <QPushButton>
@@ -602,8 +604,11 @@ ModpackInstallWizard::ModpackInstallWizard(engine::gmmpack::Gmmpack pack, Mode m
       choice_selections_[gid] = QStringList();
     }
   }
-  for (const auto &entry : pack_.ini_edits) {
-    for (const auto &tweak : entry.tweaks) {
+  // Programmatically constructed packs can bypass parse_ini_document.
+  for (auto &entry : pack_.ini_edits) {
+    for (auto &tweak : entry.tweaks) {
+      if (tweak.status == "required")
+        tweak.enabled = true;
       const auto key = engine::modpack::ini_tweak_key(entry.target_file, tweak.id);
       ini_enabled_[QString::fromStdString(key)] = tweak.enabled;
     }
@@ -635,8 +640,8 @@ ModpackInstallWizard::ModpackInstallWizard(engine::gmmpack::Gmmpack pack, Mode m
   auto *right_layout = new QVBoxLayout(right);
   right_layout->setContentsMargins(0, 0, 0, 0);
   auto *preview = new QLabel(
-      tr("Preview only. Installation, patches and INI choices are not applied or "
-         "saved. Downloads and extraction write files immediately."), right);
+      tr("Installation and patches are previews. Downloads and extraction write files "
+         "immediately. Profile INI changes require confirmation."), right);
   preview->setWordWrap(true);
   right_layout->addWidget(preview);
   stack_ = new QStackedWidget(right);
@@ -676,13 +681,6 @@ ModpackInstallWizard::~ModpackInstallWizard() {
   }
 }
 
-static QString patch_key(const engine::gmmpack::PatchChain &chain) {
-  const auto id = QString::fromStdString(chain.mod_id);
-  return QString::number(id.size()) + ":" + id +
-         QString::fromStdString(chain.patches.front().target_path);
-}
-
-// Consent is per mod and target, and only available for a valid plan.
 void ModpackInstallWizard::rebuild_patch_plan() {
   auto [chains, diagnostics] = engine::gmmpack::build_patch_chains(pack_.patches);
   patch_chains_              = std::move(chains);
@@ -692,13 +690,14 @@ void ModpackInstallWizard::rebuild_patch_plan() {
       errors << QString::fromStdString(d.path + ": " + d.message);
     }
   }
-  patch_plan_error_ = errors.join(QStringLiteral("\n"));
-  patch_allowed_.clear();
-  if (!patch_plan_error_.isEmpty())
-    return;
+  std::map<std::string, size_t> mod_counts;
+  for (const auto &mod : pack_.mods)
+    ++mod_counts[mod.id];
   for (const auto &chain : patch_chains_) {
-    patch_allowed_[patch_key(chain)] = false;  // Deny by default.
+    if (mod_counts[chain.mod_id] != 1)
+      errors << tr("Missing or ambiguous patch mod %1").arg(QString::fromStdString(chain.mod_id));
   }
+  patch_plan_error_ = errors.join(QStringLiteral("\n"));
 }
 
 std::vector<QString> ModpackInstallWizard::ordered_download_ids() const {
@@ -894,14 +893,6 @@ void ModpackInstallWizard::go_to(int index) {
 }
 
 void ModpackInstallWizard::on_next() {
-  if (current_ >= static_cast<int>(steps_.size()) - 1) {
-    if (!verify_required_downloads()) {
-      go_to(static_cast<int>(Step::Downloads));
-      return;
-    }
-    accept();
-    return;
-  }
   // Gate: every exactly-one choice group needs a selection.
   if (steps_[current_].id == Step::Choices && !choices_complete()) {
     QMessageBox::information(this, tr("Choices"),
@@ -920,7 +911,12 @@ void ModpackInstallWizard::on_next() {
     ++next;
   }
   if (next >= static_cast<int>(steps_.size())) {
-    accept();
+    if (!verify_required_downloads()) {
+      go_to(static_cast<int>(Step::Downloads));
+      return;
+    }
+    if (save_selected_inis())
+      accept();
     return;
   }
   go_to(next);
@@ -938,7 +934,8 @@ void ModpackInstallWizard::on_cancel() {
   if (current_ > 0) {
     const auto answer =
         QMessageBox::question(this, tr("Modpack Preview"),
-                              tr("Close the preview? Downloaded and extracted files will remain."));
+                              tr("Close the preview? Unsaved choices will be lost. "
+                                 "Downloaded and extracted files will remain."));
     if (answer != QMessageBox::Yes)
       return;
   }
@@ -989,7 +986,8 @@ void ModpackInstallWizard::refresh_chrome() {
   }
   back_button_->setVisible(current_ != first);
   const bool is_last = current_ == static_cast<int>(steps_.size()) - 1;
-  next_button_->setText(is_last ? tr("Close") : tr("Next >"));
+  const bool can_save = mode_ == Mode::Append && !ini_rows_.empty();
+  next_button_->setText(is_last ? (can_save ? tr("Finish") : tr("Close")) : tr("Next >"));
   refresh_next_enabled();
 }
 
@@ -1283,12 +1281,31 @@ QWidget *ModpackInstallWizard::build_ini_page() {
   }
   auto *page   = new QWidget();
   auto *layout = new QVBoxLayout(page);
+  auto *note = new QLabel(
+      tr("Preview only until you select a file and confirm. Uncheck a saved tweak to "
+         "undo its changes. Keys edited or deleted since applying it are left alone."), page);
+  note->setWordWrap(true);
+  layout->addWidget(note);
   for (const auto &entry : pack_.ini_edits) {
     // Convert once at the boundary: the typed status and the optional source
     // come from the shared INI engine, never from the pack's raw status string.
     const auto file  = engine::gmmpack::to_edit_file(entry);
     auto *box        = new QGroupBox(QString::fromStdString(file.target_file), page);
     auto *box_layout = new QVBoxLayout(box);
+    auto &row = ini_rows_.emplace_back();
+    row.status = new QLabel(tr("Preview only. No existing profile selected."), box);
+    row.status->setTextFormat(Qt::PlainText);
+    row.status->setWordWrap(true);
+    box_layout->addWidget(row.status);
+    row.save = new QCheckBox(tr("Save this file on Finish"), box);
+    row.save->setEnabled(false);
+    box_layout->addWidget(row.save);
+    row.undo = new QPushButton(tr("Undo all saved tweaks in this file…"), box);
+    row.undo->hide();
+    connect(row.undo, &QPushButton::clicked, this, [this, index = ini_rows_.size() - 1] {
+      save_selected_inis(&ini_rows_[index]);
+    });
+    box_layout->addWidget(row.undo);
     for (const auto &tweak : file.tweaks) {
       const QString tid = QString::fromStdString(
           engine::modpack::ini_tweak_key(file.target_file, tweak.id));
@@ -1299,6 +1316,9 @@ QWidget *ModpackInstallWizard::build_ini_page() {
         label += tr(" [from %1]").arg(mod_display_name(*tweak.source_mod_id));
       }
       auto *check = new QCheckBox(label, box);
+      row.tweaks.push_back(check);
+      check->setToolTip(QStringLiteral("<pre>%1</pre>").arg(
+          QString::fromStdString(tweak.content).toHtmlEscaped()));
       check->setProperty("tweak_id", tid);
       if (required) {
         check->setChecked(tweak.enabled);
@@ -1312,8 +1332,146 @@ QWidget *ModpackInstallWizard::build_ini_page() {
     }
     layout->addWidget(box);
   }
+  // Allow undo on reopening without having to fetch the pack again.
+  save_ini_only_ = new QPushButton(tr("Save selected INIs and close"), page);
+  save_ini_only_->hide();
+  connect(save_ini_only_, &QPushButton::clicked, this, [this] {
+    if (std::none_of(ini_rows_.begin(), ini_rows_.end(),
+                     [](const IniRow &row) { return row.save->isChecked(); })) {
+      QMessageBox::information(this, tr("INI Tweaks"), tr("Select a file to save first."));
+      return;
+    }
+    if (save_selected_inis())
+      accept();
+  });
+  layout->addWidget(save_ini_only_);
   layout->addStretch(1);
   return page;
+}
+
+void ModpackInstallWizard::set_ini_profile(const std::filesystem::path &directory) {
+  if (mode_ != Mode::Append || !save_ini_only_)
+    return;
+  std::map<std::string, int> counts;
+  for (const auto &entry : pack_.ini_edits)
+    ++counts[engine::modpack::normalize_ini_target(entry.target_file)];
+  for (size_t i = 0; i < ini_rows_.size(); ++i) {
+    auto &row = ini_rows_[i];
+    const auto file = engine::gmmpack::to_edit_file(pack_.ini_edits[i]);
+    if (counts.at(engine::modpack::normalize_ini_target(file.target_file)) != 1) {
+      row.status->setText(tr("Preview only. Duplicate INI target."));
+      continue;
+    }
+    std::string error;
+    row.preview = engine::modpack::load_profile_ini(directory, pack_.manifest.id, file, error);
+    if (!row.preview) {
+      row.status->setText(tr("Preview only. %1").arg(QString::fromStdString(error)));
+      continue;
+    }
+    row.status->setText(QString::fromStdString(row.preview->path.string()));
+    row.save->setEnabled(true);
+    row.undo->setVisible(row.preview->can_undo);
+    if (!row.preview->choices.empty())
+      save_ini_only_->show();
+    for (size_t j = 0; j < file.tweaks.size(); ++j) {
+      const auto &t = file.tweaks[j];
+      auto saved = row.preview->choices.find(t.id);
+      if (saved != row.preview->choices.end() &&
+          t.status != engine::modpack::TweakStatus::Required)
+        row.tweaks[j]->setChecked(saved->second);
+    }
+  }
+}
+
+bool ModpackInstallWizard::save_selected_inis(IniRow *undo) {
+  // Freeze both the target and the choices shown in the modal confirmation.
+  struct Pending {
+    size_t index;
+    engine::modpack::ProfileIni preview;
+    engine::modpack::IniEditFile file;
+  };
+  std::vector<Pending> pending;
+  QStringList files;
+  QStringList details;
+  for (size_t i = 0; i < ini_rows_.size(); ++i) {
+    const auto &row = ini_rows_[i];
+    if (!row.preview || (undo ? &row != undo : !row.save->isChecked()))
+      continue;
+    pending.push_back({i, *row.preview, engine::gmmpack::to_edit_file(pack_.ini_edits[i])});
+    files << QString::fromStdString(row.preview->path.string());
+    if (undo)
+      break;
+    details << files.back();
+    for (size_t j = 0; j < row.tweaks.size(); ++j) {
+      auto &tweak = pending.back().file.tweaks[j];
+      tweak.enabled = row.tweaks[j]->isChecked();
+      details << (tweak.enabled ? tr("Enable %1") : tr("Disable %1"))
+                     .arg(QString::fromStdString(tweak.id))
+              << QString::fromStdString(tweak.content);
+    }
+  }
+  if (files.isEmpty())
+    return true;
+  const auto prompt = undo
+      ? tr("Undo all saved changes by this pack in %1, including required tweaks? "
+           "Edited or deleted keys will be left alone.").arg(files.front())
+      : tr("Apply enabled tweaks and undo disabled tweaks in these files? "
+           "Each file is saved separately.\n\n%1").arg(files.join('\n'));
+  QMessageBox confirm(QMessageBox::Question, undo ? tr("Undo INI tweaks") : tr("Save profile INIs"),
+                      prompt,
+                      QMessageBox::Yes | QMessageBox::Cancel, this);
+  confirm.setTextFormat(Qt::PlainText);
+  confirm.setDetailedText(details.join('\n'));
+  confirm.setDefaultButton(QMessageBox::Cancel);
+  if (confirm.exec() != QMessageBox::Yes)
+    return false;
+
+  QStringList saved;
+  const auto update = undo ? engine::modpack::undo_profile_ini : engine::modpack::save_profile_ini;
+  for (const auto &[index, preview, file] : pending) {
+    auto &row = ini_rows_[index];
+    const auto &path = preview.path;
+    const auto lock_path = path.parent_path() / ".gmm-pack-ini.lock";
+    QLockFile lock(QString::fromStdString(lock_path.string()));
+    lock.setStaleLockTime(0);
+    size_t skipped = 0;
+    std::string error;
+    if (!lock.tryLock() ||
+        !update(preview, pack_.manifest.id, pack_.manifest.revision, file, skipped, error)) {
+      QString message = tr("Save not confirmed for %1.\n%2")
+                            .arg(QString::fromStdString(path.string()),
+                                 error.empty() ? tr("Profile is busy or locked.")
+                                               : QString::fromStdString(error));
+      if (!saved.isEmpty())
+        message += tr("\nAlready saved:\n%1").arg(saved.join('\n'));
+      QMessageBox warning(QMessageBox::Warning, tr("INI Tweaks"), message,
+                          QMessageBox::Ok, this);
+      warning.setTextFormat(Qt::PlainText);
+      warning.exec();
+      return false;
+    }
+    const auto summary = (undo ? tr("%1 — tweaks undone, %2 user changes preserved")
+                               : tr("%1 — saved, %2 user changes preserved"))
+                             .arg(QString::fromStdString(path.string()))
+                             .arg(static_cast<qulonglong>(skipped));
+    row.status->setText(summary);
+    saved << summary;
+    row.save->setChecked(false);
+    row.save->setEnabled(false);
+    row.undo->hide();
+    for (auto *check : row.tweaks) {
+      if (undo) {
+        check->setChecked(false);
+        ini_enabled_[check->property("tweak_id").toString()] = false;
+      }
+      check->setEnabled(false);
+    }
+  }
+  QMessageBox success(QMessageBox::Information, tr("INI Tweaks"), saved.join('\n'),
+                      QMessageBox::Ok, this);
+  success.setTextFormat(Qt::PlainText);
+  success.exec();
+  return true;
 }
 
 QWidget *ModpackInstallWizard::build_downloads_page() {
@@ -1404,6 +1562,7 @@ QWidget *ModpackInstallWizard::build_run_tools_page() {
     notes << note;
   }
   auto *detail = new QLabel(notes.join(QStringLiteral("\n")), page);
+  detail->setTextFormat(Qt::PlainText);
   detail->setWordWrap(true);
   layout->addWidget(detail);
   tools_status_->setText(tr("Preview only. This wizard cannot run setup tools or capture output."));
@@ -1419,7 +1578,7 @@ QWidget *ModpackInstallWizard::build_patches_page() {
   auto *page   = new QWidget();
   auto *layout = new QVBoxLayout(page);
   layout->addWidget(new QLabel(
-      tr("Preview only. Allow and Deny are local choices. This wizard cannot apply patches."), page));
+      tr("Preview only. This wizard cannot apply binary patches."), page));
   patches_table_ = new QTableWidget(page);
   patches_table_->setColumnCount(4);
   patches_table_->setHorizontalHeaderLabels(
@@ -1430,7 +1589,6 @@ QWidget *ModpackInstallWizard::build_patches_page() {
   patches_table_->setRowCount(static_cast<int>(patch_chains_.size()));
   int row = 0;
   for (const auto &chain : patch_chains_) {
-    const QString key = patch_key(chain);
     const QString target = QString::fromStdString(chain.patches.front().target_path);
     patches_table_->setItem(row, 0,
                             new QTableWidgetItem(mod_display_name(chain.mod_id)));
@@ -1440,41 +1598,11 @@ QWidget *ModpackInstallWizard::build_patches_page() {
         row, 2,
         new QTableWidgetItem(
             tr("%n step(s)", nullptr, static_cast<int>(chain.patches.size()))));
-    auto *status =
-        new QTableWidgetItem(patch_allowed_.value(key) ? tr("Allow") : tr("Deny"));
-    status->setData(Qt::UserRole, key);
-    patches_table_->setItem(row, 3, status);
+    patches_table_->setItem(row, 3, new QTableWidgetItem(tr("Unsupported")));
     ++row;
   }
-  connect(patches_table_, &QTableWidget::cellChanged, this,
-          &ModpackInstallWizard::on_patch_cell_changed);
-  connect(patches_table_, &QTableWidget::cellClicked, this,
-          [this](int row, int column) {
-            if (column != 3 || patches_table_ == nullptr)
-              return;
-            auto *item = patches_table_->item(row, column);
-            if (item == nullptr)
-              return;
-            const QString key   = item->data(Qt::UserRole).toString();
-            const bool allowed  = !patch_allowed_.value(key, false);
-            patch_allowed_[key] = allowed;
-            const bool blocked  = patches_table_->blockSignals(true);
-            item->setText(allowed ? tr("Allow") : tr("Deny"));
-            patches_table_->blockSignals(blocked);
-          });
   layout->addWidget(patches_table_, 1);
 
-  auto *buttons = new QHBoxLayout();
-  buttons->addStretch(1);
-  auto *allow_all = new QPushButton(tr("Allow All"), page);
-  auto *deny_all  = new QPushButton(tr("Deny All"), page);
-  connect(allow_all, &QPushButton::clicked, this,
-          &ModpackInstallWizard::on_patch_allow_all);
-  connect(deny_all, &QPushButton::clicked, this,
-          &ModpackInstallWizard::on_patch_deny_all);
-  buttons->addWidget(allow_all);
-  buttons->addWidget(deny_all);
-  layout->addLayout(buttons);
   return page;
 }
 
@@ -1482,8 +1610,7 @@ QWidget *ModpackInstallWizard::build_finishing_page() {
   auto *page   = new QWidget();
   auto *layout = new QVBoxLayout(page);
   layout->addWidget(new QLabel(
-      tr("Preview only. Load order, mod groups and platform settings will remain "
-         "unchanged."), page));
+      tr("Preview only. Load order, mod groups and platform settings will remain unchanged."), page));
 
   finishing_table_ = new QTableWidget(page);
   finishing_table_->setColumnCount(2);
@@ -1518,6 +1645,11 @@ QWidget *ModpackInstallWizard::build_end_page() {
   ready->setAlignment(Qt::AlignCenter);
   layout->addWidget(ready);
   layout->addWidget(new QLabel(tr("Installation is incomplete. Tools, patches and setup require manual action."), page));
+
+  if (mode_ == Mode::Append && !ini_rows_.empty()) {
+    layout->addWidget(new QLabel(
+        tr("Selected profile INI changes require confirmation on Finish."), page));
+  }
 
   QString closing;
   if (pack_.instructions && !pack_.instructions->empty()) {
@@ -1844,7 +1976,10 @@ void ModpackInstallWizard::on_download_verify() {
   } else {
     const auto expected = build_engine_mod(*mod);
     const fs::path dir(downloads_dir().toStdString());
-    if (!expected || expected->expected_sha256.empty()) {
+    const auto *nexus = std::get_if<engine::gmmpack::ModSourceNexus>(&mod->source);
+    if (nexus && nexus->file_size && *nexus->file_size <= 0) {
+      error = tr("The pack declares an invalid archive size.");
+    } else if (!expected || expected->expected_sha256.empty()) {
       error = tr("This pack has no SHA-256 for the archive. Manual verification is unavailable.");
     } else if (!valid_directory(dir)) {
       error = tr("A valid downloads folder is required.");
@@ -2014,45 +2149,6 @@ void ModpackInstallWizard::extract_bundled_mod(const QString &mid) {
     pump_download_queue();
   }, Qt::QueuedConnection);
   thread->start();
-}
-
-void ModpackInstallWizard::on_patch_allow_all() {
-  for (auto it = patch_allowed_.begin(); it != patch_allowed_.end(); ++it) {
-    it.value() = true;
-  }
-  if (patches_table_ != nullptr) {
-    const bool blocked = patches_table_->blockSignals(true);
-    for (int row = 0; row < patches_table_->rowCount(); ++row) {
-      patches_table_->item(row, 3)->setText(tr("Allow"));
-    }
-    patches_table_->blockSignals(blocked);
-  }
-}
-
-void ModpackInstallWizard::on_patch_deny_all() {
-  for (auto it = patch_allowed_.begin(); it != patch_allowed_.end(); ++it) {
-    it.value() = false;
-  }
-  if (patches_table_ != nullptr) {
-    const bool blocked = patches_table_->blockSignals(true);
-    for (int row = 0; row < patches_table_->rowCount(); ++row) {
-      patches_table_->item(row, 3)->setText(tr("Deny"));
-    }
-    patches_table_->blockSignals(blocked);
-  }
-}
-
-void ModpackInstallWizard::on_patch_cell_changed(int row, int column) {
-  if (patches_table_ == nullptr || column != 3)
-    return;
-  auto *item = patches_table_->item(row, column);
-  if (item == nullptr)
-    return;
-  // Status cell cycles Allow/Deny on double-click edit; single click on
-  // the row toggles consent directly.
-  const QString key   = item->data(Qt::UserRole).toString();
-  const bool allowed  = item->text().compare(tr("Allow"), Qt::CaseInsensitive) == 0;
-  patch_allowed_[key] = allowed;
 }
 
 }  // namespace ui

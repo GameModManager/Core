@@ -101,7 +101,7 @@ QString InstallStepModel::title(InstallStep step) {
   case InstallStep::Install:
     return QStringLiteral("Installing mods");
   case InstallStep::IniEdits:
-    return QStringLiteral("Applying INI edits");
+    return QStringLiteral("INI edits (preview only)");
   case InstallStep::BuildTree:
     return QStringLiteral("Building tree");
   case InstallStep::SetupExes:
@@ -329,6 +329,9 @@ void InstallWidget::set_pack(const engine::gmmpack::Gmmpack &pack) {
   files.reserve(pack.ini_edits.size());
   for (const auto &entry : pack.ini_edits) {
     files.push_back(engine::gmmpack::to_edit_file(entry));
+    for (auto &tweak : files.back().tweaks)
+      if (tweak.status == engine::modpack::TweakStatus::Required)
+        tweak.enabled = true;
   }
   const auto merged = engine::modpack::merge_ini_edits(files);
   std::set<std::string> overridden;
@@ -360,8 +363,7 @@ void InstallWidget::set_pack(const engine::gmmpack::Gmmpack &pack) {
     bool conflict;
   };
   std::vector<std::pair<std::string, std::vector<TweakView>>> grouped;
-  for (const auto &entry : pack.ini_edits) {
-    const auto file = engine::gmmpack::to_edit_file(entry);
+  for (const auto &file : files) {
     std::vector<TweakView> views;
     for (const auto &tweak : file.tweaks) {
       const bool required      = tweak.status == engine::modpack::TweakStatus::Required;
@@ -567,7 +569,8 @@ std::vector<std::string> InstallWidget::ini_tweak_ids() const {
 
 bool InstallWidget::ini_tweak_enabled(const std::string &tweak_id) const {
   const auto alias = ini_aliases_.find(tweak_id);
-  const auto it = ini_rows_.find(alias == ini_aliases_.end() ? tweak_id : alias->second);
+  const auto it = ini_rows_.find(ini_rows_.contains(tweak_id) || alias == ini_aliases_.end()
+                                     ? tweak_id : alias->second);
   if (it == ini_rows_.end()) {
     return false;
   }
@@ -576,7 +579,8 @@ bool InstallWidget::ini_tweak_enabled(const std::string &tweak_id) const {
 
 void InstallWidget::set_ini_tweak_enabled(const std::string &tweak_id, bool enabled) {
   const auto alias = ini_aliases_.find(tweak_id);
-  const auto it = ini_rows_.find(alias == ini_aliases_.end() ? tweak_id : alias->second);
+  const auto it = ini_rows_.find(ini_rows_.contains(tweak_id) || alias == ini_aliases_.end()
+                                     ? tweak_id : alias->second);
   if (it == ini_rows_.end()) {
     return;
   }

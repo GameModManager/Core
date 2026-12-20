@@ -13,13 +13,13 @@
 //
 // Matching is ASCII case-insensitive for target paths, sections, and keys.
 // The engine is source-agnostic: it never interprets mod ids, it only
-// compares them. Qt-free; persists no state itself - the caller owns the
-// AppliedEdit vector (see applied_state_to_json()) and passes it back to
-// apply/retract.
+// compares them. The Qt-free text operations take and return AppliedEdit
+// records. The profile helpers persist these alongside per-file choices.
 
 #include <nlohmann/json.hpp>
 
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -97,6 +97,9 @@ struct AppliedEdit {
   std::string applied_value;
   std::optional<std::string> source_mod_id;
   std::optional<std::string> tweak_id;
+  // Exact generated header, shared by keys added to the same new section.
+  std::string created_header;
+  std::optional<std::string> prior_line;
 };
 
 // A key whose on-disk value no longer matches what we recorded as applied:
@@ -127,6 +130,30 @@ struct IniDirLoad {
   std::vector<IniEditFile> files;
   std::vector<std::string> errors;  // "file: reason"
 };
+
+// Bound to one existing INI directly in an existing profile. The stamp
+// covers both the file and its undo record at the time choices were shown.
+struct ProfileIni {
+  std::filesystem::path path;
+  std::string stamp;
+  std::map<std::string, bool> choices;
+  bool can_undo = false;
+};
+
+[[nodiscard]] std::optional<ProfileIni>
+load_profile_ini(const std::filesystem::path &directory, const std::string &pack_id,
+                 const IniEditFile &file, std::string &error);
+
+// Caller serializes profile writers. Empty error means both writes succeeded.
+[[nodiscard]] bool save_profile_ini(const ProfileIni &preview, const std::string &pack_id,
+                                    int revision, const IniEditFile &file,
+                                    size_t &skipped, std::string &error);
+
+// Retract all owned edits, including required tweaks, under the same lock
+// and preview checks as save_profile_ini. Preserve changed and deleted keys.
+[[nodiscard]] bool undo_profile_ini(const ProfileIni &preview, const std::string &pack_id,
+                                    int revision, const IniEditFile &file,
+                                    size_t &skipped, std::string &error);
 
 // Parse one tweak's plain INI text into key/value edits. Blank lines and
 // ;/# comments are skipped; values use the same trailing-comment rule as the
@@ -170,6 +197,8 @@ merge_ini_edits(const std::vector<IniEditFile> &files);
 apply_ini_edits(const std::string &current_text, const MergedTarget &merged,
                 const std::vector<AppliedEdit> &prior_state = {});
 
+// Pass target_file for mixed history. Without it, ambiguous history is
+// returned unchanged. Both retract functions use this rule.
 // Retract one source's edits from INI text. source nullopt retracts
 // pack-author edits, otherwise the named mod's. A retracted key is restored
 // to its prior value (or its line removed when we added it); keys the user
@@ -178,7 +207,8 @@ apply_ini_edits(const std::string &current_text, const MergedTarget &merged,
 [[nodiscard]] RetractOutcome
 retract_ini_edits(const std::string &current_text,
                   const std::vector<AppliedEdit> &state,
-                  const std::optional<std::string> &source);
+                  const std::optional<std::string> &source,
+                  const std::string &target_file = {});
 
 // Retract one tweak's edits from INI text. Only state entries carrying that
 // tweak_id are touched; everything else (including entries without tweak
@@ -188,7 +218,8 @@ retract_ini_edits(const std::string &current_text,
 // remaining enabled writer.
 [[nodiscard]] RetractOutcome retract_ini_tweak(const std::string &current_text,
                                                const std::vector<AppliedEdit> &state,
-                                               const std::string &tweak_id);
+                                               const std::string &tweak_id,
+                                               const std::string &target_file = {});
 
 // JSON round-trip for persisting the AppliedEdit vector between sessions.
 // tweakId is omitted as null when absent; readers default a missing tweakId
