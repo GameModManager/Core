@@ -64,7 +64,7 @@ void WorkshopClient::load_dead_ids() {
 }
 
 std::optional<WorkshopItem> WorkshopClient::get_details(int64_t workshop_id) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::unique_lock<std::mutex> lock(mutex_);
 
   if (dead_ids_.count(workshop_id))
     return std::nullopt;
@@ -75,32 +75,39 @@ std::optional<WorkshopItem> WorkshopClient::get_details(int64_t workshop_id) {
     return it->second;
 
   // Check SQLite cache
-  auto cached = get_cached(workshop_id);
+  auto cached = get_cached_locked(workshop_id);
   if (cached) {
     cache_[workshop_id] = *cached;
     return cached;
   }
 
-  // Rate limit check
-  if (!can_request())
+  // Reserve the attempt before unlocking so parallel misses share the limit.
+  const double now = prune_requests_locked();
+  if (static_cast<int>(request_timestamps_.size()) >= rate_limit_)
+    return std::nullopt;
+  request_timestamps_.push_back(now);
+
+  lock.unlock();
+  auto item = fetch_from_steam(workshop_id);
+  if (!item)
     return std::nullopt;
 
-  // Fetch from Steam API
-  auto item = fetch_from_steam(workshop_id);
-  if (item) {
-    save_to_cache(*item);
-    cache_[workshop_id] = *item;
-    request_timestamps_.push_back(
-        std::chrono::duration<double>(
-            std::chrono::system_clock::now().time_since_epoch())
-            .count());
-    return item;
-  }
-
-  return std::nullopt;
+  lock.lock();
+  // A concurrent dead mark takes precedence over an in-flight response.
+  if (dead_ids_.count(workshop_id))
+    return std::nullopt;
+  save_to_cache(*item);
+  cache_[workshop_id] = *item;
+  return item;
 }
 
 std::optional<WorkshopItem> WorkshopClient::get_cached(int64_t workshop_id) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return get_cached_locked(workshop_id);
+}
+
+std::optional<WorkshopItem>
+WorkshopClient::get_cached_locked(int64_t workshop_id) const {
   sqlite3 *db = nullptr;
   if (sqlite3_open(db_path_.c_str(), &db) != SQLITE_OK)
     return std::nullopt;
@@ -272,18 +279,9 @@ std::vector<int64_t> WorkshopClient::dead_ids() const {
 
 std::pair<int, std::optional<double>> WorkshopClient::rate_limit_state() const {
   std::lock_guard<std::mutex> lock(mutex_);
-  double now =
-      std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch())
-          .count();
-
-  // Prune old timestamps
-  int count = 0;
+  prune_requests_locked();
+  const int count = static_cast<int>(request_timestamps_.size());
   std::optional<double> next_available;
-  for (double ts : request_timestamps_) {
-    if (ts > now - rate_window_)
-      count++;
-  }
-
   if (count >= rate_limit_ && !request_timestamps_.empty()) {
     double oldest =
         *std::min_element(request_timestamps_.begin(), request_timestamps_.end());
@@ -294,15 +292,19 @@ std::pair<int, std::optional<double>> WorkshopClient::rate_limit_state() const {
 }
 
 bool WorkshopClient::can_request() const {
-  auto [count, _] = rate_limit_state();
-  return count < rate_limit_;
+  std::lock_guard<std::mutex> lock(mutex_);
+  prune_requests_locked();
+  return static_cast<int>(request_timestamps_.size()) < rate_limit_;
 }
 
 void WorkshopClient::set_rate_limit(int limit, int window) {
   std::lock_guard<std::mutex> lock(mutex_);
   rate_limit_  = limit > 0 ? limit : rate_limit_;
   rate_window_ = window > 0 ? window : rate_window_;
-  // Prune timestamps that fall outside the new window.
+  prune_requests_locked();
+}
+
+double WorkshopClient::prune_requests_locked() const {
   double now =
       std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch())
           .count();
@@ -312,6 +314,7 @@ void WorkshopClient::set_rate_limit(int limit, int window) {
                                              return ts <= now - rate_window_;
                                            }),
                             request_timestamps_.end());
+  return now;
 }
 
 }  // namespace engine

@@ -11,6 +11,11 @@
 #include "engine/instance/instance_utils.h"
 #include "ui/main_window/main_window.h"
 
+namespace engine::profile {
+struct ModRename;
+struct ModRenamePlan;
+}
+
 namespace ui {
 
 namespace Executables {
@@ -138,7 +143,11 @@ public:
   // Applies a full entry set to the executables combo: replaces the combo
   // content, restores the previous selection and persists. Shared by the
   // popup dialog accept and the Full UI tab Save.
+  [[nodiscard]] bool apply_exec_entries_checked(const QVector<Executables::Entry> &entries);
   void apply_exec_entries(const QVector<Executables::Entry> &entries);
+  [[nodiscard]] bool prepare_output_rename(const engine::profile::ModRename &rename,
+                                            engine::profile::ModRenamePlan &plan) const;
+  void publish_exec_entries(const QVector<Executables::Entry> &entries);
   // Game-lock overlay
   void create_game_lock_overlay();
   void show_game_lock_overlay(const QString &binary_name, int64_t pid);

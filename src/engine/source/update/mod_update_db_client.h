@@ -85,11 +85,8 @@ struct ModUpdateIndex {
   std::unordered_map<std::int64_t, std::string> updated_by_id;
 };
 
-// Result of a poll: ok=true means we have a usable in-memory + on-disk
-// index (either freshly fetched or served from the cache). ok=false means
-// the fetch failed AND the cache was empty. last_error carries the network
-// reason; the UI can show it on hover (Debug panel "Network" tab already
-// shows the raw ring entry).
+// ok=true means a validated index is available in memory. Disk persistence
+// is best effort. last_error reports a failed fetch, validation or write.
 //
 // The `body` + `etag` fields are populated by fetch_index_impl when ok=true
 // and not_modified=false; the base class uses them to write through to
@@ -98,9 +95,7 @@ struct ModUpdateIndex {
 struct PollResult {
   bool ok = false;
   std::string last_error;
-  // True when we served the on-disk cache because the network fetch
-  // failed (or because If-None-Match returned 304, which is "still
-  // current" and counts as a no-op success).
+  // True when serving a validated memory or disk cache after failure or 304.
   bool from_cache = false;
   // True when the server returned 304 Not Modified. Distinct from
   // from_cache: a 304 means the on-disk cache is current, but a 5xx
@@ -141,6 +136,9 @@ public:
   [[nodiscard]] static std::string
   db_game_for(const std::string &gmm_game_id, const GameKnowledge *knowledge = nullptr);
 
+  // Snapshot plugin tags once at startup, before polling workers start.
+  void configure_games(const GameKnowledge &knowledge);
+
   // Pure compare (no I/O). See class header for the truth table.
   [[nodiscard]] static bool has_update(const ModUpdateIndex &index,
                                        std::int64_t file_id,
@@ -164,7 +162,7 @@ public:
 
   // Parse a per-game index JSON body. The DB shape is
   //   { "game": "SE", "updated": { "<id>": "<iso>" } }
-  // (loose shape: extra keys ignored; missing keys default to empty).
+  // Extra keys are ignored. The game must match and all entries must be valid.
   // Returns a populated ModUpdateIndex on success. On parse failure
   // returns a default-constructed one with `game` set to the
   // expected tag so the caller can still log/display.
@@ -179,18 +177,9 @@ public:
 
   // --- I/O ---
 
-  // Pull the per-game index. Uses If-None-Match (last etag stored on
-  // disk under <cache_dir>/etag) so an unchanged index 304s and we
-  // keep using the on-disk copy. On success, the in-memory state is
-  // refreshed and the on-disk index.json is rewritten.
-  //   - On network failure (offline, DNS, 5xx, timeout) AND empty cache
-  //     -> returns ok=false with last_error set.
-  //   - On network failure with a previous on-disk cache
-  //     -> returns ok=true, from_cache=true, last_error set.
-  //   - On 304 with a previous cache -> ok=true, not_modified=true,
-  //     from_cache=true, last_error empty (the silent-success path).
-  //   - On 200 with body -> parses, stores, returns ok=true.
-  // Never throws; callers run it on a worker.
+  // Send If-None-Match only for a validated memory or disk index. A 304
+  // reuses it. Network and validation failures fall back to it with
+  // last_error set, or return ok=false if no usable index exists.
   [[nodiscard]] PollResult fetch_index(const std::string &gmm_game_id);
 
   // Fetch the single shard slice containing file_id (floor(id/1000)).
@@ -219,6 +208,8 @@ public:
 
   // Process-wide singleton. Tests use set_instance() to inject a fake.
   [[nodiscard]] static ModUpdateDbClient &instance();
+  // Background tasks retain the selected client across singleton replacement.
+  [[nodiscard]] static std::shared_ptr<ModUpdateDbClient> shared_instance();
   static void set_instance(std::unique_ptr<ModUpdateDbClient> c);
 
   virtual ~ModUpdateDbClient() = default;
@@ -240,7 +231,7 @@ protected:
   struct GameState {
     ModUpdateIndex index;
     std::chrono::system_clock::time_point last_checked{};
-    std::string last_etag;  // saved for the next If-None-Match
+    std::mutex poll_mu;  // serializes polls independently for each game
     bool loaded = false;
   };
 
@@ -248,14 +239,12 @@ protected:
   // (fakes) can reuse the disk persistence without instantiating the
   // base's state.
   [[nodiscard]] static std::string load_disk_etag(const std::filesystem::path &dir);
-  static void save_disk_etag(const std::filesystem::path &dir, const std::string &etag);
   [[nodiscard]] static std::string load_disk_index(const std::filesystem::path &dir);
-  static void save_disk_index(const std::filesystem::path &dir,
-                              const std::string &body);
-  void apply_fetched_index(const std::string &gmm_game_id, const std::string &db_game,
-                           const std::string &body, const std::string &etag,
-                           bool from_cache);
+  [[nodiscard]] static bool save_disk_index(const std::filesystem::path &dir,
+                                            const std::string &body,
+                                            const std::string &etag);
 
+  GameKnowledge game_tags_;
   mutable std::mutex mu_;
   std::unordered_map<std::string, GameState> states_;
 };

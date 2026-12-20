@@ -9,6 +9,13 @@ namespace engine {
 
 class GameKnowledge;
 
+// An interrupted activation can leave either side of the swap in Mods.
+// Discovery and deployment must agree even before the next install runs.
+inline bool is_mod_scratch(const std::string &folder) {
+  return folder.starts_with(".gmm_") || folder.ends_with(".gmm_new") ||
+         folder.ends_with(".gmm_old");
+}
+
 struct ScannedMod {
   std::string folder_name;   // directory name on disk
   std::string display_name;  // from metadata, normalized (no priority prefix)
@@ -43,7 +50,7 @@ struct ScannedMod {
   bool validated = false;
   // Folder contains files hidden via .gmmhidden/.mohidden suffix.
   bool has_hidden_files = false;
-  // No real files outside meta.ini/metadata.xml (empty mod shell).
+  // Verified empty apart from root meta.ini/metadata.xml bookkeeping.
   bool is_empty = false;
   // Category IDs auto-assigned from Steam Workshop tags via the
   // workshop_tag_categories hook. Empty when no mapping is available.
@@ -62,6 +69,10 @@ struct ScannedMod {
   // in game_dir/mods/ while instance/mods/ only has a meta.ini stub.
   // Used by path resolution for mod info, file open, and file manager.
   std::filesystem::path content_dir;
+  // Neither proof of prior content for tracker seeding nor safe to prune.
+  bool content_unknown = false;
+  std::string xml_tags_csv;
+  bool has_native_name = false;
 };
 
 // Generic mod scanner - reads ALL game-specific config from GameKnowledge.
@@ -69,6 +80,12 @@ struct ScannedMod {
 // Each game plugin tells the engine how to discover and parse its mods.
 class ModScanner {
 public:
+  static int64_t workshop_id(const GameKnowledge &knowledge, const std::string &game_id,
+                             const std::string &folder);
+  static std::vector<int> workshop_categories(const GameKnowledge &knowledge,
+                                              const std::string &game_id,
+                                              const std::string &tags_csv);
+
   // Scan a game's mods directory using settings from GameKnowledge.
   // game_id is used to look up hooks in knowledge.
   // Mods-dir resolution goes through resolve_game_mods_dir: the per-instance

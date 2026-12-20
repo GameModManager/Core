@@ -22,14 +22,19 @@
 #include "platform/platform.h"
 #include "test_platform.h"
 #include "ui/controllers/settings_controller.h"
+#include "ui/controllers/tab_mode_controller.h"
 #include "ui/main_window/main_window.h"
 #include "ui/settings/settings.h"
+#include "ui/widgets/instance_switcher_content_widget.h"
 #include "ui/widgets/task_dialog.h"
 
 #include <QApplication>
 #include <QCommandLinkButton>
 #include <QCoreApplication>
 #include <QElapsedTimer>
+#include <QListWidget>
+#include <QMessageBox>
+#include <QScopeGuard>
 #include <QThread>
 #include <QTimer>
 
@@ -346,7 +351,45 @@ TEST_CASE("with restart-on-switch off an identical switch stays live", "[ui]") {
     relaunched = args;
   });
 
-  CHECK(w.settings_controller()->switch_to_instance("instB"));
+  auto *tabs = w.findChild<ui::TabModeController *>();
+  REQUIRE(tabs);
+  const bool previous_mode = Settings::instance().full_ui_mode();
+  const auto restore_mode = qScopeGuard([previous_mode] {
+    Settings::instance().set_full_ui_mode(previous_mode);
+  });
+  Settings::instance().set_full_ui_mode(true);
+  tabs->route_instance_switcher();
+  auto *switcher = w.findChild<ui::InstanceSwitcherContentWidget *>();
+  REQUIRE(switcher);
+  REQUIRE(switcher->selected_instance() == QStringLiteral("instA"));
+
+  REQUIRE(w.settings_controller()->switch_to_instance("instB"));
+
+  // Select B without clicking it (a click would close the tab). Delete must
+  // consult the running window even before the queued tab refresh runs.
+  auto *list = switcher->findChild<QListWidget *>();
+  REQUIRE(list);
+  for (int i = 0; i < list->count(); ++i) {
+    if (list->item(i)->data(Qt::UserRole).toString() == QStringLiteral("instB")) {
+      list->setCurrentRow(i);
+      break;
+    }
+  }
+  REQUIRE(switcher->selected_instance() == QStringLiteral("instB"));
+  QString refusal;
+  QTimer dismiss;
+  QObject::connect(&dismiss, &QTimer::timeout, [&] {
+    auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+    if (auto *box = qobject_cast<QMessageBox *>(dialog))
+      refusal = box->text();
+    if (dialog)
+      dialog->reject();
+  });
+  dismiss.start(0);
+  switcher->delete_selected();
+  dismiss.stop();
+  CHECK(refusal == QStringLiteral("The active instance cannot be deleted."));
+  CHECK(fs::exists(b.instance_root / "instance.toml"));
 
   // No relaunch was requested - the live path ran instead.
   CHECK_FALSE(relaunched.has_value());

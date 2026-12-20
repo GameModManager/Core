@@ -1,6 +1,9 @@
 #include "engine/backup/backup_service.h"
 
 #include "engine/profile/safe_write_file.h"
+#include "engine/game/registry/game_knowledge.h"
+#include "engine/modpack/gmmpack/sha256.h"
+#include "engine/util/fs_utils.h"
 #include "platform/platform.h"
 
 #include <algorithm>
@@ -9,6 +12,8 @@
 #include <ctime>
 #include <fstream>
 #include <iterator>
+#include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -579,7 +584,7 @@ namespace {
 
   fs::path next_backup(const fs::path &mod_dir, fs::path *staging,
                        std::error_code &ec) {
-    for (std::size_t index = 1;; ++index) {
+    for (std::size_t index = 1; index <= 10000; ++index) {
       auto target = mod_dir;
       target += "_backup";
       if (index > 1)
@@ -606,11 +611,96 @@ namespace {
             return {};
           continue;
         }
+        // Another writer may have published between the first probe
+        // and our reservation, freeing the staging name in the process.
+        if (!vacant(target, ec)) {
+          std::error_code cleanup;
+          fs::remove(scratch, cleanup);
+          if (!ec)
+            ec = cleanup;
+          if (ec)
+            return {};
+          continue;
+        }
         *staging = std::move(scratch);
       }
       return target;
     }
+    ec = std::make_error_code(std::errc::file_exists);
+    return {};
   }
+
+  bool valid_marker(const std::string &file) {
+    return !file.empty() && file != "." && file != ".." &&
+           file.find_first_of("/\\:") == std::string::npos &&
+           file.find('\0') == std::string::npos;
+  }
+
+  // An ordinary sentinel (including an empty one) belongs to the source.
+  // Only this exact payload is ours to consume when promoting a backup.
+  const std::string kEnabledBackup = "GameModManager: enabled before backup v1\n";
+
+  bool synthetic_marker(const fs::path &path, std::error_code &ec) {
+    if (vacant(path, ec) || ec)
+      return false;
+    if (!fs::is_regular_file(fs::symlink_status(path, ec))) {
+      if (!ec)
+        ec = std::make_error_code(std::errc::invalid_argument);
+      return false;
+    }
+    if (fs::file_size(path, ec) != kEnabledBackup.size() || ec)
+      return false;
+    std::ifstream in(path, std::ios::binary);
+    std::string bytes(kEnabledBackup.size(), ' ');
+    if (!in.read(bytes.data(), bytes.size()))
+      ec = std::make_error_code(std::errc::io_error);
+    return !ec && bytes == kEnabledBackup;
+  }
+
+  // A copied root can be read-only. Never chmod a replacement directory
+  // or follow a link, and drop temporary access before any lengthy recheck.
+  class MarkerAccess {
+  public:
+    MarkerAccess(const fs::path &root, const DirectoryMatch &matches)
+        : root_(root), matches_(matches) {}
+
+    bool grant(fs::perms needed, std::error_code &ec) {
+      const auto status = fs::symlink_status(root_, ec);
+      if (ec || !fs::is_directory(status) || !matches_(root_) ||
+          status.permissions() == fs::perms::unknown)
+        return false;
+      if ((status.permissions() & needed) == needed)
+        return true;
+      fs::permissions(root_, status.permissions() | needed,
+                      fs::perm_options::replace | fs::perm_options::nofollow, ec);
+      if (ec)
+        return false;
+      if (!original_)
+        original_ = status.permissions();
+      return matches_(root_);
+    }
+
+    bool reset() {
+      if (!original_)
+        return true;
+      if (!matches_(root_))
+        return false;
+      std::error_code ec;
+      fs::permissions(root_, *original_,
+                      fs::perm_options::replace | fs::perm_options::nofollow, ec);
+      if (ec)
+        return false;
+      original_.reset();
+      return true;
+    }
+
+    ~MarkerAccess() { reset(); }
+
+  private:
+    const fs::path &root_;
+    const DirectoryMatch &matches_;
+    std::optional<fs::perms> original_;
+  };
 
   struct BackupDirectory {
     fs::path path;
@@ -634,6 +724,10 @@ namespace {
             return;
           continue;
         }
+      } else if (fs::is_symlink(status)) {
+        fs::copy_symlink(path, dest, ec);
+        if (!ec)
+          continue;
       } else if (fs::is_regular_file(status)) {
         if (fs::copy_file(path, dest, ec))
           continue;
@@ -654,17 +748,27 @@ std::filesystem::path generate_backup_name(const std::filesystem::path &mod_dir)
 }
 
 ModBackupResult create_mod_backup(const std::filesystem::path &mod_dir) {
+  return create_mod_backup(mod_dir, kDefaultDisableMechanism);
+}
+
+ModBackupResult create_mod_backup(const fs::path &mod_dir,
+                                  const std::string &disable_file) {
   ModBackupResult result;
   std::error_code ec;
   const auto filename = mod_dir.filename().u8string();
   const std::string name(filename.begin(), filename.end());
   const auto source = fs::symlink_status(mod_dir, ec);
   if (name.empty() || name == "." || name == ".." || name.starts_with(".gmm_") ||
+      name.find('\0') != std::string::npos ||
       !restored_mod_name(name).empty() || ec || !fs::is_directory(source)) {
     result.error = ec ? ec.message() : "invalid mod folder for backup";
     return result;
   }
 
+  if (!valid_marker(disable_file)) {
+    result.error = "invalid disable sentinel";
+    return result;
+  }
   fs::path staging;
   const auto target = next_backup(mod_dir, &staging, ec);
   if (ec) {
@@ -677,6 +781,14 @@ ModBackupResult create_mod_backup(const std::filesystem::path &mod_dir) {
   fs::permissions(staging, fs::perms::owner_all, ec);
   if (!ec)
     copy_mod_tree(mod_dir, staging, directories, ec);
+  const auto marker = staging / disable_file;
+  if (!ec && synthetic_marker(marker, ec))
+    ec = std::make_error_code(std::errc::file_exists);
+  if (!ec && vacant(marker, ec) &&
+      write_exclusive_file(marker, kEnabledBackup,
+                           fs::perms::owner_read | fs::perms::owner_write) !=
+          ExclusiveWriteResult::Written)
+    ec = std::make_error_code(std::errc::io_error);
   constexpr auto access =
       fs::perms::owner_all | fs::perms::group_all | fs::perms::others_all;
   auto finalized = directories.end();
@@ -735,28 +847,235 @@ std::string restored_mod_name(const std::string &backup_name) {
 ModBackupResult restore_mod_backup(const std::filesystem::path &mods_dir,
                                    const std::filesystem::path &backup_dir,
                                    const std::string &restored_name) {
+  return restore_mod_backup(mods_dir, backup_dir, restored_name, kDefaultDisableMechanism);
+}
+
+fs::path install_backup_root(const fs::path &mods_dir) {
+  std::error_code ec;
+  if (mods_dir.empty())
+    return {};
+  auto root = fs::canonical(mods_dir, ec);
+  if (ec || root == root.root_path() || !fs::is_directory(root, ec))
+    return {};
+  root += ".backups";
+  return root;
+}
+
+namespace {
+  bool install_backup_name(const fs::path &path, const std::string &mod_name) {
+    const auto file = path_to_utf8(path.filename());
+    // InstallStage emits the bare suffix, then 1, 2, ... without leading zeros.
+    return !mod_name.empty() && restored_mod_name(file) == mod_name &&
+           sanitize_mod_folder(mod_name) == mod_name &&
+           !file.starts_with(mod_name + "_backup0");
+  }
+
+  struct RestoreEntry {
+    fs::file_type type;
+    fs::path::string_type link;
+    std::string chunks;
+    bool operator==(const RestoreEntry &) const = default;
+  };
+
+  using RestoreTree = std::map<fs::path, RestoreEntry>;
+  enum class Capture { Mod, InstallBackup, InspectForPicker };
+
+  // Compare names relative to the root so parking it does not change the
+  // snapshot. Record raw link text, never the contents of a link's referent.
+  std::optional<RestoreTree> capture_tree(const fs::path &root,
+                                          const DirectoryMatch &matches,
+                                          Capture kind = Capture::Mod) {
+    if (!matches || !matches(root))
+      return std::nullopt;
+    RestoreTree tree;
+    std::error_code ec;
+    std::vector<uint8_t> buffer;
+    fs::recursive_directory_iterator it(root, ec), end;
+    for (; !ec && it != end; it.increment(ec)) {
+      const auto &path = it->path();
+      const auto status = it->symlink_status(ec);
+      if (ec)
+        return std::nullopt;
+      RestoreEntry entry;
+      entry.type = status.type();
+      if (fs::is_symlink(status)) {
+        // InstallStage accepts only ordinary files and directories.
+        if (kind != Capture::Mod)
+          return std::nullopt;
+        it.disable_recursion_pending();
+        entry.link = fs::read_symlink(path, ec).native();
+        if (ec)
+          return std::nullopt;
+      } else if (fs::is_directory(status)) {
+        // Reject directory reparse points reported as ordinary directories.
+        if (!pin_directory(path))
+          return std::nullopt;
+      } else if (fs::is_regular_file(status)) {
+        std::ifstream in(path, std::ios::binary);
+        if (!in)
+          return std::nullopt;
+        if (kind == Capture::InspectForPicker)
+          continue;
+        if (buffer.empty())
+          buffer.resize(256 * 1024);
+        while (in) {
+          in.read(reinterpret_cast<char *>(buffer.data()), buffer.size());
+          if (in.gcount() > 0)
+            entry.chunks += gmmpack::sha256_hex(buffer.data(), in.gcount());
+        }
+        if (in.bad() || !in.eof())
+          return std::nullopt;
+      } else {
+        return std::nullopt;
+      }
+      if (kind != Capture::InspectForPicker)
+        tree.emplace(path.lexically_relative(root), std::move(entry));
+    }
+    if (ec || !matches(root))
+      return std::nullopt;
+    return tree;
+  }
+}  // namespace
+
+std::vector<InstallBackup> list_install_backups(const fs::path &mods_dir,
+                                                const std::string &mod_name) {
+  const auto root = install_backup_root(mods_dir);
+  if (root.empty())
+    return {};
+  const auto matches_root = pin_directory(root);
+  if (!matches_root)
+    return {};
+  std::vector<InstallBackup> backups;
+  std::error_code ec;
+  for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+    const auto path = it->path();
+    if (!install_backup_name(path, mod_name))
+      continue;
+    const auto matches = pin_directory(path);
+    if (!matches_root(root) || !capture_tree(path, matches, Capture::InspectForPicker))
+      continue;
+    backups.push_back({path, [root, path, matches_root, matches] {
+                         return matches_root(root) && matches(path);
+                       }});
+  }
+  if (ec || !matches_root(root))
+    return {};
+  std::sort(backups.begin(), backups.end(), [](const auto &a, const auto &b) {
+    // The common prefix makes length followed by lexical order numeric.
+    const auto &x = a.path.native();
+    const auto &y = b.path.native();
+    return x.size() == y.size() ? x < y : x.size() < y.size();
+  });
+  return backups;
+}
+
+ModBackupResult restore_mod_backup(const fs::path &mods_dir, const fs::path &backup_dir,
+                                   const std::string &restored_name,
+                                   const std::string &disable_file) {
+  return restore_mod_backup(mods_dir, backup_dir, restored_name, disable_file,
+                            [] { return true; });
+}
+
+ModBackupResult restore_mod_backup(const fs::path &mods_dir, const fs::path &backup_dir,
+                                   const std::string &restored_name,
+                                   const std::string &disable_file,
+                                   const std::function<bool()> &confirm_overwrite) {
   namespace fs = std::filesystem;
   ModBackupResult result;
   std::error_code ec;
-  const fs::path name(restored_name);
-  if (name.empty() || name != name.filename() || name == "." || name == "..") {
+  const auto name = path_from_utf8(restored_name);
+  const bool install = backup_dir != mods_dir / backup_dir.filename();
+  if (name.empty() || name != name.filename() || name == "." || name == ".." ||
+      restored_name.find('\0') != std::string::npos ||
+      restored_mod_name(path_to_utf8(backup_dir.filename())) != restored_name) {
     result.error = "this is not a backup directory";
     return result;
   }
-  // A link to the current mod would become dangling when the old tree is
-  // removed. Only promote an actual directory.
-  if (!fs::is_directory(fs::symlink_status(backup_dir, ec))) {
+  const auto root = backup_dir.parent_path();
+  DirectoryMatch root_matches;
+  DirectoryMatch mods_matches;
+  fs::path canonical_mods;
+  if (install)
+    canonical_mods = fs::canonical(mods_dir, ec);
+  if (install && (ec || root.empty() || root != install_backup_root(mods_dir) ||
+                  !install_backup_name(backup_dir, restored_name) ||
+                  !(mods_matches = pin_directory(canonical_mods)) ||
+                  !(root_matches = pin_directory(root)))) {
+    result.error = "this is not an install backup directory";
+    return result;
+  }
+  // Pin both ends of a cross-directory restore. A redirect of the configured
+  // mods root during confirmation must not change the authorized sibling.
+  const auto root_intact = [&] {
+    return !install || (root_matches(root) && mods_matches(canonical_mods) &&
+                        root == install_backup_root(mods_dir));
+  };
+  const auto backup_matches = pin_directory(backup_dir);
+  std::optional<RestoreTree> selected;
+  if (!backup_matches ||
+      (install && !(selected = capture_tree(backup_dir, backup_matches,
+                                            Capture::InstallBackup)))) {
     result.error = "the backup is not an accessible directory";
     return result;
   }
+  const auto backup_intact = [&](const fs::path &path) {
+    return root_intact() && backup_matches(path) &&
+           (!install || capture_tree(path, backup_matches, Capture::InstallBackup) == selected);
+  };
+  if (!valid_marker(disable_file)) {
+    result.error = "invalid disable sentinel";
+    return result;
+  }
+  // Only Create Backup writes a synthetic sentinel. Keep Backup copies
+  // user data verbatim, even if a real marker happens to contain our text.
+  bool enable = !install && synthetic_marker(backup_dir / disable_file, ec);
+  if (ec == std::errc::permission_denied) {
+    // A readable directory can also lack search permission. Inspect it
+    // without holding elevated access across the confirmation dialog.
+    MarkerAccess access(backup_dir, backup_matches);
+    if (!access.grant(fs::perms::owner_exec, ec)) {
+      result.error = "Cannot inspect the backup disable marker";
+      return result;
+    }
+    enable = synthetic_marker(backup_dir / disable_file, ec);
+    if (!access.reset()) {
+      result.error = "Cannot restore the backup directory permissions";
+      return result;
+    }
+  }
+  if (ec) {
+    result.error = ec.message();
+    return result;
+  }
   const auto target = mods_dir / name;
-  const auto status = fs::symlink_status(target, ec);
   fs::path staging;
   fs::path original;
-  if (status.type() != fs::file_type::not_found) {
-    if (!fs::is_directory(status)) {
-      result.error = "cannot replace \"" + target.string() + "\": " +
-                     (ec ? ec.message() : "not a directory");
+  DirectoryMatch matches;
+  DirectoryMatch staging_matches;
+  std::optional<RestoreTree> approved;
+  auto rollback = [&] {
+    if (original.empty())
+      return;
+    if (!staging_matches(staging) || rename_no_replace(original, target)) {
+      result.error += ". Could not roll back from " + original.string() +
+                      " to " + target.string();
+    } else {
+      fs::remove(staging, ec);
+    }
+  };
+  if (!vacant(target, ec)) {
+    matches = pin_directory(target);
+    if (!matches || !(approved = capture_tree(target, matches))) {
+      result.error = "Cannot verify the existing mod at " + target.string();
+      return result;
+    }
+    if (!confirm_overwrite || !confirm_overwrite()) {
+      result.error = "Restore cancelled";
+      return result;
+    }
+
+    if (!root_intact()) {
+      result.error = "Mod or backup directory changed before restore";
       return result;
     }
 
@@ -771,34 +1090,82 @@ ModBackupResult restore_mod_backup(const std::filesystem::path &mods_dir,
         return result;
       }
     }
+    staging_matches = pin_directory(staging);
+    if (!staging_matches || !backup_intact(backup_dir) ||
+        capture_tree(target, matches) != approved || !staging_matches(staging)) {
+      result.error = "Mod or backup changed before restore: " + target.string();
+      if (staging_matches && staging_matches(staging))
+        fs::remove(staging, ec);
+      return result;
+    }
     original = staging / name;
     ec = rename_no_replace(target, original);
     if (ec) {
       result.error = "failed to stage mod \"" + restored_name + "\": " + ec.message();
       // Never recursively clean up after an uncertain rename.
-      if (!fs::remove(staging, ec) && ec)
+      if (!staging_matches(staging) || (!fs::remove(staging, ec) && ec))
         result.error += ". Check for the original at " + original.string();
       return result;
     }
   }
 
+  const auto original_unchanged = [&] {
+    return original.empty() || (staging_matches(staging) &&
+                                capture_tree(original, matches) == approved);
+  };
+  if (!original_unchanged() || !root_intact() || !backup_matches(backup_dir)) {
+    result.error = "Mod or backup changed during restore: " + target.string();
+    rollback();
+    return result;
+  }
   ec = rename_no_replace(backup_dir, target);
   if (ec) {
-    result.error = "failed to rename \"" + backup_dir.string() + "\" to \"" +
-                   target.string() + "\": " + ec.message();
-    if (!original.empty()) {
-      if (!rename_no_replace(original, target)) {
-        fs::remove(staging, ec);
-        return result;
-      }
-      result.error += ". Could not roll back. Recover the original from " +
-                      original.string();
+    result.error = "Failed to restore " + target.string() + ": " + ec.message();
+    rollback();
+    return result;
+  }
+
+  // Check again after promotion, while the backup's enablement marker is
+  // still intact and both moves can be reversed without replacing anything.
+  if (!backup_intact(target) || !original_unchanged() || !backup_matches(target)) {
+    result.error = "Mod or backup changed during restore: " + target.string();
+  } else if (enable) {
+    const auto marker = target / disable_file;
+    constexpr auto needed = fs::perms::owner_write | fs::perms::owner_exec;
+    MarkerAccess access(target, backup_matches);
+    const bool removed = access.grant(needed, ec) && synthetic_marker(marker, ec) &&
+                         backup_matches(target) && fs::remove(marker, ec);
+    if (!removed)
+      result.error = "Failed to enable " + target.string() +
+                     (ec ? ": " + ec.message() : ": disable marker changed");
+    if (!access.reset())
+      result.error += " Cannot restore the backup directory permissions.";
+
+    // Recheck the parked contents with the original permissions back in
+    // force. If we must unwind, put back only the marker we removed.
+    if (removed && (!result.error.empty() || !original_unchanged() ||
+                    !backup_matches(target))) {
+      if (result.error.empty())
+        result.error = "Mod or backup changed during cleanup: " + target.string();
+      if (!access.grant(needed, ec) ||
+          write_exclusive_file(marker, kEnabledBackup,
+                               fs::perms::owner_read | fs::perms::owner_write) !=
+              ExclusiveWriteResult::Written)
+        result.error += ". Could not restore the backup disable marker";
+      if (!access.reset())
+        result.error += ". Could not restore the backup directory permissions";
     }
+  }
+  if (!result.error.empty()) {
+    if (!root_intact() || !backup_matches(target) || rename_no_replace(target, backup_dir))
+      result.error += ". Cannot return " + target.string() + " to " + backup_dir.string();
+    rollback();
     return result;
   }
 
   // The backup has been consumed. Cleanup failure cannot undo the restore.
   if (!original.empty()) {
+    matches = {};
     fs::remove_all(original, ec);
     if (!ec)
       fs::remove(staging, ec);

@@ -14,7 +14,10 @@ void RequirementsRegistry::register_requirements(const std::string &plugin_path,
                                                  void *user_data) {
   if (!fn)
     return;
-  entries_.push_back({fn, user_data, plugin_path});
+  {
+    std::lock_guard lock(mutex_);
+    entries_.push_back({fn, user_data, plugin_path});
+  }
   Logger::instance().debug("Registered requirements provider (plugin=" + plugin_path +
                            ")");
 }
@@ -23,11 +26,27 @@ std::vector<UnmetRequirement>
 RequirementsRegistry::check_requirements(const std::vector<PluginInfo> &plugins) const {
   std::vector<UnmetRequirement> unmet;
 
-  for (const auto &entry : entries_) {
-    size_t count               = 0;
-    GmmPluginRequirement *reqs = entry.fn(&count, entry.user_data);
-    if (!reqs)
+  PluginCallbackScope call;
+  std::vector<Entry> providers;
+  {
+    std::lock_guard lock(mutex_);
+    providers = entries_;
+  }
+  for (const auto &entry : providers) {
+    size_t count = 0;
+    GmmPluginRequirement *reqs = nullptr;
+    try {
+      reqs = entry.fn(&count, entry.user_data);
+    } catch (...) {
+      Logger::instance().warn("RequirementsRegistry: provider threw (plugin=" +
+                              entry.plugin_path + ")");
       continue;
+    }
+    if (!reqs) {
+      if (count != 0)
+        unmet.push_back({entry.plugin_path, "", "", "Missing requirement array"});
+      continue;
+    }
 
     for (size_t i = 0; i < count; ++i) {
       const GmmPluginRequirement &r = reqs[i];
@@ -35,14 +54,14 @@ RequirementsRegistry::check_requirements(const std::vector<PluginInfo> &plugins)
       std::string name              = r.name ? r.name : "";
       std::string message           = r.message ? r.message : "";
 
-      if (!is_requirement_met(type, name, plugins)) {
-        UnmetRequirement u;
-        u.plugin_path = entry.plugin_path;
-        u.type        = type;
-        u.name        = name;
-        u.message     = message;
-        unmet.push_back(std::move(u));
+      if (type != "plugin" && type != "game" && type != "diagnose") {
+        message = "Unknown requirement type '" + type + "'";
+      } else if (name.empty()) {
+        message = "Missing name for " + type + " requirement";
+      } else if (is_requirement_met(type, name, plugins)) {
+        continue;
       }
+      unmet.push_back({entry.plugin_path, type, name, message});
     }
     // The plugin owns the returned array; the engine only copied the
     // strings into the UnmetRequirement structs above.
@@ -52,6 +71,7 @@ RequirementsRegistry::check_requirements(const std::vector<PluginInfo> &plugins)
 }
 
 void RequirementsRegistry::clear_plugin(const std::string &plugin_path) {
+  std::lock_guard lock(mutex_);
   for (size_t i = 0; i < entries_.size();) {
     if (entries_[i].plugin_path == plugin_path) {
       entries_.erase(entries_.begin() + i);
@@ -62,17 +82,13 @@ void RequirementsRegistry::clear_plugin(const std::string &plugin_path) {
 }
 
 void RequirementsRegistry::clear() {
+  std::lock_guard lock(mutex_);
   entries_.clear();
 }
 
 bool RequirementsRegistry::is_requirement_met(const std::string &type,
                                               const std::string &name,
                                               const std::vector<PluginInfo> &plugins) {
-  if (name.empty()) {
-    // No specific target named: nothing to verify, treat as satisfied.
-    return true;
-  }
-
   if (type == "plugin") {
     for (const auto &p : plugins) {
       if (p.plugin_name == name || p.game_id == name || p.game_display_name == name) {
@@ -104,8 +120,7 @@ bool RequirementsRegistry::is_requirement_met(const std::string &type,
     return false;
   }
 
-  // Unknown requirement type: cannot evaluate, so do not flag as unmet.
-  return true;
+  return false;
 }
 
 }  // namespace engine

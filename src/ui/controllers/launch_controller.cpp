@@ -40,6 +40,8 @@
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
+#include "engine/profile/profile.h"
+#include "engine/profile/profile_creation.h"
 #include <iterator>
 #include <sstream>
 #include <thread>
@@ -758,59 +760,7 @@ void LaunchController::launch_with_executable(
 }
 
 void LaunchController::flush_deferred_disable_queue() {
-  if (w_->deferred_disable_queue_.empty())
-    return;
-  if (!w_->knowledge_ || w_->current_game_id_.empty() || w_->current_game_dir_.empty())
-    return;
-
-  auto mods_subpath = w_->knowledge_->get(w_->current_game_id_, "mods_subpath", "");
-  if (mods_subpath.empty()) {
-    engine::Logger::instance().warn(
-        "Cannot flush deferred disable queue: mods_subpath is empty");
-    w_->deferred_disable_queue_.clear();
-    return;
-  }
-
-  engine::Logger::instance().debug("Flushing " +
-                                   std::to_string(w_->deferred_disable_queue_.size()) +
-                                   " deferred disable/enable operations before launch");
-
-  // Apply the queued toggles (latest state per mod wins - already deduplicated
-  // by sync_mod_enable_state / switch_profile). The deploy worker starts only
-  // after this returns, so it reads the reconciled on-disk sentinels.
-  for (const auto &op : w_->deferred_disable_queue_) {
-    auto mod_folder = w_->resolve_mod_folder(op.mod_id, mods_subpath, op.content_dir);
-    std::string reason;
-    const bool ok =
-        op.enabled
-            ? engine::ModScanner::enable_mod(*w_->knowledge_, w_->current_game_id_,
-                                             mod_folder, &reason)
-            : engine::ModScanner::disable_mod(*w_->knowledge_, w_->current_game_id_,
-                                              mod_folder, &reason);
-    if (ok || reason.empty()) {
-      // ok, or the sentinel was already in the requested state - a false
-      // return with no reason, so it is not worth a warning.
-      w_->mod_model_->set_toggle_error(QString::fromStdString(op.mod_id), QString());
-      if (!ok)
-        engine::Logger::instance().debug("Deferred toggle: '" + op.mod_id +
-                                         "' had no sentinel to remove in " +
-                                         mod_folder.string());
-    } else {
-      // A sentinel that fails to write here ships to the deploy worker as a
-      // mod that is still active, which is the state the queue asked to undo.
-      engine::Logger::instance().warn("Deferred toggle: " + reason + " for '" +
-                                      op.mod_id +
-                                      "' - the mod is still active on disk");
-      w_->mod_model_->set_toggle_error(
-          QString::fromStdString(op.mod_id),
-          ui::toggle_badge_reason(
-              engine::game_native_disable_for(*w_->knowledge_, w_->current_game_id_),
-              reason));
-    }
-  }
-
-  w_->deferred_disable_queue_.clear();
-  engine::Logger::instance().debug("Deferred disable queue flushed");
+  w_->queue_->flush_before_launch();
 }
 
 void LaunchController::on_deploy_progress(int files_done, int files_total) {
@@ -859,13 +809,25 @@ void LaunchController::on_launch_params_prepared(engine::LaunchParams lparams) {
   // the instance profile) right before launch. No-op for games without
   // plugin support (no localappdata_folder hook).
   trace.begin_stage("launch", "Sync plugin order");
-  engine::PluginDb::Database::write_plugins_txt_for_launch(
+  std::string plugin_error;
+  const bool synced = engine::PluginDb::Database::write_plugins_txt_for_launch(
       w_->current_game_dir_, w_->current_instance_root_, w_->current_game_id_,
       lparams.steam_appid, w_->knowledge_ ? *w_->knowledge_ : engine::GameKnowledge(),
       w_->platform_,
       w_->active_profile_ ? w_->active_profile_->name()
-                          : engine::PluginDb::Database::kDefaultProfile);
-  trace.end_stage("launch", true, "Plugin order synced");
+                          : engine::PluginDb::Database::kDefaultProfile,
+      &plugin_error);
+  if (!synced && !plugin_error.empty()) {
+    engine::Logger::instance().error("Launch blocked: " + plugin_error);
+    trace.end_flow("launch", false, plugin_error);
+    w_->output_mod_dir_.clear();
+    hide_game_lock_overlay();
+    w_->had_lock_overlay_ = false;
+    ui::report_error(tr("Launch blocked"), w_, QString::fromStdString(plugin_error));
+    return;
+  }
+  trace.end_stage("launch", true,
+                  synced ? "Plugin order synced" : "No plugin list required");
 
   // Output-to-mod: capture into a per-launch scratch dir, relay on exit.
   // Empty output_mod_dir_ = default Overwrite capture (toolbar shortcuts).
@@ -1075,12 +1037,12 @@ void LaunchController::check_running_process() {
               ? exit_code_from_status(supervisor_status)
               : reap_supervisor(static_cast<pid_t>(w_->running_process_pid_));
       log_game_session_end(supervisor_exit, w_->cache_dir_path(), w_->launch_time_);
+      w_->running_process_pid_ = -1;
       w_->queue_->flush_pending_changes();
       hide_game_lock_overlay();
       trace.end_stage("launch", true, "Game exited");
       trace.end_flow("launch", true, "Game session finished");
       engine::cgroup_remove({w_->cgroup_path_});
-      w_->running_process_pid_ = -1;
       w_->cgroup_path_.clear();
       if (w_->process_watch_timer_)
         w_->process_watch_timer_->stop();
@@ -1163,11 +1125,11 @@ void LaunchController::check_running_process() {
                                      ") failed: " + std::strerror(errno));
   }
 
+  w_->running_process_pid_ = -1;
   w_->queue_->flush_pending_changes();
   hide_game_lock_overlay();
   trace.end_stage("launch", true, "Game exited");
   trace.end_flow("launch", true, "Game session finished");
-  w_->running_process_pid_ = -1;
   w_->cgroup_path_.clear();
   if (w_->process_watch_timer_)
     w_->process_watch_timer_->stop();
@@ -1705,6 +1667,67 @@ QVector<QPair<QString, QString>> LaunchController::output_mod_list() const {
 }
 
 void LaunchController::apply_exec_entries(const QVector<Executables::Entry> &entries) {
+  (void)apply_exec_entries_checked(entries);
+}
+
+// Update only saved output references. Rebuilding the array from the combo
+// would discard entries not currently displayed and unrecognized fields.
+bool LaunchController::prepare_output_rename(const engine::profile::ModRename &rename,
+                                             engine::profile::ModRenamePlan &plan) const {
+  namespace fs = std::filesystem;
+  const auto path = w_->current_instance_root_ / "instance.toml";
+  std::error_code ec;
+  const auto status = fs::symlink_status(path, ec);
+  if (status.type() == fs::file_type::not_found)
+    return true;
+  if (ec || !fs::is_regular_file(status))
+    return false;
+  const auto size = fs::file_size(path, ec);
+  if (ec || size > 16 * 1024 * 1024)
+    return false;
+  std::ifstream input(path, std::ios::binary);
+  std::string bytes(size, '\0');
+  if (!input.read(bytes.data(), static_cast<std::streamsize>(size)) ||
+      input.peek() != std::char_traits<char>::eof() || input.bad())
+    return false;
+  auto table = engine::parse_instance_toml_content(bytes);
+  if (!table)
+    return false;
+  auto *entries = (*table)["executables"].as_array();
+  if (!entries)
+    return !table->contains("executables");
+  bool changed = false;
+  for (auto &entry : *entries) {
+    auto *item = entry.as_table();
+    if (!item)
+      continue;
+    const auto output = (*item)["mod"].value<std::string>();
+    if (!output)
+      continue;
+    const auto match = rename.match(*output);
+    if (match == engine::profile::ModRename::Match::Conflict)
+      return false;
+    if (match == engine::profile::ModRename::Match::Source) {
+      item->insert_or_assign("mod", rename.to);
+      changed = true;
+    }
+  }
+  if (changed) {
+    std::fstream writable(path, std::ios::in | std::ios::out | std::ios::binary);
+    auto after = engine::serialize_instance_toml(*table);
+    if (!writable || after.empty() || !engine::parse_instance_toml_content(after))
+      return false;
+    plan.edits.push_back({path, std::move(bytes), std::move(after)});
+  }
+  return true;
+}
+
+bool LaunchController::apply_exec_entries_checked(const QVector<Executables::Entry> &entries) {
+  publish_exec_entries(entries);
+  return save_executables();
+}
+
+void LaunchController::publish_exec_entries(const QVector<Executables::Entry> &entries) {
   // Replace the entire combo content, then re-apply the selection the user
   // had before opening the editor. Editing must not move the combo to the
   // first or last entry - the selection follows the user until app close.
@@ -1716,7 +1739,6 @@ void LaunchController::apply_exec_entries(const QVector<Executables::Entry> &ent
   }
   if (!prev_selection.isEmpty())
     bar->select_executable(prev_selection);
-  save_executables();
 }
 
 void LaunchController::create_game_lock_overlay() {
@@ -1905,9 +1927,7 @@ void LaunchController::create_game_lock_overlay() {
 void LaunchController::show_game_lock_overlay(const QString &binary_name, int64_t pid) {
   w_->locked_pid_       = pid;
   w_->had_lock_overlay_ = true;
-  w_->pending_changes_.clear();
-  if (w_->pending_queue_label_)
-    w_->pending_queue_label_->hide();
+  w_->queue_->update_queue_label();
   if (pid > 0) {
     w_->game_lock_label_->setText(
         tr("The game is running: %1 (%2)").arg(binary_name).arg(pid));

@@ -6,16 +6,22 @@
 #include "ui/viewer/video_viewer.h"
 
 #include <QFileInfo>
+#include <QImageReader>
 
 namespace ui {
 
 namespace {
 
   const QStringList &image_suffixes() {
-    static const QStringList suffixes = {
-        "png", "jpg", "jpeg", "bmp",  "gif", "webp", "tga",
-        "dds", "svg", "ico",  "icns", "jxl", "avif",
-    };
+    static const QStringList suffixes = [] {
+      QStringList result;
+      const auto formats = QImageReader::supportedImageFormats();
+      for (const auto &format : formats)
+        result << QString::fromLatin1(format).toLower();
+      if (!result.contains(QStringLiteral("dds")))
+        result << QStringLiteral("dds");
+      return result;
+    }();
     return suffixes;
   }
 
