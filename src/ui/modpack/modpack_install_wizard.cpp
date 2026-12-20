@@ -2,11 +2,13 @@
 #include "ui/widgets/web_link.h"
 
 #include <algorithm>
+#include <memory>
 #include <variant>
 
 #include <QButtonGroup>
 #include <QCheckBox>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QFormLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
@@ -498,9 +500,8 @@ ModpackInstallWizard::ModpackInstallWizard(engine::gmmpack::Gmmpack pack, Mode m
 }
 
 ModpackInstallWizard::~ModpackInstallWizard() {
-  // Abort an in-flight fetch and wait for the worker thread before any
-  // member (notably the cancel flag) goes away. Providers poll the flag
-  // per chunk, so the wait is short; resume data stays on disk.
+  // Providers poll the cancel flag. An embedded install finishes its current
+  // transaction before the immutable pack it borrows can be destroyed.
   fetch_cancel_.store(true);
   if (fetch_thread_ != nullptr) {
     fetch_thread_->wait();
@@ -551,13 +552,21 @@ void ModpackInstallWizard::pump_download_queue() {
     const QString next = download_queue_.front();
     download_queue_.pop_front();
     const QString status = download_status_.value(next);
-    if (status != QStringLiteral("pending") && status != QStringLiteral("failed")) {
+    if (status != QStringLiteral("pending") && status != QStringLiteral("failed") &&
+        status != QStringLiteral("queued")) {
       continue;  // skipped or finished while queued
     }
     const ModEntry *mod = find_mod(pack_, next.toStdString());
     if (mod == nullptr)
       continue;
-    if (route_for(*mod).path != Collection::DownloadPath::Auto) {
+    const auto path = route_for(*mod).path;
+    if (path == Collection::DownloadPath::Embedded) {
+      extract_bundled_mod(next);
+      if (fetch_thread_ != nullptr)
+        return;
+      continue;
+    }
+    if (path != Collection::DownloadPath::Auto) {
       continue;  // browser/external rows never auto-fetch
     }
     start_fetch(next);
@@ -815,6 +824,10 @@ void ModpackInstallWizard::refresh_chrome() {
 
 void ModpackInstallWizard::refresh_next_enabled() {
   if (steps_[current_].id == Step::Downloads) {
+    // Keep the chosen mods path fixed until all requested installs settle.
+    const bool busy = embedded_install_pending();
+    sidebar_->setEnabled(!busy);
+    back_button_->setEnabled(!busy);
     next_button_->setEnabled(downloads_complete());
   } else {
     next_button_->setEnabled(true);
@@ -832,7 +845,20 @@ bool ModpackInstallWizard::choices_complete() const {
   return true;
 }
 
+bool ModpackInstallWizard::embedded_install_pending() const {
+  for (const auto &mod : pack_.mods) {
+    if (!std::holds_alternative<engine::gmmpack::ModSourceEmbedded>(mod.source))
+      continue;
+    const auto status = download_status_.value(QString::fromStdString(mod.id));
+    if (status == QStringLiteral("queued") || status == QStringLiteral("downloading"))
+      return true;
+  }
+  return false;
+}
+
 bool ModpackInstallWizard::downloads_complete() const {
+  if (embedded_install_pending())
+    return false;
   for (const auto &mod : pack_.mods) {
     if (mod.category != ModCategory::Required)
       continue;
@@ -1367,7 +1393,9 @@ void ModpackInstallWizard::refresh_downloads_ui() {
 
     QWidget *cell          = nullptr;
     const bool is_optional = mod->category == ModCategory::Optional;
-    if (status == QStringLiteral("downloading")) {
+    if (status == QStringLiteral("queued")) {
+      cell = new QLabel(tr("Queued"), downloads_table_);
+    } else if (status == QStringLiteral("downloading")) {
       cell = new QLabel(status_icon(status) + tr(" active..."), downloads_table_);
     } else if (status == QStringLiteral("downloaded") ||
                status == QStringLiteral("skipped")) {
@@ -1577,14 +1605,11 @@ void ModpackInstallWizard::on_download_start_all() {
     const ModEntry *mod = find_mod(pack_, mid.toStdString());
     if (mod == nullptr)
       continue;
-    // A bundled mod is local I/O with nothing to wait for: do it now rather
-    // than leaving it pending behind a queue it never enters.
-    if (route_for(*mod).path == Collection::DownloadPath::Embedded) {
-      extract_bundled_mod(mid);
-      continue;
-    }
+    if (route_for(*mod).path == Collection::DownloadPath::Embedded)
+      download_status_[mid] = QStringLiteral("queued");
     download_queue_.push_back(mid);
   }
+  refresh_downloads_ui();
   pump_download_queue();
 }
 
@@ -1679,7 +1704,13 @@ void ModpackInstallWizard::on_download_extract() {
   const auto *button = qobject_cast<const QPushButton *>(sender());
   if (button == nullptr)
     return;
-  extract_bundled_mod(button->property("mod_id").toString());
+  const auto mid = button->property("mod_id").toString();
+  download_status_[mid] = QStringLiteral("queued");
+  if (fetch_thread_ != nullptr)
+    refresh_downloads_ui();
+  std::erase(download_queue_, mid);
+  download_queue_.push_front(mid);
+  pump_download_queue();
 }
 
 void ModpackInstallWizard::extract_bundled_mod(const QString &mid) {
@@ -1698,25 +1729,34 @@ void ModpackInstallWizard::extract_bundled_mod(const QString &mid) {
     refresh_downloads_ui();
     return;
   }
-  // The pack's own mod id is the folder name: the payload is the mod folder,
-  // exactly as it was at export time.
-  const std::filesystem::path dest =
-      std::filesystem::path(base.toStdString()) / mod->id;
-  std::string error;
+  // Share the phase-ordered worker slot with provider downloads. Only the
+  // immutable pack is borrowed, and the destructor joins before releasing it.
+  struct Result {
+    bool ok = false;
+    std::string error;
+  };
+  auto result = std::make_shared<Result>();
+  auto *thread = QThread::create([pack = &pack_, id = mod->id, base, result] {
+    try {
+      const auto dest = QFileInfo(base).filesystemFilePath() / id;
+      result->ok = engine::gmmpack::extract_embedded_mod(*pack, id, dest, result->error);
+    } catch (const std::exception &e) {
+      result->error = e.what();
+    }
+  });
+  thread->setParent(this);
+  fetch_thread_ = thread;
   download_status_[mid] = QStringLiteral("downloading");
+  download_error_.remove(mid);
   refresh_downloads_ui();
-  if (engine::gmmpack::extract_embedded_mod(pack_, mod->id, dest, error)) {
-    download_status_[mid] = QStringLiteral("downloaded");
-    download_error_.remove(mid);
-    engine::Logger::instance().debug("[Modpack] extracted bundled mod " + mod->id +
-                                     " to " + dest.string());
-  } else {
-    download_status_[mid] = QStringLiteral("failed");
-    download_error_[mid]  = QString::fromStdString(error);
-    engine::Logger::instance().warn("[Modpack] extracting " + mod->id +
-                                    " failed: " + error);
-  }
-  refresh_downloads_ui();
+  connect(thread, &QThread::finished, this, [this, thread, mid, result] {
+    thread->wait();
+    on_fetch_done(mid, result->ok, {}, QString::fromStdString(result->error));
+    fetch_thread_ = nullptr;
+    thread->deleteLater();
+    pump_download_queue();
+  }, Qt::QueuedConnection);
+  thread->start();
 }
 
 void ModpackInstallWizard::on_run_tool_one() {

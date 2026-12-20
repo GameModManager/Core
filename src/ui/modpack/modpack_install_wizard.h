@@ -117,6 +117,7 @@ private:
   void refresh_next_enabled();
   void start_finishing_animation();
   [[nodiscard]] QString mod_display_name(const std::string &id) const;
+  [[nodiscard]] bool embedded_install_pending() const;
   [[nodiscard]] bool downloads_complete() const;
   [[nodiscard]] bool choices_complete() const;
 
@@ -165,7 +166,7 @@ private:
   QMap<QString, QStringList> choice_selections_;  // group id -> mod ids
   QMap<QString, bool> ini_enabled_;               // tweak id -> enabled
   QMap<QString, QString>
-      download_status_;  // mod id -> pending|downloading|downloaded|failed|skipped
+      download_status_;  // mod id -> pending|queued|downloading|downloaded|failed|skipped
   QMap<QString, bool> patch_allowed_;  // patch key -> allowed
 
   // Step 5 widgets (refreshed live).
@@ -176,9 +177,8 @@ private:
 
   // Step 5 real download pipeline: one in-flight fetch at a time, driven
   // in phase order from download_queue_. The fetch itself runs on
-  // fetch_thread_ through the Source::Registry providers (the same
-  // Interface the main-window pipeline uses); progress/completion come
-  // back via queued invokes into the on_fetch_* slots.
+  // fetch_thread_ through the Source::Registry providers or the embedded
+  // installer. Progress and completion are delivered on the UI thread.
   QThread *fetch_thread_ = nullptr;
   std::deque<QString> download_queue_;
   QString active_download_id_;

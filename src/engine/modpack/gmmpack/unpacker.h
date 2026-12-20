@@ -26,11 +26,11 @@ using SchemaSet = std::unordered_map<std::string, nlohmann::json>;
 
 SchemaSet load_schema_set(const std::filesystem::path &schema_dir);
 
-// Locate the schema directory for an installed or dev-launched binary:
-// app_dir/schemas, <app_dir>/../share/gamemodmanager/schemas, then the
-// schemas/ dir of any ancestor of app_dir (the source tree). Empty when none
-// of them has manifest.schema.json. Qt-free: callers pass the app dir in.
+// Require all six schemas beside the binary or in its installed share directory.
+// Never search arbitrary ancestors of the application directory.
 std::filesystem::path find_schema_dir(const std::filesystem::path &app_dir);
+std::filesystem::path find_schema_dir(const std::filesystem::path &app_dir,
+                                      std::string &missing);
 
 // Result of unpacking + validating a .gmmpack archive.
 struct UnpackResult {
@@ -97,7 +97,8 @@ using engine::modpack::parse_patch_filename;
 // Write an embedded mod's files/** payload into dest_dir. Every file's size
 // and sha256 are verified against the mod entry BEFORE anything is written, so
 // a tampered archive fails without leaving a half-extracted mod behind.
-// Fails when the mod is not an embedded source or its payload is missing.
+// Publishes a staged directory only if dest_dir is absent. Existing folders,
+// files and links are never replaced.
 // This one stays format-side: it verifies archive hashes and writes to disk.
 bool extract_embedded_mod(const Gmmpack &pack, const std::string &mod_id,
                           const std::filesystem::path &dest_dir, std::string &error);
