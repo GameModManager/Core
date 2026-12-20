@@ -6,6 +6,8 @@
 #include "engine/mod/filetree/staging_layout.h"
 #include "engine/mod/fomod/fomod_utils.h"
 #include "engine/log/logger.h"
+#include "engine/util/fs_utils.h"
+#include "platform/platform.h"
 
 #include <algorithm>
 #include <fstream>
@@ -35,40 +37,71 @@ bool ExtractStage::execute(Mod &mod, PipelineContext &ctx) {
   }
 
   auto archive_path = std::filesystem::path(mod.files[0].relative_path);
-  if (!std::filesystem::exists(archive_path)) {
-    ctx.error_message = "the archive " + archive_path.string() + " does not exist";
+  std::error_code ec;
+  if (!std::filesystem::exists(archive_path, ec)) {
+    ctx.error_message = "the archive " + path_to_utf8(archive_path) + " does not exist";
     Logger::instance().error("ExtractStage: archive not found: " +
-                             archive_path.string());
+                             path_to_utf8(archive_path));
     return false;
   }
 
-  // Staging directory for extraction. Lives OUTSIDE the watched downloads
-  // dir - a hidden sibling of the mods dir - so the Downloads tab's directory
-  // watchdog never fires on every install (and the <archive>_tmp leaks from
-  // older builds never re-appear there). Falls back to next-to-the-archive
-  // when no mods dir is in context (headless). Pipeline::run removes it on
-  // failure/cancel.
-  auto staging_dir =
-      ctx.mods_dir.empty()
-          ? (archive_path.parent_path() / (archive_path.stem().string() + "_tmp"))
-          : (ctx.mods_dir.parent_path() / ".gmm_install_tmp");
-  std::error_code ec;
-  // Never reuse contents left by a crash or interrupted install.
-  if (std::filesystem::exists(staging_dir, ec))
-    std::filesystem::remove_all(staging_dir, ec);
-  if (ec) {
-    ctx.error_message = "cannot clear the staging directory " + staging_dir.string() +
-                        ": " + ec.message();
-    Logger::instance().error("ExtractStage: failed to clear staging dir " +
-                             staging_dir.string() + ": " + ec.message());
+  if (!std::filesystem::is_regular_file(archive_path, ec)) {
+    ctx.error_message =
+        "the archive " + path_to_utf8(archive_path) + " is not a regular file";
     return false;
   }
-  std::filesystem::create_directories(staging_dir, ec);
+  if (!ctx.extraction_scratch.empty()) {
+    ctx.error_message = "an extraction is already staged";
+    return false;
+  }
+
+  // Keep scratch outside watched downloads when possible. Claim a fresh leaf
+  // atomically, leaving stale directories and concurrent installs untouched.
+  auto scratch_path = ctx.mods_dir.parent_path() / ".gmm_install_tmp";
+  if (ctx.mods_dir.empty()) {
+    scratch_path = archive_path.parent_path() / archive_path.stem();
+    scratch_path += "_tmp";
+  }
+  const auto base = std::filesystem::absolute(scratch_path, ec);
+  if (!ec)
+    std::filesystem::create_directories(base.parent_path(), ec);
+  auto staging_dir = base;
+  for (int attempt = 1; !ec; ++attempt) {
+    if (std::filesystem::create_directory(staging_dir, ec))
+      break;
+    if (ec && ec != std::errc::file_exists)
+      break;
+    if (attempt == 100) {
+      ec = std::make_error_code(std::errc::file_exists);
+      break;
+    }
+    ec.clear();
+    staging_dir = base;
+    staging_dir += "." + std::to_string(attempt);
+  }
   if (ec) {
-    ctx.error_message = "cannot create the staging directory " + staging_dir.string() +
-                        ": " + ec.message();
-    Logger::instance().error("ExtractStage: failed to create staging dir " +
-                             staging_dir.string() + ": " + ec.message());
+    ctx.error_message = "cannot create the staging directory " + path_to_utf8(staging_dir) +
+                        ": " + (ec ? ec.message() : "all staging names in use");
+    Logger::instance().error(ctx.error_message);
+    return false;
+  }
+  ctx.scratch_matches = pin_directory(staging_dir);
+  if (!ctx.scratch_matches) {
+    ctx.error_message = "cannot verify staging directory " + path_to_utf8(staging_dir);
+    return false;
+  }
+  ctx.extraction_scratch = staging_dir;
+  staging_dir /= "payload";
+  if (!std::filesystem::create_directory(staging_dir, ec)) {
+    ctx.error_message = "cannot reserve staging payload " + path_to_utf8(staging_dir);
+    ctx.cleanup_extraction_scratch();
+    return false;
+  }
+
+  ctx.payload_matches = pin_directory(staging_dir);
+  if (!ctx.owns_payload()) {
+    ctx.error_message = "cannot verify staging payload " + path_to_utf8(staging_dir);
+    ctx.cleanup_extraction_scratch();
     return false;
   }
 
@@ -80,7 +113,7 @@ bool ExtractStage::execute(Mod &mod, PipelineContext &ctx) {
   std::string extract_error;
   bool password_canceled = false;
   const std::string extract_status =
-      "Extracting " + archive_path.filename().string() + "…";
+      "Extracting " + path_to_utf8(archive_path.filename()) + "…";
   const bool extracted_ok = ArchiveExtractor::extract(
       archive_path, staging_dir, extracted, extract_error,
       [&ctx, &extract_status](int64_t done, int64_t total) {
@@ -90,7 +123,7 @@ bool ExtractStage::execute(Mod &mod, PipelineContext &ctx) {
           ctx.on_stage_progress(-1, extract_status);
           return;
         }
-        const int pct = static_cast<int>(done * 100 / total);
+        const int pct = static_cast<int>((std::min)(done, total) * 100 / total);
         ctx.on_stage_progress(std::clamp(pct, 0, 100), extract_status);
       },
       ctx.low_priority_extraction,
@@ -109,46 +142,55 @@ bool ExtractStage::execute(Mod &mod, PipelineContext &ctx) {
     if (password_canceled) {
       ctx.canceled = true;
       Logger::instance().debug("ExtractStage: install canceled at the password prompt");
-      std::filesystem::remove_all(staging_dir, ec);
+      ctx.cleanup_extraction_scratch();
       return false;
     }
     // The extractor's own diagnostic is the one thing the user can act on, so
     // it goes on the context for the UI to show - not just into the log.
     ctx.error_message = extract_error;
     Logger::instance().error("ExtractStage: extraction failed for " +
-                             archive_path.string() + " into " + staging_dir.string() +
+                             path_to_utf8(archive_path) + " into " + path_to_utf8(staging_dir) +
                              ": " + extract_error);
-    std::filesystem::remove_all(staging_dir, ec);
+    ctx.cleanup_extraction_scratch();
     return false;
   }
 
   Logger::instance().debug("ExtractStage: extracted " +
                            std::to_string(extracted.size()) + " files to " +
-                           staging_dir.string());
+                           path_to_utf8(staging_dir));
 
   // MO2's order (installerquick.cpp:93-141, then installermanual.cpp:103-121):
   // the silent peel and the silent repair run first and the layout dialog is
   // the LAST resort, asked only when neither produced a data directory. This is
   // the read-only half of the decision normalize_staging_root applies below, so
   // the question and the peel read one verdict and walk the tree once.
+  const auto normalization_failed = [&]() {
+    ctx.error_message = "Could not safely merge the extracted folders in " +
+                        path_to_utf8(staging_dir);
+    Logger::instance().error(ctx.error_message);
+    ctx.cleanup_extraction_scratch();
+    return false;
+  };
   auto layout = analyze_staging_root(staging_dir, ctx.deploy_prefix, ctx.data_checker);
   if (layout.needs_review && ctx.layout_query_cb) {
     // The archive's own name, because the staging dir it extracted into is a
     // scratch path (".gmm_install_tmp") that means nothing to the user.
     auto decision = ctx.layout_query_cb(staging_dir, ctx.deploy_prefix,
-                                        archive_path.filename().string());
+                                        path_to_utf8(archive_path.filename()));
     if (decision.cancel) {
       // A cancel is not a failure and leaves nothing behind: the staging dir
       // was the only thing this stage created.
       ctx.canceled = true;
       Logger::instance().debug("ExtractStage: install canceled at the layout dialog");
-      std::filesystem::remove_all(staging_dir, ec);
+      ctx.cleanup_extraction_scratch();
       return false;
     }
     // The subtree the user pointed at becomes the content root, peeled by the
     // same call the automatic path uses.
     layout = normalize_staging_root(staging_dir, ctx.deploy_prefix, ctx.data_checker,
                                     decision.data_root);
+    if (layout.incomplete)
+      return normalization_failed();
   }
 
   // Determine mod folder name and metadata
@@ -189,7 +231,7 @@ bool ExtractStage::execute(Mod &mod, PipelineContext &ctx) {
       // the archive stem names the mod and nothing is moved. That is the same
       // verdict the layout dialog was decided on, above.
       if (layout.simple && layout.peel_chain.empty()) {
-        mod_name = archive_path.stem().string();
+        mod_name = path_to_utf8(archive_path.stem());
         mod.id   = mod_name;
       }
       // If no name yet, check if extracted files have a common parent dir
@@ -200,7 +242,7 @@ bool ExtractStage::execute(Mod &mod, PipelineContext &ctx) {
           auto rel  = std::filesystem::relative(path, staging_dir);
           if (rel.empty())
             continue;
-          auto first_component = (*rel.begin()).string();
+          auto first_component = path_to_utf8((*rel.begin()));
           if (common_prefix.empty()) {
             common_prefix = first_component;
           } else if (common_prefix != first_component) {
@@ -213,24 +255,25 @@ bool ExtractStage::execute(Mod &mod, PipelineContext &ctx) {
           mod.id   = mod_name;
           // Flatten: move staging/{prefix}/* → staging/ so
           // InstallStage doesn't double-nest
-          auto prefix_dir = staging_dir / common_prefix;
-          if (std::filesystem::exists(prefix_dir)) {
+          auto prefix_dir = staging_dir / path_from_utf8(common_prefix);
+          if (std::filesystem::is_directory(prefix_dir)) {
             std::error_code ec2;
             bool move_failed = false;
             for (auto &entry : std::filesystem::directory_iterator(prefix_dir)) {
               auto dest = staging_dir / entry.path().filename();
-              std::filesystem::rename(entry.path(), dest, ec2);
+              ec2 = rename_no_replace(entry.path(), dest);
               if (ec2) {
                 move_failed = true;
                 break;
               }
             }
             if (!move_failed)
-              std::filesystem::remove_all(prefix_dir, ec2);
+              std::filesystem::remove(prefix_dir, ec2);
             if (move_failed || ec2) {
               ctx.error_message = "could not flatten the extracted wrapper folder " +
-                                  prefix_dir.string();
+                                  path_to_utf8(prefix_dir);
               Logger::instance().error(ctx.error_message);
+              ctx.cleanup_extraction_scratch();
               return false;
             }
           }
@@ -244,6 +287,8 @@ bool ExtractStage::execute(Mod &mod, PipelineContext &ctx) {
       // name hint than the archive stem unless it's the data dir itself.
       auto normalized =
           normalize_staging_root(staging_dir, ctx.deploy_prefix, ctx.data_checker);
+      if (normalized.incomplete)
+        return normalization_failed();
       if (!normalized.fomod && !normalized.peeled_folder_hint.empty() &&
           !name_matches_ci(normalized.peeled_folder_hint, ctx.deploy_prefix)) {
         mod_name = normalized.peeled_folder_hint;
@@ -253,7 +298,7 @@ bool ExtractStage::execute(Mod &mod, PipelineContext &ctx) {
   }
 
   if (mod_name.empty()) {
-    mod_name = archive_path.stem().string();
+    mod_name = path_to_utf8(archive_path.stem());
     mod.id   = mod_name;
   }
 

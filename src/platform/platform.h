@@ -1,5 +1,7 @@
 #pragma once
 
+#include <chrono>
+#include <cstdio>
 #include <cstdint>
 #include <cstdlib>
 #include <ctime>
@@ -295,6 +297,48 @@ using DirectoryMatch = std::function<bool(const std::filesystem::path &)>;
 
 // Exclusively create a staging directory with owner-only access from creation.
 [[nodiscard]] bool create_private_directory(const std::filesystem::path &path);
+
+// Native paths and large-file offsets for archive readers and writers.
+// The caller owns the returned stream and closes it with std::fclose.
+[[nodiscard]] std::FILE *open_archive_input(const std::filesystem::path &path);
+[[nodiscard]] std::FILE *create_archive_output(const std::filesystem::path &path);
+[[nodiscard]] int64_t seek_archive_input(std::FILE *file, int64_t offset, int origin);
+
+// Keep libarchive out of the platform library. Its native narrow names
+// are filesystem bytes on Unix, but on Windows we need the UTF-8 accessor.
+template <typename Reader>
+constexpr Reader archive_name_reader([[maybe_unused]] Reader native,
+                                     [[maybe_unused]] Reader utf8) {
+#ifdef _WIN32
+  return utf8;
+#else
+  return native;
+#endif
+}
+
+inline void apply_archive_metadata(
+    const std::filesystem::path &path, bool executable,
+    std::optional<std::chrono::sys_time<std::chrono::nanoseconds>> mtime) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+#ifndef _WIN32
+  // Keep the process umask. Only restore owner execute, never special bits.
+  if (executable)
+    fs::permissions(path, fs::perms::owner_exec, fs::perm_options::add, ec);
+#else
+  (void)executable;
+#endif
+  if (mtime && *mtime >= std::chrono::sys_days{std::chrono::year{1902}/1/1}) {
+#ifdef _MSC_VER
+    const auto time = std::chrono::clock_cast<fs::file_time_type::clock>(
+        std::chrono::time_point_cast<fs::file_time_type::duration>(*mtime));
+#else
+    const auto time = fs::file_time_type::clock::from_sys(*mtime);
+#endif
+    fs::last_write_time(
+        path, std::chrono::time_point_cast<fs::file_time_type::duration>(time), ec);
+  }
+}
 
 // Atomically rename a file or directory on the same filesystem. An existing
 // destination (even a dangling symlink) blocks the move. On failure, including

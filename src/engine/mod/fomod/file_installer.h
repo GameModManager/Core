@@ -9,6 +9,7 @@
 #include "engine/mod/fomod/module_config.h"
 
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -30,6 +31,12 @@ public:
   // archive are skipped and appended to `missing` (the caller decides
   // whether to warn). Returns false when the transform fails on disk.
   bool apply(std::vector<std::string> *missing);
+
+  // A nested FOMOD reads from modRoot but publishes a flat staging tree.
+  using Match = std::function<bool(const std::filesystem::path &)>;
+  bool apply_to(std::vector<std::string> *missing, const std::filesystem::path &staging,
+                const std::function<bool()> &parentMatches, Match &stagingMatches);
+  static bool plain_tree(const std::filesystem::path &root);
 
   // The wizard's choices serialized in the FOMOD Plus fomod.json shape
   // ({"steps":[{"name","groups":[{"name","plugins","deselected"}]}]}), used

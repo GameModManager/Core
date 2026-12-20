@@ -476,6 +476,20 @@ bool create_private_directory(const std::filesystem::path &path) {
   return ::mkdir(path.c_str(), 0700) == 0;
 }
 
+std::FILE *open_archive_input(const std::filesystem::path &path) {
+  return std::fopen(path.c_str(), "rb");
+}
+
+std::FILE *create_archive_output(const std::filesystem::path &path) {
+  return std::fopen(path.c_str(), "wbx");
+}
+
+int64_t seek_archive_input(std::FILE *file, int64_t offset, int origin) {
+  if (::fseeko(file, offset, origin) != 0)
+    return -1;
+  return ::ftello(file);
+}
+
 std::error_code rename_no_replace(const std::filesystem::path &from,
                                   const std::filesystem::path &to) {
 #ifdef RENAME_EXCL

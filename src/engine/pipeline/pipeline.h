@@ -256,6 +256,15 @@ struct PipelineContext {
 
   // Empty selects the instance or the legacy sibling of mods_dir.
   std::filesystem::path downloads_dir_override;
+
+  // Only ExtractStage can establish ownership, after creating a fresh directory.
+  // mod.files also contains caller-owned paths and conveys no cleanup rights.
+  // FOMOD may swap the payload, but the enclosing reservation stays put.
+  std::filesystem::path extraction_scratch;
+  std::function<bool(const std::filesystem::path &)> scratch_matches;
+  std::function<bool(const std::filesystem::path &)> payload_matches;
+  bool owns_payload() const;
+  bool cleanup_extraction_scratch();
 };
 
 class Pipeline {

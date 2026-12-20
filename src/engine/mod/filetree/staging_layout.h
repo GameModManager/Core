@@ -31,8 +31,8 @@ struct StagingNormalizeResult {
   bool fomod = false;
   // True when the root already looked like the game's data dir (no peel).
   bool simple = false;
-  // True when a lone "<dataFolderName>" wrapper around only data + readme
-  // files was merged up into the root (MO2's isDataTextArchiveTopLayer).
+  // Merge a data wrapper alongside readme files and optionally overlapping
+  // game data folders. Check incomplete for the on-disk outcome.
   bool merged_data_dir = false;
   // True when the loop gave up: no level in the chain looked like the game's
   // data directory, no level was a DataText top layer, and there was no
@@ -41,9 +41,8 @@ struct StagingNormalizeResult {
   // archive into the manual layout dialog. It says the engine cannot vouch for
   // the root, NOT that the content is wrong.
   bool needs_review = false;
-  // True when a peel/merge could not move every entry. Nothing was deleted: the
-  // wrapper keeps whatever was not moved, and needs_review is set so the user
-  // gets the manual layout dialog instead of a mod with files missing.
+  // A move or empty-directory removal failed. Earlier moves may have succeeded.
+  // Unmoved entries remain in place and extraction must stop.
   bool incomplete = false;
   // Name of the first peeled single-dir wrapper ("" when nothing was peeled).
   // Callers may use it as a name hint - never for a data-named wrapper.
