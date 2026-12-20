@@ -19,6 +19,8 @@ struct UpdateInfo {
   std::string download_url;
   std::string changelog;
   int64_t download_size = 0;
+  // Empty for a successful check, including when already up to date.
+  std::string error_message;
 };
 
 struct InstallResult {
@@ -39,7 +41,7 @@ public:
   install_update(const UpdateInfo &info,
                  std::function<void(float progress)> progress_cb = {}) = 0;
 
-  // Restart the application (called after a successful install).
+  // Only call after a successful installation that requires a restart.
   virtual void restart() = 0;
 
   // Factory: create the right updater for this platform, chosen by

@@ -55,7 +55,7 @@ public:
   // Query: does this relative path have conflicts?
   [[nodiscard]] bool has_conflict(const std::string &relative_path) const;
 
-  // Query: the winning mod for a relative path (first in conflict order)
+  // Returns the winning mod (first in conflict order) or "" for no owner.
   [[nodiscard]] std::string winner_of(const std::string &relative_path) const;
   [[nodiscard]] std::string winner(const std::string &relative_path) const {
     return winner_of(relative_path);
@@ -69,6 +69,7 @@ public:
   [[nodiscard]] size_t conflict_count() const { return conflicts_.size(); }
 
   // Add a file entry for a mod (for manual index building without scanning).
+  // Empty mod IDs are ignored to keep the missing-winner sentinel unique.
   // O(1) amortised: the winner (highest priority) is maintained at the front
   // of the path's owner vector via a single compare-and-swap with the back
   // on each insert. After this call, owners_of(path).front() is the winner

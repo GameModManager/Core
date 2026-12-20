@@ -672,7 +672,8 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
     auto folder = entry.path().filename().string();
 
     // Skip the special overwrite dir and merged dir
-    if (folder == "Overwrite" || folder == "MERGED" || folder == ".merged")
+    if (is_install_scratch(folder) || folder == "Overwrite" || folder == "MERGED" ||
+        folder == ".merged")
       continue;
 
     // The marker is a compatibility fallback for callers without a profile.

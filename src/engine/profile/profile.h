@@ -26,6 +26,15 @@ struct ModListEntry {
   int priority = 0;
 };
 
+// Only exact peer names are safe when multiple folders fold to the same id.
+std::string folded_mod_id(const std::string &id);
+struct ModRename {
+  std::string from, to;
+  std::vector<std::string> peers;
+  enum class Match { Other, Source, Conflict };
+  [[nodiscard]] Match match(const std::string &id) const;
+};
+
 // A worker takes one immutable snapshot for its whole directory walk. The
 // active manager owns the publication, so closing a profile drops the binding
 // even while a worker is finishing a previous scan. Non-UI callers without
@@ -207,6 +216,11 @@ public:
   // Priority of a mod, or -1 when the mod is not in the profile.
   [[nodiscard]] int priority_of(const std::string &mod_id) const;
 
+  // Check before flushing, then update the cache after persistence succeeds.
+  [[nodiscard]] bool can_rename_mod(const ModRename &rename) const;
+  void rename_cached_mod(const ModRename &rename);
+  void rename_cached_mod(const std::string &old_id, const std::string &new_id);
+
   // Enable/disable a mod. Schedules a delayed modlist.txt write.
   void set_mod_enabled(const std::string &mod_id, bool enabled);
 
@@ -223,6 +237,10 @@ public:
   void write_modlist();
   // Flush a pending modlist.txt write immediately.
   void write_modlist_now();
+  // Path-based copies must drain the actual writer, including an in-flight write.
+  static bool flush_for_copy(const std::filesystem::path &directory);
+  // Drain pending edits and report whether the latest write succeeded.
+  [[nodiscard]] bool flush_modlist_checked();
   // Discard a pending modlist.txt write.
   void cancel_modlist_write();
 

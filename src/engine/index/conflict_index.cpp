@@ -5,6 +5,7 @@
 #include "engine/mod/meta/priority_store.h"
 #include "engine/index/conflict_engine.h"
 #include "engine/profile/profile.h"
+#include "engine/util/fs_utils.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -46,7 +47,8 @@ void ConflictIndex::scan(const std::string &db_path) {
   std::vector<std::string> mod_folders;
   for (const auto &entry : fs::directory_iterator(mods_path_)) {
     const auto folder = entry.path().filename().string();
-    if (!entry.is_directory() || (active && !active->enabled.count(folder)))
+    if (is_install_scratch(folder) || !entry.is_directory() ||
+        (active && !active->enabled.count(folder)))
       continue;
     mod_folders.push_back(folder);
     priorities_[folder] = active ? active->enabled.at(folder)
@@ -158,12 +160,16 @@ void ConflictIndex::scan(const std::string &db_path) {
 
 void ConflictIndex::rescan_mod(const std::string &mod_folder,
                                const std::string &db_path) {
+  if (mod_folder.empty())
+    return;
   if (profile::ActiveModOrder::for_directory(mods_path_)) {
     // A profile change can alter every owner, including untouched folders.
     scan(db_path);
     return;
   }
   remove_mod(mod_folder);
+  if (is_install_scratch(mod_folder))
+    return;
 
   fs::path mod_path = fs::path(mods_path_) / mod_folder;
   if (!fs::exists(mod_path) || !fs::is_directory(mod_path))
@@ -241,6 +247,8 @@ ConflictIndex::files_for_mod(const std::string &mod_folder) const {
 
 void ConflictIndex::add_file(const std::string &relative_path,
                              const std::string &mod_id, int priority) {
+  if (mod_id.empty())
+    return;
   priorities_[mod_id] = priority;
   mod_files_[mod_id].insert(relative_path);
   // Maintain the winner incrementally: front() is always the entry with the

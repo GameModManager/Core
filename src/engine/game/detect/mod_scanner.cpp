@@ -8,12 +8,16 @@
 #include "engine/mod/meta/mod_meta.h"
 #include "engine/mod/meta/xml_util.h"
 #include "engine/parallel/parallel.h"
+#include "engine/profile/safe_write_file.h"
 #include "platform/platform.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <fstream>
+#include <limits>
+#include <map>
 #include <mutex>
+#include <tuple>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <regex>
@@ -27,6 +31,14 @@ static std::string read_file_text(const std::filesystem::path &path) {
     return {};
   return std::string((std::istreambuf_iterator<char>(f)),
                      std::istreambuf_iterator<char>());
+}
+
+// A directory or named pipe with a metadata filename is not a metadata file.
+static std::string read_scan_metadata(const std::filesystem::path &path) {
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(path, ec))
+    return {};
+  return read_file_text(path);
 }
 
 // --- Helpers ---
@@ -116,42 +128,113 @@ static void folder_timestamps(const std::filesystem::path &dir, int64_t &install
 
 // --- ModScanner ---
 
-// Map Steam Workshop tags to internal category IDs using the
-// workshop_tag_categories hook (JSON: {"lowercase_tag": category_id}).
-// Tags are compared case-insensitively. Returns empty when no mapping
-// is configured or no tags match.
-static std::vector<int>
-map_workshop_tags_to_categories(const std::vector<std::string> &tags,
-                                const std::string &mapping_json) {
-  std::vector<int> result;
-  if (mapping_json.empty() || tags.empty())
-    return result;
+// Cache by hook value as well as game. A plugin reload may change either
+// the expression or mapping. Invalid hooks are cached too, to warn only once.
+static const std::optional<std::regex> &compiled_hook(const std::string &game,
+                                                      const std::string &key,
+                                                      const std::string &pattern) {
+  static std::mutex mutex;
+  static std::map<std::tuple<std::string, std::string, std::string>,
+                  std::optional<std::regex>>
+      cache;
+  std::lock_guard lock(mutex);
+  auto [it, fresh] = cache.try_emplace(std::make_tuple(game, key, pattern));
+  if (fresh && !pattern.empty()) {
+    try {
+      it->second.emplace(pattern);
+      if (key == "workshop_id_pattern" && !it->second->mark_count())
+        it->second.reset();
+    } catch (const std::regex_error &) {
+      it->second.reset();
+    }
+    if (!it->second)
+      Logger::instance().warn(game + ": invalid " + key +
+                              (key == "workshop_id_pattern"
+                                   ? " (expected regex capturing numeric ID)"
+                                   : " (expected valid regular expression)"));
+  }
+  return it->second;
+}
 
+static int64_t parse_workshop_id(const std::optional<std::regex> &pattern,
+                                 const std::string &folder) {
+  if (!pattern)
+    return 0;
   try {
-    auto mapping = nlohmann::json::parse(mapping_json);
-    if (!mapping.is_object())
-      return result;
+    std::smatch match;
+    if (std::regex_search(folder, match, *pattern)) {
+      const auto id = match[1].str();
+      if (!id.empty() && id.find_first_not_of("0123456789") == std::string::npos)
+        return std::stoll(id);
+    }
+  } catch (const std::out_of_range &) {
+    // A numeric suffix too large for a Workshop ID is not a match.
+  } catch (const std::regex_error &) {
+    // The regex engine may reject a particular input for complexity.
+  }
+  return 0;
+}
 
-    for (const auto &tag : tags) {
-      // Lowercase the tag for case-insensitive matching
-      std::string lower_tag = tag;
-      std::transform(lower_tag.begin(), lower_tag.end(), lower_tag.begin(),
-                     [](unsigned char c) {
-                       return std::tolower(c);
-                     });
+int64_t ModScanner::workshop_id(const GameKnowledge &knowledge,
+                                const std::string &game_id, const std::string &folder) {
+  return parse_workshop_id(
+      compiled_hook(game_id, "workshop_id_pattern",
+                    knowledge.get(game_id, "workshop_id_pattern", "")),
+      folder);
+}
 
-      auto it = mapping.find(lower_tag);
-      if (it != mapping.end() && it->is_number_integer()) {
-        int cat_id = it->get<int>();
-        // Deduplicate
-        if (std::find(result.begin(), result.end(), cat_id) == result.end())
-          result.push_back(cat_id);
+using TagMap = std::map<std::string, int>;
+static const TagMap &workshop_mapping(const std::string &game,
+                                      const std::string &json) {
+  static std::mutex mutex;
+  static std::map<std::pair<std::string, std::string>, TagMap> cache;
+  std::lock_guard lock(mutex);
+  auto [it, fresh] = cache.try_emplace(std::make_pair(game, json));
+  if (fresh && !json.empty()) {
+    const auto parsed = nlohmann::json::parse(json, nullptr, false);
+    bool valid        = parsed.is_object();
+    if (valid) {
+      for (const auto &[tag, id] : parsed.items()) {
+        if (tag.empty() || !id.is_number_integer() || id <= 0 ||
+            id > std::numeric_limits<int>::max()) {
+          valid = false;
+          break;
+        }
+        it->second.emplace(tag, id.get<int>());
       }
     }
-  } catch (...) {
-    // Malformed JSON - no categories assigned
+    if (!valid) {
+      it->second.clear();
+      Logger::instance().warn(
+          game + ": invalid workshop_tag_categories "
+                 "(expected JSON object mapping tag names to positive integer IDs)");
+    }
+  }
+  return it->second;
+}
+
+static std::vector<int>
+map_workshop_tags_to_categories(const std::vector<std::string> &tags,
+                                const TagMap &mapping) {
+  std::vector<int> result;
+  for (auto tag : tags) {
+    std::transform(tag.begin(), tag.end(), tag.begin(), [](unsigned char c) {
+      return std::tolower(c);
+    });
+    const auto it = mapping.find(tag);
+    if (it != mapping.end() &&
+        std::find(result.begin(), result.end(), it->second) == result.end())
+      result.push_back(it->second);
   }
   return result;
+}
+
+std::vector<int> ModScanner::workshop_categories(const GameKnowledge &knowledge,
+                                                 const std::string &game_id,
+                                                 const std::string &tags_csv) {
+  return map_workshop_tags_to_categories(
+      split_csv(tags_csv),
+      workshop_mapping(game_id, knowledge.get(game_id, "workshop_tag_categories", "")));
 }
 
 // Per-game settings read from GameKnowledge hooks, shared by the directory scan
@@ -164,8 +247,8 @@ struct ScanConfig {
   std::string version_tag;
   bool use_xml_meta = false;
   std::string separator_suffix;
-  std::string workshop_pattern;
-  std::string priority_prefix_re;
+  std::optional<std::regex> workshop_pattern;
+  std::optional<std::regex> priority_prefix_re;
   // Per-game content allow-lists (MO2's GamebryoModDataChecker analogue).
   // Both empty → no checker registered → no folder can look invalid.
   std::vector<std::string> valid_dirs;
@@ -180,7 +263,7 @@ struct ScanConfig {
   std::vector<std::string> native_plugins;
   // Steam Workshop tag → category mapping (JSON: {"lowercase_tag": cat_id}).
   // Empty when the game doesn't register the workshop_tag_categories hook.
-  std::string workshop_tag_categories;
+  TagMap workshop_tag_categories;
   // XML element name that contains category tags in the metadata file
   // (e.g. "tag" for Isaac's <tag id="Lua"/>). Empty = not an XML-tag game.
   std::string metadata_tag_element;
@@ -201,15 +284,17 @@ static bool content_looks_valid(const ScanConfig &cfg,
   if (cfg.valid_dirs.empty())
     return true;
 
+  std::error_code ec;
   if (!cfg.metadata_file.empty() &&
-      std::filesystem::exists(entry_path / cfg.metadata_file))
+      std::filesystem::exists(entry_path / cfg.metadata_file, ec))
     return true;
 
   static const std::vector<std::string> kPluginExts = {"esp", "esm", "esl", "bsa",
                                                        "ba2"};
 
-  std::error_code ec;
-  for (const auto &entry : std::filesystem::directory_iterator(entry_path, ec)) {
+  for (std::filesystem::directory_iterator it(entry_path, ec), end;
+       !ec && it != end; it.increment(ec)) {
+    const auto &entry = *it;
     // Check for recognized data subdirectories (MO2 GamebryoModDataChecker
     // allows mods with recognized folder names like textures/, meshes/, etc.)
     if (entry.is_directory(ec)) {
@@ -245,8 +330,11 @@ static ScanConfig make_scan_config(const GameKnowledge &knowledge,
   cfg.version_tag      = knowledge.get(game_id, "metadata_version_tag", "version");
   cfg.use_xml_meta     = !cfg.metadata_file.empty() && cfg.metadata_file != "meta.ini";
   cfg.separator_suffix = knowledge.get(game_id, "separator_suffix", "_separator");
-  cfg.workshop_pattern = knowledge.get(game_id, "workshop_id_pattern", "");
-  cfg.priority_prefix_re = knowledge.get(game_id, "priority_prefix_re", "");
+  cfg.workshop_pattern =
+      compiled_hook(game_id, "workshop_id_pattern",
+                    knowledge.get(game_id, "workshop_id_pattern", ""));
+  cfg.priority_prefix_re = compiled_hook(
+      game_id, "priority_prefix_re", knowledge.get(game_id, "priority_prefix_re", ""));
   cfg.deploy_include_mod_id =
       knowledge.get(game_id, "deploy_include_mod_id", "false") == "true";
   // Content-validity allow-lists come from the game's support plugin, never
@@ -271,7 +359,8 @@ static ScanConfig make_scan_config(const GameKnowledge &knowledge,
       cfg.ignored.push_back(std::move(d));
   }
   // Steam Workshop tag → category mapping (optional per-game hook)
-  cfg.workshop_tag_categories = knowledge.get(game_id, "workshop_tag_categories", "");
+  cfg.workshop_tag_categories =
+      workshop_mapping(game_id, knowledge.get(game_id, "workshop_tag_categories", ""));
   // XML element name for category tags in metadata (e.g. "tag" for
   // <tag id="Lua"/>). Only used when use_xml_meta is true.
   cfg.metadata_tag_element = knowledge.get(game_id, "metadata_tag_element", "");
@@ -321,6 +410,50 @@ static void apply_mirror_state(ScannedMod &mod,
   if (!mod.mirror_source_path.empty() &&
       !std::filesystem::exists(mod.mirror_source_path, ec))
     mod.mirror_source_missing = true;
+}
+
+enum class FolderContent { Unknown, Empty, Present };
+
+// Deployment filters cannot prove a folder is safe to trash. Only regular
+// metadata files at the root are bookkeeping. Never follow links for cleanup.
+static FolderContent inspect_content(const std::filesystem::path &folder,
+                                     bool *has_hidden_files = nullptr,
+                                     std::error_code *walk_error = nullptr) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  bool uncertain = false;
+  bool found = false;
+  for (fs::recursive_directory_iterator it(folder, ec), end;
+       !ec && it != end; it.increment(ec)) {
+    const auto status = it->symlink_status(ec);
+    if (ec)
+      break;
+    const auto &path = it->path();
+    if (fs::is_directory(status)) {
+      if (engine::is_skipped_directory(path.filename().string())) {
+        it.disable_recursion_pending();
+        uncertain = true;
+      }
+      continue;
+    }
+    if (!fs::is_regular_file(status)) {
+      uncertain = true;
+      continue;
+    }
+    if (has_hidden_files && engine::is_hidden_file(path))
+      *has_hidden_files = true;
+    if (it.depth() == 0 &&
+        (path.filename() == "meta.ini" || path.filename() == "metadata.xml"))
+      continue;
+    found = true;
+    if (!has_hidden_files || *has_hidden_files)
+      return FolderContent::Present;
+  }
+  if (walk_error)
+    *walk_error = ec;
+  if (found)
+    return FolderContent::Present;
+  return ec || uncertain ? FolderContent::Unknown : FolderContent::Empty;
 }
 
 // Classify a single mod folder. Returns nullopt for ignored folders, symlink
@@ -407,17 +540,7 @@ scan_entry(const std::filesystem::path &entry_path, const ScanConfig &cfg,
   ScannedMod mod;
   mod.folder_name = folder_name;
 
-  // Extract workshop ID from folder name if pattern is configured
-  if (!cfg.workshop_pattern.empty()) {
-    try {
-      std::regex ws_re(cfg.workshop_pattern);
-      std::smatch m;
-      if (std::regex_search(folder_name, m, ws_re)) {
-        mod.workshop_id = std::stoll(m[1].str());
-      }
-    } catch (...) {
-    }
-  }
+  mod.workshop_id = parse_workshop_id(cfg.workshop_pattern, folder_name);
 
   // Installation/Changed for the mod list: folder birth time and last-write
   // time (MO2 COL_INSTALLTIME semantics). Set for separators too; the
@@ -438,7 +561,7 @@ scan_entry(const std::filesystem::path &entry_path, const ScanConfig &cfg,
     mod.display_name =
         folder_name.substr(0, folder_name.size() - cfg.separator_suffix.size());
     auto meta_path    = entry_path / "meta.ini";
-    auto meta_content = read_file_text(meta_path);
+    auto meta_content = read_scan_metadata(meta_path);
     if (!meta_content.empty()) {
       engine::ModMeta meta;
       if (meta.parse(meta_content)) {
@@ -456,12 +579,13 @@ scan_entry(const std::filesystem::path &entry_path, const ScanConfig &cfg,
     // folder in Mods/); it is flagged no_metadata so the UI can warn it
     // wasn't installed by the manager.
     auto metadata_path = entry_path / cfg.metadata_file;
-    if (!std::filesystem::exists(metadata_path)) {
+    std::error_code metadata_ec;
+    if (!std::filesystem::exists(metadata_path, metadata_ec)) {
       mod.no_metadata  = true;
       mod.raw_name     = folder_name;
       mod.display_name = folder_name;
     } else {
-      auto content = read_file_text(metadata_path);
+      auto content = read_scan_metadata(metadata_path);
       auto raw_name =
           content.empty() ? std::string{} : xml_find_tag(content, cfg.name_tag);
       if (raw_name.empty()) {
@@ -469,11 +593,12 @@ scan_entry(const std::filesystem::path &entry_path, const ScanConfig &cfg,
         mod.display_name = folder_name;
       } else {
         mod.raw_name = raw_name;
+        mod.has_native_name = true;
 
         // Normalize name: strip priority prefix if configured
-        if (!cfg.priority_prefix_re.empty()) {
+        if (cfg.priority_prefix_re) {
           try {
-            static const std::regex prefix_re(cfg.priority_prefix_re);
+            const auto &prefix_re = *cfg.priority_prefix_re;
             // Extract the numeric prefix value before stripping
             std::smatch m;
             if (std::regex_search(raw_name, m, prefix_re)) {
@@ -512,7 +637,7 @@ scan_entry(const std::filesystem::path &entry_path, const ScanConfig &cfg,
         // <tag id="Lua"/>). The plugin declares the element name via the
         // metadata_tag_element hook; "id" attribute values become tag
         // names that the workshop_tag_categories hook maps to IDs.
-        if (!cfg.metadata_tag_element.empty() && !cfg.workshop_tag_categories.empty()) {
+        if (!cfg.metadata_tag_element.empty()) {
           const std::string needle = "<" + cfg.metadata_tag_element + " id=\"";
           auto npos                = std::string::size_type(0);
           std::vector<std::string> xml_tags;
@@ -522,6 +647,9 @@ scan_entry(const std::filesystem::path &entry_path, const ScanConfig &cfg,
             if (end == std::string::npos)
               break;
             xml_tags.push_back(content.substr(npos, end - npos));
+            if (!mod.xml_tags_csv.empty())
+              mod.xml_tags_csv += ',';
+            mod.xml_tags_csv += xml_tags.back();
             npos = end + 1;
           }
           if (!xml_tags.empty()) {
@@ -537,10 +665,10 @@ scan_entry(const std::filesystem::path &entry_path, const ScanConfig &cfg,
     // installs for every game) is read as a fallback so pre-fix mods
     // keep loading - it is never written for non-XML games again.
     auto meta_path = entry_path / "meta.ini";
-    auto content   = read_file_text(meta_path);
+    auto content   = read_scan_metadata(meta_path);
     if (content.empty()) {
       auto legacy_path = entry_path / "metadata.xml";
-      auto legacy      = read_file_text(legacy_path);
+      auto legacy      = read_scan_metadata(legacy_path);
       if (!legacy.empty()) {
         mod.raw_name     = folder_name;
         mod.display_name = folder_name;
@@ -613,7 +741,7 @@ scan_entry(const std::filesystem::path &entry_path, const ScanConfig &cfg,
   // the game itself) so the marker suppresses both flags below.
   if (!mod.validated) {
     auto meta_path    = entry_path / "meta.ini";
-    auto meta_content = read_file_text(meta_path);
+    auto meta_content = read_scan_metadata(meta_path);
     if (!meta_content.empty()) {
       engine::ModMeta meta;
       if (meta.parse(meta_content) && meta.get("General", "validated") == "true") {
@@ -629,37 +757,27 @@ scan_entry(const std::filesystem::path &entry_path, const ScanConfig &cfg,
   // mirrored Isaac sources and their backups are flagged here too).
   apply_mirror_state(mod, entry_path);
 
-  // Walk the folder recursively to detect hidden files and empty mods.
-  // Mods store game files in subdirectories (textures/, meshes/, scripts/).
-  // A "Skip directories" entry is not descended into, so a mod whose only
-  // content lives under one still reports empty - the same verdict deploy
-  // gives it.
-  bool found_real_file = false;
   std::error_code walk_ec;
-  for (auto it  = std::filesystem::recursive_directory_iterator(entry_path, walk_ec),
-            end = std::filesystem::recursive_directory_iterator();
-       it != end; ++it) {
-    if (it->is_directory() &&
-        engine::is_skipped_directory(it->path().filename().string())) {
-      it.disable_recursion_pending();
-      continue;
-    }
-    if (!it->is_regular_file())
-      continue;
-    if (engine::is_hidden_file(it->path()))
-      mod.has_hidden_files = true;
-    auto fname = it->path().filename().string();
-    if (fname != "meta.ini" && fname != "metadata.xml")
-      found_real_file = true;
-    if (mod.has_hidden_files && found_real_file)
-      break;
-  }
-  mod.is_empty = !found_real_file && !mod.is_separator && !mod.is_overwrite;
+  const auto content = inspect_content(entry_path, &mod.has_hidden_files, &walk_ec);
+  if (walk_ec)
+    throw std::filesystem::filesystem_error("Incomplete mod scan", entry_path,
+                                            walk_ec);
+  mod.content_unknown = content == FolderContent::Unknown;
+  mod.is_empty = content == FolderContent::Empty && !mod.is_separator &&
+                 !mod.is_overwrite;
 
   // Check for disable sentinel
   if (!cfg.disable_file.empty()) {
     auto disable_path = entry_path / cfg.disable_file;
-    mod.enabled       = !std::filesystem::exists(disable_path);
+    std::error_code disable_ec;
+    const auto status = std::filesystem::symlink_status(disable_path, disable_ec);
+    mod.enabled = status.type() == std::filesystem::file_type::not_found &&
+                  (!disable_ec || disable_ec == std::errc::no_such_file_or_directory);
+    if (!mod.enabled && (disable_ec || !std::filesystem::status_known(status))) {
+      // An unreadable marker cannot prove that the mod is enabled or empty.
+      mod.content_unknown = true;
+      mod.is_empty = false;
+    }
   }
 
   // Map Steam Workshop tags to category IDs when the game provides
@@ -668,7 +786,7 @@ scan_entry(const std::filesystem::path &entry_path, const ScanConfig &cfg,
   // of {lowercase_tag: category_id} registered via the plugin hook.
   if (!cfg.workshop_tag_categories.empty()) {
     auto meta_path    = entry_path / "meta.ini";
-    auto meta_content = read_file_text(meta_path);
+    auto meta_content = read_scan_metadata(meta_path);
     if (!meta_content.empty()) {
       engine::ModMeta meta;
       if (meta.parse(meta_content)) {
@@ -694,7 +812,6 @@ scan_impl(const GameKnowledge &knowledge, const std::string &game_id,
   auto cfg = make_scan_config(knowledge, game_id);
 
   std::vector<ScannedMod> mods;
-  std::error_code ec;
 
   if (!std::filesystem::exists(mods_dir)) {
     Logger::instance().warn("ModScanner: mods directory not found: " +
@@ -707,18 +824,14 @@ scan_impl(const GameKnowledge &knowledge, const std::string &game_id,
   // and the .gmm_* scratch filter must run before parallel dispatch.
   std::vector<std::filesystem::path> candidates;
   for (const auto &entry : std::filesystem::directory_iterator(mods_dir)) {
-    try {
-      if (!entry.is_directory())
-        continue;
-    } catch (const std::filesystem::filesystem_error &) {
+    if (!entry.is_directory())
       continue;
-    }
 
     // GMM-internal scratch dirs (.gmm_overlay_work, .gmm_staging, ...) are
     // never mods, wherever they land in the mods dir - they are manager
     // machinery, not user content (e.g. .gmm_overlay_work can end up here
     // as an overlay-launch artifact).
-    if (entry.path().filename().string().starts_with(".gmm_"))
+    if (is_install_scratch(entry.path().filename().string()))
       continue;
 
     candidates.push_back(entry.path());
@@ -898,9 +1011,14 @@ bool ModScanner::set_priority(const GameKnowledge &knowledge,
   std::string clean_name = old_name;
   if (!prefix_re_str.empty()) {
     try {
-      static const std::regex prefix_re(prefix_re_str);
+      const auto &compiled =
+          compiled_hook(game_id, "priority_prefix_re", prefix_re_str);
+      if (!compiled)
+        return false;
+      const auto &prefix_re = *compiled;
       clean_name = std::regex_replace(old_name, prefix_re, "");
-    } catch (...) {
+    } catch (const std::regex_error &) {
+      return false;
     }
   }
 
@@ -920,17 +1038,14 @@ bool ModScanner::set_priority(const GameKnowledge &knowledge,
   auto close_tag = "</" + name_tag + ">";
   auto open_pos  = content.find(open_tag);
   auto close_pos = content.find(close_tag);
-  if (open_pos == std::string::npos || close_pos == std::string::npos)
+  if (open_pos == std::string::npos || close_pos == std::string::npos ||
+      close_pos < open_pos + open_tag.size())
     return false;
 
   content.replace(open_pos, close_pos + close_tag.size() - open_pos,
                   open_tag + new_name + close_tag);
 
-  std::ofstream fout(metadata_path);
-  if (!fout)
-    return false;
-  fout << content;
-  return fout.good();
+  return profile::safe_write_file(metadata_path, content);
 }
 
 bool ModScanner::mark_validated(const std::filesystem::path &mod_folder) {
@@ -939,9 +1054,15 @@ bool ModScanner::mark_validated(const std::filesystem::path &mod_folder) {
   // reads the same key back, so the invalid/no-metadata flags stay cleared.
   auto ini_path = mod_folder / "meta.ini";
   engine::ModMeta meta;
-  if (std::filesystem::exists(ini_path)) {
+  std::error_code ec;
+  if (!std::filesystem::is_directory(mod_folder, ec))
+    return false;
+  const bool exists = std::filesystem::exists(ini_path, ec);
+  if (ec)
+    return false;
+  if (exists) {
     auto content = read_file_text(ini_path);
-    if (content.empty() || !meta.parse(content))
+    if (content.empty() || !meta.parse(content) || meta.sections().empty())
       return false;
   }
   meta.set("General", "validated", "true");
@@ -980,7 +1101,8 @@ ModScanner::prune_orphaned_empty_mods(const std::vector<ScannedMod> &scanned,
   // so a user-created shell still has no entry and still survives.
   bool tracker_dirty = false;
   for (const auto &mod : scanned) {
-    if (mod.is_empty || mod.is_separator || mod.is_overwrite || mod.is_game_native)
+    if (mod.content_unknown || mod.is_empty || mod.is_separator ||
+        mod.is_overwrite || mod.is_game_native)
       continue;
     if (tracked.entry(mod.folder_name) != nullptr)
       continue;
@@ -990,19 +1112,26 @@ ModScanner::prune_orphaned_empty_mods(const std::vector<ScannedMod> &scanned,
   }
 
   for (const auto &mod : scanned) {
-    if (!mod.is_empty || mod.is_separator || mod.is_overwrite || mod.is_game_native)
+    if (mod.content_unknown || !mod.is_empty || mod.is_separator ||
+        mod.is_overwrite || mod.is_game_native || mod.is_mirrored)
       continue;
     // Mirror backups (Workspace-0pi5) are NEVER pruned: an empty mirrored
     // folder is either a source whose content was removed externally (the
     // backup is the user's fallback) or the backup itself. The [Mirror]
     // marker in its meta.ini exempts it unconditionally - read live so a
     // hand-built scan row cannot bypass the exemption either.
-    {
-      std::error_code meta_ec;
-      auto meta_path = mods_dir / mod.folder_name / "meta.ini";
-      if (std::filesystem::is_regular_file(meta_path, meta_ec) &&
-          engine::ModMeta::load_file(meta_path).is_mirrored())
+    const auto folder = mods_dir / mod.folder_name;
+    const auto meta_path = folder / "meta.ini";
+    std::error_code ec;
+    engine::ModMeta meta;
+    if (std::filesystem::exists(meta_path, ec)) {
+      const auto text = read_scan_metadata(meta_path);
+      if (text.empty() && std::filesystem::file_size(meta_path, ec) != 0)
         continue;
+      if (!meta.parse(text) || meta.is_mirrored())
+        continue;
+    } else if (ec) {
+      continue;
     }
     // Legacy-ghost rule (Workspace-5jk3 follow-up): an untracked folder
     // whose meta.ini proves GMM installed it (a [GameModManager] section
@@ -1014,24 +1143,17 @@ ModScanner::prune_orphaned_empty_mods(const std::vector<ScannedMod> &scanned,
     // entry; without an external dir the tracker entry stays the only
     // proof.
     bool source_gone = false;
-    if (!external_mods_dir.empty() && external_mods_dir != mods_dir) {
-      std::error_code meta_ec;
-      auto meta_path = mods_dir / mod.folder_name / "meta.ini";
-      if (std::filesystem::is_regular_file(meta_path, meta_ec)) {
-        auto meta = engine::ModMeta::load_file(meta_path);
-        if (meta.has_section("GameModManager") &&
-            meta.get("GameModManager", "imported_from_mo2") != "true") {
-          std::error_code ext_ec;
-          source_gone = !std::filesystem::is_directory(
-              external_mods_dir / mod.folder_name, ext_ec);
-        }
-      }
+    if (!external_mods_dir.empty() && external_mods_dir != mods_dir &&
+        meta.has_section("GameModManager") &&
+        meta.get("GameModManager", "imported_from_mo2") != "true") {
+      const auto source = external_mods_dir / mod.folder_name;
+      source_gone = !std::filesystem::exists(source, ec) && !ec;
     }
     // Only real instance folders are eligible: external-only mods (Isaac
     // game_dir/mods/) and synthesized game-native rows have no folder here.
     // Steam owns the external dir - it is never touched.
-    std::error_code ec;
-    if (!std::filesystem::is_directory(mods_dir / mod.folder_name, ec))
+    const auto status = std::filesystem::symlink_status(folder, ec);
+    if (ec || !std::filesystem::is_directory(status))
       continue;
     // The tracker entry proves the mod really existed (installed or
     // snapshotted). An empty folder with no entry is a user-created shell
@@ -1039,9 +1161,12 @@ ModScanner::prune_orphaned_empty_mods(const std::vector<ScannedMod> &scanned,
     // source is gone (rule above).
     if (tracked.entry(mod.folder_name) == nullptr && !source_gone)
       continue;
+    // The row may be stale or describe an external folder of the same name.
+    if (inspect_content(folder) != FolderContent::Empty)
+      continue;
     // Workspace-f4f7: pruned folders go to the platform trash bin
     // (recoverable) via remove_path - never permanently deleted.
-    if (!remove_path(mods_dir / mod.folder_name)) {
+    if (!remove_path(folder)) {
       Logger::instance().warn("ModScanner: failed to move orphaned empty "
                               "mod '" +
                               mod.folder_name + "' to trash; keeping it");

@@ -19,6 +19,7 @@
 #include <QActionGroup>
 #include <QDesktopServices>
 #include <QMenu>
+#include <QMessageBox>
 #include <QStyle>
 #include <filesystem>
 #include <system_error>
@@ -315,6 +316,7 @@ void ModContextMenu::setup_mod_list_context_menu() {
             bool any_off        = false;
             bool any_mirrorable = false;
             bool any_mirrored   = false;
+            bool any_refreshable = false;
             for (const QString &sid : sel_ids) {
               const auto *mp = w_->mod_model_->find_mod(sid);
               if (!mp)
@@ -327,9 +329,11 @@ void ModContextMenu::setup_mod_list_context_menu() {
                 any_on = true;
               else
                 any_off = true;
-              if (m.is_mirrored)
+              if (m.is_mirrored) {
                 any_mirrored = true;
-              else if (has_live_external_source(w_, m))
+                if (has_live_external_source(w_, m))
+                  any_refreshable = true;
+              } else if (has_live_external_source(w_, m))
                 any_mirrorable = true;
             }
             auto *tweaks = menu.addMenu(
@@ -348,6 +352,9 @@ void ModContextMenu::setup_mod_list_context_menu() {
                                 [this]() {
                                   actions_->mirror_selected_mods();
                                 });
+            if (any_refreshable)
+              tweaks->addAction(QObject::tr("Refresh selected mirror backups"), w_,
+                                [this]() { actions_->refresh_selected_mirrors(); });
             if (any_mirrored)
               tweaks->addAction(QObject::tr("Un-mirror selected mods from instance"),
                                 w_, [this]() {
@@ -490,14 +497,27 @@ void ModContextMenu::setup_mod_list_context_menu() {
         // mod's own meta.ini so the flags stay cleared on rescan.
         if (entry.invalid_data || entry.no_metadata) {
           menu.addSeparator();
-          menu.addAction(engine::IconManager::instance().resolve_icon("dialog-ok"),
-                         QObject::tr("Ignore missing data"), w_, [this, mod_id]() {
-                           auto folder = w_->mods_dir_path() / mod_id.toStdString();
-                           if (engine::ModScanner::mark_validated(folder)) {
-                             w_->mod_model_->set_invalid_data(mod_id, false);
-                             w_->mod_model_->set_no_metadata(mod_id, false);
-                           }
-                         });
+          menu.addAction(
+              engine::IconManager::instance().resolve_icon("dialog-ok"),
+              QObject::tr("Ignore missing data"), w_,
+              [this, mod_id, content = entry.content_dir]() {
+                const auto files = engine::ManagerMetadata::resolve(
+                    w_->mods_dir_path(), w_->current_instance_root_,
+                    mod_id.toStdString(), content.toStdString());
+                engine::ModMeta meta;
+                const bool readable = files.read(meta);
+                meta.set("General", "validated", "true");
+                if (readable && files.save(meta)) {
+                  w_->mod_model_->set_invalid_data(mod_id, false);
+                  w_->mod_model_->set_no_metadata(mod_id, false);
+                } else {
+                  QMessageBox::warning(
+                      w_, QObject::tr("Ignore missing data"),
+                      QObject::tr("Could not mark %1 as validated. Check that "
+                                  "its meta.ini is valid and writable.")
+                          .arg(mod_id));
+                }
+              });
         }
 
         // MO2 ModInfoRegular::ignoreUpdate (modinforegular.cpp:330-338) and its
@@ -540,6 +560,15 @@ void ModContextMenu::setup_mod_list_context_menu() {
               QObject::tr("Put this backup back in place of \"%1\", removing that "
                           "mod if it is still there")
                   .arg(QString::fromStdString(backup_of)));
+        }
+        // Keep Backup copies are outside the mod list. Pick one from the
+        // installed mod's row, never from an external source or mirror.
+        if (!entry.is_separator && !entry.is_overwrite && !entry.is_merged &&
+            !entry.is_game_native && !entry.is_mirrored && entry.content_dir.isEmpty()) {
+          menu.addAction(engine::IconManager::instance().resolve_icon("edit-undo"),
+                         QObject::tr("Restore Install Backup..."), w_, [this, mod_id]() {
+                           actions_->restore_install_backup(mod_id);
+                         });
         }
         if (entry.has_hidden_files) {
           auto *restore =
@@ -618,6 +647,9 @@ void ModContextMenu::setup_mod_list_context_menu() {
                                  entry.is_merged || entry.is_game_native;
           if (!is_pseudo &&
               (entry.is_mirrored || has_live_external_source(w_, entry))) {
+            if (entry.is_mirrored && has_live_external_source(w_, entry))
+              tweaks->addAction(QObject::tr("Refresh mirror backup"), w_,
+                                [this, mod_id]() { actions_->mirror_mod(mod_id); });
             auto *mirror_act = tweaks->addAction(QObject::tr("Mirror to instance"));
             mirror_act->setCheckable(true);
             mirror_act->setChecked(entry.is_mirrored);
@@ -703,8 +735,21 @@ void ModContextMenu::add_category_menus(QMenu &menu, const QString &mod_id) {
   // changes accumulate instead of each overwriting the menu-open snapshot
   // (MO2 mutates the mod info object directly; the meta.ini is our
   // equivalent source of truth).
-  auto load_current = [mods_dir, mod_id]() {
-    auto meta = engine::ModMeta::load(mods_dir, mod_id.toStdString());
+  QString content;
+  for (const auto &row : w_->mod_model_->mods()) {
+    if (row.id == mod_id) {
+      content = row.content_dir;
+      break;
+    }
+  }
+  auto resolve = [mods_dir, root = w_->current_instance_root_, mod_id, content] {
+    return engine::ManagerMetadata::resolve(mods_dir, root, mod_id.toStdString(),
+                                            content.toStdString());
+  };
+  auto load_current = [resolve]() {
+    engine::ModMeta meta;
+    if (!resolve().read(meta))
+      return QVector<int>{};
     QVector<int> ids;
     const QString csv = QString::fromStdString(meta.get("General", "category"));
     for (const auto &part : csv.split(QLatin1Char(','), Qt::SkipEmptyParts)) {
@@ -719,13 +764,17 @@ void ModContextMenu::add_category_menus(QMenu &menu, const QString &mod_id) {
   // Persist a new CSV (primary first), update the Category column + filter
   // ids, and re-apply the mod filter so a category-filtered list reacts
   // immediately (MO2 refreshFilter parity).
-  auto apply = [this, mods_dir, mod_id](const QVector<int> &ids) {
+  auto apply = [this, resolve, mod_id](const QVector<int> &ids) {
     QStringList parts;
     for (int id : ids)
       parts << QString::number(id);
-    auto meta = engine::ModMeta::load(mods_dir, mod_id.toStdString());
+    const auto files = resolve();
+    engine::ModMeta meta;
+    if (!files.read(meta))
+      return;
     meta.set("General", "category", parts.join(QLatin1Char(',')).toStdString());
-    meta.save(mods_dir, mod_id.toStdString());
+    if (!files.save(meta))
+      return;
 
     QString primary_name;
     if (!ids.isEmpty()) {
