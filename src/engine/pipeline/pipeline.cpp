@@ -4,6 +4,8 @@
 #include "engine/util/fs_utils.h"
 #include "engine/log/logger.h"
 
+#include <exception>
+
 namespace engine {
 
 bool PipelineContext::owns_payload() const {
@@ -17,7 +19,10 @@ bool PipelineContext::cleanup_extraction_scratch() {
   std::error_code ec;
   if (!scratch_matches) {
     // Standalone stages can register their own single cleanup tree.
-    std::filesystem::remove_all(extraction_scratch, ec);
+    if (!payload_matches || payload_matches(extraction_scratch))
+      std::filesystem::remove_all(extraction_scratch, ec);
+    else
+      ec = std::make_error_code(std::errc::state_not_recoverable);
   } else {
     // Never recursively sweep siblings or a replacement left after a move.
     if (payload_matches) {
@@ -70,6 +75,7 @@ PipelineResult Pipeline::run(Mod &mod) {
   ctx_.fomod_detected = false;
   ctx_.fomod_choices_json.clear();
   ctx_.installed_mod_folder.clear();
+  ctx_.replaced_archive.clear();
   ctx_.canceled = false;
   ctx_.error_message.clear();
 
@@ -82,7 +88,22 @@ PipelineResult Pipeline::run(Mod &mod) {
       name = "?";
     trace.begin_stage(flow_id_, name);
 
-    bool ok = stage->execute(mod, ctx_);
+    // A throwing stage may not have populated mod.files yet. Never infer
+    // cleanup ownership from its input paths on this exit.
+    const auto stage_exception = [&](const std::string &reason) {
+      ctx_.error_message = name + " failed: " + reason;
+      trace.end_stage(flow_id_, false, ctx_.error_message);
+      trace.end_flow(flow_id_, false, "Pipeline stopped at " + name);
+      return PipelineResult::Failed;
+    };
+    bool ok = false;
+    try {
+      ok = stage->execute(mod, ctx_);
+    } catch (const std::exception &error) {
+      return stage_exception(error.what());
+    } catch (...) {
+      return stage_exception("unexpected error");
+    }
     if (!ok) {
       ctx_.cleanup_extraction_scratch();
       if (ctx_.canceled) {

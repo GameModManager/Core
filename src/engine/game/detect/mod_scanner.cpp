@@ -756,7 +756,7 @@ scan_impl(const GameKnowledge &knowledge, const std::string &game_id,
     // never mods, wherever they land in the mods dir - they are manager
     // machinery, not user content (e.g. .gmm_overlay_work can end up here
     // as an overlay-launch artifact).
-    if (is_mod_scratch(entry.path().filename().string()))
+    if (is_install_scratch(entry.path().filename().string()))
       continue;
 
     candidates.push_back(entry.path());

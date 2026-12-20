@@ -10,6 +10,7 @@
 #include <cctype>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace engine {
 
@@ -160,55 +161,82 @@ std::string lower_ascii(std::string s) {
   return s;
 }
 
-// Merge directories only. Leave conflicting files in place and remove each
-// source directory only when empty, including after recursive merges.
-bool move_children_into(const std::filesystem::path &src,
-                        const std::filesystem::path &dst) {
+// Collect the whole merge before renaming anything, including conflicts in
+// nested directories. Remove only directories emptied by successful moves.
+struct MergePlan {
+  std::vector<std::pair<std::filesystem::path, std::filesystem::path>> moves;
+  std::vector<std::filesystem::path> emptied;
+};
+
+bool plan_merge(const std::filesystem::path &src, const std::filesystem::path &dst,
+                MergePlan &plan) {
+  namespace fs = std::filesystem;
   std::error_code ec;
-  if (!std::filesystem::is_directory(std::filesystem::symlink_status(src, ec)))
-    return false;
-  std::vector<std::filesystem::path> children;
-  for (auto it = std::filesystem::directory_iterator(src, ec);
-       it != std::filesystem::directory_iterator(); it.increment(ec)) {
-    if (ec)
-      return false;
-    children.push_back(it->path());
-  }
-  if (ec)
+  if (!fs::is_directory(fs::symlink_status(src, ec)) ||
+      !fs::is_directory(fs::symlink_status(dst, ec)))
     return false;
 
-  std::unordered_map<std::string, std::filesystem::path> existing;
-  for (auto it = std::filesystem::directory_iterator(dst, ec);
-       it != std::filesystem::directory_iterator(); it.increment(ec)) {
-    if (ec)
-      return false;
-    const auto key = lower_ascii(path_to_utf8(it->path().filename()));
-    if (!existing.emplace(key, it->path()).second)
+  const auto key = [](const fs::path &path) {
+    return lower_ascii(path_to_utf8(path.filename()));
+  };
+  std::unordered_map<std::string, fs::path> existing;
+  for (auto it = fs::directory_iterator(dst, ec); it != fs::directory_iterator();
+       it.increment(ec)) {
+    if (ec || !existing.emplace(key(it->path()), it->path()).second)
       return false;
   }
   if (ec)
     return false;
 
-  for (const auto &child : children) {
-    const auto dest = dst / child.filename();
-    const auto [found, inserted] =
-        existing.emplace(lower_ascii(path_to_utf8(child.filename())), dest);
-    if (inserted) {
-      // The filesystem may equate names that ASCII folding does not.
-      if (rename_no_replace(child, dest))
+  std::unordered_set<std::string> seen;
+  for (auto it = fs::directory_iterator(src, ec); it != fs::directory_iterator();
+       it.increment(ec)) {
+    if (ec)
+      return false;
+    const auto &child = it->path();
+    const auto type = it->symlink_status(ec);
+    if (ec || (!fs::is_regular_file(type) && !fs::is_directory(type)))
+      return false;
+    const auto name = key(child);
+    if (!seen.insert(name).second)
+      return false;
+    const auto target = existing.find(name);
+    if (target == existing.end()) {
+      const auto dest = dst / child.filename();
+      // Native case folding can identify aliases missed by the ASCII key.
+      if (fs::symlink_status(dest, ec).type() != fs::file_type::not_found ||
+          (ec && ec != std::errc::no_such_file_or_directory))
         return false;
-    } else {
-      const auto &target = found->second;
-      if (target == src ||
-          !std::filesystem::is_directory(std::filesystem::symlink_status(target, ec)) ||
-          !move_children_into(child, target))
-        return false;
+      ec.clear();
+      plan.moves.emplace_back(child, dest);
+    } else if (target->second == src || !fs::is_directory(type) ||
+               !plan_merge(child, target->second, plan)) {
+      return false;
     }
   }
-  return std::filesystem::remove(src, ec);
+  if (ec)
+    return false;
+  plan.emptied.push_back(src);
+  return true;
 }
 
 }  // namespace
+
+bool peel_staging_wrapper(const std::filesystem::path &wrapper) {
+  MergePlan plan;
+  if (!plan_merge(wrapper, wrapper.parent_path(), plan))
+    return false;
+  for (const auto &[from, to] : plan.moves) {
+    if (rename_no_replace(from, to))
+      return false;
+  }
+  std::error_code ec;
+  for (const auto &dir : plan.emptied) {
+    if (!std::filesystem::remove(dir, ec))
+      return false;
+  }
+  return true;
+}
 
 StagingNormalizeResult
 normalize_staging_root(const std::filesystem::path &staging_root,
@@ -216,7 +244,7 @@ normalize_staging_root(const std::filesystem::path &staging_root,
                        std::shared_ptr<const ModDataCheckerFeature> checker,
                        const std::filesystem::path &designated) {
   StagingNormalizeResult result;
-  if (data_folder_name.empty())
+  if (data_folder_name.empty() && designated.empty())
     return result;
 
   // The subtree the user designated is the root of the peel, so the levels
@@ -250,7 +278,7 @@ normalize_staging_root(const std::filesystem::path &staging_root,
   // root, then drop the wrapper (MO2's install() detach+merge, on disk).
   for (const auto &wrapper_name : result.peel_chain) {
     const auto wrapper = staging_root / path_from_utf8(wrapper_name);
-    if (!move_children_into(wrapper, staging_root)) {
+    if (!peel_staging_wrapper(wrapper)) {
       result.incomplete   = true;
       result.needs_review = true;
       break;  // deeper levels are relative to a root that did not form
@@ -264,12 +292,16 @@ normalize_staging_root(const std::filesystem::path &staging_root,
          it != std::filesystem::directory_iterator(); it.increment(ec)) {
       if (ec)
         break;
-      if (it->is_directory(ec) && name_matches_ci(it->path(), data_folder_name)) {
+      const auto status = it->symlink_status(ec);
+      if (ec)
+        break;
+      if (std::filesystem::is_directory(status) &&
+          name_matches_ci(it->path(), data_folder_name)) {
         data_dir = it->path();
         break;
       }
     }
-    if (data_dir.empty() || !move_children_into(data_dir, staging_root)) {
+    if (data_dir.empty() || !peel_staging_wrapper(data_dir)) {
       result.incomplete   = true;
       result.needs_review = true;
     }

@@ -1,6 +1,5 @@
 #include "engine/deploy/deploy_ledger.h"
 #include "engine/deploy/deploy_utils.h"
-#include "engine/game/detect/mod_scanner.h"
 #include "engine/log/logger.h"
 #include "engine/util/fs_utils.h"
 #include "engine/vfs/path_resolver_registry.h"
@@ -480,7 +479,7 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
     auto folder = entry.path().filename().string();
 
     // Skip the special overwrite dir and merged dir
-    if (is_mod_scratch(folder) || folder == "Overwrite" || folder == "MERGED" ||
+    if (is_install_scratch(folder) || folder == "Overwrite" || folder == "MERGED" ||
         folder == ".merged")
       continue;
 

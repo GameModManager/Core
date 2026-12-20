@@ -11,6 +11,7 @@
 #include "ui/settings/settings.h"
 
 #include <QEventLoop>
+#include <QScopeGuard>
 #include <filesystem>
 #include <future>
 
@@ -36,7 +37,7 @@ void FetchRunner::run(const std::string &id, engine::Mod mod,
 
 void FetchRunner::run_in_directory(const std::string &id, engine::Mod mod,
                                     const std::string &mods_dir,
-                                    const std::filesystem::path &downloads_dir) {
+                                    const std::filesystem::path &downloads_dir) try {
   engine::Logger::instance().debug("[Fetch] run started: id=" + id +
                                    " source=" + mod.download_source_type +
                                    " source_id=" + mod.download_source_id);
@@ -75,6 +76,7 @@ void FetchRunner::run_in_directory(const std::string &id, engine::Mod mod,
   // Clean up progress callbacks
   ctx.on_progress      = nullptr;
   ctx.on_download_meta = nullptr;
+  ctx.should_abort     = nullptr;
 
   if (ctx.download_paused) {
     // Cancel and Pause abort the same transfer, so which one the user asked
@@ -110,6 +112,13 @@ void FetchRunner::run_in_directory(const std::string &id, engine::Mod mod,
     if (ctx.download_auth_rejected)
       emit download_auth_rejected(id, ctx.error_message);
   }
+  emit fetch_finished(id);
+} catch (...) {
+  auto &ctx = fetch_pipeline_->ctx();
+  ctx.on_progress = nullptr;
+  ctx.on_download_meta = nullptr;
+  ctx.should_abort     = nullptr;
+  emit download_complete(id, false, {}, {});
   emit fetch_finished(id);
 }
 
@@ -183,7 +192,7 @@ void PipelineWorker::set_context(engine::PipelineContext ctx) {
 void PipelineWorker::install_mod(const std::string &id, const std::string &zip_path,
                                  const std::string &source_type,
                                  const std::string &source_id, int file_id,
-                                 const std::string &name, const std::string &page_url) {
+                                 const std::string &name, const std::string &page_url) try {
   if (stopping_.load()) {
     emit install_canceled(id);
     return;
@@ -224,62 +233,69 @@ void PipelineWorker::install_mod(const std::string &id, const std::string &zip_p
   // meta.ini record reads it).
   mod.archive_filename = std::filesystem::path(zip_path).filename().string();
 
-  // Route engine install-stage progress (extract/copy) to the UI. The
-  // callback runs on this worker thread; the signal is auto-queued to the
-  // main thread's progress dialog.
-  pipeline_->ctx().on_stage_progress = [this, id](int percent,
-                                                  const std::string &status) {
-    emit install_progress(id, percent, status);
-  };
+  engine::PipelineResult result;
+  {
+    auto &ctx = pipeline_->ctx();
+    auto previous_abort = std::move(ctx.should_abort);
+    // Release per-install callbacks before any terminal signal, even on failure.
+    const auto cleanup = qScopeGuard([&] {
+      ctx.should_abort = std::move(previous_abort);
+      install_cancel_.store(CancelState::Closed);
+      ctx.on_stage_progress = nullptr;
+      ctx.archive_digest = {};
+    });
 
-  // Read the extraction-priority toggle on every install (not cached at
-  // startup) and forward it to the engine via PipelineContext. The engine is
-  // Qt-free and never touches QSettings directly.
-  pipeline_->ctx().low_priority_extraction =
-      Settings::instance().extraction_low_priority();
+    // Route engine install-stage progress (extract/copy) to the UI. The
+    // callback runs on this worker thread; the signal is auto-queued to the
+    // main thread's progress dialog.
+    ctx.on_stage_progress = [this, id](int percent, const std::string &status) {
+      emit install_progress(id, percent, status);
+    };
 
-  // Extraction and interactive staging can finish safely. The install stage
-  // atomically closes cancellation before it starts changing live files.
-  install_cancel_.store(CancelState::Open);
-  auto &ctx = pipeline_->ctx();
-  ctx.replaced_archive.clear();
-  auto previous_abort = std::move(ctx.should_abort);
-  ctx.should_abort = [this]() {
-    const auto state = install_cancel_.exchange(CancelState::Closed);
-    emit install_cancel_closed();
-    return stopping_.load() || state == CancelState::Requested;
-  };
+    // Read the extraction-priority toggle on every install (not cached at
+    // startup) and forward it to the engine via PipelineContext. The engine is
+    // Qt-free and never touches QSettings directly.
+    ctx.low_priority_extraction =
+        Settings::instance().extraction_low_priority();
 
-  // Overlap the archive read with extraction. Never reuse a result across
-  // runs, even if a later download has the same name.
-  namespace fs = std::filesystem;
-  std::error_code ec;
-  const auto size = fs::file_size(zip_path, ec);
-  if (!ec && size > 0) {
-    const auto time = fs::last_write_time(zip_path, ec);
-    if (!ec) {
-      auto digest = std::async(std::launch::async | std::launch::deferred,
-                               [path = std::string(zip_path)] {
-                                 return engine::Source::compute_file_sha256(path);
-                               }).share();
-      ctx.archive_digest =
-          [path = std::string(zip_path), size, time, digest](
-              const std::string &archive, std::uintmax_t bytes) -> std::string {
-        if (path != archive || size != bytes)
-          return {};
-        const auto &hash = digest.get();
-        std::error_code error;
-        if (fs::last_write_time(path, error) != time || error ||
-            fs::file_size(path, error) != size || error)
-          return {};
-        return hash;
-      };
+    // Extraction and interactive staging can finish safely. The install stage
+    // atomically closes cancellation before it starts changing live files.
+    install_cancel_.store(CancelState::Open);
+    ctx.replaced_archive.clear();
+    ctx.should_abort = [this]() {
+      const auto state = install_cancel_.exchange(CancelState::Closed);
+      emit install_cancel_closed();
+      return stopping_.load() || state == CancelState::Requested;
+    };
+
+    // Overlap the archive read with extraction. Never reuse a result across
+    // runs, even if a later download has the same name.
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const auto size = fs::file_size(zip_path, ec);
+    if (!ec && size > 0) {
+      const auto time = fs::last_write_time(zip_path, ec);
+      if (!ec) {
+        auto digest = std::async(std::launch::async | std::launch::deferred,
+                                 [path = std::string(zip_path)] {
+                                   return engine::Source::compute_file_sha256(path);
+                                 }).share();
+        ctx.archive_digest =
+            [path = std::string(zip_path), size, time, digest](
+                const std::string &archive, std::uintmax_t bytes) -> std::string {
+          if (path != archive || size != bytes)
+            return {};
+          const auto &hash = digest.get();
+          std::error_code error;
+          if (fs::last_write_time(path, error) != time || error ||
+              fs::file_size(path, error) != size || error)
+            return {};
+          return hash;
+        };
+      }
     }
+    result = pipeline_->run(mod);
   }
-  auto result = pipeline_->run(mod);
-  ctx.should_abort = std::move(previous_abort);
-  install_cancel_.store(CancelState::Closed);
-  ctx.archive_digest = {};
 
   if (result == engine::PipelineResult::Success) {
     engine::Logger::instance().debug(
@@ -311,6 +327,8 @@ void PipelineWorker::install_mod(const std::string &id, const std::string &zip_p
     engine::Logger::instance().error("Failed to install mod: " + id);
     emit install_complete(id, false, reason);
   }
+} catch (...) {
+  emit install_complete(id, false, "Unexpected error while installing the mod");
 }
 
 void PipelineWorker::download_mod(const std::string &id,

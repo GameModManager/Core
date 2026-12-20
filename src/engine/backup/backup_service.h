@@ -276,8 +276,24 @@ create_mod_backup(const std::filesystem::path &mod_dir,
 // "Foo" - the same ambiguity MO2 has, deliberately matched.
 [[nodiscard]] std::string restored_mod_name(const std::string &backup_name);
 
+// Keep Backup during installation stores unmodified trees beside the
+// canonical mods root. An empty path means no safe sibling can be derived.
+[[nodiscard]] std::filesystem::path
+install_backup_root(const std::filesystem::path &mods_dir);
+
+struct InstallBackup {
+  std::filesystem::path path;
+  // Hold the real root and directory identities while a picker is open.
+  std::function<bool()> still_current;
+};
+
+[[nodiscard]] std::vector<InstallBackup>
+list_install_backups(const std::filesystem::path &mods_dir,
+                     const std::string &mod_name);
+
 // Rename the backup directory `backup_dir` back over the mod name it restores
-// into, inside `mods_dir`.
+// into, inside `mods_dir`. Only direct children of that directory or the
+// exact install backup root are eligible.
 //
 // The caller confirms overwrite. Stage an existing mod until the backup
 // takes its place. On failure, restore the original or report its recovery
