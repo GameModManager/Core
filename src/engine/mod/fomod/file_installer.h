@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -34,8 +35,13 @@ public:
 
   // A nested FOMOD reads from modRoot but publishes a flat staging tree.
   using Match = std::function<bool(const std::filesystem::path &)>;
+  using Sources = std::set<std::string>;
+  // The pipeline supplies an explicit allowlist, empty for headless installs.
   bool apply_to(std::vector<std::string> *missing, const std::filesystem::path &staging,
-                const std::function<bool()> &parentMatches, Match &stagingMatches);
+                const std::function<bool()> &parentMatches, Match &stagingMatches,
+                const Sources *approved = nullptr);
+  // Transient wizard response field, removed before persisting choices.
+  static constexpr auto approved_field = "_gmmApprovedMissing";
   static bool plain_tree(const std::filesystem::path &root);
 
   // The wizard's choices serialized in the FOMOD Plus fomod.json shape

@@ -28,10 +28,8 @@ enum class NameCompare {
 // it owns case-insensitive matching, the identity/dedup key (normalize), and an
 // incremental cache that can be invalidated when the tree changes.
 //
-// Platform split lives at the bottom: on Windows the OS already resolves both
-// separators and case, so resolve() is a lexical normalize + exists() (no scan,
-// no index). On Linux and macOS each component is matched
-// case-insensitively against a directory_iterator and the result is cached.
+// Each directory is indexed by physical path so folded siblings stay
+// distinct. Prefer the exact spelling and retry siblings on a deeper miss.
 class PathResolver {
 public:
   explicit PathResolver(std::filesystem::path root,

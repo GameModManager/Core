@@ -24,9 +24,8 @@ static bool copy_file_to(const std::filesystem::path &src,
   std::filesystem::create_directories(dst.parent_path(), ec);
   if (ec)
     return false;
-  std::filesystem::copy_file(src, dst,
-                             std::filesystem::copy_options::overwrite_existing, ec);
-  return !ec;
+  return std::filesystem::copy_file(
+      src, dst, std::filesystem::copy_options::overwrite_existing, ec);
 }
 
 // Lowercased destination -> the destination actually written the first time.
@@ -39,34 +38,51 @@ static bool copy_file_to(const std::filesystem::path &src,
 // shipping the same path is an ordinary cross-mod conflict and stays one.
 using DestPaths = std::unordered_map<std::string, std::string>;
 
-static std::string first_dest_path(DestPaths &paths, const std::string &rel) {
-  return paths.try_emplace(toLower(rel), rel).first->second;
+static std::filesystem::path first_dest_path(DestPaths &paths,
+                                             const std::filesystem::path &rel) {
+  std::filesystem::path resolved;
+  for (const auto &part : rel) {
+    if (part.empty() || part == ".")
+      continue;
+    resolved /= part;
+    const auto spelling = resolved.string();
+    resolved = paths.try_emplace(toLower(spelling), spelling).first->second;
+  }
+  return resolved;
 }
 
-// FOMOD Plus copies a folder's *children* (not the folder itself) into the
-// target; an empty destination means "at the tree root". Destinations are
-// already validated by the caller (the config-driven path), so the recursion
-// just mirrors relative structure - no root escape check needed here.
-// `dstRel` stays mod-root-relative so each child can be resolved through
-// `paths`, and installTmp is joined in only at the copy.
-static void copy_dir_children(const std::filesystem::path &srcDir,
+static bool copy_dir_children(const std::filesystem::path &srcDir,
                               const std::filesystem::path &dstRel,
                               const std::filesystem::path &installTmp,
-                              std::vector<std::string> &missing, DestPaths &paths) {
-  std::error_code ec;
-  for (const auto &entry : std::filesystem::directory_iterator(srcDir, ec)) {
-    if (ec)
+                              DestPaths &paths) {
+  std::error_code traversal;
+  for (std::filesystem::directory_iterator it(srcDir, traversal), end;
+       !traversal && it != end; it.increment(traversal)) {
+    const auto &src = it->path();
+    const auto status = it->status(traversal);
+    if (traversal)
       break;
-    const auto childRel =
-        first_dest_path(paths, (dstRel / entry.path().filename()).string());
-    if (entry.is_directory()) {
-      copy_dir_children(entry.path(), childRel, installTmp, missing, paths);
-    } else if (entry.is_regular_file()) {
-      if (!copy_file_to(entry.path(), installTmp / childRel, ec)) {
-        missing.push_back(entry.path().string());
+    const auto childRel = first_dest_path(paths, dstRel / src.filename());
+    if (std::filesystem::is_directory(status)) {
+      if (!copy_dir_children(src, childRel, installTmp, paths))
+        return false;
+    } else if (std::filesystem::is_regular_file(status)) {
+      std::error_code copyError;
+      if (!copy_file_to(src, installTmp / childRel, copyError)) {
+        Logger::instance().error("FomodFileInstaller: failed to copy " +
+                                 src.string() + ": " + copyError.message());
+        return false;
       }
+    } else {
+      return false;
     }
   }
+  if (traversal) {
+    Logger::instance().error("FomodFileInstaller: incomplete enumeration of " +
+                             srcDir.string() + ": " + traversal.message());
+    return false;
+  }
+  return true;
 }
 
 // Normalize and reject paths that escape the mod root (path traversal).
@@ -74,7 +90,9 @@ static std::optional<std::filesystem::path> safe_join(const std::filesystem::pat
                                                       const std::string &relative) {
   const auto root_normal = root.lexically_normal();
   const auto rel         = std::filesystem::path(normalize_separators(relative));
-  if (rel.is_absolute())
+  if (rel.has_root_path() || std::any_of(rel.begin(), rel.end(), [](const auto &part) {
+        return part.has_root_path();
+      }))
     return std::nullopt;
   const auto joined           = (root_normal / rel).lexically_normal();
   const auto relative_to_root = joined.lexically_relative(root_normal);
@@ -116,9 +134,7 @@ bool FomodFileInstaller::apply(std::vector<std::string> *missing) {
 bool FomodFileInstaller::apply_to(std::vector<std::string> *missing,
                                   const std::filesystem::path &staging,
                                   const std::function<bool()> &parentMatches,
-                                  Match &stagingMatches) {
-  std::vector<std::string> missing_store;
-  auto &missing_ref = missing ? *missing : missing_store;
+                                  Match &stagingMatches, const Sources *approved) {
   const auto original = stagingMatches;
   const auto valid = [&] { return parentMatches() && original && original(staging); };
   if (!valid() || !plain_tree(staging))
@@ -163,12 +179,17 @@ bool FomodFileInstaller::apply_to(std::vector<std::string> *missing,
     // FOMOD sources are Windows-native (backslash separators, arbitrary
     // case). PathResolver normalizes separators and matches each component
     // case-insensitively against the on-disk tree.
-    const auto gf = resolver.resolve(file.source);
+    const auto gf = resolver.resolve(file.source, ec);
+    if (ec) {
+      Logger::instance().error("FomodFileInstaller: cannot resolve " + file.source +
+                               ": " + ec.message());
+      return false;
+    }
     if (!gf) {
       // Distinguish an escape (absolute / "..") from a plain miss so the
       // log message matches the old resolve_path contract.
       const std::filesystem::path rel(normalize_separators(file.source));
-      bool escaped = file.source.empty() || rel.is_absolute();
+      bool escaped = file.source.empty() || rel.has_root_path();
       for (const auto &part : rel) {
         if (part == "..") {
           escaped = true;
@@ -182,7 +203,12 @@ bool FomodFileInstaller::apply_to(std::vector<std::string> *missing,
       }
       Logger::instance().error("FomodFileInstaller: could not find source: " +
                                file.source);
-      if (missing != nullptr)
+      if (approved && !approved->count(file.source)) {
+        if (missing)
+          missing->push_back(file.source);
+        return false;
+      }
+      if (!approved && missing)
         missing->push_back(file.source);
       continue;
     }
@@ -212,17 +238,18 @@ bool FomodFileInstaller::apply_to(std::vector<std::string> *missing,
         }
         dstRel = safeDest->lexically_relative(mModRoot);
       }
-      copy_dir_children(sourcePath, dstRel, installTmp, missing_ref, destPaths);
+      if (!copy_dir_children(sourcePath, dstRel, installTmp, destPaths))
+        return false;
     } else {
       // The destination relative path (from the mod root) is what ends up
       // inside the install tree, at the spelling first written for it.
       const auto dstRel =
-          first_dest_path(destPaths, targetPath->lexically_relative(mModRoot).string());
+          first_dest_path(destPaths, targetPath->lexically_relative(mModRoot));
       const auto dst = installTmp / dstRel;
       if (!copy_file_to(sourcePath, dst, ec)) {
-        Logger::instance().error("FomodFileInstaller: failed to copy " + file.source);
-        if (missing != nullptr)
-          missing->push_back(file.source);
+        Logger::instance().error("FomodFileInstaller: failed to copy " + file.source +
+                                 ": " + ec.message());
+        return false;
       }
     }
   }
@@ -266,17 +293,19 @@ std::vector<engine::File> collect_files_to_install(const FomodViewModel &view_mo
   allFiles.insert(allFiles.end(), requiredInstallFiles.files.begin(),
                   requiredInstallFiles.files.end());
 
-  // Selected files from visible steps.
-  for (const auto &stepViewModel : view_model.getSteps()) {
-    if (!conditionTester.testCompositeDependency(
-            flags, stepViewModel->getVisibilityConditions())) {
-      continue;
-    }
+  // Later flags cannot retroactively change the visibility of earlier steps.
+  for (const int index : view_model.mVisibleStepIndices) {
+    const auto &stepViewModel = view_model.mSteps[index];
     for (const auto &groupViewModel : stepViewModel->getGroups()) {
       for (const auto &pluginViewModel : groupViewModel->getPlugins()) {
-        if (pluginViewModel->isSelected()) {
-          const auto &files = pluginViewModel->getPlugin()->files.files;
-          allFiles.insert(allFiles.end(), files.begin(), files.end());
+        const auto &plugin = pluginViewModel->getPlugin();
+        for (const auto &file : plugin->files.files) {
+          if (pluginViewModel->isSelected() || file.alwaysInstall ||
+              (file.installIfUsable &&
+               conditionTester.getPluginTypeDescriptorState(plugin, flags) !=
+                   PluginTypeEnum::NotUsable)) {
+            allFiles.push_back(file);
+          }
         }
       }
     }
@@ -303,7 +332,8 @@ std::vector<engine::File> collect_files_to_install(const FomodViewModel &view_mo
 std::string generate_fomod_json(const FomodViewModel &view_model) {
   nlohmann::json fomodJson;
   fomodJson["steps"] = nlohmann::json::array();
-  for (const auto &stepViewModel : view_model.getSteps()) {
+  // Preserve the XML indices of saved choices even when all steps are hidden.
+  for (const auto &stepViewModel : view_model.mSteps) {
     auto stepJson      = nlohmann::json::object();
     stepJson["name"]   = stepViewModel->getName();
     stepJson["groups"] = nlohmann::json::array();
