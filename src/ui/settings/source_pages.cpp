@@ -16,7 +16,6 @@
 #include <QApplication>
 #include <QCheckBox>
 #include <QClipboard>
-#include <QCoreApplication>
 #include <QDialogButtonBox>
 #include <QFontDatabase>
 #include <QFormLayout>
@@ -27,6 +26,8 @@
 #include <QListWidget>
 #include <QListWidgetItem>
 #include <QPlainTextEdit>
+#include <QPointer>
+#include <QThreadPool>
 #include <QPushButton>
 #include <QSpinBox>
 #include <QVBoxLayout>
@@ -34,6 +35,7 @@
 #include <cctype>
 #include <filesystem>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ui {
@@ -200,6 +202,7 @@ private:
   // change signals fire on clear()/addItem(). Only start persisting once
   // the initial population is done.
   bool servers_ready_ = false;
+  bool associating_ = false;
 };
 
 NexusPanel::NexusPanel(QWidget *parent) : QWidget(parent) {
@@ -420,13 +423,50 @@ void NexusPanel::refresh_account_and_stats() {
     nexus_hourly_->setText(tr("N/A"));
 }
 
+void run_download_handler_task(std::function<HandlerCompletion()> task) {
+  // Native handlers stay on the GUI thread. Serialize the blocking XDG
+  // operations, including startup maintenance, across Settings reopenings.
+  if (!engine::download_handler_policy().refresh_owned) {
+    if (auto complete = task())
+      complete();
+    return;
+  }
+  static QPointer<QThreadPool> pool;
+  if (!pool) {
+    auto *queue = new QThreadPool(qApp);
+    queue->setMaxThreadCount(1);
+    QObject::connect(qApp, &QCoreApplication::aboutToQuit, queue,
+                     [queue] { queue->waitForDone(); });
+    pool = queue;
+  }
+  pool->start([queue = pool.data(), task = std::move(task)] {
+    if (auto complete = task())
+      QMetaObject::invokeMethod(queue, std::move(complete), Qt::QueuedConnection);
+  });
+}
+
 void NexusPanel::refresh_buttons() {
   const bool has_key = engine::Source::Nexus::Auth::instance().has_api_key();
   // connect_btn_ stays permanently disabled: validate_nexus_account() soft-crashes
   // the app (see implementation.md Log 2026-08-01).
   disconnect_btn_->setEnabled(has_key);
-  associate_btn_->setEnabled(
-      !engine::is_protocol_handler_registered(engine::ProtocolHandler::Nxm));
+  if (associating_)
+    return;
+  associate_btn_->setEnabled(false);
+  run_download_handler_task([self = QPointer<NexusPanel>(this)] {
+    const auto repair = engine::download_handler_policy().needs_secondary_repair;
+    const auto needs_registration = [repair](engine::ProtocolHandler protocol) {
+      return repair ? repair(protocol) : !engine::is_protocol_handler_registered(protocol);
+    };
+    const bool needed =
+        !engine::is_protocol_handler_registered(engine::ProtocolHandler::Nxm) ||
+        needs_registration(engine::ProtocolHandler::Gmm) ||
+        needs_registration(engine::ProtocolHandler::Modl);
+    return [self, needed] {
+      if (self && !self->associating_)
+        self->associate_btn_->setEnabled(needed);
+    };
+  });
 }
 
 QListWidgetItem *
@@ -509,23 +549,75 @@ void NexusPanel::disconnect_from_nexus() {
   refresh_buttons();
 }
 
+static QString register_schemes(bool startup, bool &nxm_active) {
+  const auto policy = engine::download_handler_policy();
+  const auto app_path = engine::current_executable_path();
+  if (app_path.empty())
+    return QObject::tr("Cannot locate the GameModManager executable.");
+  QString warnings;
+  auto attempt = [&](engine::ProtocolHandler protocol, const QString &scheme) {
+    if (engine::register_protocol_handler(protocol, app_path))
+      return true;
+
+    const bool active = engine::is_protocol_handler_registered(protocol);
+    const auto message =
+        active ? QObject::tr("GameModManager is the default for %1, but registration "
+                             "was incomplete.").arg(scheme)
+               : QObject::tr("Could not confirm GameModManager as the default for %1.")
+                     .arg(scheme);
+    engine::Logger::instance().error(message.toStdString());
+    if (!warnings.isEmpty())
+      warnings += '\n';
+    warnings += message;
+    return active;
+  };
+
+  nxm_active = attempt(engine::ProtocolHandler::Nxm, QStringLiteral("nxm://"));
+  if (startup && !policy.include_secondary_at_startup)
+    return warnings;
+
+  const auto repair = policy.needs_secondary_repair;
+  if (!repair || repair(engine::ProtocolHandler::Gmm))
+    attempt(engine::ProtocolHandler::Gmm, QStringLiteral("gmm://"));
+  if (!repair || repair(engine::ProtocolHandler::Modl))
+    attempt(engine::ProtocolHandler::Modl, QStringLiteral("modl://"));
+  return warnings;
+}
+
+void register_download_handlers(bool startup,
+                                std::function<void(const QString &)> finished) {
+  run_download_handler_task([startup, finished = std::move(finished)] {
+    bool nxm_active = false;
+    const auto warnings = register_schemes(startup, nxm_active);
+    return [startup, finished, nxm_active, warnings] {
+      const bool maintain = engine::download_handler_policy().refresh_owned != nullptr;
+      if (!startup && warnings.isEmpty())
+        Settings::instance().set_nxm_handler_check(maintain ? "registered" : "dont_ask");
+      else if (nxm_active && maintain)
+        Settings::instance().set_nxm_handler_check("registered_ask");
+      finished(warnings);
+    };
+  });
+}
+
 void NexusPanel::associate_with_nxm() {
-  const auto app_path =
-      std::filesystem::path(QCoreApplication::applicationFilePath().toStdString());
-  if (engine::register_protocol_handler(engine::ProtocolHandler::Nxm, app_path)) {
-    if (engine::register_protocol_handler(engine::ProtocolHandler::Gmm, app_path)) {
-      // modl:// rides along with the nxm/gmm registration so a single
-      // user opt-in covers every protocol GameModManager owns.
-      (void)engine::register_protocol_handler(engine::ProtocolHandler::Modl, app_path);
-      Settings::instance().set_nxm_handler_check("dont_ask");
-    } else
-      engine::Logger::instance().error(
-          "Failed to register GameModManager as the handler for gmm://");
-    add_log(tr("Associated GameModManager with \"Download with manager\" links."));
-  } else {
-    add_log(tr("Failed to register the nxm:// handler."));
-  }
-  refresh_buttons();
+  if (associating_)
+    return;
+  associating_ = true;
+  associate_btn_->setEnabled(false);
+  QPointer<NexusPanel> self(this);
+  register_download_handlers(false, [self](const QString &warnings) {
+    if (!self)
+      return;
+    self->associating_ = false;
+    if (warnings.isEmpty()) {
+      self->add_log(tr("Associated GameModManager with \"Download with manager\" links."));
+    } else {
+      for (const auto &warning : warnings.split('\n'))
+        self->add_log(warning);
+      self->associate_btn_->setEnabled(true);
+    }
+  });
 }
 
 // -- Steam Workshop -----------------------------------------------------------

@@ -18,7 +18,9 @@
 #include <QUrl>
 #include <QVBoxLayout>
 
+#include <exception>
 #include <filesystem>
+#include <utility>
 #include <variant>
 
 #include "engine/modpack/collection/nexus/adapter.h"
@@ -112,11 +114,6 @@ void ModpackImportDialog::on_url_edited(const QString &text) {
   }
 }
 
-fs::path ModpackImportDialog::resolve_schema_dir() {
-  return engine::gmmpack::find_schema_dir(
-      QCoreApplication::applicationDirPath().toStdString());
-}
-
 void ModpackImportDialog::on_import() {
   const QString url_text = url_edit_->text().trimmed();
   if (url_text.isEmpty() && picked_file_.isEmpty()) {
@@ -174,16 +171,26 @@ void ModpackImportDialog::on_import() {
   }
 
   // .gmmpack path: unpack + validate.
-  const fs::path schema_dir = resolve_schema_dir();
-  if (schema_dir.empty()) {
+  engine::gmmpack::UnpackResult result;
+  QApplication::setOverrideCursor(Qt::WaitCursor);
+  try {
+    std::string missing;
+    const auto schema_dir = engine::gmmpack::find_schema_dir(
+        QCoreApplication::applicationDirPath().toStdString(), missing);
+    if (schema_dir.empty()) {
+      QApplication::restoreOverrideCursor();
+      QMessageBox::warning(this, tr("Import Modpack"),
+                           tr("Missing gmmpack schemas: %1")
+                               .arg(QString::fromStdString(missing)));
+      return;
+    }
+    result = engine::gmmpack::unpack_gmmpack(fs::path(ref), schema_dir);
+  } catch (const std::exception &e) {
+    QApplication::restoreOverrideCursor();
     QMessageBox::warning(this, tr("Import Modpack"),
-                         tr("Could not locate the gmmpack schemas "
-                            "(manifest.schema.json)."));
+                         tr("Could not import modpack: %1").arg(QString::fromUtf8(e.what())));
     return;
   }
-  QApplication::setOverrideCursor(Qt::WaitCursor);
-  const engine::gmmpack::UnpackResult result =
-      engine::gmmpack::unpack_gmmpack(fs::path(ref), schema_dir);
   QApplication::restoreOverrideCursor();
   if (!result.ok) {
     QString errors;
@@ -198,7 +205,14 @@ void ModpackImportDialog::on_import() {
                          tr("Invalid modpack:\n%1").arg(errors));
     return;
   }
-  pack_ = result.pack;
+  QStringList warnings;
+  for (const auto &d : result.diagnostics) {
+    if (d.severity == engine::gmmpack::Diagnostic::Severity::Warning)
+      warnings << QString::fromStdString(d.path + ": " + d.message);
+  }
+  if (!warnings.isEmpty())
+    QMessageBox::warning(this, tr("Import Modpack"), warnings.join('\n'));
+  pack_ = std::move(result.pack);
   accept();
 }
 

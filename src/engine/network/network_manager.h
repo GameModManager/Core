@@ -79,6 +79,8 @@ typedef void CURLSH;
 
 namespace engine::network {
 
+[[nodiscard]] bool valid_download_url(const std::string &url);
+
 // NET_CALLER expands to a short "<symbol> @ <file>:<line>" string identifying
 // where the request originated. The Debug panel's Network tab shows this
 // verbatim, so callers always have a hop from "request failed" -> "the mod
@@ -121,8 +123,8 @@ namespace redaction {
 
 // Parse the Retry-After response header (seconds OR HTTP-date) into a
 // millisecond delay. Returns 0 when the header is missing, unparseable, or
-// negative. Shared with the nexus_v2 GraphQL client so 429 backoff honors
-// the server-provided delay exactly once.
+// expired. Saturates at 24 hours. Callers must stop retrying if the delay
+// exceeds their wait budget.
 int parse_retry_after_ms(const std::string &response_headers);
 
 // -----------------------------------------------------------------------------
@@ -157,8 +159,12 @@ using Headers = std::vector<std::string>;
 // reach into QSettings. All fields have safe defaults.
 struct NetworkOptions {
   bool offline_mode = false;
-  bool use_proxy    = false;
-  std::string proxy_host;  // e.g. "127.0.0.1"
+  // Without an explicit proxy, libcurl inherits proxy environment variables.
+  // NO_PROXY still applies with an explicit proxy. No separate credentials
+  // are configured here.
+  bool use_proxy = false;
+  std::string proxy_host;  // Optional scheme and port, e.g. socks5://[::1]:1080
+  // Used only when proxy_host omits the port.
   int proxy_port = 8080;
   // Max concurrent downloads (Network:: download paths + PipelineWorker).
   // 0 = legacy 2-slot behaviour (matches the previous PipelineWorker
@@ -173,7 +179,8 @@ struct NetworkOptions {
   // Default per-request timeout for non-download requests (Nexus JSON,
   // probes, etc). Downloads use 0 (no overall cap) when long_lived.
   int default_timeout_seconds = 30;
-  // Max retries on transient failure (5xx, network). 0 = no retry.
+  // Max GET/HEAD retries on transient failure (5xx, network). Staged archives
+  // always have one recovery attempt and cap retries at three.
   int max_retries = 0;
   // Initial backoff in milliseconds (doubles each attempt up to 8x).
   int retry_backoff_ms = 500;
@@ -197,6 +204,9 @@ struct Request {
   // Cap response bytes; 0 = no cap. Used by LoversLab scrape to bound
   // misconfigured servers.
   std::int64_t max_bytes = 0;
+  // Optional non-throwing predicate polled on the requesting thread during
+  // transfer and retry backoff. Returning true ends the request as "cancelled".
+  std::function<bool()> should_abort{};
 };
 
 struct Response {
@@ -209,6 +219,7 @@ struct Response {
   double total_time_ms     = 0.0;
   std::uint64_t request_id = 0;  // matches LogEntry::id for cross-reference
   std::string http_version;      // "http/3", "http/2", "http/1.1" etc.
+  std::string redirect_url;      // resolved Location when automatic redirects are disabled
 };
 
 // File download (with resume, progress callback, queue + parallel limit).
@@ -398,7 +409,21 @@ private:
 
   // Build + configure a CURL* easy handle for a file download.
   CURL *prepare_download(DownloadRequest &req, DownloadResult &out_res,
-                         std::ofstream &out_file, std::string &out_err);
+                         std::ofstream &out_file, std::string &out_err,
+                         const std::string &if_range,
+                         std::filesystem::file_time_type modified);
+
+  DownloadResult download_attempt(DownloadRequest req, int retries);
+
+  // Only validated transfers in this session can authorize an append. No URL
+  // or credentials are stored alongside the archive.
+  struct Partial {
+    std::string url_digest;
+    std::string etag;
+    std::int64_t size;
+    std::filesystem::file_time_type modified;
+  };
+  std::unordered_map<std::filesystem::path, Partial> partials_;
 
   // Record an entry into the ring buffer + emit a debug log line. Caller
   // supplies everything except id (auto-assigned) and timestamps (filled
@@ -420,15 +445,6 @@ private:
 
   std::atomic<std::uint64_t> next_id_{1};
   NetworkOptions opts_;
-
-  // libcurl share handle: keeps DNS cache, TLS session cache, and
-  // connection pool across easy handles. Created once per Manager.
-  CURLSH *share_ = nullptr;
-
-  // Per-data-kind mutexes for the share handle's lock callbacks (DNS,
-  // SSL session, connection). curl_share_setopt only stores a single
-  // userdata pointer, so we point it at this map of mutexes.
-  mutable std::unordered_map<int, std::mutex> share_locks_;
 
   // H2: cancel_all() previously flipped an atomic<bool> and never reset
   // it, which permanently blocked every subsequent request() /

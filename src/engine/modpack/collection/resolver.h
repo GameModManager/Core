@@ -17,6 +17,8 @@
 #include "engine/modpack/collection/manifest.h"
 #include "engine/mod/model/mod.h"
 
+#include <cstddef>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -30,7 +32,7 @@ namespace engine::Collection {
 // plus metadata needed by the batch installer and diagnostics.
 struct ResolvedMod {
   ::engine::Mod mod;                // ready for Pipeline::run()
-  const ModEntry *entry = nullptr;  // back-reference to manifest entry
+  ModEntry entry;                   // owned snapshot of the manifest entry
   bool resolvable       = true;     // false = source couldn't be mapped
   std::string error;                // human-readable reason when !resolvable
 };
@@ -58,15 +60,14 @@ struct RuleDiagnostic {
 struct ResolvedCollection {
   std::vector<ResolvedMod> mods;
 
-  // Mods grouped by install phase: phases[0] installs first, then
-  // phases[1], etc. Each inner vector preserves the manifest's
-  // original order within that phase (which is the file-priority
-  // order for conflict resolution).
-  std::vector<std::vector<ResolvedMod *>> phases;
+  // Only occupied phases allocate buckets. Indices into mods preserve
+  // manifest order within each phase and remain valid across copies.
+  std::map<int, std::vector<std::size_t>> phases;
 
   // Rule validation diagnostics (warnings for missing dependencies,
   // circular requires, etc.).
   std::vector<RuleDiagnostic> diagnostics;
+  std::map<std::string, std::vector<std::string>> prerequisites;  // Requires targets
 };
 
 // ---------------------------------------------------------------------------
@@ -90,7 +91,7 @@ public:
   ResolvedCollection resolve(const Manifest &manifest) const;
 
   // Convert a single ModSource variant to engine::Mod download metadata.
-  // Returns false if the source type is unknown/unrecognized.
+  // Returns false for invalid provider identity or download URL.
   // When false is returned, the mod's download fields are left empty and
   // the caller should set resolvable=false.
   static bool populate_mod_source(const ModSource &source, ::engine::Mod &mod);

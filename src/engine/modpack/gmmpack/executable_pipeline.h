@@ -1,18 +1,7 @@
 #pragma once
 
-// Generic pipeline for pack-declared executables (gmmpack executables/*.json).
-//
-// Two roles:
-//   setup    - one-shot generators run during install/update when
-//              auto_run is set (output captured as a synthetic mod or
-//              left in place). Never run interactively.
-//   launcher - designates the pack's Play button exe. Never run during
-//              install; converted to LaunchParams for the launch path.
-//
-// Sequencing between executables (and the mods they depend on) reuses the
-// manifest rules[] over the shared mod+executable id-space. Process
-// mechanics (fork+exec, stdout/stderr capture) reuse run_captured; the
-// launcher role reuses LaunchParams. Qt-free.
+// Metadata and output capture for pack-declared executables. Running tools
+// or exporting launch commands is disabled pending consent and launcher support.
 
 #include <filesystem>
 #include <string>
@@ -27,24 +16,23 @@ namespace engine::gmmpack {
 // OS key used by platform.<os> blocks. Compile-time host value.
 std::string host_os_name();  // "linux" | "macos" | "windows"
 
-// Executable with per-instance absolute paths resolved. Pure path math
-// against mods_root/<sourceModId>/... - no filesystem access, so missing
-// mods simply resolve to paths that fail later at run time.
+// Checked paths are a snapshot, never authorization to execute.
 struct ResolvedExecutable {
   ExecutableEntry entry;
   std::filesystem::path executable_path;
   std::filesystem::path working_dir;     // exe parent dir when workingDir empty
   std::filesystem::path output_dir;      // empty when no output.path declared
   std::vector<std::string> argv;         // [exe, ...arguments, [argName out]]?
-  std::vector<std::string> environment;  // merged base + per-OS, "K=V"
+  std::vector<std::string> environment;  // empty until an environment policy exists
 };
 
 // Base envVars + platform.<os>.envVars (additive, OS wins on conflict),
-// returned as sorted "K=V" entries for deterministic tests/launches.
+// returned as sorted "K=V" entries for metadata inspection only.
 std::vector<std::string> merged_environment(const ExecutableEntry &entry,
                                             const std::string &os);
 
-// Resolve every pack executable against the installed-mods root.
+// Resolve all entries against an absolute canonical installed-mods root.
+// Return an empty vector on any invalid selection, path or override.
 std::vector<ResolvedExecutable>
 resolve_executables(const Gmmpack &pack, const std::filesystem::path &mods_root,
                     const std::string &os = host_os_name());
@@ -77,13 +65,11 @@ std::string modset_input_hash(const std::vector<std::string> &inputs);
 bool exe_rerun_due(const ExecutableEntry &entry, const std::string &current_hash,
                    const std::string &last_hash);
 
-// Run a resolved setup executable synchronously, capturing stdout/stderr.
-// Environment and cwd come from the resolved entry. Reuses run_captured.
+// Always reports failure. Never changes permissions or starts a process.
 CapturedProcess run_executable(const ResolvedExecutable &resolved);
 
-// Capture a finished run's output. inPlace (or no output block) is a no-op
-// success. syntheticMod replaces mods_root/<syntheticModId> with the output
-// tree - derived output is fully replaced, never merged.
+// No output or inPlace is a no-op. Synthetic capture publishes only to a
+// new destination, preserving the original output and every existing mod.
 struct CaptureResult {
   bool ok = false;
   std::string error;
@@ -92,8 +78,7 @@ struct CaptureResult {
 CaptureResult capture_exe_output(const ResolvedExecutable &resolved,
                                  const std::filesystem::path &mods_root);
 
-// Convert a launcher-role executable into launch parameters for the Play
-// button path (executable, args, environment, cwd). No process is started.
+// Always returns empty parameters while pack launches are disabled.
 LaunchParams to_launch_params(const ResolvedExecutable &resolved);
 
 }  // namespace engine::gmmpack

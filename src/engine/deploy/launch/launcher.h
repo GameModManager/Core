@@ -2,6 +2,8 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -11,6 +13,31 @@
 namespace engine {
 
 class Platform;
+class LocalSaveRedirect;
+namespace PluginDb {
+  struct LaunchOrder;
+}
+
+// Shared across queued GUI delivery and headless StartedLaunch copies.
+// Dropping an abandoned preparation releases only its own lowerdir.
+class OverlayStaging {
+ public:
+  static std::shared_ptr<OverlayStaging> reserve(const std::filesystem::path &instance,
+                                                 std::string &error);
+  ~OverlayStaging();
+  OverlayStaging(const OverlayStaging &) = delete;
+  OverlayStaging &operator=(const OverlayStaging &) = delete;
+  const std::filesystem::path &root() const { return root_; }
+  // Once launched, only confirmed session completion authorizes cleanup.
+  void retain() { retained_ = true; }
+  bool cleanup();
+
+ private:
+  OverlayStaging() = default;
+  std::filesystem::path root_;
+  std::filesystem::path marker_;
+  bool retained_ = false;
+};
 
 struct LaunchParams {
   std::filesystem::path executable;
@@ -85,6 +112,15 @@ struct LaunchParams {
   // a safe launch. Callers must surface this instead of invoking launch_game.
   bool launch_blocked = false;
   std::string launch_block_reason;
+  std::shared_ptr<OverlayStaging> overlay_staging;
+
+  // Keep the worker's result copyable across the queued Qt signal. Only
+  // the GUI or headless owner may commit it before spawning the game.
+  std::optional<std::filesystem::path> compat_data;
+  std::shared_ptr<const PluginDb::LaunchOrder> plugin_order;
+  std::filesystem::path instance_root;
+  std::shared_ptr<LocalSaveRedirect> save_redirect;
+  std::string rollback_local_saves() const;
 };
 
 struct LaunchResult {
@@ -99,6 +135,8 @@ struct LaunchResult {
   // Why the launch failed (pid <= 0), user-presentable. Empty on success.
   // Crosses the fork pipe as a fixed-size char buffer (see LaunchResultWire).
   std::string error;
+  // A missing PID alone does not establish that setup left no descendants.
+  bool ownership_uncertain = false;
 };
 
 // ProcessRunner wraps the game launch logic into a class interface.
@@ -124,6 +162,7 @@ private:
 
 // Backward-compatible free function wrapper
 LaunchResult launch_game(const LaunchParams &params);
+void dispatch_game_launch(const char *name);
 
 // Applies the per-executable "Environment" entries (NAME=value) to this
 // process before fork/exec, so an explicit override wins over the inherited
@@ -145,6 +184,8 @@ void apply_proton_env_defaults(
     const std::vector<std::pair<std::string, std::string>> &defaults,
     const std::vector<std::string> &user_entries = {});
 
+// Compatibility entry point for timestamp-only callers. Never harvest the
+// game tree without a record of which files the session wrote.
 void capture_overwrite(const std::filesystem::path &game_dir,
                        const std::filesystem::path &overwrite_dir,
                        std::filesystem::file_time_type capture_time,
@@ -168,12 +209,28 @@ void cgroup_add_pid(const CgroupHandle &h, int64_t pid);
 // Read all PIDs currently in the cgroup (all game descendants).
 std::vector<int64_t> cgroup_members(const CgroupHandle &h);
 
-// Returns true when the cgroup contains zero processes.
+enum class Membership { Unknown, Empty, Populated };
+Membership launch_membership(const CgroupHandle &h);
+// The caller owns the unreaped child until finish/waitpid.
+enum class SupervisorState { Unknown, Running, Finished, Signaled };
+SupervisorState supervisor_state(int64_t pid);
+
+// Only a normal supervisor exit certifies that ungrouped descendants are gone.
+inline Membership session_membership(SupervisorState state, const CgroupHandle &group) {
+  if (state == SupervisorState::Unknown ||
+      (state == SupervisorState::Signaled && group.path.empty()))
+    return Membership::Unknown;
+  return launch_membership(group);
+}
+
+std::string request_launch_stop(int64_t pid, const CgroupHandle &h);
+
+// Returns true only for confirmed empty membership or no group.
 bool cgroup_is_empty(const CgroupHandle &h);
 
 // Kill every process in the cgroup (writes "1" to cgroup.kill).
 // Significantly more reliable than kill(-pgid, SIGTERM).
-void cgroup_kill(const CgroupHandle &h);
+bool cgroup_kill(const CgroupHandle &h);
 
 // Remove a launch cgroup directory after the session ends.  Best-effort:
 // a v2 cgroup can only be rmdir'd once empty, so this fails silently if

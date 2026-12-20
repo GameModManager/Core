@@ -24,6 +24,7 @@ namespace Category {
       std::string name;
       int parent_id    = 0;
       bool hasChildren = false;  // computed by rebuildTree()
+      std::vector<int> nexus_ids;  // preserve inline legacy IDs across edits
     };
 
     static Factory &instance() {
@@ -32,8 +33,9 @@ namespace Category {
     }
 
     // --- File I/O (categories.dat: ID|Name|ParentID per line) ---
-    // Replaces the current set. A missing/unreadable file leaves the registry
-    // unchanged. Never throws. Also reads the sibling nexuscatmap.dat, which
+    // Only complete, valid pairs replace the active set. New files use comment
+    // markers for escaped names and matching save generations. Legacy rows
+    // remain readable without markers or a sibling nexuscatmap.dat, which
     // is where the Nexus mapping lives - MO2 keeps the same pair
     // (references/modorganizer/src/categories.cpp:48-50, :213-226).
     void load(const std::filesystem::path &path);
@@ -128,7 +130,8 @@ namespace Category {
     [[nodiscard]] const std::map<int, Entry> &categories() const { return categories_; }
 
     // --- Mutation ---
-    // Adds a new category; no-op when the id already exists (or id == 0).
+    // Adds a positive, unused id. Adds and updates require a valid parent
+    // chain ending at root and leave the entry unchanged on failure.
     void addCategory(int id, const std::string &name, int parent_id = 0);
     // Removes a category and re-parents its direct children to root (0).
     void removeCategory(int id);

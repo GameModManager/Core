@@ -22,6 +22,9 @@ namespace ui {
 
 class TaskDialog;
 
+void show_plugin_discovery(QWidget *parent, engine::PluginLoader &loader);
+void add_discovery_guidance(QWidget *parent, engine::PluginLoader *loader);
+
 // Testable seam for the instance-switch restart confirmation
 // (Workspace-nef3, MO2 U044 parity): fills a TaskDialog with the restart
 // title, the must-restart main/content text, a Question icon, and
@@ -42,6 +45,8 @@ class SettingsController : public QObject {
 public:
   explicit SettingsController(MainWindow *w, QObject *parent = nullptr);
 
+  quint64 instance_generation() const { return instance_generation_; }
+
   // Test seam for the relaunch: replaces ui::restart_application() on the
   // switch path, so a test can drive the real switch_to_instance() and assert
   // the relaunch arguments without a process ever being started. Empty by
@@ -55,6 +60,13 @@ public:
   // lives here so main_window.cpp stays under 300 lines).
   void setup_menu_bar();
   void connect_menu_actions();
+
+  bool choose_download_instance(const std::string &game_id,
+                                const engine::Uri::NxmLink &link);
+  static bool restart_for_download(const QString &instance, const std::string &url);
+  static std::string take_restart_download();
+
+  bool can_change_instance(bool allow_pause = false) const;
 
 public slots:
   void set_game_info(const std::string &game_id, const std::string &game_display_name,
@@ -121,6 +133,16 @@ public slots:
   void export_modpack();
 
 private:
+  bool activate_live(std::string game_id, std::string display_name,
+                     std::string profile, std::filesystem::path game_dir,
+                     std::filesystem::path root, std::string selected = {},
+                     std::optional<engine::Uri::NxmLink> pending = std::nullopt);
+  void apply_game_info(const std::string &game_id, const std::string &display_name,
+                       const std::string &profile, const std::filesystem::path &game_dir,
+                       const std::filesystem::path &root);
+  bool instance_available(bool allow_pause) const;
+  bool switch_instance(const QString &name, const engine::Uri::NxmLink *pending);
+  void offer_nxm_registration(const std::string &runtime_default);
   // Constructs the DebugWindow (parented to MainWindow) and wires the
   // late-bound pointers (game knowledge, profile manager) so the Info tab
   // has the metadata it needs. Centralized so every DebugWindow creation
@@ -140,6 +162,8 @@ private:
                          bool create_new);
 
   MainWindow *w_ = nullptr;
+  bool switching_ = false;
+  quint64 instance_generation_ = 0;
   // Test-injected relaunch target; empty means the real restart_application.
   std::function<void(const QStringList &)> restart_hook_;
 };

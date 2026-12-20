@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -37,10 +38,11 @@ struct ExecutableEntry {
 };
 
 // One deployed-file manifest entry: game-relative target -> absolute source.
-// Mirrors one row of the <instance>/.gmm_deploy_ledger TSV (target\t source).
+// Paths alone do not prove ownership of a deployed file.
 struct DeployedFile {
   std::string target;
   std::string source;
+  std::string record;  // optional, compared only with local evidence
 };
 
 // Snapshot of one profile's state.
@@ -84,24 +86,29 @@ struct InstanceSnapshot {
   // Executables from instance.toml [[executables]].
   std::vector<ExecutableEntry> executables;
 
-  // Deployed file manifest (<instance>/.gmm_deploy_ledger TSV rows).
+  // Deployment manifest. Imported records never grant ownership.
   std::vector<DeployedFile> deployed_files;
 
-  // Capture all tracked state from an instance on disk.
+  // Capture all tracked state from an instance on disk. Throws on read,
+  // enumeration or locked priority errors so callers cannot export partial state.
   [[nodiscard]] static InstanceSnapshot capture(const Instance &instance);
 
   // Apply snapshot state to an instance on disk.
+  // A nonempty manifest must match local entries with known deployment kinds
+  // or apply fails before writing. The local ledger is always preserved.
   // Writes instance.toml, mod_state.json, and all profile files.
-  // Missing profile directories are created; existing ones are overwritten.
+  // Requires exclusive access. Only named files are replaced. On failure,
+  // attempt to restore previous bytes and remove newly created files and
+  // empty directories. Rollback errors are logged. No crash recovery.
   [[nodiscard]] bool apply(const Instance &instance) const;
 
-  // JSON serialization.
+  // Decoding and loading return nullopt on failure, never an applicable default.
   [[nodiscard]] nlohmann::json to_json() const;
-  [[nodiscard]] static InstanceSnapshot from_json(const nlohmann::json &j);
+  [[nodiscard]] static std::optional<InstanceSnapshot> from_json(const nlohmann::json &j);
 
   // File I/O (convenience wrappers).
   [[nodiscard]] bool save(const std::filesystem::path &path) const;
-  [[nodiscard]] static InstanceSnapshot load(const std::filesystem::path &path);
+  [[nodiscard]] static std::optional<InstanceSnapshot> load(const std::filesystem::path &path);
 };
 
 }  // namespace engine

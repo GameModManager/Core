@@ -14,11 +14,56 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
+#include <limits>
 #include <cctype>
 #include <sstream>
 
 namespace engine::Source::Nexus {
+
+// Pack and resume requests can originate outside the URI parser. Validate
+// both path components before constructing any authenticated API URL.
+static bool valid_game_and_mod(const std::string &domain, const std::string &id) {
+  int64_t number = 0;
+  const auto end = id.data() + id.size();
+  const auto result = std::from_chars(id.data(), end, number);
+  return !domain.empty() &&
+         domain.find_first_not_of(
+             "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") ==
+             std::string::npos &&
+         result.ec == std::errc{} && result.ptr == end && number > 0;
+}
+
+static void reject_credentials(PipelineContext &ctx) {
+  ctx.download_auth_rejected = true;
+  ctx.error_message = "Nexus rejected the download credentials. Click Mod Manager "
+                      "Download again in your browser to get a fresh link. If this "
+                      "continues, check your Nexus API key and account.";
+}
+
+static bool add_signed_query(std::string &url, const std::string &key, int64_t expiry) {
+  if (key.size() > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+      key.find('\0') != std::string::npos)
+    return false;
+  CURLU *parts = curl_url();
+  if (!parts)
+    return false;
+  auto append = [parts](const std::string &field) {
+    return curl_url_set(parts, CURLUPART_QUERY, field.c_str(),
+                        CURLU_APPENDQUERY | CURLU_URLENCODE) == CURLUE_OK;
+  };
+  char *result = nullptr;
+  const bool ok = curl_url_set(parts, CURLUPART_URL, url.c_str(), 0) == CURLUE_OK &&
+                  append("key=" + key) &&
+                  (expiry <= 0 || append("expires=" + std::to_string(expiry))) &&
+                  curl_url_get(parts, CURLUPART_URL, &result, 0) == CURLUE_OK;
+  if (ok)
+    url = result;
+  curl_free(result);
+  curl_url_cleanup(parts);
+  return ok;
+}
 
 static bool contains_ci(const std::string &haystack, const std::string &needle) {
   std::string h = haystack, n = needle;
@@ -56,11 +101,12 @@ Provider::FileList Provider::parse_file_list(const std::string &body) {
       return list;
 
     for (const auto &f : *files_at) {
-      if (!f.is_object())
-        continue;
+      if (!f.is_object() || !f.contains("file_id") ||
+          !f.at("file_id").is_number_integer())
+        return {};
       const long long id = f.value("file_id", 0LL);
       if (id <= 0)
-        continue;
+        return {};
       // Archived and removed files are not downloadable, so they are not
       // offered as a target: the same filter the update sweep applies, decided
       // on `category_id` as MO2 does (nexusinterface.h:181-193).
@@ -145,6 +191,49 @@ Provider::FileList Provider::fetch_file_list(const std::string &nexus_domain,
 // Provider::fetch
 // ---------------------------------------------------------------------------
 
+int64_t Provider::resolve_file_id(const Mod &mod) const {
+  const auto &nxm = mod.download_nxm;
+  if (!valid_game_and_mod(nxm.nexus_domain, mod.download_source_id))
+    return 0;
+
+  // ---- Step 0: decide WHICH file this policy asks for ----
+  //
+  // exact  - the pinned fileId or a failure; no fallback to offer.
+  // prefer - the pinned fileId while Nexus still serves it, the mod's newest
+  //          file once it was archived or deleted upstream.
+  // latest - whatever Nexus currently reports as newest.
+  // The file list is only fetched when the answer can differ from the pin, so
+  // an exact pin costs no extra request.
+  const std::string policy = nxm.update_policy.empty() ? "exact" : nxm.update_policy;
+  int64_t file_id          = nxm.file_id;
+  const bool allows_fallback = allows_file_selection(policy);
+  if (policy != "exact" && !allows_fallback)
+    return 0;
+  if (file_id <= 0 && policy != "latest") {
+    // Both exact and prefer need an original file to compare against.
+    Logger::instance().error("[NexusProvider] Invalid file_id: " +
+                             std::to_string(nxm.file_id));
+    return 0;
+  }
+  if (allows_fallback) {
+    const FileList list    = fetch_file_list(nxm.nexus_domain, mod.download_source_id);
+    const long long picked = select_file_id(policy, nxm.file_id, list);
+    if (!list.ok || picked <= 0) {
+      Logger::instance().error("[NexusProvider] No downloadable file for mod " +
+                               mod.download_source_id + " under policy '" + policy +
+                               "'" + (list.ok ? "" : " (file list unavailable)"));
+      return 0;
+    }
+    if (policy == "prefer" && picked != file_id)
+      Logger::instance().warn("[NexusProvider] updatePolicy=" + policy +
+                              ": pinned file " + std::to_string(nxm.file_id) +
+                              " is unavailable, using file " + std::to_string(picked));
+    file_id = picked;
+  }
+
+  return file_id;
+}
+
 bool Provider::fetch(const Mod &mod, PipelineContext &ctx,
                      const std::filesystem::path &dest_path) {
   Logger::instance().debug(
@@ -168,38 +257,9 @@ bool Provider::fetch(const Mod &mod, PipelineContext &ctx,
     return download_from_url(mod.download_url, ctx, dest_path);
   }
 
-  // ---- Step 0: decide WHICH file this policy asks for ----
-  //
-  // exact  - the pinned fileId or a failure; no fallback to offer.
-  // prefer - the pinned fileId while Nexus still serves it, the mod's newest
-  //          file once it was archived or deleted upstream.
-  // latest - whatever Nexus currently reports as newest.
-  // The file list is only fetched when the answer can differ from the pin, so
-  // an exact pin costs no extra request.
-  const std::string policy = nxm.update_policy.empty() ? "exact" : nxm.update_policy;
-  int64_t file_id          = nxm.file_id;
-  if (file_id <= 0 && policy == "exact") {
-    // An exact pin with no pin at all is a pack that cannot be honoured; say so
-    // instead of quietly installing whatever happens to be newest.
-    Logger::instance().error("[NexusProvider] Invalid file_id: " +
-                             std::to_string(nxm.file_id));
+  const auto file_id = resolve_file_id(mod);
+  if (file_id <= 0)
     return false;
-  }
-  if (policy != "exact") {
-    const FileList list    = fetch_file_list(nxm.nexus_domain, mod.download_source_id);
-    const long long picked = select_file_id(policy, nxm.file_id, list);
-    if (picked <= 0) {
-      Logger::instance().error("[NexusProvider] No downloadable file for mod " +
-                               mod.download_source_id + " under policy '" + policy +
-                               "'" + (list.ok ? "" : " (file list unavailable)"));
-      return false;
-    }
-    if (picked != file_id)
-      Logger::instance().warn("[NexusProvider] updatePolicy=" + policy +
-                              ": pinned file " + std::to_string(nxm.file_id) +
-                              " is unavailable, using file " + std::to_string(picked));
-    file_id = picked;
-  }
 
   bool use_api_key  = nxm.key.empty() && Auth::instance().has_api_key();
   bool use_nxm_auth = !nxm.key.empty();
@@ -235,17 +295,17 @@ bool Provider::fetch(const Mod &mod, PipelineContext &ctx,
 
       struct Entry {
         std::string name;
-        bool premium = false;
         std::string uri;
       };
       std::vector<Entry> entries;
+      std::vector<Servers::Discovery> mirrors;
       for (const auto &e : j) {
         if (!e.is_object())
           continue;
         std::string uri = e.value("URI", "");
         if (uri.empty())
           uri = e.value("download_url", "");
-        if (uri.empty())
+        if (!network::valid_download_url(uri))
           continue;
 
         std::string long_name = e.value("name", "");
@@ -254,8 +314,8 @@ bool Provider::fetch(const Mod &mod, PipelineContext &ctx,
           name = long_name;
         const bool premium = contains_ci(long_name, "Premium");
         if (!name.empty())
-          Servers::instance().record_discovered(name, premium);
-        entries.push_back({name, premium, uri});
+          mirrors.push_back({name, premium});
+        entries.push_back({name, uri});
       }
 
       if (entries.empty()) {
@@ -264,6 +324,7 @@ bool Provider::fetch(const Mod &mod, PipelineContext &ctx,
         return false;
       }
 
+      Servers::instance().record_discovered(mirrors);
       std::stable_sort(entries.begin(), entries.end(),
                        [](const Entry &a, const Entry &b) {
                          const int pa = Servers::instance().preferred_rank(a.name);
@@ -279,13 +340,11 @@ bool Provider::fetch(const Mod &mod, PipelineContext &ctx,
 
       download_url = entries.front().uri;
       server_name  = entries.front().name;
-      Logger::instance().debug("[NexusProvider] Selected server: " + server_name +
-                               " url=" + download_url);
       return true;
-    } catch (const std::exception &e) {
+    } catch (const std::exception &) {
+      // Parse errors can quote signed URLs from the response.
       Logger::instance().error(
-          "[NexusProvider] Failed to parse download-link response: " +
-          std::string(e.what()));
+          "[NexusProvider] Failed to parse download-link response");
       return false;
     }
   };
@@ -323,14 +382,13 @@ bool Provider::fetch(const Mod &mod, PipelineContext &ctx,
     if (resp_headers.size() > 20)  // sanity check - don't parse empty/trivial
       Account::parse_rate_limits(resp_headers);
 
-    if (!ok) {
-      Logger::instance().error("[NexusProvider] API-key request failed (curl error)");
+    if (http_code == 401 || http_code == 403) {
+      reject_credentials(ctx);
+      Logger::instance().error(ctx.error_message);
       return false;
     }
-    if (http_code == 403) {
-      Logger::instance().error(
-          "[NexusProvider] API key rejected (HTTP 403) - check your key at "
-          "nexusmods.com/users/myaccount?tab=api");
+    if (!ok) {
+      Logger::instance().error("[NexusProvider] API-key request failed (curl error)");
       return false;
     }
     if (http_code != 200) {
@@ -360,9 +418,8 @@ bool Provider::fetch(const Mod &mod, PipelineContext &ctx,
         "[NexusProvider] NXM-auth path: requesting download_link for mod=" +
         mod.download_source_id + " file=" + std::to_string(file_id));
 
-    api_url += "?key=" + nxm.key;
-    if (nxm.expire > 0)
-      api_url += "&expires=" + std::to_string(nxm.expire);
+    if (!add_signed_query(api_url, nxm.key, nxm.expire))
+      return false;
 
     curl_slist *headers = nullptr;
     headers             = curl_slist_append(headers, "Accept: application/json");
@@ -381,15 +438,13 @@ bool Provider::fetch(const Mod &mod, PipelineContext &ctx,
     if (resp_headers.size() > 20)  // sanity check - don't parse empty/trivial
       Account::parse_rate_limits(resp_headers);
 
-    if (!ok) {
-      Logger::instance().error("[NexusProvider] NXM-auth request failed (curl error)");
+    if (http_code == 401 || http_code == 403) {
+      reject_credentials(ctx);
+      Logger::instance().error(ctx.error_message);
       return false;
     }
-    if (http_code == 403) {
-      Logger::instance().error(
-          "NexusProvider: download_link rejected (HTTP 403) - the NXM key may be "
-          "expired, or the link was generated by a different account than the API "
-          "key. Re-request the download link from nexusmods.com.");
+    if (!ok) {
+      Logger::instance().error("[NexusProvider] NXM-auth request failed (curl error)");
       return false;
     }
     if (http_code != 200) {
@@ -403,18 +458,15 @@ bool Provider::fetch(const Mod &mod, PipelineContext &ctx,
   }
 
   // ---- Step 2: Download the file ----
-  Logger::instance().debug("[NexusProvider] Step 2: Downloading file from URL: " +
-                           network::redaction::redact_url(download_url));
+  Logger::instance().debug("[NexusProvider] Step 2: Downloading file");
   return download_from_url(download_url, ctx, dest_path, server_name);
 }
 
 bool Provider::download_from_url(const std::string &download_url, PipelineContext &ctx,
                                  const std::filesystem::path &dest_path,
                                  const std::string &server_name) {
-  // The Nexus signed URL carries key= - redact before it reaches the log file.
-  Logger::instance().debug("[NexusProvider] download_from_url: url=" +
-                           network::redaction::redact_url(download_url) +
-                           " dest=" + dest_path.string() + " server=" + server_name +
+  Logger::instance().debug("[NexusProvider] download_from_url: dest=" +
+                           dest_path.string() + " server=" + server_name +
                            " resume_from=" + std::to_string(ctx.download_resume_from));
   long dl_code = 0;
 
@@ -442,6 +494,8 @@ bool Provider::download_from_url(const std::string &download_url, PipelineContex
           "[NexusProvider] Download aborted (pause), partial kept at " +
           dest_path.string());
     } else {
+      if (dl_code == 401 || dl_code == 403)
+        reject_credentials(ctx);
       Logger::instance().error("[NexusProvider] Download failed (HTTP " +
                                std::to_string(dl_code) + ")");
     }
@@ -479,7 +533,7 @@ SourceDownloadInfo Provider::resolve_download_info(const Mod &mod) const {
   if (mod.download_source_type != "nexus")
     return info;
   const auto &nxm = mod.download_nxm;
-  if (nxm.file_id <= 0 || mod.download_source_id.empty())
+  if (nxm.file_id <= 0 || !valid_game_and_mod(nxm.nexus_domain, mod.download_source_id))
     return info;
 
   // The file-metadata endpoint works on free accounts (unlike
@@ -637,7 +691,7 @@ SourceUpdateReport Provider::check_updates(const UpdateSweepContext &ctx) const 
 ModInfoResult Provider::fetch_mod_info(const std::string &nexus_domain,
                                        const std::string &mod_id) const {
   ModInfoResult result;
-  if (nexus_domain.empty() || mod_id.empty())
+  if (!valid_game_and_mod(nexus_domain, mod_id))
     return result;
   if (!Auth::instance().has_api_key()) {
     Logger::instance().debug(

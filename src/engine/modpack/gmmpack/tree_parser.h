@@ -36,6 +36,9 @@ struct FlattenedMod {
   std::vector<std::string> separator_path;  // e.g. {"Core", "ENB"}
 };
 
+// All operations allow up to 32 node levels and 100000 nodes. Exceeding
+// either limit raises json::out_of_range, except validate_tree reports it
+// as a diagnostic. Parsing requires a string id on each mod node.
 // Parse tree.json JSON into the typed structs (recursive: separators nest,
 // mod nodes carry id + enabled). Missing "nodes" yields an empty tree.
 TreeRoot parse_tree(const nlohmann::json &j);

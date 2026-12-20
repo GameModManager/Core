@@ -20,6 +20,7 @@ public:
   [[nodiscard]] std::filesystem::path cache_dir() const override;
 
   [[nodiscard]] std::filesystem::path find_steam_root() const override;
+  [[nodiscard]] std::vector<std::filesystem::path> steam_library_paths() const override;
   [[nodiscard]] std::filesystem::path find_proton() const override { return {}; }
   [[nodiscard]] std::filesystem::path
   game_documents_dir(uint32_t steam_appid) const override;

@@ -17,6 +17,8 @@
 // AppliedEdit vector (see applied_state_to_json()) and passes it back to
 // apply/retract.
 
+#include <nlohmann/json.hpp>
+
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -134,6 +136,10 @@ parse_ini_content(const std::string &content, std::string *error = nullptr,
 // content, unparsable tweak content); *error gets the reason.
 [[nodiscard]] std::optional<IniEditFile>
 parse_ini_edit_file(const std::string &json_text, std::string *error = nullptr);
+
+// Use the same checks for a document already decoded by the archive reader.
+std::optional<IniEditFile> parse_ini_document(const nlohmann::json &doc,
+                                              std::string *error);
 
 // Read every *.json file in ini_dir (non-recursive, filename order).
 [[nodiscard]] IniDirLoad load_ini_dir(const std::filesystem::path &ini_dir);
