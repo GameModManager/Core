@@ -42,6 +42,8 @@ class SettingsController : public QObject {
 public:
   explicit SettingsController(MainWindow *w, QObject *parent = nullptr);
 
+  quint64 instance_generation() const { return instance_generation_; }
+
   // Test seam for the relaunch: replaces ui::restart_application() on the
   // switch path, so a test can drive the real switch_to_instance() and assert
   // the relaunch arguments without a process ever being started. Empty by
@@ -121,6 +123,12 @@ public slots:
   void export_modpack();
 
 private:
+  bool activate_live(std::string game_id, std::string display_name,
+                     std::string profile, std::filesystem::path game_dir,
+                     std::filesystem::path root, std::string selected = {});
+  void apply_game_info(const std::string &game_id, const std::string &display_name,
+                       const std::string &profile, const std::filesystem::path &game_dir,
+                       const std::filesystem::path &root);
   // Constructs the DebugWindow (parented to MainWindow) and wires the
   // late-bound pointers (game knowledge, profile manager) so the Info tab
   // has the metadata it needs. Centralized so every DebugWindow creation
@@ -140,6 +148,8 @@ private:
                          bool create_new);
 
   MainWindow *w_ = nullptr;
+  bool switching_ = false;
+  quint64 instance_generation_ = 0;
   // Test-injected relaunch target; empty means the real restart_application.
   std::function<void(const QStringList &)> restart_hook_;
 };

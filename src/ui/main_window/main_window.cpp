@@ -383,6 +383,13 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
 // SettingsController, LaunchController, ...) are destroyed here, where every
 // controller header is included (complete types are available).
 MainWindow::~MainWindow() {
+  // Application exit can bypass closeEvent. Join before controllers and
+  // session state captured by pipeline callbacks are destroyed.
+  if (pipeline_thread_ && pipeline_thread_->worker()) {
+    draining_pipeline_ = true;
+    downloads_->cancel_install_prompts();
+    pipeline_thread_->stop();
+  }
   // The EventBus is a process-wide singleton, so this subscription would
   // outlive the window and fire into freed memory if a game-finished event
   // landed during shutdown.
@@ -629,7 +636,9 @@ void MainWindow::set_drop_overlay_visible(bool visible) {
 }
 
 ui::PipelineWorker *MainWindow::pipeline_worker() const {
-  return pipeline_thread_ ? pipeline_thread_->worker() : nullptr;
+  return pipeline_thread_ && !close_confirmed_ && !draining_pipeline_
+             ? pipeline_thread_->worker()
+             : nullptr;
 }
 
 bool MainWindow::lock_ui(LockReason reason) {
@@ -656,6 +665,10 @@ void MainWindow::switch_profile(const QString &profile) {
 }
 
 void MainWindow::closeEvent(QCloseEvent *event) {
+  if (draining_pipeline_) {
+    event->ignore();
+    return;
+  }
   // Minimize-to-tray is decided before anything destructive runs: the app
   // keeps running, so the manifest, settings and mod order must not be written
   // and the pipeline must not be stopped.
@@ -668,15 +681,17 @@ void MainWindow::closeEvent(QCloseEvent *event) {
     return;
   }
 
-  // Ask before closing with active downloads (downloads_->confirm_close);
-  // Cancel aborts the close, everything else falls through. A restart close
-  // (instance switch) is exempt: it has already paused its in-flight
-  // downloads deliberately and they survive the relaunch, so the "closing
-  // will cancel them" confirm would be a lie. The flag is consumed here so
-  // it applies to exactly one close.
+  // The pending restart owns its close until all pauses are acknowledged.
+  // Ordinary quits cancel installs and unwind any open prompt below.
+  if (downloads_->restart_pending() || (restarting_ && install_pending_)) {
+    event->ignore();
+    quitting_ = restarting_ = false;
+    return;
+  }
+
   const bool restarting = restarting_;
   restarting_           = false;
-  if (!restarting && !downloads_->confirm_close()) {
+  if (!close_confirmed_ && !restarting && !downloads_->confirm_close()) {
     event->ignore();
     // A tray Quit the user then declined must not latch: the next window close
     // has to ask again rather than sail straight through.
@@ -684,18 +699,25 @@ void MainWindow::closeEvent(QCloseEvent *event) {
     return;
   }
 
+  close_confirmed_ = true;
+  quitting_ = true;
   if (source_update_thread_)
     source_update_thread_->cancel();
 
+  if (pipeline_thread_ && pipeline_thread_->worker()) {
+    draining_pipeline_ = true;
+    pipeline_thread_->worker()->request_stop();
+    if (!downloads_->cancel_install_prompts()) {
+      draining_pipeline_ = false;
+      event->ignore();
+      return;
+    }
+    pipeline_thread_->stop();
+    draining_pipeline_ = false;
+  }
+
   downloads_->save_download_manifest();
   settings_->save_app_state();
-
-  // Disconnect pipeline signals to prevent callbacks on a partially-destroyed
-  // MainWindow
-  if (pipeline_thread_) {
-    disconnect(pipeline_thread_->worker(), nullptr, this, nullptr);
-    pipeline_thread_->stop();
-  }
 
   // Save mod order before closing
   if (!loading_) {

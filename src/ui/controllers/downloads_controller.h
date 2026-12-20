@@ -1,12 +1,18 @@
 #pragma once
 
-#include <atomic>
+#include "engine/pipeline/pipeline.h"
+
 #include <QObject>
 #include <QString>
 #include <QStringList>
+#include <QThread>
+#include <QTimer>
 #include <filesystem>
+#include <functional>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "ui/main_window/main_window.h"
 
@@ -37,12 +43,10 @@ public:
   // (MainWindow::closeEvent) ignores the event otherwise.
   bool confirm_close();
 
-  // Pause every in-flight download ahead of a process restart (instance
-  // switch): the partial is kept and the link is persisted, so the row comes
-  // back resumable after the relaunch. Returns false when a transfer cannot
-  // be paused cleanly - the caller must then refuse the restart rather than
-  // silently cancelling the user's progress.
-  bool pause_active_for_restart();
+  // Returns whether the request was accepted. With active transfers the
+  // continuation runs only after the final terminal state has been saved.
+  bool pause_active_for_restart(std::function<bool()> ready);
+  bool restart_pending() const { return bool(restart_ready_); }
 
   // Ask the mod update database about the current game, gated on the
   // "check for mods for updates after install" setting. Called after a mod
@@ -116,36 +120,61 @@ public slots:
                            const std::string &domain);
   void update_install_progress(const std::string &mod_id, int percent,
                                const std::string &status);
-  // Hides the "Installing..." popup. Safe from any thread: off the GUI
-  // thread it blocks until the GUI thread has done the hide.
   void hide_install_progress();
   void handle_nxm_download(const engine::Uri::NxmLink &link);
   void handle_modl_download(const engine::Uri::ModlLink &link);
   void start_loverslab_download(const std::string &url);
 
 public:  // (templates cannot live in a slots section: moc rejects them)
-  // Runs an interactive install prompt (overwrite / FOMOD / name / password /
-  // layout). The progress popup is hidden first and stays hidden - queued
-  // progress updates cannot re-show it on top of the prompt - until `fn`
-  // returns. Called from the pipeline worker thread.
+  // False while a modal prompt must unwind before close can continue.
+  bool cancel_install_prompts();
+
+  // Marshal the whole decision as one GUI call. Shutdown may have started
+  // while this request was queued, or inside the dialog's nested event loop.
   template <class F> auto run_install_prompt(F &&fn) {
-    install_prompt_depth_.fetch_add(1);
-    hide_install_progress();
-    struct Done {
-      std::atomic<int> &d;
-      ~Done() { d.fetch_sub(1); }
-    } done{install_prompt_depth_};
-    return fn();
+    using Result = decltype(fn());
+    Result canceled{};
+    if constexpr (std::is_same_v<Result, engine::LayoutDecision>)
+      canceled.cancel = true;
+    Result result = canceled;
+    QMetaObject::invokeMethod(
+        this,
+        [&] {
+          if (stopping_)
+            return;
+          prompt_open_ = true;
+          hide_install_progress();
+          if (!stopping_)
+            result = fn();
+          prompt_open_ = false;
+          if (stopping_) {
+            result = canceled;
+            QMetaObject::invokeMethod(w_, [this] { w_->close(); }, Qt::QueuedConnection);
+          }
+        },
+        QThread::currentThread() == thread() ? Qt::DirectConnection
+                                             : Qt::BlockingQueuedConnection);
+    return result;
   }
 
 private:
-  std::atomic<int> install_prompt_depth_{0};
+  bool stopping_ = false;
+  bool prompt_open_ = false;
+  // Track submissions through their GUI-side terminal writes, including
+  // transfers waiting in the worker queue or whose row has been removed.
+  std::unordered_set<std::string> active_downloads_;
+  using ApplyLookup = std::function<void()>;
+  void start_lookup(std::function<ApplyLookup()> lookup);
+  int pending_lookups_ = 0;
+  void check_restart_ready();
+  QTimer restart_timeout_;
+  std::function<bool()> restart_ready_;
   // Rebuild the in-memory resume links (nxm/modl/URL) from the restored
   // rows' persisted identity, so a download paused before a restart can
   // actually be resumed after it. Called from wire_downloads_tab() after the
   // manifest has been loaded.
   void restore_resume_links();
-  static QString nexus_auth_error(const engine::Uri::NxmLink &link);
+  static QString nexus_auth_error(const engine::Uri::NxmLink &link, bool has_api_key);
   // True when a restored row's identity is enough to rebuild its download
   // link: a Nexus row with domain + mod id + file id, or any row carrying a
   // persisted direct URL.

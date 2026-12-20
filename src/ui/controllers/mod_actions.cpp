@@ -457,7 +457,10 @@ void ModActions::reinstall_mod(const QString &mod_id) {
     return;
   }
 
-  if (!w_->pipeline_thread_) {
+  if (w_->install_pending_ || w_->downloads_->restart_pending())
+    return;
+  auto *worker = w_->pipeline_worker();
+  if (!worker) {
     ui::report_error(QObject::tr("Failed"), w_,
                      QObject::tr("Cannot reinstall %1: the install pipeline is "
                                  "not running.")
@@ -473,12 +476,13 @@ void ModActions::reinstall_mod(const QString &mod_id) {
   // install_canceled, the same contract the Downloads tab uses. OutputRequired
   // because the install's output is what completes it - MO2 overrides the
   // lock_gui setting for exactly this case.
+  w_->install_pending_ = true;
   w_->lock_ui(LockReason::OutputRequired);
   QMetaObject::invokeMethod(
-      w_->pipeline_thread_->worker(),
-      [this, archive, source_type, source_id, folder]() {
-        w_->pipeline_thread_->worker()->install_mod(folder, archive.string(),
-                                                    source_type, source_id, 0, folder);
+      worker,
+      [worker, archive, source_type, source_id, folder]() {
+        worker->install_mod(folder, archive.string(), source_type, source_id,
+                            0, folder);
       },
       Qt::QueuedConnection);
 }
