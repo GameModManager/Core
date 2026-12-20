@@ -421,40 +421,22 @@ namespace {
     std::smatch m;
     if (!std::regex_search(html_body, m, kOpen))
       return {};
-    const size_t open_end = m.position() + m.length();
-    // Depth-aware walk to the matching </div>.
+    const auto open_end = m[0].second;
+    // Scan both tag types together so each search resumes at the last match.
+    static const std::regex kDivTag("<div\\b|</div\\s*>", std::regex::icase);
     size_t depth = 1;
-    size_t pos   = open_end;
-    static const std::regex kDivOpen("<div\\b", std::regex::icase);
-    static const std::regex kDivClose("</div\\s*>", std::regex::icase);
-    while (depth > 0 && pos < html_body.size()) {
-      auto find_next = [&](const std::regex &re) -> size_t {
-        const std::string rest = html_body.substr(pos);
-        std::smatch r;
-        return std::regex_search(rest, r, re) ? size_t(r.position()) + pos
-                                              : std::string::npos;
-      };
-      const size_t next_open  = find_next(kDivOpen);
-      const size_t next_close = find_next(kDivClose);
-      if (next_close == std::string::npos)
-        break;  // malformed; bail out
-      if (next_open != std::string::npos && next_open < next_close) {
+    for (std::sregex_iterator tag(open_end, html_body.end(), kDivTag), end;
+         tag != end; ++tag) {
+      const auto start = (*tag)[0].first;
+      if (start[1] != '/') {
         ++depth;
-        pos = next_open + std::strlen("<div");
-      } else {
-        --depth;
-        pos = next_close + std::strlen("</div");
-        if (depth == 0) {
-          // `pos` is one past the closing </div>. Inner HTML is
-          // [open_end, pos - strlen("</div")).
-          std::string inner =
-              html_body.substr(open_end, (pos - std::strlen("</div")) - open_end);
-          // Raw inner HTML for the renderer's set_description path (no
-          // BBCode conversion, no tag stripping). Unsafe anchor hrefs
-          // are neutralized; the markup itself renders as authored.
-          sanitize_anchors_in_html(inner);
-          return inner;
-        }
+      } else if (--depth == 0) {
+        std::string inner(open_end, start);
+        // Raw inner HTML for the renderer's set_description path (no
+        // BBCode conversion, no tag stripping). Unsafe anchor hrefs
+        // are neutralized; the markup itself renders as authored.
+        sanitize_anchors_in_html(inner);
+        return inner;
       }
     }
     return {};
