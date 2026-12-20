@@ -41,6 +41,8 @@
 #include "ui/preview/preview_registry.h"
 
 #include <algorithm>
+#include <atomic>
+#include <limits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -62,14 +64,43 @@ struct RegistrationBridge {
 
 namespace {
 
-  // PipelineContext of the stage claim currently executing on this thread. Set
-  // around the plugin handler invocation so the host UI bridge callbacks
-  // (GmmHostUi::fomod_wizard) can re-enter the engine on the same Mod + context
-  // the plugin was handed. Only valid inside the handler; the host marshals any
-  // UI onto the main thread itself, so the pointer stays valid for the whole
-  // call, and the bridge refuses to run without it (e.g. called on a worker
-  // thread spawned by the plugin).
-  thread_local PipelineContext *g_active_stage_ctx = nullptr;
+  // Reserve four distinct opaque values per invocation across all threads.
+  // Never reuse a value, even when the same engine object is passed again.
+  uintptr_t reserve_stage_tokens() {
+    static std::atomic<uintptr_t> next{1};
+    auto base = next.load(std::memory_order_relaxed);
+    while (base <= std::numeric_limits<uintptr_t>::max() - 4) {
+      if (next.compare_exchange_weak(base, base + 4, std::memory_order_relaxed))
+        return base;
+    }
+    return 0;
+  }
+
+  struct ActiveStage {
+    inline static thread_local ActiveStage *current = nullptr;
+    ActiveStage *previous = current;
+    Mod &mod;
+    PipelineContext &ctx;
+    GmmModHandle mod_h;
+    GmmInstanceHandle instance_h;
+    GmmConflictIndexHandle conflict_h;
+    GmmProfileHandle profile_h;
+
+    ActiveStage(Mod &m, PipelineContext &c, uintptr_t base)
+        : mod(m), ctx(c), mod_h(reinterpret_cast<GmmModHandle>(base)),
+          instance_h(c.instance ? reinterpret_cast<GmmInstanceHandle>(base + 1)
+                                : nullptr),
+          conflict_h(c.conflict_index
+                         ? reinterpret_cast<GmmConflictIndexHandle>(base + 2)
+                         : nullptr),
+          profile_h(c.profile ? reinterpret_cast<GmmProfileHandle>(base + 3)
+                              : nullptr) {
+      current = this;
+    }
+    ActiveStage(const ActiveStage &) = delete;
+    ActiveStage &operator=(const ActiveStage &) = delete;
+    ~ActiveStage() { current = previous; }
+  };
 
   // Minimal JSON string escaping for the host->plugin result payloads.
   std::string json_escape(const std::string &s) {
@@ -111,31 +142,41 @@ namespace {
     return out;
   }
 
-  // Builds the engine-side stage handler for an ABI stage claim (v1 GmmStageFn
-  // and v2 GmmStageFnV2 are the same pointer layout). Wraps the real engine
-  // objects in the opaque handles the ABI promises and sets the thread-local
-  // stage context so the host UI bridge can re-enter.
-  StageFn make_stage_fn(void *fn) {
-    return [fn](Mod &mod, PipelineContext &ctx_) -> bool {
-      // Accessors in abi_bridge.cpp are null-safe, so a context without
-      // instance/conflict/profile still works.
-      GmmModHandle mod_h       = reinterpret_cast<GmmModHandle>(&mod);
-      GmmInstanceHandle inst_h = reinterpret_cast<GmmInstanceHandle>(ctx_.instance);
-      GmmConflictIndexHandle conf_h =
-          reinterpret_cast<GmmConflictIndexHandle>(ctx_.conflict_index);
-      GmmProfileHandle prof_h = reinterpret_cast<GmmProfileHandle>(ctx_.profile);
-      // The context is live only for the plugin handler's call: the host UI
-      // bridge (ctx.host_ui.*) re-enters engine stages on it, so the pointer
-      // can never outlive the invoke.
-      g_active_stage_ctx = &ctx_;
-      const int result =
-          reinterpret_cast<GmmStageFnV2>(fn)(mod_h, inst_h, conf_h, prof_h, nullptr);
-      g_active_stage_ctx = nullptr;
-      return result != 0;
+  // Preserve the registered v1 or v2 function type at the call site.
+  template <typename Fn>
+  StageFn make_stage_fn(Fn fn) {
+    return [fn](Mod &mod, PipelineContext &ctx) -> bool {
+      const auto base = reserve_stage_tokens();
+      if (!base)
+        return false;
+      ActiveStage stage(mod, ctx, base);
+      return fn(stage.mod_h, stage.instance_h, stage.conflict_h, stage.profile_h,
+                nullptr) != 0;
     };
   }
 
 }  // namespace
+
+Mod *stage_handles::mod(const void *token) {
+  auto *stage = ActiveStage::current;
+  return stage && token == stage->mod_h ? &stage->mod : nullptr;
+}
+
+Instance *stage_handles::instance(const void *token) {
+  auto *stage = ActiveStage::current;
+  return stage && token && token == stage->instance_h ? stage->ctx.instance : nullptr;
+}
+
+ConflictIndex *stage_handles::conflict(const void *token) {
+  auto *stage = ActiveStage::current;
+  return stage && token && token == stage->conflict_h ? stage->ctx.conflict_index
+                                                      : nullptr;
+}
+
+ProfileModel *stage_handles::profile(const void *token) {
+  auto *stage = ActiveStage::current;
+  return stage && token && token == stage->profile_h ? stage->ctx.profile : nullptr;
+}
 
 // ABI callback implementations
 static void cb_register_identity(GmmRegistrationCtx *ctx, uint32_t steam_appid,
@@ -405,17 +446,12 @@ static void cb_subscribe_event(GmmRegistrationCtx *ctx, const char *event_id,
 // cached GmmRegistrationCtx (that is host storage, valid only for
 // gmm_register_v1).
 static int cb_fomod_wizard(GmmModHandle mod, char *out_json, size_t out_capacity) {
-  auto *m = reinterpret_cast<Mod *>(mod);
+  auto *m = stage_handles::mod(mod);
   if (!m || !out_json || out_capacity == 0)
     return 0;
   out_json[0] = '\0';
 
-  PipelineContext *pctx = g_active_stage_ctx;
-  if (!pctx) {
-    Logger::instance().warn("host_ui.fomod_wizard called outside a stage handler");
-    return 0;
-  }
-
+  PipelineContext *pctx = &ActiveStage::current->ctx;
   FomodStage stage;
   const bool ok = stage.execute(*m, *pctx);
 
@@ -460,7 +496,7 @@ static void cb_register_stage_claim(GmmRegistrationCtx *ctx, const char *stage_n
     return;
 
   bridge->sink->stage_claim_register(bridge->current_plugin->game_id, stage,
-                                     make_stage_fn(reinterpret_cast<void *>(fn)),
+                                     make_stage_fn(fn),
                                      priority);
 }
 
@@ -479,7 +515,7 @@ static void cb_register_wildcard_stage_claim(GmmRegistrationCtx *ctx,
     return;
 
   bridge->sink->stage_claim_register(
-      gid, stage, make_stage_fn(reinterpret_cast<void *>(fn)), priority);
+      gid, stage, make_stage_fn(fn), priority);
 }
 
 static void cb_register_hook(GmmRegistrationCtx *ctx, const char *tag, const char *data,
@@ -810,7 +846,7 @@ static void cb_v2_register_stage_claim(GmmRegistrationCtxV2 *ctx,
     return;
 
   bridge->sink->stage_claim_register(bridge->current_plugin->game_id, stage,
-                                     make_stage_fn(reinterpret_cast<void *>(fn)),
+                                     make_stage_fn(fn),
                                      priority);
 }
 
@@ -828,7 +864,7 @@ static void cb_v2_register_wildcard_stage_claim(GmmRegistrationCtxV2 *ctx,
     return;
 
   bridge->sink->stage_claim_register(
-      gid, stage, make_stage_fn(reinterpret_cast<void *>(fn)), priority);
+      gid, stage, make_stage_fn(fn), priority);
 }
 
 static char *cb_v2_resolve_file(const char *root, const char *relative_path,
@@ -920,8 +956,8 @@ static void cb_v2_register_save_parser(GmmRegistrationCtxV2 *ctx, const char *ga
   // Keep a reference to the loader so the wrapper can resolve the
   // overlay fn at parse time (register_save_overlay may fire AFTER
   // register_save_parser inside the plugin, so we cannot capture the
-  // overlay fn at registration time). Loader pointer outlives the
-  // lambda: load_directory finishes before any save scan runs.
+  // overlay fn at registration time). unload_all drains parser calls
+  // before releasing the loader's plugin list or any overlay library.
   PluginLoader *loader = bridge->loader;
 
   bridge->sink->save_parser_register(
@@ -1780,6 +1816,13 @@ void PluginLoader::unload_all() {
     // Clear v2 IPluginTool callbacks registered by this plugin so the
     // ToolRegistry never holds a dangling function pointer.
     PluginToolRegistry::instance().clear_plugin(p.path);
+  }
+
+  // A parser can resolve an overlay from another plugin in this batch.
+  // Keep the entire plugin list and all its libraries alive until it returns.
+  if (!plugins_.empty())
+    PluginCallbackScope::wait_until_idle();
+  for (auto &p : plugins_) {
     if (p.handle) {
       engine::unload_shared_library(p.handle);
       p.handle = nullptr;
