@@ -9,6 +9,7 @@
 #include "engine/mod/meta/mod_meta.h"
 #include "engine/log/logger.h"
 #include "engine/vfs/path_resolver.h"
+#include "platform/platform.h"
 
 #include <nlohmann/json.hpp>
 
@@ -101,26 +102,28 @@ namespace {
         return false;
       }
       const auto dest = stagingRoot / entry.path().filename();
-      std::filesystem::rename(entry.path(), dest, ec);
+      ec = rename_no_replace(entry.path(), dest);
       if (ec) {
         return false;
       }
     }
-    std::filesystem::remove_all(contentRoot, ec);
-    return !ec;
+    return std::filesystem::remove(contentRoot, ec);
   }
 
 }  // namespace
 
 bool FomodStage::execute(Mod &mod, PipelineContext &ctx) {
-  // Locate the extracted mod root from the staging dir entry pushed by
-  // ExtractStage (same heuristic as InstallStage).
+  const bool owned = bool(ctx.scratch_matches);
   std::filesystem::path stagingRoot;
-  for (const auto &f : mod.files) {
-    auto p = std::filesystem::path(f.relative_path);
-    if (std::filesystem::is_directory(p)) {
-      stagingRoot = p;
-      break;
+  if (owned) {
+    stagingRoot = ctx.extraction_scratch / "payload";
+  } else {
+    for (const auto &f : mod.files) {
+      auto p = std::filesystem::path(f.relative_path);
+      if (std::filesystem::is_directory(p)) {
+        stagingRoot = p;
+        break;
+      }
     }
   }
 
@@ -129,6 +132,22 @@ bool FomodStage::execute(Mod &mod, PipelineContext &ctx) {
         "FomodStage: no extracted directory found, nothing to check");
     return true;
   }
+
+  auto direct = owned ? DirectoryMatch{} : pin_directory(stagingRoot);
+  auto &matches = owned ? ctx.payload_matches : direct;
+  const auto parentMatches = [&] {
+    return !owned || (ctx.scratch_matches && ctx.scratch_matches(ctx.extraction_scratch));
+  };
+  const auto changed = [&] {
+    // Refuse recursive pipeline cleanup of an untrusted tree, even on cancel.
+    if (owned)
+      ctx.payload_matches = {};
+    ctx.error_message = "the FOMOD staging directory changed or contains links";
+    return false;
+  };
+  if (!parentMatches() || !matches || !matches(stagingRoot) ||
+      !FomodFileInstaller::plain_tree(stagingRoot))
+    return changed();
 
   // Not a FOMOD unless a fomod/ dir with ModuleConfig.xml is present
   // (FOMOD Plus isArchiveSupported).
@@ -153,6 +172,16 @@ bool FomodStage::execute(Mod &mod, PipelineContext &ctx) {
   // Content root = the directory that contains fomod/ (FOMOD Plus's
   // mFomodPath). FOMOD file sources are relative to it.
   const auto contentRoot = fomodDir->parent_path();
+
+  const auto contentMatches = pin_directory(contentRoot);
+  const auto metadataMatches = pin_directory(*fomodDir);
+  const auto unchanged = [&] {
+    return parentMatches() && matches && matches(stagingRoot) &&
+           contentMatches && contentMatches(contentRoot) &&
+           metadataMatches && metadataMatches(*fomodDir) &&
+           FomodFileInstaller::plain_tree(stagingRoot) &&
+           find_fomod_dir(stagingRoot) == fomodDir;
+  };
 
   auto moduleConfig = std::make_unique<ModuleConfiguration>();
   try {
@@ -229,12 +258,18 @@ bool FomodStage::execute(Mod &mod, PipelineContext &ctx) {
   if (ctx.fomod_query_cb) {
     const auto decision =
         ctx.fomod_query_cb(viewModel, contentRoot, suggestedName, previousChoices);
+    if (!unchanged())
+      return changed();
     if (decision.manual) {
       // Manual install: skip the wizard's option selection and install
       // the archive contents as-is. fomod/ is installer metadata and
       // never becomes part of the mod (same rule as the wizard path).
       std::error_code ec;
       std::filesystem::remove_all(*fomodDir, ec);
+      if (ec) {
+        ctx.error_message = "could not remove FOMOD installer metadata";
+        return false;
+      }
       if (contentRoot != stagingRoot) {
         if (!flatten_into(stagingRoot, contentRoot)) {
           Logger::instance().error("FomodStage: failed to flatten manual install");
@@ -289,7 +324,9 @@ bool FomodStage::execute(Mod &mod, PipelineContext &ctx) {
 
   FomodFileInstaller installer(contentRoot, viewModel);
   std::vector<std::string> missing;
-  if (!installer.apply(&missing)) {
+  if (!ctx.fomod_query_cb && !unchanged())
+    return changed();
+  if (!installer.apply_to(&missing, stagingRoot, parentMatches, matches)) {
     ctx.error_message = "the FOMOD installer could not lay down the selected files"
                         + (missing.empty()
                                ? std::string(" - see the log for the cause")
@@ -312,18 +349,6 @@ bool FomodStage::execute(Mod &mod, PipelineContext &ctx) {
                           " are not in the archive - the install was aborted "
                           "rather than install a broken mod; re-run it and "
                           "accept the missing-file warning to install anyway";
-      return false;
-    }
-  }
-
-  // If the fomod dir was nested inside a single wrapper directory, flatten
-  // the installed content up to the staging root for InstallStage.
-  if (contentRoot != stagingRoot) {
-    if (!flatten_into(stagingRoot, contentRoot)) {
-      Logger::instance().error("FomodStage: failed to flatten installed content");
-      ctx.error_message = "the installed FOMOD content could not be unpacked - the "
-                          "archive's wrapper folder could not be moved into " +
-                          stagingRoot.string();
       return false;
     }
   }

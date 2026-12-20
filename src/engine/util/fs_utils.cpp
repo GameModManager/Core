@@ -7,14 +7,13 @@
 #include <ctime>
 #include <fstream>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
 #include <algorithm>
 #include <atomic>
-#include <cctype>
 #include <cerrno>
-#include <cstring>
 #include <memory>
 
 namespace engine {
@@ -79,27 +78,44 @@ std::string sanitize_directory_name(std::string name) {
   if (name.empty())
     return {};
 
-  const std::string invalid_chars = ":<>\"?*|/\\";
-  for (auto &c : name) {
-    unsigned char uc = static_cast<unsigned char>(c);
-    if (invalid_chars.find(c) != std::string::npos || !std::isprint(uc)) {
-      c = '_';
-    }
-  }
-
-  // Collapse consecutive underscores into a single one.
+  constexpr std::string_view invalid_chars = ":<>\"?*|/\\";
   std::string result;
   result.reserve(name.size());
-  bool last_underscore = false;
-  for (char c : name) {
-    if (c == '_') {
-      if (!last_underscore)
+  for (size_t i = 0; i < name.size();) {
+    const auto lead = static_cast<unsigned char>(name[i]);
+    if (lead < 0x80) {
+      char c = name[i++];
+      if (lead < 0x20 || lead == 0x7f ||
+          invalid_chars.find(c) != std::string_view::npos)
+        c = '_';
+      if (c != '_' || result.empty() || result.back() != '_')
         result += c;
-      last_underscore = true;
-    } else {
-      result += c;
-      last_underscore = false;
+      continue;
     }
+
+    // Reject malformed UTF-8 instead of mapping unrelated names to one folder.
+    if (lead < 0xc2 || lead > 0xf4)
+      return {};
+    const size_t width = lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
+    if (name.size() - i < width)
+      return {};
+    for (size_t j = 1; j < width; ++j) {
+      if ((name[i + j] & 0xc0) != 0x80)
+        return {};
+    }
+    // Exclude overlong encodings, surrogates and values above U+10FFFF.
+    const auto second = static_cast<unsigned char>(name[i + 1]);
+    if ((lead == 0xe0 && second < 0xa0) || (lead == 0xed && second >= 0xa0) ||
+        (lead == 0xf0 && second < 0x90) || (lead == 0xf4 && second >= 0x90))
+      return {};
+
+    if (lead == 0xc2 && second < 0xa0) {  // C1 controls
+      if (result.empty() || result.back() != '_')
+        result += '_';
+    } else {
+      result.append(name, i, width);
+    }
+    i += width;
   }
   name = std::move(result);
 
@@ -112,22 +128,28 @@ std::string sanitize_directory_name(std::string name) {
   if (name.empty())
     return {};
 
-  // Reserved Windows device names (case-insensitive).
-  const auto is_reserved = [](const std::string &n) {
-    static const char *const reserved[] = {
-        "con",  "prn",  "aux",  "nul",  "com1", "com2", "com3", "com4",
-        "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3",
-        "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9"};
-    for (const auto *r : reserved) {
-      if (n.size() == std::strlen(r) &&
-          std::equal(n.begin(), n.end(), r, [](char a, char b) {
-            return std::tolower(static_cast<unsigned char>(a)) ==
-                   std::tolower(static_cast<unsigned char>(b));
-          })) {
-        return true;
-      }
+  // Windows also reserves COM/LPT with superscript digits 1, 2 or 3,
+  // including when followed by an extension.
+  const auto is_reserved = [](std::string_view n) {
+    if (n.size() >= 5 && n[3] == '\xc2') {
+      n = n.substr(0, n.find('.'));
+      while (!n.empty() && n.back() == ' ')
+        n.remove_suffix(1);
     }
-    return false;
+    if (n.size() < 3 || n.size() > 5)
+      return false;
+    std::string prefix(n.substr(0, 3));
+    for (char &c : prefix) {
+      if (c >= 'A' && c <= 'Z')
+        c = static_cast<char>(c + ('a' - 'A'));
+    }
+    if (n.size() == 3)
+      return prefix == "con" || prefix == "prn" || prefix == "aux" || prefix == "nul";
+    if (prefix != "com" && prefix != "lpt")
+      return false;
+    const auto digit = n.substr(3);
+    return (digit.size() == 1 && digit[0] >= '1' && digit[0] <= '9') ||
+           digit == "\xc2\xb9" || digit == "\xc2\xb2" || digit == "\xc2\xb3";
   };
   if (is_reserved(name))
     name = "_" + name;

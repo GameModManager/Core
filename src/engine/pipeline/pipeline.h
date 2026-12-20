@@ -249,6 +249,15 @@ struct PipelineContext {
   // each install and supplies it here; ExtractStage forwards it to
   // ArchiveExtractor::extract. Defaults to true (most users want this).
   bool low_priority_extraction = true;
+
+  // Only ExtractStage can establish ownership, after creating a fresh directory.
+  // mod.files also contains caller-owned paths and conveys no cleanup rights.
+  // FOMOD may swap the payload, but the enclosing reservation stays put.
+  std::filesystem::path extraction_scratch;
+  std::function<bool(const std::filesystem::path &)> scratch_matches;
+  std::function<bool(const std::filesystem::path &)> payload_matches;
+  bool owns_payload() const;
+  bool cleanup_extraction_scratch();
 };
 
 class Pipeline {

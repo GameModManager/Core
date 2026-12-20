@@ -4,6 +4,7 @@
 #include "engine/log/logger.h"
 #include "engine/util/fs_utils.h"
 #include "engine/vfs/path_resolver.h"
+#include "platform/platform.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -87,25 +88,68 @@ static std::optional<std::filesystem::path> safe_join(const std::filesystem::pat
   return joined;
 }
 
+bool FomodFileInstaller::plain_tree(const std::filesystem::path &root) {
+  if (!pin_directory(root))
+    return false;
+  std::error_code ec;
+  for (std::filesystem::recursive_directory_iterator it(root, ec), end;
+       !ec && it != end; it.increment(ec)) {
+    const auto status = it->symlink_status(ec);
+    if (ec)
+      return false;
+    if (std::filesystem::is_directory(status)) {
+      if (!pin_directory(it->path())) // also rejects Windows junctions
+        return false;
+    } else if (!std::filesystem::is_regular_file(status) ||
+               std::filesystem::hard_link_count(it->path(), ec) != 1 || ec) {
+      return false;
+    }
+  }
+  return !ec;
+}
+
 bool FomodFileInstaller::apply(std::vector<std::string> *missing) {
+  auto matches = pin_directory(mModRoot);
+  return apply_to(missing, mModRoot, [] { return true; }, matches);
+}
+
+bool FomodFileInstaller::apply_to(std::vector<std::string> *missing,
+                                  const std::filesystem::path &staging,
+                                  const std::function<bool()> &parentMatches,
+                                  Match &stagingMatches) {
   std::vector<std::string> missing_store;
   auto &missing_ref = missing ? *missing : missing_store;
-  // Build the install into a fresh sibling directory, then swap it in place
-  // of the staging dir - mirrors FOMOD Plus building a new orphan tree.
-  const auto installTmp =
-      mModRoot.parent_path() / (mModRoot.filename().string() + "_gmm_fomod_install");
-  std::error_code ec;
-  std::filesystem::remove_all(installTmp, ec);
-  std::filesystem::create_directories(installTmp, ec);
-  if (ec) {
-    Logger::instance().error("FomodFileInstaller: failed to create install tree: " +
-                             ec.message());
+  const auto original = stagingMatches;
+  const auto valid = [&] { return parentMatches() && original && original(staging); };
+  if (!valid() || !plain_tree(staging))
     return false;
-  }
 
-  const auto &fomodFile       = mViewModel->fomod_file();
-  const auto &conditionTester = mViewModel->condition_tester();
-  const auto &flags           = mViewModel->flag_map();
+  auto leaf = staging.lexically_normal();
+  if (!leaf.has_filename())
+    leaf = leaf.parent_path();
+  if (!leaf.has_filename() || leaf.filename() == "." || leaf.filename() == ".." ||
+      !original(leaf))
+    return false;
+  auto installTmp = leaf;
+  installTmp += "_gmm_fomod_install";
+  auto backup = leaf;
+  backup += "_gmm_fomod_original";
+  std::error_code ec;
+  if (!valid() || !std::filesystem::create_directory(installTmp, ec))
+    return false;
+  const auto output = pin_directory(installTmp);
+  if (!output)
+    return false;
+  struct OutputCleanup {
+    const std::filesystem::path &path;
+    const std::function<bool()> &parent;
+    const Match &matches;
+    ~OutputCleanup() {
+      std::error_code error;
+      if (parent() && matches(path))
+        std::filesystem::remove_all(path, error);
+    }
+  } cleanup{installTmp, parentMatches, output};
 
   const auto filesToInstall = collect_files_to_install(*mViewModel);
   Logger::instance().info("FomodFileInstaller: installing " +
@@ -114,6 +158,8 @@ bool FomodFileInstaller::apply(std::vector<std::string> *missing) {
   const vfs::PathResolver resolver(mModRoot);
   DestPaths destPaths;
   for (const auto &file : filesToInstall) {
+    if (!valid() || !output(installTmp))
+      return false;
     // FOMOD sources are Windows-native (backslash separators, arbitrary
     // case). PathResolver normalizes separators and matches each component
     // case-insensitively against the on-disk tree.
@@ -181,21 +227,24 @@ bool FomodFileInstaller::apply(std::vector<std::string> *missing) {
     }
   }
 
-  // Swap the fresh tree in place of the staging dir.
-  std::filesystem::remove_all(mModRoot, ec);
-  if (ec) {
-    Logger::instance().error("FomodFileInstaller: failed to remove staging dir: " +
-                             ec.message());
-    std::filesystem::remove_all(installTmp, ec);
+  // Keep the reservation in place and never replace a competing entry.
+  if (!valid() || !output(installTmp) || rename_no_replace(leaf, backup))
+    return false;
+  if (!parentMatches() || !original(backup) || !output(installTmp) ||
+      rename_no_replace(installTmp, leaf)) {
+    if (parentMatches() && original(backup) && rename_no_replace(backup, leaf))
+      Logger::instance().error("FomodFileInstaller: original retained at " +
+                               path_to_utf8(backup));
     return false;
   }
-  std::filesystem::rename(installTmp, mModRoot, ec);
-  if (ec) {
-    Logger::instance().error("FomodFileInstaller: failed to swap install tree: " +
-                             ec.message());
-    std::filesystem::remove_all(installTmp, ec);
+  if (!parentMatches() || !output(staging))
     return false;
-  }
+  stagingMatches = output;
+  if (!original(backup))
+    return false;
+  std::filesystem::remove_all(backup, ec);
+  if (ec)
+    return false;
 
   Logger::instance().debug("FomodFileInstaller: install complete");
   return true;

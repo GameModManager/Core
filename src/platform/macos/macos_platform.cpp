@@ -452,6 +452,36 @@ bool atomic_replace(const std::filesystem::path &from,
   return !ec;
 }
 
+std::FILE *open_archive_input(const std::filesystem::path &path) {
+  return std::fopen(path.c_str(), "rb");
+}
+
+std::FILE *create_archive_output(const std::filesystem::path &path) {
+  return std::fopen(path.c_str(), "wbx");
+}
+
+int64_t seek_archive_input(std::FILE *file, int64_t offset, int origin) {
+  if (::fseeko(file, offset, origin) != 0)
+    return -1;
+  return ::ftello(file);
+}
+
+DirectoryMatch pin_directory(const std::filesystem::path &path) {
+  const int fd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0)
+    return {};
+  auto handle = std::shared_ptr<int>(new int(fd), [](int *value) {
+    ::close(*value);
+    delete value;
+  });
+  return [handle](const std::filesystem::path &candidate) {
+    struct stat pinned{}, current{};
+    return ::fstat(*handle, &pinned) == 0 && ::lstat(candidate.c_str(), &current) == 0 &&
+           S_ISDIR(current.st_mode) && pinned.st_dev == current.st_dev &&
+           pinned.st_ino == current.st_ino;
+  };
+}
+
 std::error_code rename_no_replace(const std::filesystem::path &from,
                                   const std::filesystem::path &to) {
 #ifdef RENAME_EXCL

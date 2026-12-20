@@ -1,8 +1,49 @@
 #include "engine/pipeline/pipeline.h"
 
 #include "engine/trace/trace_recorder.h"
+#include "engine/util/fs_utils.h"
+#include "engine/log/logger.h"
 
 namespace engine {
+
+bool PipelineContext::owns_payload() const {
+  return scratch_matches && scratch_matches(extraction_scratch) &&
+         payload_matches && payload_matches(extraction_scratch / "payload");
+}
+
+bool PipelineContext::cleanup_extraction_scratch() {
+  if (extraction_scratch.empty())
+    return true;
+  std::error_code ec;
+  if (!scratch_matches) {
+    // Standalone stages can register their own single cleanup tree.
+    std::filesystem::remove_all(extraction_scratch, ec);
+  } else {
+    // Never recursively sweep siblings or a replacement left after a move.
+    if (payload_matches) {
+      if (owns_payload())
+        std::filesystem::remove_all(extraction_scratch / "payload", ec);
+      else
+        ec = std::make_error_code(std::errc::state_not_recoverable);
+    }
+    if (!ec && scratch_matches(extraction_scratch))
+      std::filesystem::remove(extraction_scratch, ec);
+    else if (!ec)
+      ec = std::make_error_code(std::errc::state_not_recoverable);
+  }
+  payload_matches = {};
+  scratch_matches = {};
+  if (ec) {
+    canceled = false;
+    if (!error_message.empty())
+      error_message += ". ";
+    error_message += "cannot remove staging directory " +
+                     path_to_utf8(extraction_scratch) + ": " + ec.message();
+    Logger::instance().error(error_message);
+  }
+  extraction_scratch.clear();
+  return !ec;
+}
 
 void Pipeline::set_context(PipelineContext ctx) {
   ctx_ = std::move(ctx);
@@ -18,6 +59,14 @@ PipelineResult Pipeline::run(Mod &mod) {
   // the next. Without this reset, FomodStage's choices from the previous
   // genuine FOMOD install were persisted into every later non-FOMOD mod's
   // meta.ini ([fomod] choices on archives with no fomod dir).
+  ctx_.extraction_scratch.clear();
+  ctx_.scratch_matches = {};
+  ctx_.payload_matches = {};
+  struct ScratchCleanup {
+    PipelineContext &ctx;
+    ~ScratchCleanup() { ctx.cleanup_extraction_scratch(); }
+  } cleanup{ctx_};
+
   ctx_.fomod_detected = false;
   ctx_.fomod_choices_json.clear();
   ctx_.installed_mod_folder.clear();
@@ -35,6 +84,7 @@ PipelineResult Pipeline::run(Mod &mod) {
 
     bool ok = stage->execute(mod, ctx_);
     if (!ok) {
+      ctx_.cleanup_extraction_scratch();
       if (ctx_.canceled) {
         trace.end_stage(flow_id_, false, "Canceled by user");
         trace.end_flow(flow_id_, false, "Pipeline canceled at " + name);
@@ -42,19 +92,15 @@ PipelineResult Pipeline::run(Mod &mod) {
         trace.end_stage(flow_id_, false, "Stage failed");
         trace.end_flow(flow_id_, false, "Pipeline stopped at " + name);
       }
-      // Best-effort cleanup of the extract staging dir so a canceled or
-      // failed install never leaves <archive>_tmp behind.
-      std::error_code ec;
-      for (const auto &f : mod.files) {
-        auto p = std::filesystem::path(f.relative_path);
-        if (std::filesystem::is_directory(p, ec))
-          std::filesystem::remove_all(p, ec);
-      }
       return ctx_.canceled ? PipelineResult::Canceled : PipelineResult::Failed;
     }
     trace.end_stage(flow_id_, true, stage->condition());
   }
 
+  if (!ctx_.cleanup_extraction_scratch()) {
+    trace.end_flow(flow_id_, false, ctx_.error_message);
+    return PipelineResult::Failed;
+  }
   trace.end_flow(flow_id_, true);
   return PipelineResult::Success;
 }

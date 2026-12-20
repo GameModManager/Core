@@ -40,6 +40,11 @@ public:
   // to dest_dir. Returns true on success; on failure `error` holds a
   // human-readable reason (libarchive diagnostics + filesystem errors) so
   // the caller can log *why* extraction failed.
+  // Directory components share their first case spelling. The first file at
+  // each folded path wins. File/directory conflicts and existing target files
+  // fail extraction. Only newly created paths are removed on failure.
+  // File mtimes and Unix owner execute are restored when available. Other
+  // permission bits follow normal file creation and the current umask.
   // `on_progress`, when set, reports done/total bytes (see ExtractProgressFn);
   // it is invoked on the calling thread and is throttled to avoid flooding
   // the UI on archives with many small files.
