@@ -61,6 +61,13 @@ public:
   void setup_menu_bar();
   void connect_menu_actions();
 
+  bool choose_download_instance(const std::string &game_id,
+                                const engine::Uri::NxmLink &link);
+  static bool restart_for_download(const QString &instance, const std::string &url);
+  static std::string take_restart_download();
+
+  bool can_change_instance(bool allow_pause = false) const;
+
 public slots:
   void set_game_info(const std::string &game_id, const std::string &game_display_name,
                      const std::string &profile_name            = "Default",
@@ -128,10 +135,13 @@ public slots:
 private:
   bool activate_live(std::string game_id, std::string display_name,
                      std::string profile, std::filesystem::path game_dir,
-                     std::filesystem::path root, std::string selected = {});
+                     std::filesystem::path root, std::string selected = {},
+                     std::optional<engine::Uri::NxmLink> pending = std::nullopt);
   void apply_game_info(const std::string &game_id, const std::string &display_name,
                        const std::string &profile, const std::filesystem::path &game_dir,
                        const std::filesystem::path &root);
+  bool instance_available(bool allow_pause) const;
+  bool switch_instance(const QString &name, const engine::Uri::NxmLink *pending);
   // Constructs the DebugWindow (parented to MainWindow) and wires the
   // late-bound pointers (game knowledge, profile manager) so the Info tab
   // has the metadata it needs. Centralized so every DebugWindow creation

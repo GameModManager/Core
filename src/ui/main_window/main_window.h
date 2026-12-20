@@ -642,6 +642,7 @@ private:
   // Drag-and-drop highlight for .gmmpack imports. Lazily created, shown
   // while a pack file is dragged over the window, hidden on leave/drop.
   QLabel *drop_overlay_ = nullptr;
+  void route_dropped_files(const QStringList &paths);
   void set_drop_overlay_visible(bool visible);
 
   // Game-lock overlay
@@ -667,6 +668,10 @@ private:
   ui::InstallProgressDialog *install_progress_dialog_ = nullptr;
   QTimer *install_progress_show_timer_                = nullptr;
   std::string active_install_progress_id_;
+  // OutputRequired spans both Downloads installs and mod-list reinstalls.
+  std::optional<std::filesystem::path> install_instance_root_;
+  std::string install_game_id_;
+  bool install_matches_instance() const;
 
   // Issue #16 controllers - the composer delegates behavior to these.
   friend class ModListController;

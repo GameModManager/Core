@@ -19,6 +19,7 @@
 #include <QThread>
 #include <QStyle>
 #include <QStyleFactory>
+#include <QDateTime>
 #include <QTimer>
 #include <QTranslator>
 #include <QVBoxLayout>
@@ -59,6 +60,7 @@
 #include "ui/app/multi_process.h"
 #include "ui/controllers/settings_controller.h"
 #include "ui/game_selection/game_selection_widget.h"
+#include "ui/controllers/settings_controller.h"
 #include "ui/main_window/main_window.h"
 #include "ui/nxm/nxm_ipc.h"
 #include "ui/settings/instance_settings.h"
@@ -297,6 +299,7 @@ namespace Core {
 
 Application::Application(int &argc, char **argv)
     : app_(argc, argv), command_line_(argc, argv) {
+  pending_url_ = ui::SettingsController::take_restart_download();
   // Install the cross-platform crash handler as early as possible, before any
   // UI or engine setup, so crashes during startup are captured too.
   engine::install_crash_handler();
@@ -791,23 +794,10 @@ int Application::run() {
       }
     }
 
-    if (target_instance.empty()) {
-      auto display_name = plugin_loader_->display_name_for(matched_game_id);
-      engine::Logger::instance().error("No instance exists for " + display_name + " (" +
-                                       matched_game_id + ")");
-      fprintf(stderr,
-              "GameModManager: no instance exists for '%s'. "
-              "Open GameModManager and create an instance first.\n",
-              display_name.c_str());
-      return 1;
-    }
-
-    // We have the instance - fall through to normal GUI startup with this
-    // instance
-    instance_name = QString::fromStdString(target_instance);
-    engine::Logger::instance().debug("Download URL: resolved to instance " +
-                                     target_instance + " (game=" + matched_game_id +
-                                     ")");
+    // With no matching instance, let the window offer creation. Do not
+    // silently create an instance just because a browser sent a link.
+    if (!target_instance.empty())
+      instance_name = QString::fromStdString(target_instance);
   } else if (args.handle_modl) {
     // modl:// mirrors the nxm path with one key difference: the host is a MO2
     // GameShortName (not a Nexus domain) and "other" means "last instance".
@@ -922,7 +912,10 @@ int Application::run() {
   }
 
   // Determine if we need the game selection screen
-  bool show_selection = existing_instances.empty() && instance_name.isEmpty();
+  // Nexus links already have an instance chooser, including collection
+  // consent. Running first-run creation ahead of it would defeat Cancel.
+  const bool first_run = existing_instances.empty() && instance_name.isEmpty();
+  const bool show_selection = first_run && pending_url_.empty();
 
   if (show_selection) {
     // -- First-run: show game selection screen --
@@ -1042,18 +1035,6 @@ int Application::run() {
           main_window->show();
           main_window->apply_initial_geometry();
           stack.hide();
-
-          // If a download link was passed, queue it for this instance
-          if (!pending_url_.empty()) {
-            if (args.handle_modl) {
-              main_window->handle_modl_download(
-                  engine::Uri::Router::parse_modl(pending_url_));
-            } else {
-              main_window->handle_nxm_download(
-                  engine::Uri::Router::parse(pending_url_));
-            }
-            pending_url_.clear();
-          }
         });
 
     stack.addWidget(selection);
@@ -1070,7 +1051,17 @@ int Application::run() {
     return rc;
   }
 
-  // -- Normal startup: instance exists --
+  // Check both cold launches and restart handoffs before writing the last
+  // instance or prompting for registration. Direct transfers use modl.
+  if (!pending_url_.empty() && !args.handle_modl) {
+    const auto link = engine::Uri::Router::parse(pending_url_);
+    if (link.expire && link.expire <= QDateTime::currentSecsSinceEpoch()) {
+      engine::Logger::instance().warn("Nexus link expired before startup");
+      return 1;
+    }
+  }
+
+  // Normal startup, or a Nexus request that may create the first instance.
   ui::MainWindow window;
   window.set_game_knowledge(&plugin_loader_->knowledge());
   window.set_plugin_loader(plugin_loader_.get());
@@ -1087,11 +1078,28 @@ int Application::run() {
                      window.restore_window();
                    });
 
+  // A collection chooses its own destination. Even loading the default
+  // instance can migrate files and prompt for registration before consent.
+  if (!pending_url_.empty() && !args.handle_modl) {
+    const auto link = engine::Uri::Router::parse(pending_url_);
+    if (link.is_collection) {
+      pending_url_.clear();
+      window.handle_nxm_download(link);
+      // Append runs its wizard against the chosen instance directly. Only
+      // creation (or another incoming request) may have activated a game.
+      if (window.current_game_id().empty())
+        return 0;
+      window.show();
+      window.apply_initial_geometry();
+      return app_.exec();
+    }
+  }
+
   // Resolve which instance to load
   std::string active_instance;
   if (!instance_name.isEmpty()) {
     active_instance = instance_name.toStdString();
-  } else {
+  } else if (!first_run) {
     active_instance = engine::read_last_instance();
     if (active_instance.empty() ||
         engine::resolve_instance_path(active_instance).empty()) {
@@ -1116,8 +1124,16 @@ int Application::run() {
         engine::Logger::instance().info("Per-instance plugins differ for " +
                                         active_instance + " - restarting to apply");
         engine::write_last_instance(active_instance);
-        ui::restart_application(
-            {"--instance", QString::fromStdString(active_instance)});
+        if (!pending_url_.empty() && !args.handle_modl) {
+          if (!ui::SettingsController::restart_for_download(
+                  QString::fromStdString(active_instance), pending_url_)) {
+            engine::Logger::instance().error("Failed to transfer the Nexus link");
+            return 1;
+          }
+        } else {
+          ui::restart_application(
+              {"--instance", QString::fromStdString(active_instance)});
+        }
         return 0;
       }
       apply_effective_appearance(active_root);
@@ -1174,9 +1190,19 @@ int Application::run() {
     if (args.handle_modl) {
       window.handle_modl_download(engine::Uri::Router::parse_modl(pending_url_));
     } else {
-      window.handle_nxm_download(engine::Uri::Router::parse(pending_url_));
+      auto link = engine::Uri::Router::parse(pending_url_);
+      pending_url_.clear();
+      // Registration was just offered by set_game_info. Honour a refusal
+      // without immediately opening another chooser for the same game.
+      if (link.is_collection || window.current_game_id().empty() ||
+          managed_games.is_managed(window.current_game_id()) ||
+          plugin_loader_->nexus_domain_for(window.current_game_id()) != link.nexus_domain)
+        window.handle_nxm_download(link);
     }
   }
+
+  if (first_run && window.current_game_id().empty())
+    return 0;
 
   int rc = app_.exec();
 

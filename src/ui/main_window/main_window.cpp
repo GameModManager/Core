@@ -8,7 +8,7 @@
 #include <QDropEvent>
 #include <QEvent>
 #include <QFileDialog>
-#include <QFileInfo>
+#include <QMessageBox>
 #include <QIcon>
 #include <QKeyEvent>
 #include <QLabel>
@@ -25,6 +25,7 @@
 #include <QVBoxLayout>
 #include <QWidget>
 
+#include "engine/mod/archive/archive_extractor.h"
 #include "ui/controllers/downloads_controller.h"
 #include "ui/controllers/launch_controller.h"
 #include "ui/controllers/mod_list_controller.h"
@@ -488,7 +489,8 @@ void MainWindow::set_active_profile(
 bool MainWindow::prompt_for_game_path() {
   const QString dir = FileDialogMemory::get_existing_directory(
       "game-directory", this, tr("Choose game directory"), QString());
-  if (dir.isEmpty() || current_instance_root_.empty())
+  if (dir.isEmpty() || current_instance_root_.empty() ||
+      !settings_->can_change_instance())
     return false;
   // write_key read-modify-writes the whole file, so app-owned sections
   // ([executables], ...) survive; write_toml() would clobber them.
@@ -563,21 +565,21 @@ void MainWindow::keyReleaseEvent(QKeyEvent *event) {
 }
 
 namespace {
-  // A drop is a modpack drop when any dragged URL is a local .gmmpack/.zip.
-  bool is_pack_drop(const QMimeData *mime) {
-    if (mime == nullptr || !mime->hasUrls())
-      return false;
-    for (const QUrl &url : mime->urls()) {
-      const QString suffix = QFileInfo(url.toLocalFile()).suffix().toLower();
-      if (suffix == "gmmpack" || suffix == "zip")
-        return true;
+  QStringList dropped_files(const QMimeData *mime) {
+    QStringList paths;
+    if (!mime)
+      return paths;
+    for (const auto &url : mime->urls()) {
+      if (url.isLocalFile() &&
+          engine::ArchiveExtractor::drop_candidate(url.toLocalFile().toStdString()))
+        paths.append(url.toLocalFile());
     }
-    return false;
+    return paths;
   }
 }  // namespace
 
 void MainWindow::dragEnterEvent(QDragEnterEvent *event) {
-  if (!is_pack_drop(event->mimeData()))
+  if (dropped_files(event->mimeData()).isEmpty())
     return;
   event->acceptProposedAction();
   set_drop_overlay_visible(true);
@@ -590,17 +592,38 @@ void MainWindow::dragLeaveEvent(QDragLeaveEvent *event) {
 
 void MainWindow::dropEvent(QDropEvent *event) {
   set_drop_overlay_visible(false);
-  if (!is_pack_drop(event->mimeData()))
+  const auto paths = dropped_files(event->mimeData());
+  if (paths.isEmpty())
     return;
-  for (const QUrl &url : event->mimeData()->urls()) {
-    const QString local  = url.toLocalFile();
-    const QString suffix = QFileInfo(local).suffix().toLower();
-    if (!local.isEmpty() && (suffix == "gmmpack" || suffix == "zip")) {
-      event->acceptProposedAction();
-      settings_->import_modpack(local);
-      return;
+  if (!event->possibleActions().testFlag(Qt::CopyAction))
+    return;
+  event->setDropAction(Qt::CopyAction);
+  event->accept();
+  route_dropped_files(paths);
+}
+
+void MainWindow::route_dropped_files(const QStringList &paths) {
+  using Extractor = engine::ArchiveExtractor;
+  QStringList mods, packs, rejected;
+  for (const auto &path : paths) {
+    switch (Extractor::inspect_drop(path.toStdString())) {
+      case Extractor::DropKind::Mod: mods.append(path); break;
+      case Extractor::DropKind::Pack: packs.append(path); break;
+      case Extractor::DropKind::Unsupported: rejected.append(path); break;
     }
   }
+  // The pack wizard can switch instances. Import mods into the drop target first.
+  if (!mods.isEmpty()) {
+    if (current_instance_root_.empty())
+      QMessageBox::information(this, tr("Import archives"),
+                               tr("Select an instance before importing mod archives."));
+    else
+      mod_list_->import_archives(mods);
+  }
+  if (!rejected.isEmpty())
+    QMessageBox::warning(this, tr("Unsupported archives"), rejected.join('\n'));
+  for (const auto &pack : packs)
+    settings_->import_modpack(pack);
 }
 
 void MainWindow::set_drop_overlay_visible(bool visible) {
@@ -629,7 +652,7 @@ void MainWindow::set_drop_overlay_visible(bool visible) {
             .arg(bg.blue())
             .arg(fg.name()));
   }
-  drop_overlay_->setText(tr("Drop to import modpack (.gmmpack)"));
+  drop_overlay_->setText(tr("Drop to import mod archives or modpacks"));
   drop_overlay_->setGeometry(rect());
   drop_overlay_->raise();
   drop_overlay_->show();
@@ -641,7 +664,20 @@ ui::PipelineWorker *MainWindow::pipeline_worker() const {
              : nullptr;
 }
 
+bool MainWindow::install_matches_instance() const {
+  // Direct completion notifications outside the locked install flow are
+  // scoped to the current instance. Both GUI entry points capture an origin.
+  return !current_instance_root_.empty() && !current_game_id_.empty() &&
+         (!install_instance_root_ ||
+          (*install_instance_root_ == current_instance_root_ &&
+           install_game_id_ == current_game_id_));
+}
+
 bool MainWindow::lock_ui(LockReason reason) {
+  if (reason == LockReason::OutputRequired) {
+    install_instance_root_ = current_instance_root_;
+    install_game_id_ = current_game_id_;
+  }
   // Delegate to the UI Locker which handles the actual enable/disable logic
   return locker_->lock(reason);
 }

@@ -36,7 +36,13 @@ using PassphraseFn = std::function<bool(const std::string &archive_name,
 
 class ArchiveExtractor {
 public:
-  // Extract any supported archive (.zip, .7z, .tar, .rar, .gz, .bz2, .xz)
+  enum class DropKind { Unsupported, Mod, Pack };
+  static bool has_mod_archive_extension(const std::filesystem::path &path);
+  // Cheap drag feedback. Inspect headers only once the user drops the file.
+  static bool drop_candidate(const std::filesystem::path &path);
+  static DropKind inspect_drop(const std::filesystem::path &path);
+
+  // Extract any supported archive
   // to dest_dir. Returns true on success; on failure `error` holds a
   // human-readable reason (libarchive diagnostics + filesystem errors) so
   // the caller can log *why* extraction failed.

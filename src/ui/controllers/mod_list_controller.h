@@ -64,6 +64,7 @@ public slots:
   void setup_mod_list_context_menu();
   void load_mods_from_game();
   void add_installed_mod(const std::string &folder_name);
+  bool sync_installed_mod(const std::string &folder_name);
   // Scroll the just-installed mod into view and select it, opening the
   // separator band it sits in first if that band is folded. Navigation only -
   // it never moves the mod. MO2 ModListView::onModInstalled

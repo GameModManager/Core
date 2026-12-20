@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <set>
 #include <string>
 #include <type_traits>
 #include <unordered_map>
@@ -53,6 +54,10 @@ public:
   // continuation runs only after the final terminal state has been saved.
   bool pause_active_for_restart(std::function<bool()> ready);
   bool restart_pending() const { return bool(restart_ready_); }
+
+  bool handling_instance_work() const { return handling_instance_work_; }
+  bool has_active_transfers() const { return !active_downloads_.empty(); }
+  bool has_pending_lookups() const { return pending_lookups_ != 0; }
 
   // Ask the mod update database about the current game, gated on the
   // "check for mods for updates after install" setting. Called after a mod
@@ -176,6 +181,8 @@ private:
   std::unique_ptr<QObject> metadata_jobs_ = std::make_unique<QObject>();
   void start_metadata_job(QThread *job);
 
+  bool handling_instance_work_ = false;
+  std::set<std::string> choosing_instance_;
   bool stopping_ = false;
   bool prompt_open_ = false;
   // Track submissions through their GUI-side terminal writes, including

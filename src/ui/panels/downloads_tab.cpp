@@ -1,4 +1,5 @@
 #include "ui/panels/downloads_tab.h"
+#include "engine/mod/archive/archive_extractor.h"
 #include "ui/panels/panel_utils.h"
 #include "ui/settings/settings.h"
 
@@ -199,15 +200,6 @@ static QString state_label(DownloadState s) {
   return QCoreApplication::translate("DownloadsTab", "Unknown");
 }
 
-// Archive extensions the Downloads tab treats as installable: the untracked
-// scan surfaces them and external drops (MO2-style) import them into the
-// downloads dir.
-static const std::vector<std::string> &download_archive_exts() {
-  static const std::vector<std::string> exts = {".zip", ".7z",  ".tar", ".rar",
-                                                ".gz",  ".bz2", ".xz",  ".fomod"};
-  return exts;
-}
-
 // The suffix an in-progress download carries on disk until every byte has
 // arrived (MO2 downloadmanager.cpp:57). Kept next to the scanner so the name
 // the fetcher writes and the name the scanner skips cannot drift apart.
@@ -216,22 +208,8 @@ static constexpr const char *kUnfinishedSuffix = ".unfinished";
 // Case-insensitive check: does `path` carry one of the supported archive
 // extensions?
 static bool is_archive_path(const std::filesystem::path &path) {
-  // A partial download is never a finished archive, whatever it is named.
-  // MO2 filters the ".unfinished" name explicitly (downloadmanager.cpp:405);
-  // its own extension check alone would not, because the suffix replaces the
-  // real extension.
-  const std::string name = path.filename().string();
-  std::string lower_name;
-  for (char c : name)
-    lower_name.push_back(
-        static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-  if (lower_name.ends_with(kUnfinishedSuffix))
-    return false;
-  std::string lower;
-  for (char c : path.extension().string())
-    lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-  const auto &exts = download_archive_exts();
-  return std::find(exts.begin(), exts.end(), lower) != exts.end();
+  // The final extension excludes .unfinished partials and dedicated packs.
+  return engine::ArchiveExtractor::has_mod_archive_extension(path);
 }
 
 // Is this archive a finished download? Existence is not enough: a transfer that
@@ -273,7 +251,8 @@ static bool accepts_url_drop(const QMimeData *data) {
   for (const auto &url : urls) {
     if (!url.isLocalFile())
       return false;
-    if (!is_archive_path(url.toLocalFile().toStdString()))
+    const auto path = url.toLocalFile().toStdString();
+    if (!engine::ArchiveExtractor::drop_candidate(path))
       return false;
   }
   return true;
@@ -1689,32 +1668,53 @@ void DownloadsTab::dropEvent(QDropEvent *event) {
     event->ignore();
     return;
   }
+  using Extractor = engine::ArchiveExtractor;
+  QStringList mods, packs, rejected;
+  for (const auto &url : event->mimeData()->urls()) {
+    const auto path = url.toLocalFile();
+    switch (Extractor::inspect_drop(path.toStdString())) {
+    case Extractor::DropKind::Mod: mods.append(path); break;
+    case Extractor::DropKind::Pack: packs.append(path); break;
+    case Extractor::DropKind::Unsupported: rejected.append(path); break;
+    }
+  }
+  // The source must retain packs and rejected files. Only take ownership
+  // of individual mod archives we successfully move ourselves.
   const bool move = event->proposedAction() == Qt::MoveAction;
-  if (move) {
-    // Tell the source we take ownership of the file (MO2 does the same
-    // so the file manager does not also move it).
-    event->setDropAction(Qt::TargetMoveAction);
+  if (!move && !event->possibleActions().testFlag(Qt::CopyAction)) {
+    event->ignore();
+    return;
   }
 
-  // Snapshot every source before any conflict prompt or earlier transfer.
+  // Reserve every source, including packs and rejected files, so an
+  // overwrite cannot destroy another member of this drag.
+  for (const auto &url : event->mimeData()->urls())
+    drop_sources_.push_back(url.toLocalFile().toStdString());
   bool queued = false;
-  for (const auto &url : event->mimeData()->urls()) {
-    const fs::path source = url.toLocalFile().toStdString();
+  for (const auto &path : mods) {
+    const fs::path source = path.toStdString();
     const auto input = inspect_drop_file(source);
     if (!input || !input->exists) {
       engine::Logger::instance().error("drop: cannot verify source " + source.string());
       continue;
     }
-    drop_sources_.push_back(source);
     pending_drops_.push_back({source, *input, downloads_dir_, move});
     queued = true;
   }
-  if (!queued) {
+  if (queued || !packs.isEmpty()) {
+    event->setDropAction(move ? Qt::TargetMoveAction : Qt::CopyAction);
+    event->accept();
+  } else {
     event->ignore();
-    return;
   }
-  event->accept();
+  QPointer<DownloadsTab> self(this);
   process_drops();
+  if (!self)
+    return;
+  if (!packs.isEmpty())
+    emit packs_dropped(packs);
+  if (self && !rejected.isEmpty())
+    QMessageBox::warning(this, tr("Unsupported archives"), rejected.join('\n'));
 }
 
 void DownloadsTab::apply_installed_filter() {

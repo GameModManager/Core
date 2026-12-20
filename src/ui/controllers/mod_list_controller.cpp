@@ -621,7 +621,7 @@ void ModListController::setup_mod_list(QVBoxLayout *left_layout) {
   // Drag-and-drop archives onto the mod list to install manually
   connect(w_->mod_view_, &ModView::files_dropped, this,
           [this](const QStringList &paths) {
-            import_archives(paths);
+            w_->route_dropped_files(paths);
           });
 
   // Drag-and-drop files/folders out of the Overwrite info dialog onto a mod
@@ -2270,10 +2270,14 @@ void ModListController::apply_profile_mod_states() {
 }
 
 void ModListController::add_installed_mod(const std::string &folder_name) {
+  sync_installed_mod(folder_name);
+}
+
+bool ModListController::sync_installed_mod(const std::string &folder_name) {
   if (folder_name.empty())
-    return;
+    return false;
   if (!w_->knowledge_ || w_->current_game_id_.empty())
-    return;
+    return false;
 
   // Scan just the one folder the install produced - not the whole mods dir.
   auto scanned = engine::ModScanner::scan_folder(
@@ -2282,7 +2286,7 @@ void ModListController::add_installed_mod(const std::string &folder_name) {
           ? std::vector<std::filesystem::path>{}
           : std::vector<std::filesystem::path>{w_->current_instance_root_});
   if (scanned.empty())
-    return;
+    return false;
 
   const auto &mod = scanned.front();
 
@@ -2414,6 +2418,7 @@ void ModListController::add_installed_mod(const std::string &folder_name) {
       std::to_string(mod.priority) + (mod.is_separator ? " separator=true" : "") +
       (mod.enabled ? "" : " enabled=false") +
       " rows=" + std::to_string(w_->mod_model_->mods().size()));
+  return true;
 }
 
 void ModListController::focus_installed_mod(const std::string &folder_name) {
@@ -4612,28 +4617,37 @@ void ModListController::import_archives(const QStringList &paths) {
   std::error_code ec;
   std::filesystem::create_directories(dl_dir, ec);
 
+  QStringList skipped;
   for (const auto &path : paths) {
     QFileInfo fi(path);
     auto dest = dl_dir / fi.fileName().toStdString();
 
-    // Copy archive to instance downloads folder
-    if (!QFile::exists(QString::fromStdString(dest.string()))) {
-      if (!QFile::copy(path, QString::fromStdString(dest.string()))) {
-        engine::Logger::instance().error("Failed to copy archive to downloads: " +
-                                         dest.string());
-        continue;
-      }
+    // A name collision is not proof that the existing file is this archive.
+    // Never mark an unrelated download complete or replace it implicitly.
+    const auto target = QString::fromStdString(dest.string());
+    if (QFile::exists(target)) {
+      w_->right_panel_->show_downloads_tab();
+      if (fi != QFileInfo(target))
+        skipped.append(fi.fileName());
+      continue;
+    }
+    if (!QFile::copy(path, target)) {
+      skipped.append(fi.fileName());
+      continue;
     }
 
-    auto mod_id = fi.completeBaseName().toStdString();
-
-    // Show in DownloadsTab immediately with file path, mark ready
-    auto *dt = w_->right_panel_->ensure_downloads_tab();
-    if (dt) {
-      dt->add_download(mod_id, mod_id, "Manual", dest);
-      dt->mark_complete(mod_id, true);
+    // Match the directory scanner's key, including the archive extension.
+    const auto id = fi.fileName().toStdString();
+    if (auto *dt = w_->right_panel_->ensure_downloads_tab()) {
+      if (dt->add_download(id, fi.completeBaseName().toStdString(), "Manual", dest))
+        dt->mark_complete(id, true);
+      w_->right_panel_->show_downloads_tab();
     }
   }
+  if (!skipped.isEmpty())
+    QMessageBox::warning(w_, tr("Import archives"),
+                         tr("These files already exist in Downloads or could not be copied:\n%1")
+                             .arg(skipped.join('\n')));
 }
 
 void ModListController::export_modlist() {

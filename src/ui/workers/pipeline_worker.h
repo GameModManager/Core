@@ -93,6 +93,13 @@ public:
   // Thread-safe. Do not reset cancellation when dispatching another slot.
   void request_stop();
 
+  // Called directly on the GUI thread while the worker is busy.
+  bool request_install_cancel() {
+    auto state = CancelState::Open;
+    return install_cancel_.compare_exchange_strong(state, CancelState::Requested);
+  }
+  bool can_cancel_install() const { return install_cancel_.load() == CancelState::Open; }
+
   void set_pipeline(std::unique_ptr<engine::Pipeline> pipeline);
   void set_context(engine::PipelineContext ctx);
 
@@ -167,6 +174,7 @@ signals:
                 const std::string &stage_name);
   void download_progress(const std::string &mod_id, int64_t bytes_downloaded,
                          int64_t bytes_total, double speed_bytes_per_sec);
+  void install_cancel_closed();
   // Per-stage install progress (extract/copy). percent is 0-100, or -1 for
   // a stage that cannot estimate progress (indeterminate bar); status is a
   // short human line ("Extracting SkyUI.zip…", "Installing to SkyUI…").
@@ -217,6 +225,9 @@ private:
   friend class PipelineThread;
   void drain_fetches();
   std::atomic_bool stopping_{false};
+
+  enum class CancelState { Closed, Open, Requested };
+  std::atomic<CancelState> install_cancel_{CancelState::Closed};
 
   struct PendingDownload {
     std::string id;

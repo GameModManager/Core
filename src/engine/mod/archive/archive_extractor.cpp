@@ -8,14 +8,78 @@
 #include <archive_entry.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstring>
 #include <deque>
 #include <fstream>
+#include <memory>
 #include <set>
 #include <string>
 #include <system_error>
 
 namespace engine {
+
+static std::string lower_extension(const std::filesystem::path &path) {
+  auto ext = path.extension().string();
+  std::transform(ext.begin(), ext.end(), ext.begin(),
+                 [](unsigned char ch) { return std::tolower(ch); });
+  return ext;
+}
+
+bool ArchiveExtractor::has_mod_archive_extension(const std::filesystem::path &path) {
+  static const std::set<std::string> extensions = {
+      ".zip", ".fomod", ".rar", ".7z", ".7zip", ".tar", ".gz", ".tgz",
+      ".xz", ".txz", ".bz2", ".tbz2"};
+  return extensions.count(lower_extension(path)) != 0;
+}
+
+bool ArchiveExtractor::drop_candidate(const std::filesystem::path &path) {
+  std::error_code ec;
+  return (has_mod_archive_extension(path) || lower_extension(path) == ".gmmpack") &&
+         std::filesystem::is_regular_file(path, ec);
+}
+
+ArchiveExtractor::DropKind ArchiveExtractor::inspect_drop(
+    const std::filesystem::path &path) {
+  if (!drop_candidate(path))
+    return DropKind::Unsupported;
+  if (route_archive(path) == ArchiveEngine::kSevenZip)
+    return DropKind::Mod;
+
+  std::unique_ptr<struct archive, decltype(&archive_read_free)> reader(
+      archive_read_new(), &archive_read_free);
+  auto *a = reader.get();
+  if (!a)
+    return DropKind::Unsupported;
+  archive_read_support_filter_all(a);
+  archive_read_support_format_tar(a);
+  archive_read_support_format_zip_seekable(a);
+  if (archive_read_open_filename(a, path.string().c_str(), 10240) != ARCHIVE_OK)
+    return DropKind::Unsupported;
+
+  // A mod can ship its own manifest.json. The pack writer also emits tree.json.
+  bool has_file = false;
+  bool manifest = false;
+  bool tree = false;
+  struct archive_entry *entry = nullptr;
+  int result;
+  while ((result = archive_read_next_header(a, &entry)) == ARCHIVE_OK) {
+    const char *name = archive_entry_pathname(entry);
+    if (!name || archive_entry_filetype(entry) != AE_IFREG)
+      continue;
+    if ((archive_format(a) & ARCHIVE_FORMAT_BASE_MASK) == ARCHIVE_FORMAT_TAR)
+      return DropKind::Mod;
+    has_file = true;
+    manifest |= std::strcmp(name, "manifest.json") == 0;
+    tree |= std::strcmp(name, "tree.json") == 0;
+    if (manifest && tree)
+      return DropKind::Pack;
+  }
+  return result == ARCHIVE_EOF && has_file
+             ? DropKind::Mod
+             : DropKind::Unsupported;
+}
+
 
 namespace {
 
