@@ -548,8 +548,8 @@ GmmDiagnosticProblem *py_diag_v2_leased(size_t *out_count, void *user_data,
         GmmDiagnosticProblem prob{};
         prob.short_description = p->owned[p->owned.size() - 2].c_str();
         prob.full_description  = p->owned[p->owned.size() - 1].c_str();
-        prob.has_guided_fix    = has_fix;
-        if (has_fix && fix_fn && !fix_fn.is_none() && py::isinstance<py::function>(fix_fn)) {
+        if (has_fix && fix_fn && PyCallable_Check(fix_fn.ptr())) {
+          prob.has_guided_fix = 1;
           auto fix              = std::make_unique<PyGuidedFixProvider>();
           fix->fn               = fix_fn;
           prob.start_guided_fix = py_guided_fix_bridge;
@@ -855,10 +855,12 @@ static std::vector<std::string> callback_strings(py::handle value,
                                                  size_t limit = SIZE_MAX) {
   if (!py::isinstance<py::list>(value) && !py::isinstance<py::tuple>(value))
     throw std::invalid_argument("expected a sequence of strings");
+  if (limit != SIZE_MAX && py::len(value) > limit)
+    throw std::invalid_argument("save plugin list exceeds " + std::to_string(limit) + " entries");
   std::vector<std::string> strings;
   for (auto item : value) {
     if (strings.size() == limit)
-      break;
+      throw std::invalid_argument("save plugin list exceeds " + std::to_string(limit) + " entries");
     strings.push_back(callback_string(item));
   }
   return strings;
@@ -911,10 +913,11 @@ std::optional<engine::SaveGame> py_save_parser_bridge(
       save.pc_location = callback_string(d["pc_location"]);
     if (d.contains("save_number"))
       save.save_number = integer_field<uint32_t>(d, "save_number");
+    constexpr size_t max_save_items = 1u << 20;  // Match counted native save lists.
     if (d.contains("plugins"))
-      save.plugins = callback_strings(d["plugins"], 256);
+      save.plugins = callback_strings(d["plugins"], max_save_items);
     if (d.contains("light_plugins"))
-      save.light_plugins = callback_strings(d["light_plugins"], 256);
+      save.light_plugins = callback_strings(d["light_plugins"], max_save_items);
     return save;
   } catch (const std::exception &e) {
     log_callback_error("save parser", e);
@@ -1400,8 +1403,7 @@ public:
     return *this;
   }
 
-  // -- v2 IPluginDiagnose (registers into both the v1 DiagnosticsRegistry for
-  //    the Plugins tab and the v2 DiagnoseRegistry) --
+  // Register exactly one call shape without probing the provider itself.
   PyRegistrationContext &register_diagnostics(py::object fn,
                                               const std::string &game_id = "") {
     require_active();
@@ -1410,15 +1412,33 @@ public:
           "register_diagnostics: fn is not a callable - ignored");
       return *this;
     }
+    bool per_plugin = false;
+    try {
+      auto signature = py::module_::import("inspect").attr("signature")(fn);
+      try {
+        signature.attr("bind")(py::str("plugin"));
+        per_plugin = true;  // Preserve the existing UI path for optional arguments.
+      } catch (const py::error_already_set &e) {
+        if (!e.matches(PyExc_TypeError))
+          throw;
+        signature.attr("bind")();
+      }
+    } catch (const py::error_already_set &e) {
+      engine::Logger::instance().warn("Unsupported diagnostics signature: " +
+                                      std::string(e.what()));
+      return *this;
+    }
     auto provider   = std::make_unique<PyDiagnoseProvider>();
     provider->fn    = std::move(fn);
     void *user_data = pending_.providers.retain(std::move(provider));
 
     std::string gid = game_id.empty() ? plugin_->game_id : game_id;
-    pending_.publish.emplace_back([gid, user_data, owner = plugin_->game_id,
-                                   plugin = plugin_] {
-      engine::DiagnosticsRegistry::instance().register_provider(
-          owner, py_diag_v1_bridge, user_data, plugin->path, true);
+    pending_.publish.emplace_back([gid, user_data, per_plugin, plugin = plugin_] {
+      if (per_plugin) {
+        engine::DiagnosticsRegistry::instance().register_provider(
+            gid, py_diag_v1_bridge, user_data, plugin->path, true);
+        return;
+      }
       // Keep the ABI metadata for requirement checks, but register the
       // lease-aware entry point for collections instead of registering twice.
       plugin->diagnostics_v2.push_back(
@@ -1555,7 +1575,7 @@ public:
       engine::FileMapperRegistry::instance().register_mapper(gid, py_file_mapper_bridge,
                                                              user_data, source);
     });
-    engine::Logger::instance().debug("Python plugin registered file mapper for game=" +
+    engine::Logger::instance().warn("Unsupported runtime file mapping for game=" +
                                      gid);
     return *this;
   }
@@ -1611,13 +1631,14 @@ public:
     provider->data  = data;
     void *user_data = pending_.providers.retain(std::move(provider));
 
-    pending_.publish.emplace_back([tag, priority, user_data,
-                                   source = plugin_->path] {
+    pending_.publish.emplace_back([tag, priority, user_data, plugin = plugin_] {
       ::HookRegistry::instance().register_hook(tag.c_str(), py_hook_bridge, priority,
-                                               user_data, source.c_str());
+                                               user_data, plugin->path.c_str(),
+                                               plugin->game_id);
     });
-    engine::Logger::instance().debug("Python plugin registered hook: " + tag +
-                                     " (game=" + plugin_->game_id + ")");
+    if (!::HookRegistry::supports_event(tag))
+      engine::Logger::instance().warn("Unsupported runtime hook dispatch for " + tag +
+                                       " (game=" + plugin_->game_id + ")");
     return *this;
   }
 
@@ -1641,8 +1662,8 @@ public:
       engine::OrderEncodingRegistry::instance().register_provider(
           game_id, py_order_encoding_bridge, user_data, source);
     });
-    engine::Logger::instance().debug(
-        "Python plugin registered order encoding (game=" + game_id + ")");
+    engine::Logger::instance().warn(
+        "Unsupported runtime order encoding (game=" + game_id + ")");
     return *this;
   }
 
@@ -1670,8 +1691,8 @@ public:
       engine::DeployStrategyRegistry::instance().register_provider(
           game_id, py_deploy_bridge, remove, user_data, source);
     });
-    engine::Logger::instance().debug(
-        "Python plugin registered deploy strategy (game=" + game_id + ")");
+    engine::Logger::instance().warn(
+        "Unsupported runtime deploy and removal (game=" + game_id + ")");
     return *this;
   }
 
@@ -1941,7 +1962,7 @@ public:
     return *this;
   }
 
-  void register_image_diff() {}
+  void register_image_diff() { require_active(); }
 
   // -- Batched tabs (plural form) --
   PyRegistrationContext &register_tabs(py::list tabs) {
@@ -2079,8 +2100,11 @@ private:
   engine::PluginInfo *plugin_;
   PendingRegistration &pending_;
   std::weak_ptr<void> lifetime_;
+  const std::thread::id owner_ = std::this_thread::get_id();
 
   void require_active() const {
+    if (owner_ != std::this_thread::get_id())
+      throw py::value_error("RegistrationContext requires the entry thread");
     if (lifetime_.expired())
       throw py::value_error("RegistrationContext is no longer active");
   }

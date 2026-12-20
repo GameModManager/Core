@@ -322,17 +322,21 @@ class RegistrationContext:
     ) -> Self:
         """Register a diagnostics provider.
 
-        The Plugins tab calls ``fn(plugin_name)`` on a worker. Do not access
-        widgets or wait for the UI thread. The v2 registry calls ``fn()``.
-        Use an optional parameter to support both. Return a string, a list
+        If the callable accepts one positional argument, the host registers
+        it only for Plugins tab rows, even if the argument is optional.
+        The tab calls ``fn(plugin_name)`` on a worker. Do not access widgets
+        or wait for the UI thread. Otherwise, a callable that accepts no
+        arguments is registered for the v2 registry, which calls ``fn()``.
+        To support both routes, register two separate callables.
+
+        Return a string, a list
         of strings, or a list of problems. Each problem is a (short, full)
         tuple or a dict with keys "short_description", "full_description",
         "has_guided_fix" (int 0/1), and optionally "start_guided_fix"
         (a callable invoked to fix it).
 
         ``game_id`` scopes the provider to one game ("" = this plugin's
-        game). Registered into both the v1 DiagnosticsRegistry and the v2
-        DiagnoseRegistry.
+        game).
         """
         ...
 
@@ -431,9 +435,8 @@ class RegistrationContext:
         """Register a virtual file overlay mapper.
 
         ``fn()`` returns a list of (source, target) virtual-path pairs that
-        the deploy pipeline turns into virtual file overlays. ``game_id``
-        scopes the mapper ("" = this plugin's game). Registered into the
-        FileMapperRegistry.
+        explicit registry callers can collect. Deployment does not apply
+        these mappings. An empty game ID selects this plugin's game.
         """
         ...
 
@@ -448,8 +451,10 @@ class RegistrationContext:
         ``fn(path, game_id)`` parses a save file and returns a dict with
         keys file_path, game_id, creation_time (int), pc_name, pc_level
         (int), pc_location, save_number (int), plugins (list[str]),
-        light_plugins (list[str]). Return None to decline. Higher priority
-        wins on resolve. Registered into the SaveParserRegistry.
+        light_plugins (list[str]). Each list may contain up to 1,048,576
+        entries. Exceeding either limit rejects the entire result.
+        Return None to decline. Higher priority wins on resolve.
+        Registered into the SaveParserRegistry.
         """
         ...
 
@@ -462,9 +467,10 @@ class RegistrationContext:
     ) -> Self:
         """Register a behavior-injection hook.
 
-        ``fn(tag, data)`` is fired at pipeline points (before_deploy,
-        after_scan, conflict_resolution) in priority order. Also stored as
-        game knowledge (data payload). Registered into the v2 HookRegistry.
+        ``fn(tag, payload)`` receives JSON text with event, game_id and count
+        for after_scan, before_deploy or conflict_resolution. Higher priorities
+        run first. Registration data is separate from the event payload.
+        Other tags have no automatic dispatch.
         """
         ...
 

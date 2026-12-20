@@ -123,6 +123,8 @@ DiagnosticsRegistry::Job DiagnosticsRegistry::prepare(const std::string &game_id
 }
 
 void DiagnosticsRegistry::clear_plugin(const std::string &path) {
+  if (path.empty())
+    return;
   if (std::erase_if(providers_, [&](const Provider &p) { return p.plugin_path == path; }))
     ++workers_->generation;
 }

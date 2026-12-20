@@ -330,34 +330,33 @@ void RegistrationSink::knowledge_set(const std::string &game_id, const std::stri
 void RegistrationSink::hook_register(const std::string &hook_tag,
                                      const std::string &hook_data, void *fn,
                                      int priority, void *user_data) {
-  // Register the hook function into HookRegistry so the engine can fire
-  // it at pipeline points (before_deploy, after_scan, conflict_resolution).
-  // Note: the ABI hook fn takes void* data, so we const_cast the string data.
-  // (GmmHookFn and GmmHookFnV2 are the same signature.)
+  if (fn && !::HookRegistry::supports_event(hook_tag))
+    Logger::instance().warn("Runtime hook dispatch unsupported for " + hook_tag +
+                            " in " + plugin_->path);
+  // Preserve explicit registry calls with the original registration data.
   loader_->hook_registry().register_hook(
       hook_tag,
       [fn, user_data, hook_tag, hook_data](Mod &mod, PipelineContext &ctx) {
         (void)mod;
         (void)ctx;
-        if (fn)
-          reinterpret_cast<GmmHookFnV2>(fn)(
-              hook_tag.c_str(), const_cast<char *>(hook_data.c_str()), user_data);
+        if (fn) {
+          auto data = hook_data;
+          reinterpret_cast<GmmHookFnV2>(fn)(hook_tag.c_str(), data.data(), user_data);
+        }
       },
       priority, plugin_->path);
 }
 
 void RegistrationSink::hook_register_v2(const char *tag, void *fn, int priority,
                                         void *user_data, const char *plugin_path) {
-  // Also register the raw v2 ABI hook into the v2 HookRegistry singleton so
-  // the pipeline can dispatch it directly via
-  // HookRegistry::instance().dispatch() with an arbitrary data pointer (the v2
-  // GmmHookFnV2 contract).
   ::HookRegistry::instance().register_hook(tag, reinterpret_cast<GmmHookFnV2>(fn),
-                                           priority, user_data, plugin_path);
+                                           priority, user_data, plugin_path,
+                                           plugin_->game_id);
 }
 
 void RegistrationSink::order_encoding_register(void *fn, void *user_data) {
   const std::string &game_id = plugin_->game_id;
+  Logger::instance().warn("Runtime order encoding unsupported for " + plugin_->path);
   auto &registry = OrderEncodingRegistry::instance();
   const bool already_owned = registry.get_provider(game_id) != nullptr;
   registry.register_provider(game_id, reinterpret_cast<GmmOrderEncodingFnV2>(fn),
@@ -374,6 +373,7 @@ void RegistrationSink::order_encoding_register(void *fn, void *user_data) {
 void RegistrationSink::deploy_strategy_register(void *deploy_fn, void *remove_fn,
                                                 void *user_data) {
   const std::string &game_id = plugin_->game_id;
+  Logger::instance().warn("Runtime deploy and removal unsupported for " + plugin_->path);
   auto &registry = DeployStrategyRegistry::instance();
   const bool already_owned = registry.get_provider(game_id) != nullptr;
   registry.register_provider(game_id, reinterpret_cast<GmmDeployFnV2>(deploy_fn),
@@ -398,15 +398,10 @@ void RegistrationSink::file_mapper_register(const char *game_id, void *fn,
   m.user_data = user_data;
   plugin_->file_mappers.push_back(std::move(m));
 
-  // Also register into the process-wide FileMapperRegistry so the deploy
-  // pipeline can aggregate virtual file overlays across all plugins via
-  // FileMapperRegistry::instance().get_mappings(game_id). The registry stores
-  // the raw GmmFileMapperFn + user_data and drops it on unload (clear_plugin),
-  // so the pointer never outlives the .so that owns fn.
   FileMapperRegistry::instance().register_mapper(
       gid, reinterpret_cast<GmmFileMapperFn>(fn), user_data, plugin_->path);
 
-  Logger::instance().debug("Plugin registered v2 file mapper for game=" + gid);
+  Logger::instance().warn("Runtime file mapping unsupported for " + plugin_->path);
 }
 
 void RegistrationSink::sort_provider_register(const std::string &game_id, void *sort_fn,

@@ -13,6 +13,7 @@
 #include "engine/mod/model/mod.h"
 #include "engine/mod/model/profile.h"
 
+#include <optional>
 #include <string>
 
 namespace engine {
@@ -37,7 +38,7 @@ static GmmModState to_gmm_state(ModState state) {
   return GMM_MOD_DOWNLOADED;
 }
 
-static InstanceKind to_instance_kind(GmmInstanceKind kind) {
+static std::optional<InstanceKind> to_instance_kind(GmmInstanceKind kind) {
   switch (kind) {
   case GMM_INSTANCE_MODS:
     return InstanceKind::Mods;
@@ -54,7 +55,7 @@ static InstanceKind to_instance_kind(GmmInstanceKind kind) {
   case GMM_INSTANCE_MASTERLISTS:
     return InstanceKind::Masterlists;
   }
-  return InstanceKind::Mods;
+  return std::nullopt;
 }
 
 }  // namespace engine
@@ -154,8 +155,47 @@ const char *gmm_instance_path_for(GmmInstanceHandle h, GmmInstanceKind kind) {
   auto *inst = stage_handles::instance(h);
   if (!inst)
     return "";
-  g_tls_str = inst->path_for(to_instance_kind(kind)).string();
+  const auto resolved = to_instance_kind(kind);
+  if (!resolved)
+    return "";
+  g_tls_str = inst->path_for(*resolved).string();
   return g_tls_str.c_str();
+}
+
+// Optional Core symbols. Keep the published V1 enum and table layouts intact.
+const char *gmm_instance_active_profile(GmmInstanceHandle h) {
+  auto *inst = stage_handles::instance(h);
+  return inst && !inst->info().active_profile.empty()
+             ? inst->info().active_profile.c_str()
+             : nullptr;
+}
+
+const char *gmm_instance_game_dir(GmmInstanceHandle h) {
+  auto *inst = stage_handles::instance(h);
+  if (!inst || inst->info().game_dir.empty())
+    return nullptr;
+  g_tls_str = inst->info().game_dir.string();
+  return g_tls_str.c_str();
+}
+
+const char *gmm_instance_extra_path(GmmInstanceHandle h, const char *key) {
+  auto *inst = stage_handles::instance(h);
+  if (!inst || !key)
+    return nullptr;
+  const std::string name(key);
+  InstanceKind kind;
+  if (name == "overwrite")
+    kind = InstanceKind::Overwrite;
+  else if (name == "plugins")
+    kind = InstanceKind::Plugins;
+  else if (name == "cache_archives")
+    kind = InstanceKind::CacheArchives;
+  else if (name == "cache_thumbnails")
+    kind = InstanceKind::CacheThumbnails;
+  else
+    return nullptr;
+  g_tls_str = inst->path_for(kind).string();
+  return g_tls_str.empty() ? nullptr : g_tls_str.c_str();
 }
 
 /* -- ConflictIndex API -- */

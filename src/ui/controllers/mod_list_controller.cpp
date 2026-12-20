@@ -3761,6 +3761,19 @@ void ModListController::refresh_plugins_tab(bool write_back) {
   if (diagnostics_cancelled_)
     *diagnostics_cancelled_ = true;
   pending_diagnostics_ = {};
+  // V2 reports game-wide problems, independent of ESP support or row count.
+  auto *pt = w_->right_panel_ ? w_->right_panel_->plugins_tab() : nullptr;
+  if (pt) {
+    QStringList problems;
+    if (w_->plugin_loader_ && !w_->current_game_id_.empty()) {
+      for (const auto &message :
+           w_->plugin_loader_->game_diagnostics(w_->current_game_id_))
+        problems.append(QString::fromStdString(message).toHtmlEscaped());
+    }
+    pt->setToolTip(problems.isEmpty() ? QString()
+                                      : QStringLiteral("<qt>%1</qt>").arg(
+                                            problems.join(QStringLiteral("<br>"))));
+  }
   if (!w_->knowledge_ || w_->current_game_id_.empty() ||
       w_->current_game_dir_.empty()) {
     w_->plugins_tab_widget_ = nullptr;
@@ -3775,7 +3788,7 @@ void ModListController::refresh_plugins_tab(bool write_back) {
     w_->plugins_db_ = engine::PluginDb::Database{};
     w_->plugin_owner_index_.clear();
     w_->plugin_row_by_name_.clear();
-    if (auto *pt = w_->right_panel_ ? w_->right_panel_->plugins_tab() : nullptr)
+    if (pt)
       pt->set_plugins({});
     return;
   }
@@ -3829,7 +3842,6 @@ void ModListController::refresh_plugins_tab(bool write_back) {
   // The widget push runs only once the tab is built (Workspace-j6ty). The
   // tab_materialized handler re-runs this refresh on first show, so the
   // freshly built tab is populated from the already-refreshed model above.
-  auto *pt = w_->right_panel_ ? w_->right_panel_->plugins_tab() : nullptr;
   if (!pt)
     return;
   if (pt != w_->plugins_tab_widget_) {  // tab was (re)created - wire it
