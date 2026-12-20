@@ -2,9 +2,8 @@
 // Network:: concrete implementation - the libcurl-backed gateway.
 //
 // Design:
-//   * One process-wide Manager owns a CURLSH* share handle (DNS cache,
-//     TLS session cache, connection pool). Created in ctor, destroyed in
-//     dtor.
+//   * Each easy handle owns its DNS cache, TLS sessions and connections
+//     so concurrent transfers never share connection state.
 //   * request() and download() are synchronous on the calling thread, like
 //     the pre-Network:: curl helpers they replace. The active map and log
 //     ring are mutex-guarded for cross-thread visibility (Debug panel reads
@@ -489,30 +488,6 @@ namespace {
     return out;
   }
 
-  // CURLSH lock callbacks. libcurl invokes these whenever any thread that
-  // holds an easy handle attached to our share touches DNS / SSL-session /
-  // connection state. Without these set, libcurl docs are explicit that
-  // concurrent use of a share handle is undefined behaviour - in practice
-  // it manifests as spurious hangs under load.
-  void share_lock_cb(CURL * /*handle*/, curl_lock_data data,
-                     curl_lock_access /*access*/, void *userptr) {
-    if (!userptr)
-      return;
-    auto *locks = static_cast<std::unordered_map<int, std::mutex> *>(userptr);
-    auto it     = locks->find(static_cast<int>(data));
-    if (it != locks->end())
-      it->second.lock();
-  }
-
-  void share_unlock_cb(CURL * /*handle*/, curl_lock_data data, void *userptr) {
-    if (!userptr)
-      return;
-    auto *locks = static_cast<std::unordered_map<int, std::mutex> *>(userptr);
-    auto it     = locks->find(static_cast<int>(data));
-    if (it != locks->end())
-      it->second.unlock();
-  }
-
 }  // namespace
 
 // Public so the nexus_v2 GraphQL client honors Retry-After with the exact
@@ -616,36 +591,10 @@ int parse_retry_after_ms(const std::string &response_headers) {
 // -----------------------------------------------------------------------------
 
 Manager::Manager() {
-  // One-shot global init. Safe to call multiple times (libcurl itself
-  // refcounts), but keep it here so libcurl's bookkeeping (DNS, etc.) is
-  // alive before the share handle hands it out.
   curl_global_init(CURL_GLOBAL_DEFAULT);
-
-  share_ = curl_share_init();
-  if (!share_)
-    return;
-  // Enable DNS + TLS session + connection caches. The defaults for an
-  // empty share are all disabled; turning them on is what actually gives
-  // us free keep-alive across hosts.
-  curl_share_setopt(share_, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
-  curl_share_setopt(share_, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION);
-  curl_share_setopt(share_, CURLSHOPT_SHARE, CURL_LOCK_DATA_CONNECT);
-  // libcurl documents that any share handle used across threads MUST
-  // have CURLSHOPT_LOCKFUNC/UNLOCKFUNC set; without them, accessing the
-  // DNS/SSL/connection caches from multiple threads is a data race
-  // (libcurl does not lock internally). One mutex per lock data kind.
-  curl_share_setopt(share_, CURLSHOPT_LOCKFUNC, share_lock_cb);
-  curl_share_setopt(share_, CURLSHOPT_UNLOCKFUNC, share_unlock_cb);
-  curl_share_setopt(share_, CURLSHOPT_USERDATA, &share_locks_);
 }
 
-Manager::~Manager() {
-  std::lock_guard<std::mutex> lock(mu_);
-  if (share_) {
-    curl_share_cleanup(share_);
-    share_ = nullptr;
-  }
-}
+Manager::~Manager() = default;
 
 void Manager::apply_options(CURL *curl) const {
   if (opts_.use_proxy && !opts_.proxy_host.empty()) {
@@ -661,11 +610,6 @@ void Manager::apply_options(CURL *curl) const {
     curl_easy_setopt(curl, CURLOPT_PROXY, proxy_url.c_str());
   }
   curl_easy_setopt(curl, CURLOPT_USERAGENT, "GameModManager/" VERSION);
-  // When a share handle is present, attach it for DNS / TLS / connection
-  // reuse.
-  if (share_) {
-    curl_easy_setopt(curl, CURLOPT_SHARE, share_);
-  }
   // Happy Eyeballs (RFC 8305): race IPv6 vs IPv4. 250ms is the standard
   // recommendation. Skip under proxy - QUIC/UDP cannot tunnel.
   if (!opts_.use_proxy && opts_.use_happy_eyeballs) {

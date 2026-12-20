@@ -418,15 +418,6 @@ private:
   std::atomic<std::uint64_t> next_id_{1};
   NetworkOptions opts_;
 
-  // libcurl share handle: keeps DNS cache, TLS session cache, and
-  // connection pool across easy handles. Created once per Manager.
-  CURLSH *share_ = nullptr;
-
-  // Per-data-kind mutexes for the share handle's lock callbacks (DNS,
-  // SSL session, connection). curl_share_setopt only stores a single
-  // userdata pointer, so we point it at this map of mutexes.
-  mutable std::unordered_map<int, std::mutex> share_locks_;
-
   // H2: cancel_all() previously flipped an atomic<bool> and never reset
   // it, which permanently blocked every subsequent request() /
   // download() (every caller received error="cancelled"). The flag is
