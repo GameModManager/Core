@@ -122,6 +122,31 @@ Instance Instance::from_root(const std::filesystem::path &root) {
   return inst;
 }
 
+std::filesystem::path
+Instance::output_sessions_dir(const std::filesystem::path &game_dir) const {
+  namespace fs = std::filesystem;
+  if (!info_.root.is_absolute() || game_dir.empty())
+    return {};
+  std::error_code ec;
+  const auto root = fs::canonical(info_.root, ec);
+  if (ec || root == root.root_path() || !fs::is_directory(root, ec))
+    return {};
+  const auto game = fs::canonical(game_dir, ec);
+  if (ec)
+    return {};
+  const auto sessions = root / "exec-output";
+  for (auto parent = sessions; ; parent = parent.parent_path()) {
+    if (parent == game)
+      return {};
+    if (parent == parent.root_path())
+      break;
+  }
+  const auto status = fs::symlink_status(sessions, ec);
+  if (status.type() != fs::file_type::not_found && !fs::is_directory(status))
+    return {};
+  return sessions;
+}
+
 std::filesystem::path Instance::path_for(InstanceKind kind) const {
   return resolve_path(kind, false);
 }
@@ -519,13 +544,9 @@ bool Instance::write_key(const std::string &key, const std::string &value) const
 }
 
 bool Instance::save_active_profile(const std::string &name) const {
-  const auto path = toml_path();
-  std::error_code ec;
-  if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(path, ec)))
-    return false;
-  return mutate_instance_toml(path, [&](toml::table &tbl) {
+  return mutate_instance_toml(toml_path(), [&](toml::table &tbl) {
     tbl.insert_or_assign("active_profile", name);
-  });
+  }, MissingInstanceFile::Reject);
 }
 
 bool Instance::save_toolbar_shortcuts(const std::vector<std::string> &paths) const {

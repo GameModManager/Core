@@ -253,12 +253,12 @@ void QueueController::restore_toggles() { reconcile(Replay::Restore); }
 bool QueueController::flush_before_launch() { return reconcile(Replay::Launch); }
 
 void QueueController::flush_pending_changes() {
-  const auto generation = w_->instance_generation_;
+  const auto generation = w_->launch_context_generation_;
   const auto scan = w_->mod_scan_generation_;
   if (w_->mod_model_)
     w_->mod_list_->sync_priorities_now();
   // Priority synchronization can process a profile switch or a new scan.
-  if (generation == w_->instance_generation_ && scan == w_->mod_scan_generation_)
+  if (generation == w_->launch_context_generation_ && scan == w_->mod_scan_generation_)
     reconcile(Replay::Exit);
 }
 
@@ -357,7 +357,7 @@ bool QueueController::reconcile(Replay mode) {
     engine::Logger::instance().warn("Could not save reconciled toggles, will retry");
     return false;
   }
-  const auto generation = w_->instance_generation_;
+  const auto generation = w_->launch_context_generation_;
   const auto scan = w_->mod_scan_generation_;
   for (const auto &pt : events) {
     engine::EventBus::instance().dispatch(engine::events::kModStateChanged,
@@ -365,7 +365,7 @@ bool QueueController::reconcile(Replay mode) {
                                               {"mod", pt.mod_id.toStdString()},
                                               {"enabled", pt.enabled ? "1" : "0"},
                                           }));
-    if (generation != w_->instance_generation_ || scan != w_->mod_scan_generation_)
+    if (generation != w_->launch_context_generation_ || scan != w_->mod_scan_generation_)
       return false;
   }
   return !unresolved_toggles_ && w_->pending_changes_.empty() &&

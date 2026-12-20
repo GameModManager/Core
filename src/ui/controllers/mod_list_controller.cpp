@@ -893,6 +893,7 @@ void ModListController::refresh_profiles() {
       current.clear();
     }
     if (!current.isEmpty()) {
+      ++w_->launch_context_generation_;
       w_->current_profile_name_ = current.toStdString();
       w_->update_title();
     }
@@ -997,6 +998,8 @@ void ModListController::switch_profile(const QString &profile) {
   if (!result.changed)
     return;
 
+  // Invalidate launch callbacks before adopting the incoming profile.
+  ++w_->launch_context_generation_;
   w_->set_active_profile(std::move(result.profile));
   // The pending journal is scoped to the profile. Rebuild both queues
   // from the incoming scan once it has resolved external folders.

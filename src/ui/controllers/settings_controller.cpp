@@ -19,6 +19,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QDesktopServices>
 #include <QDialogButtonBox>
 #include <QLabel>
 #include <QLocalServer>
@@ -27,6 +28,7 @@
 #include <QMessageBox>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QUrl>
 #include <QVBoxLayout>
 #include <QProcess>
 #include <QProcessEnvironment>
@@ -373,6 +375,7 @@ void SettingsController::apply_game_info(const std::string &game_id,
   if (auto *data_tab = w_->right_panel_->data_tab())
     data_tab->clear_content();
 
+  ++w_->launch_context_generation_;
   w_->current_game_id_       = game_id;
   w_->current_game_name_     = game_display_name;
   w_->current_profile_name_  = profile_name;
@@ -404,6 +407,38 @@ void SettingsController::apply_game_info(const std::string &game_id,
     else
       engine::Category::Factory::instance().save(dat_path);
     w_->conflict_cache_path_ = w_->cache_dir_path() / "conflict_cache.json";
+  }
+
+  // Interrupted output may be the only copy. Offer inspection, never replay
+  // or delete it automatically. Include the cache used by older releases.
+  if (!instance_root.empty()) {
+    QTimer::singleShot(0, this, [this, instance_root]() {
+      namespace fs = std::filesystem;
+      if (instance_root != w_->current_instance_root_)
+        return;
+      const auto sessions = w_->current_instance_.output_sessions_dir(w_->current_game_dir_);
+      const auto cache = w_->cache_dir_path();
+      const auto legacy = cache.empty() ? fs::path{} : cache / "exec-output";
+      for (const auto &dir : {sessions, legacy}) {
+        std::error_code ec;
+        if (!dir.is_absolute() || !fs::is_directory(fs::symlink_status(dir, ec)))
+          continue;
+        for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+          const auto &path = it->path();
+          if (path.filename().u16string().find(u"sess-") != 0 ||
+              path == w_->output_session_scratch_ ||
+              !fs::is_directory(it->symlink_status(ec)) || fs::is_empty(path, ec) || ec)
+            continue;
+          const auto folder = QString::fromStdU16String(dir.u16string());
+          if (QMessageBox::question(
+                  w_, tr("Recover launch output"),
+                  tr("Launch output remains in %1. Open the folder to inspect and "
+                     "copy any files you want to keep?").arg(folder)) == QMessageBox::Yes)
+            QDesktopServices::openUrl(QUrl::fromLocalFile(folder));
+          break;
+        }
+      }
+    });
   }
 
   // The Overwrite folder may carry CI-duplicate directories (Meshes/ +
@@ -1532,6 +1567,7 @@ void SettingsController::apply_settings_changes() {
 
   // Per-folder path overrides may have changed in the dialog.
   if (!w_->current_instance_root_.empty()) {
+    ++w_->launch_context_generation_;
     auto instance = engine::Instance::from_root(w_->current_instance_root_);
     if (!load_paths(w_, instance, w_->instance_paths_))
       return;

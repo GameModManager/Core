@@ -208,6 +208,8 @@ struct LaunchPrepRequest {
   // Non-launch callers can prepare deployment without plugin discovery.
   std::optional<PluginDb::DiscoverySettings> plugin_settings;
   std::string plugin_profile;
+  // GUI snapshot. Headless callers resolve the same override from instance.toml.
+  std::filesystem::path overwrite_dir;
 };
 
 // THE launch-argument splitter (GUI, CLI and the executables-entry lookup all

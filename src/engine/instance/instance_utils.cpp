@@ -8,6 +8,7 @@
 #include "engine/deploy/deploy_ledger.h"
 #include "engine/deploy/deploy_utils.h"
 #include "engine/deploy/direct.h"
+#include "engine/deploy/launch/executable_kind.h"
 #include "engine/deploy/launch/launcher.h"
 #include "engine/game/registry/game_features/game_feature_registry.h"
 #include "engine/game/registry/game_knowledge.h"
@@ -1054,6 +1055,14 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
   params.cwd            = req.cwd;
   params.elevation      = req.elevation;
 
+  if (requires_windows_handler(req.executable)) {
+    params.launch_blocked = true;
+    params.launch_block_reason =
+        "Windows installers (.msi) and shortcuts (.lnk) cannot be launched directly. "
+        "Select the program executable instead.";
+    return params;
+  }
+
   // Per-instance Proton runner override (empty = automatic). Read from
   // instance.toml so every launch path (GUI + CLI) honors the selection.
   Instance inst = Instance::from_root(req.instance_root);
@@ -1105,8 +1114,15 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
     return params;
   }
 
-  params.overwrite_dir = inst.path_for(InstanceKind::Overwrite);
+  params.overwrite_dir = req.overwrite_dir.empty() ? inst.path_for(InstanceKind::Overwrite)
+                                                   : req.overwrite_dir;
   fs::create_directories(params.overwrite_dir, ec);
+  if (ec) {
+    params.launch_blocked = true;
+    params.launch_block_reason = "Cannot create Overwrite directory: " +
+                                 params.overwrite_dir.string() + " (" + ec.message() + ")";
+    return params;
+  }
 
   // Per-game deploy strategy: symlink (default) deploys mods straight into
   // game_dir and launches plain; overlayfs (explicit opt-in per game) deploys

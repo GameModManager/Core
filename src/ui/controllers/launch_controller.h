@@ -6,6 +6,8 @@
 #include <QString>
 #include <QStringList>
 #include <filesystem>
+#include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -191,9 +193,13 @@ private:
   // resolves and stays editable; legacy per-shortcut icons recorded by
   // add_toolbar_shortcut_from_path are folded into the referenced entry.
   void materialize_toolbar_shortcuts();
+  void preparation_failed(const QString &message);
+  quint64 pending_generation_ = 0;
+  std::filesystem::path pending_instance_;
+  std::string pending_profile_;
+  std::shared_ptr<std::function<bool()>> pending_plugin_writer_;
   MainWindow *w_ = nullptr;
   std::filesystem::path pending_profile_dir_;
-  std::filesystem::path pending_instance_root_;
   quint64 launch_plugin_generation_ = 0;
   QElapsedTimer empty_group_timer_;
   bool tracking_error_ = false;
