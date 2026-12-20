@@ -34,7 +34,12 @@ void ArchivesTab::set_archives(const QStringList &names, const QStringList &miss
   set_archives(names, missing, verified);
 }
 
-void ArchivesTab::set_profile_invalidation(bool active) {
+void ArchivesTab::set_profile_invalidation(bool active, bool supported) {
+  if (!supported) {
+    invalidation_->setText(active ? tr("Archive invalidation requested but unavailable")
+                                  : tr("Archive invalidation off in profile (unavailable)"));
+    return;
+  }
   invalidation_->setText(active ? tr("Profile requests automatic archive invalidation")
                                 : tr("Automatic archive invalidation off in profile"));
 }

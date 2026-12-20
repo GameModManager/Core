@@ -1097,6 +1097,228 @@ std::filesystem::path home_dir_or_empty() {
   return profile.empty() ? env_path(L"HOME") : profile;
 }
 
+bool OutputDirectory::remove_empty(const std::filesystem::path &path) {
+  OutputDirectory parent;
+  bool created = false;
+  if (!parent.open_tree(path.parent_path(), false, created))
+    return false;
+  const auto dir = parent.path_ / path.filename();
+  const auto attr = GetFileAttributesW(dir.c_str());
+  return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) &&
+         !(attr & FILE_ATTRIBUTE_REPARSE_POINT) && RemoveDirectoryW(dir.c_str());
+}
+
+OutputDirectory::~OutputDirectory() {
+  for (HANDLE parent : parents_)
+    CloseHandle(parent);
+}
+
+bool OutputDirectory::open_tree(const std::filesystem::path &path, bool create,
+                                bool &created) {
+  if (!path_.empty() || path.empty() || path.native().find(L'\0') != std::wstring::npos)
+    return false;
+  std::error_code ec;
+  const auto full = std::filesystem::absolute(path, ec);
+  const auto drive = full.root_name().native();
+  if (ec || drive.size() != 2 || drive.back() != L':' || !full.is_absolute())
+    return false;
+  path_ = L"\\\\?\\" + drive + L"\\";
+  created = false;
+  // Hold every ancestor without write/delete sharing through publication.
+  // OPEN_REPARSE_POINT opens the link itself, including directory junctions.
+  for (const auto &part : full.relative_path()) {
+    if (part.empty() || part == L".")
+      continue;
+    if (part == L".." || part.native().find(L':') != std::wstring::npos)
+      return false;
+    path_ /= part;
+    created = false;
+    const auto pin = [&]() {
+      return CreateFileW(path_.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                         nullptr, OPEN_EXISTING,
+                         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                         nullptr);
+    };
+    HANDLE h = pin();
+    if (h == INVALID_HANDLE_VALUE && create && GetLastError() == ERROR_FILE_NOT_FOUND) {
+      if (!CreateDirectoryW(path_.c_str(), nullptr))
+        return false;
+      created = true;
+      h = pin();
+    }
+    if (h == INVALID_HANDLE_VALUE)
+      return false;
+    parents_.push_back(h);
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(h, &info) ||
+        !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+      return false;
+  }
+  return true;
+}
+
+bool OutputDirectory::matches(const std::filesystem::path &path) const {
+  OutputDirectory current;
+  bool created = false;
+  BY_HANDLE_FILE_INFORMATION before{}, after{};
+  return current.open_tree(path, false, created) &&
+         !parents_.empty() && !current.parents_.empty() &&
+         GetFileInformationByHandle(parents_.back(), &before) &&
+         GetFileInformationByHandle(current.parents_.back(), &after) &&
+         before.dwVolumeSerialNumber == after.dwVolumeSerialNumber &&
+         before.nFileIndexHigh == after.nFileIndexHigh &&
+         before.nFileIndexLow == after.nFileIndexLow;
+}
+
+bool OutputDirectory::create_mod(const std::filesystem::path &name,
+                                 const std::filesystem::path &temp,
+                                 const std::filesystem::path &metadata,
+                                 const std::string &contents) {
+  if (name.has_parent_path() || temp.has_parent_path() || metadata.has_parent_path() ||
+      name == temp || contents.size() > MAXDWORD)
+    return false;
+  const auto staging = path_ / temp;
+  const auto dest = path_ / name;
+  if (!CreateDirectoryW(staging.c_str(), nullptr))
+    return false;
+  HANDLE dir = CreateFileW(staging.c_str(), GENERIC_READ | DELETE, FILE_SHARE_READ,
+                           nullptr, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (dir == INVALID_HANDLE_VALUE)
+    return false;
+  BY_HANDLE_FILE_INFORMATION info{};
+  if (!GetFileInformationByHandle(dir, &info) ||
+      !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+      (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+    CloseHandle(dir);
+    return false;
+  }
+  HANDLE file = CreateFileW((staging / metadata).c_str(), GENERIC_WRITE | DELETE,
+                            FILE_SHARE_DELETE, nullptr, CREATE_NEW,
+                            FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  DWORD written = 0;
+  bool ok = file != INVALID_HANDLE_VALUE &&
+            WriteFile(file, contents.data(), static_cast<DWORD>(contents.size()),
+                      &written, nullptr) && written == contents.size() && FlushFileBuffers(file);
+  FILE_DISPOSITION_INFO discard{TRUE};
+  if (file != INVALID_HANDLE_VALUE) {
+    if (!ok)
+      SetFileInformationByHandle(file, FileDispositionInfo, &discard, sizeof(discard));
+    ok = CloseHandle(file) && ok;
+  }
+  if (ok) {
+    const auto bytes = dest.native().size() * sizeof(wchar_t);
+    std::vector<unsigned char> storage(sizeof(FILE_RENAME_INFO) + bytes);
+    auto *rename = reinterpret_cast<FILE_RENAME_INFO *>(storage.data());
+    rename->ReplaceIfExists = FALSE;
+    rename->FileNameLength = static_cast<DWORD>(bytes);
+    std::memcpy(rename->FileName, dest.c_str(), bytes);
+    ok = SetFileInformationByHandle(dir, FileRenameInfo, rename,
+                                    static_cast<DWORD>(storage.size())) != FALSE;
+  }
+  if (!ok)
+    SetFileInformationByHandle(dir, FileDispositionInfo, &discard, sizeof(discard));
+  CloseHandle(dir);
+  return ok;
+}
+
+bool OutputDirectory::list_children(std::vector<Child> &children) const {
+  std::error_code ec;
+  std::filesystem::directory_iterator it(path_, ec), end;
+  for (; !ec && it != end; it.increment(ec)) {
+    const auto attr = GetFileAttributesW(it->path().c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_REPARSE_POINT))
+      return false;
+    const bool directory = (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    if (!directory && (!it->is_regular_file(ec) || ec ||
+                       std::filesystem::hard_link_count(it->path(), ec) != 1 || ec))
+      return false;
+    children.push_back({it->path().filename(), directory});
+  }
+  return !ec;
+}
+
+bool OutputDirectory::move_child_exclusive(const OutputDirectory &from,
+                                            const Child &child) const {
+  const auto &name = child.name;
+  if (name.has_parent_path() || name == L"." || name == L".." ||
+      name.native().find(L':') != std::wstring::npos)
+    return false;
+  const auto src = from.path_ / name;
+  const auto attr = GetFileAttributesW(src.c_str());
+  if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_REPARSE_POINT) ||
+      ((attr & FILE_ATTRIBUTE_DIRECTORY) != 0) != child.directory)
+    return false;
+  return MoveFileExW(src.c_str(), (path_ / name).c_str(), 0) != 0;
+}
+
+bool OutputDirectory::move_in(const std::filesystem::path &source,
+                              const std::filesystem::path &name) {
+  OutputDirectory from;
+  bool created = false;
+  if (name.has_parent_path() || !from.open_tree(source.parent_path(), false, created))
+    return false;
+  const auto dest = path_ / name;
+  const DWORD attr = GetFileAttributesW(dest.c_str());
+  if (attr == INVALID_FILE_ATTRIBUTES ? GetLastError() != ERROR_FILE_NOT_FOUND
+                                      : (attr & (FILE_ATTRIBUTE_DIRECTORY |
+                                                 FILE_ATTRIBUTE_REPARSE_POINT)) != 0)
+    return false;
+  HANDLE in = CreateFileW((from.path_ / source.filename()).c_str(), GENERIC_READ | DELETE,
+                          FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                          FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (in == INVALID_HANDLE_VALUE)
+    return false;
+  from.parents_.push_back(in);
+  BY_HANDLE_FILE_INFORMATION info{};
+  if (!GetFileInformationByHandle(in, &info) || info.nNumberOfLinks != 1 ||
+      (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
+    return false;
+
+  // Rename the open file itself. No destination file is opened for writing.
+  const auto publish = [&](HANDLE file) {
+    const auto bytes = dest.native().size() * sizeof(wchar_t);
+    std::vector<unsigned char> storage(sizeof(FILE_RENAME_INFO) + bytes);
+    auto *rename = reinterpret_cast<FILE_RENAME_INFO *>(storage.data());
+    rename->ReplaceIfExists = TRUE;
+    rename->FileNameLength = static_cast<DWORD>(bytes);
+    std::memcpy(rename->FileName, dest.c_str(), bytes);
+    if (SetFileInformationByHandle(file, FileRenameInfo, rename,
+                                   static_cast<DWORD>(storage.size())))
+      return static_cast<DWORD>(ERROR_SUCCESS);
+    return GetLastError();
+  };
+  const auto result = publish(in);
+  if (result == ERROR_SUCCESS)
+    return true;
+  if (result != ERROR_NOT_SAME_DEVICE)
+    return false;
+
+  const auto temp = path_ / (L".gmm-output-" + std::to_wstring(GetCurrentProcessId()) +
+                             L"-" + std::to_wstring(info.nFileIndexLow));
+  HANDLE out = CreateFileW(temp.c_str(), GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW,
+                           FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (out == INVALID_HANDLE_VALUE)
+    return false;
+  char buffer[65536];
+  DWORD count = 0, written = 0;
+  bool ok = false;
+  while (ReadFile(in, buffer, sizeof(buffer), &count, nullptr)) {
+    if (!count) {
+      ok = FlushFileBuffers(out) && publish(out) == ERROR_SUCCESS;
+      break;
+    }
+    if (!WriteFile(out, buffer, count, &written, nullptr) || written != count)
+      break;
+  }
+  FILE_DISPOSITION_INFO discard{TRUE};
+  if (!ok)
+    SetFileInformationByHandle(out, FileDispositionInfo, &discard, sizeof(discard));
+  return CloseHandle(out) && ok &&
+         SetFileInformationByHandle(in, FileDispositionInfo, &discard, sizeof(discard));
+}
+
 bool path_is_writable(const std::filesystem::path &dir) {
   if (dir.empty())
     return false;
@@ -1213,6 +1435,33 @@ std::error_code terminate_process_group(std::int64_t, bool) {
 std::vector<ProcessInfo>
 process_snapshot(const std::optional<std::vector<std::int64_t>> &) {
   return {};
+}
+
+std::vector<GameProcessInfo> game_process_info(const std::vector<std::int64_t> &) {
+  return {};
+}
+
+bool poll_game_exit(std::int64_t pid, int &code) {
+  code = -1;
+  HANDLE proc = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                            FALSE, static_cast<DWORD>(pid));
+  if (!proc)
+    return GetLastError() == ERROR_INVALID_PARAMETER;
+  const bool finished = WaitForSingleObject(proc, 0) == WAIT_OBJECT_0;
+  DWORD result = 0;
+  if (finished && GetExitCodeProcess(proc, &result))
+    code = result > 0x7fffffffUL ? 1 : static_cast<int>(result);
+  CloseHandle(proc);
+  return finished;
+}
+
+bool terminate_game_group(std::int64_t pid) {
+  HANDLE proc = OpenProcess(PROCESS_TERMINATE, FALSE, static_cast<DWORD>(pid));
+  if (!proc)
+    return GetLastError() == ERROR_INVALID_PARAMETER;
+  const bool stopped = TerminateProcess(proc, 1) != FALSE;
+  CloseHandle(proc);
+  return stopped;
 }
 
 void terminate_process(std::int64_t pid) {

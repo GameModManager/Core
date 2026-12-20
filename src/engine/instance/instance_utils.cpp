@@ -2,6 +2,7 @@
 
 #include "engine/instance/toml_utils.h"
 #include "engine/log/logger.h"
+#include "engine/modpack/gmmpack/uuid.h"
 #include "engine/profile/safe_write_file.h"
 #include "engine/util/fs_utils.h"
 #include "engine/deploy/core.h"
@@ -25,6 +26,7 @@
 #include <mutex>
 #include <random>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
 
@@ -751,6 +753,10 @@ bool retarget_deployed_mod(const DeployConfig &config, const fs::path &old_path,
         complete = false;
     }
     entry.source = source;
+    // Legacy ledgers have no owner and rely on the original backup lookup.
+    // Retarget recorded owners together with the verified source.
+    if (!entry.owner.empty())
+      entry.owner = new_path.filename().string();
     changed = true;
   }
   return (!changed || ledger.save(config.ledger_file)) && complete;
@@ -765,6 +771,68 @@ std::string effective_deploy_strategy(const fs::path &instance_root,
       return inst.info().deploy_strategy;
   }
   return deploy_strategy_for(knowledge, game_id);
+}
+
+std::shared_ptr<OverlayStaging> OverlayStaging::reserve(const fs::path &instance,
+                                                        std::string &error) {
+  std::error_code ec;
+  const auto parent = fs::canonical(instance, ec) / ".gmm_staging";
+  if (ec) {
+    error = "Cannot resolve instance " + instance.string() + ": " + ec.message();
+    return {};
+  }
+  const auto status = fs::symlink_status(parent, ec);
+  if (status.type() == fs::file_type::not_found)
+    fs::create_directory(parent, ec);
+  if (ec || !fs::is_directory(fs::symlink_status(parent, ec))) {
+    error = "Unsafe or inaccessible staging directory: " + parent.string();
+    return {};
+  }
+
+  const auto root = parent / ("session-" + generate_uuid_v4());
+  const auto marker = root / (".gmm-owner-" + generate_uuid_v4());
+  if (!fs::create_directory(root, ec)) {
+    error = "Cannot reserve " + root.string() +
+            (ec ? ": " + ec.message() : ": already exists");
+    return {};
+  }
+  // An empty marker lets cleanup reject a replacement directory at the same path.
+  if (!fs::create_directory(marker, ec)) {
+    error = "Cannot mark staging ownership. Retained " + root.string();
+    return {};
+  }
+  auto session = std::shared_ptr<OverlayStaging>(new OverlayStaging);
+  session->root_ = root;
+  session->marker_ = marker;
+  return session;
+}
+
+OverlayStaging::~OverlayStaging() {
+  if (!retained_)
+    cleanup();
+  else if (!root_.empty())
+    Logger::instance().warn("Game exit unconfirmed. Staging retained at " + root_.string());
+}
+
+bool OverlayStaging::cleanup() {
+  if (root_.empty())
+    return true;
+  const auto root = std::exchange(root_, {});
+  std::error_code ec;
+  // Check each component before descending. remove_all unlinks staged
+  // symlinks themselves and never descends into their source trees.
+  if (!fs::is_directory(fs::symlink_status(root.parent_path(), ec)) ||
+      !fs::is_directory(fs::symlink_status(root, ec)) ||
+      !fs::is_directory(fs::symlink_status(marker_, ec))) {
+    Logger::instance().error("Cannot verify ownership, retaining staging: " +
+                             root.string());
+    return false;
+  }
+  fs::remove_all(root, ec);
+  if (ec)
+    Logger::instance().error("Could not clean staging " + root.string() + ": " +
+                             ec.message());
+  return !ec;
 }
 
 LaunchParams prepare_launch_params(const std::filesystem::path &instance_root,
@@ -1042,6 +1110,201 @@ std::string deploy_failure_details() {
 }
 }  // namespace
 
+namespace {
+bool safe_ini_subpath(const std::string &name) {
+  if (name.empty() || name.find_first_of("\\:", 0) != std::string::npos ||
+      name.find('\0') != std::string::npos)
+    return false;
+  const auto path = path_from_utf8(name);
+  if (path.has_root_path())
+    return false;
+  for (const auto &part : path)
+    if (part.empty() || part == "." || part == "..")
+      return false;
+  return true;
+}
+
+// Keep offsets into the original bytes. Never serialize unrelated settings,
+// including the local-save redirect, through a parsed INI representation.
+ArchiveInvalidationResult edit_archive_flag(std::string &bytes, bool active) {
+  using View = std::string_view;
+  constexpr auto none = View::npos;
+  if (bytes.find('\0') != none)
+    return {};
+  const auto trim = [](View v) {
+    const auto first = v.find_first_not_of(" \t");
+    return first == View::npos ? View{} :
+        v.substr(first, v.find_last_not_of(" \t") - first + 1);
+  };
+  bool archive = false;
+  size_t insert = none, value = none;
+  std::string newline;
+  for (size_t pos = bytes.starts_with("\xef\xbb\xbf") ? 3 : 0; pos < bytes.size();) {
+    auto end = bytes.find_first_of("\r\n", pos);
+    if (end == none)
+      end = bytes.size();
+    View line(bytes.data() + pos, end - pos);
+    pos = end;
+    if (pos < bytes.size() && bytes[pos] == '\r')
+      ++pos;
+    if (pos < bytes.size() && bytes[pos] == '\n')
+      ++pos;
+    line = trim(line.substr(0, line.find_first_of(";#")));
+    if (line.empty())
+      continue;
+    if (line.front() == '[') {
+      if (line.back() != ']')
+        return {false, "Malformed game INI section."};
+      archive = toLower(std::string(trim(line.substr(1, line.size() - 2)))) == "archive";
+      if (archive) {
+        if (insert != none)
+          return {false, "Ambiguous [Archive] sections in game INI."};
+        insert = pos;
+        newline = bytes.substr(end, pos - end);
+      }
+      continue;
+    }
+    const auto eq = line.find('=');
+    if (!archive ||
+        toLower(std::string(trim(line.substr(0, eq)))) != "binvalidateolderfiles")
+      continue;
+    if (eq == none || value != none)
+      return {false, "Invalid or duplicate bInvalidateOlderFiles in game INI."};
+    const auto flag = trim(line.substr(eq + 1));
+    if (flag != "0" && flag != "1")
+      return {false, "Unrecognized bInvalidateOlderFiles value in game INI."};
+    value = static_cast<size_t>(flag.data() - bytes.data());
+  }
+  if (insert == none)
+    return {};
+  if (value != none)
+    bytes[value] = active ? '1' : '0';
+  else {
+    const std::string setting = active ? "bInvalidateOlderFiles=1" : "bInvalidateOlderFiles=0";
+    if (newline.empty())
+      bytes.append(bytes.find("\r\n") == none ? "\n" : "\r\n").append(setting);
+    else
+      bytes.insert(insert, setting + newline);
+  }
+  return {true, {}};
+}
+}  // namespace
+
+static fs::path launch_mygames_dir(const std::string &game_id, const GameKnowledge &knowledge,
+                                   const Platform *platform, bool is_windows_exe,
+                                   const std::optional<fs::path> &compat_data) {
+  if (!compat_data)
+    return resolve_mygames_dir(game_id, knowledge, platform, is_windows_exe);
+  if (!platform || !compat_data->is_absolute())
+    return {};
+  const auto documents = platform->documents_for_prefix(*compat_data);
+  const auto parent = mygames_parent_for(knowledge, game_id);
+  const auto leaf = mygames_leaf_for(knowledge, game_id, "");
+  if (documents.empty() || !safe_ini_subpath(parent) || !safe_ini_subpath(leaf))
+    return {};
+  return documents / parent / leaf;
+}
+
+ArchiveInvalidationResult archive_invalidation(
+    const profile::ProfileManager &selected, const std::string &game_id,
+    const GameKnowledge &knowledge, const Platform *platform, bool is_windows_exe,
+    bool apply, const std::optional<fs::path> &compat_data) {
+  if (game_id.empty())
+    return {};
+  const auto feature = std::dynamic_pointer_cast<const LocalSavegamesFeature>(
+      Game::Features::Registry::instance().resolve(game_id, LocalSavegamesFeature::type_key()));
+  if (!feature || feature->ini_file().empty())
+    return {};
+  if (!selected.settings_readable())
+    return {false, "Cannot read archive invalidation preference."};
+  const auto preference = selected.archive_invalidation_preference();
+  if (!preference)
+    return {};
+  std::error_code ec;
+  const auto settings = fs::symlink_status(selected.settings_path(), ec);
+  if (ec == std::errc::no_such_file_or_directory || settings.type() == fs::file_type::not_found)
+    return {};
+  if (ec || !fs::is_regular_file(settings))
+    return {false, "Cannot verify profile settings for archive invalidation."};
+  const auto name = toLower(feature->ini_file());
+  if (!safe_ini_subpath(name) || name.find('/') != std::string::npos ||
+      !name.ends_with(".ini") || name == "settings.ini" || name == "initweaks.ini" ||
+      name == "savepath.ini" || name.ends_with(".gmm-savepath.ini"))
+    return {false, "Unsafe registered archive INI name."};
+
+  auto dir = selected.directory();
+  if (!selected.local_settings()) {
+    if (!platform)
+      return {};
+    const bool proton = is_windows_exe && platform->platform_name() != "windows";
+    const auto leaf = mygames_leaf_for(knowledge, game_id,
+                                       proton ? "" : platform->platform_name());
+    if (leaf.empty())
+      return {};
+    if (!safe_ini_subpath(leaf) ||
+        (proton && !safe_ini_subpath(mygames_parent_for(knowledge, game_id))))
+      return {false, "Unsafe registered game directory."};
+    dir = launch_mygames_dir(game_id, knowledge, platform, is_windows_exe, compat_data);
+  }
+  if (dir.empty())
+    return {};
+  fs::path parent = dir.root_path();
+  if (!dir.is_absolute())
+    return {false, "Archive INI requires an absolute directory."};
+  for (const auto &part : dir.relative_path()) {
+    if (part == "..")
+      return {false, "Unsafe archive INI directory."};
+    parent /= part;
+    const auto status = fs::symlink_status(parent, ec);
+    if (ec == std::errc::no_such_file_or_directory)
+      return {};
+    if (ec || !fs::is_directory(status))
+      return {false, "Cannot safely access archive INI directory " + parent.string()};
+  }
+  fs::path target;
+  for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+    if (toLower(path_to_utf8(it->path().filename())) != name)
+      continue;
+    if (!target.empty())
+      return {false, "Ambiguous registered archive INI in " + dir.string()};
+    target = it->path();
+  }
+  if (ec)
+    return {false, "Cannot inspect archive INI directory " + dir.string()};
+  if (target.empty())
+    return {};
+  const auto regular = [&]() {
+    return fs::canonical(dir, ec) == dir.lexically_normal() && !ec &&
+           fs::is_regular_file(fs::symlink_status(target, ec)) && !ec &&
+           fs::hard_link_count(target, ec) == 1 && !ec;
+  };
+  const auto read = [&](std::string &bytes) {
+    if (!regular())
+      return false;
+    std::ifstream in(target, std::ios::binary);
+    char buffer[8192];
+    while (in) {
+      in.read(buffer, sizeof(buffer));
+      bytes.append(buffer, static_cast<size_t>(in.gcount()));
+      if (bytes.size() > 16 * 1024 * 1024)
+        return false;
+    }
+    return in.eof() && !in.bad();
+  };
+  std::string original;
+  if (!read(original))
+    return {false, "Cannot safely read archive INI " + target.string()};
+  auto updated = original;
+  auto result = edit_archive_flag(updated, *preference);
+  if (apply && result.supported && updated != original) {
+    std::string current;
+    if (!read(current) || current != original || !regular() ||
+        !profile::safe_write_file(target, updated))
+      return {true, "Cannot update archive invalidation in " + target.string()};
+  }
+  return result;
+}
+
 LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
                                    const DeployProgressFn &progress) {
   LaunchParams params;
@@ -1114,6 +1377,22 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
     return params;
   }
 
+  // Freeze the effective launch prefix after merging overrides, before any
+  // deploy, INI or plugin writes. Never probe a different prefix as fallback.
+  if (req.is_windows_exe && req.platform)
+    params.compat_data =
+        req.platform->launch_proton_prefix(req.steam_appid, params.environment);
+  if (params.compat_data &&
+      (!params.compat_data->is_absolute() ||
+       params.compat_data->native().find(fs::path::value_type{}) != fs::path::string_type::npos ||
+       !fs::is_directory(*params.compat_data, ec))) {
+    params.launch_blocked = true;
+    params.launch_block_reason =
+        "Cannot locate the Proton compatibility directory. Check STEAM_COMPAT_DATA_PATH "
+        "or run the game once through Steam.";
+    return params;
+  }
+
   params.overwrite_dir = req.overwrite_dir.empty() ? inst.path_for(InstanceKind::Overwrite)
                                                    : req.overwrite_dir;
   fs::create_directories(params.overwrite_dir, ec);
@@ -1157,11 +1436,19 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
     return params;
   }
 
-  const auto &override_path = inst.info().plugins_txt_path;
-  if (override_path.empty() &&
-      !req.knowledge.get(req.game_id, "localappdata_folder", "").empty() &&
-      PluginDb::Database::resolve_plugins_txt_target(
-          req.knowledge, req.game_id, req.steam_appid, req.platform, {}).empty()) {
+  const auto folder = req.knowledge.get(req.game_id, "localappdata_folder", "");
+  auto target = inst.info().plugins_txt_path;
+  if (target.empty() && !folder.empty()) {
+    if (params.compat_data) {
+      const auto base = req.platform->local_appdata_for_prefix(*params.compat_data);
+      if (!base.empty() && safe_ini_subpath(folder))
+        target = base / folder / "Plugins.txt";
+    } else {
+      target = PluginDb::Database::resolve_plugins_txt_target(
+          req.knowledge, req.game_id, req.steam_appid, req.platform, {});
+    }
+  }
+  if (target.empty() && !folder.empty()) {
     params.launch_blocked = true;
     params.launch_block_reason =
         "Cannot locate Plugins.txt. Check the Steam AppID and initialize the Proton "
@@ -1171,9 +1458,12 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
   }
 
   LocalSavesConfig saves;
-  if (req.is_windows_exe) {
-    auto dir = req.profile_dir;
-    bool enabled = req.local_saves_enabled;
+  auto dir = req.profile_dir;
+  bool enabled = req.local_saves_enabled;
+  const bool registered_ini = !req.game_id.empty() &&
+      Game::Features::Registry::instance().resolve(req.game_id,
+                                                   LocalSavegamesFeature::type_key());
+  if (req.is_windows_exe || registered_ini) {
     if (dir.empty()) {
       auto name = req.profile_name.empty() ? inst.info().active_profile : req.profile_name;
       if (name.empty())
@@ -1184,6 +1474,8 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
         return params;
       }
       dir = inst.path_for(InstanceKind::Profiles) / name;
+    }
+    if (req.profile_dir.empty() && req.is_windows_exe) {
       const profile::ProfileManager selected(dir);
       if (!selected.settings_readable()) {
         params.launch_blocked = true;
@@ -1192,6 +1484,8 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
       }
       enabled = enabled || selected.local_saves();
     }
+  }
+  if (req.is_windows_exe) {
     const auto feature =
         Game::Features::Registry::instance().resolve_feature<LocalSavegamesFeature>(
             req.game_id);
@@ -1204,7 +1498,7 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
     }
     if (feature && req.platform) {
       const auto mygames =
-          resolve_mygames_dir(req.game_id, req.knowledge, req.platform, true);
+          launch_mygames_dir(req.game_id, req.knowledge, req.platform, true, params.compat_data);
       saves = resolve_profile_saves(mygames, dir, feature->ini_file(), enabled);
       if (enabled && (!saves.enabled || !fs::is_directory(dir, ec))) {
         params.launch_blocked = true;
@@ -1233,21 +1527,55 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
   // blocking).
   bool deployed = false;
   if (use_overlay) {
-    // Ensure staging dir exists (fixes ENOENT when no mods have been
-    // deployed yet)
-    auto staging_dir = req.instance_root / ".gmm_staging";
-    fs::create_directories(staging_dir, ec);
-    if (ec) {
-      params.launch_blocked      = true;
-      params.launch_block_reason = "Could not create the staging directory " +
-                                   staging_dir.string() + ": " + ec.message();
+    // The lowerdir mirrors game_dir. Move the deploy root itself for an
+    // explicit target: rootOverride mods bypass deploy_prefix.
+    const fs::path prefix(deploy_cfg.deploy_prefix);
+    if (prefix.has_root_path() ||
+        std::find(prefix.begin(), prefix.end(), "..") != prefix.end()) {
+      params.launch_blocked = true;
+      params.launch_block_reason = "Unsafe overlay deployment prefix: " + prefix.string();
       Logger::instance().error(params.launch_block_reason);
       return params;
     }
+    fs::path relative;
+    if (!deploy_cfg.game_mods_dir.empty()) {
+      relative = fs::relative(deploy_cfg.deploy_target(), req.game_dir, ec);
+      if (ec || relative.empty() || relative.has_root_path() ||
+          *relative.begin() == "..") {
+        params.launch_blocked = true;
+        params.launch_block_reason =
+            "OverlayFS requires a deployment target inside the game directory. "
+            "Use direct deploy for " + deploy_cfg.deploy_target().string();
+        Logger::instance().error(params.launch_block_reason);
+        return params;
+      }
+    }
+    params.overlay_staging =
+        OverlayStaging::reserve(req.instance_root, params.launch_block_reason);
+    if (!params.overlay_staging) {
+      params.launch_blocked = true;
+      Logger::instance().error(params.launch_block_reason);
+      return params;
+    }
+    const auto &staging_dir = params.overlay_staging->root();
+    auto staging_target = staging_dir;
+    for (const auto &part : relative) {
+      if (part == ".")
+        continue;
+      staging_target /= part;
+      if (!fs::create_directory(staging_target, ec)) {
+        params.launch_blocked = true;
+        params.launch_block_reason = "Cannot reserve staging target " +
+                                     staging_target.string() +
+                                     (ec ? ": " + ec.message() : ": already exists");
+        Logger::instance().error(params.launch_block_reason);
+        return params;
+      }
+    }
     deployed = deploy_all_enabled_mods_parallel(
-        deploy_cfg.mods_dir, staging_dir, deploy_cfg.deploy_prefix,
+        deploy_cfg.mods_dir, staging_target, deploy_cfg.deploy_prefix,
         deploy_cfg.deploy_include_mod_id, deploy_cfg.disable_mechanism,
-        deploy_cfg.case_sensitive, 0, progress, deploy_cfg.conflict_reversed);
+        deploy_cfg.case_sensitive, 0, progress, deploy_cfg.conflict_reversed, req.game_id);
     if (!deployed) {
       Logger::instance().warn("Some mods failed to deploy to staging");
       params.launch_blocked = true;
@@ -1272,6 +1600,7 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
     cfg.disable_mechanism     = deploy_cfg.disable_mechanism;
     cfg.case_sensitive        = deploy_cfg.case_sensitive;
     cfg.conflict_reversed     = deploy_cfg.conflict_reversed;
+    cfg.game_id               = req.game_id;
     cfg.ledger_file           = deploy_cfg.ledger_file;
     cfg.backup_root           = deploy_cfg.backup_root;
     Deploy::Direct strategy(std::move(cfg));
@@ -1296,7 +1625,7 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
         deploy_cfg.mods_dir, deploy_cfg.deploy_target(), deploy_cfg.deploy_prefix,
         deploy_cfg.deploy_include_mod_id, deploy_cfg.disable_mechanism,
         deploy_cfg.case_sensitive, deploy_cfg.ledger_file, deploy_cfg.backup_root, 0,
-        progress, deploy_cfg.conflict_reversed);
+        progress, deploy_cfg.conflict_reversed, req.game_id);
     if (!deployed) {
       Logger::instance().warn("Some mods failed to deploy into game_dir");
       params.launch_blocked = true;
@@ -1308,9 +1637,25 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
                              deploy_cfg.deploy_target().string());
   }
 
+  // Apply before local saves so that its read/modify/write sees the new flag.
+  if (!params.launch_blocked && registered_ini) {
+    const profile::ProfileManager selected(dir);
+    const auto result = archive_invalidation(selected, req.game_id, req.knowledge,
+                                             req.platform, req.is_windows_exe, true,
+                                             params.compat_data);
+    if (!result.error.empty()) {
+      params.launch_blocked = true;
+      params.launch_block_reason = result.error;
+      return params;
+    }
+    if (!result.supported && selected.automatic_archive_invalidation())
+      Logger::instance().warn("Archive invalidation unavailable for " + req.game_id);
+  }
+
   if (!params.launch_blocked && !saves.ini_path.empty()) {
     std::string recovery;
-    if (prepare_local_saves(saves, req.instance_root, recovery) == LocalSavesResult::Error) {
+    if (prepare_local_saves(saves, req.instance_root, recovery, &params.save_redirect) ==
+        LocalSavesResult::Error) {
       params.launch_blocked = true;
       params.launch_block_reason = "Could not prepare save directories or update " +
                                    saves.ini_path.string() + " for profile " +
@@ -1325,34 +1670,8 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
     params.bind_mount_target = mount.second;
   }
 
-  if (params.launch_blocked || !req.plugin_settings)
+  if (params.launch_blocked || !req.plugin_settings || target.empty())
     return params;
-
-  const auto folder = req.knowledge.get(req.game_id, "localappdata_folder", "");
-  auto target = inst.info().plugins_txt_path;
-  if (target.empty() && folder.empty())
-    return params;
-
-  if (req.is_windows_exe && req.platform)
-    params.compat_data =
-        req.platform->launch_proton_prefix(req.steam_appid, params.environment);
-  if (params.compat_data && req.platform) {
-    if (target.empty() && params.compat_data->is_absolute()) {
-      const auto base = req.platform->local_appdata_for_prefix(*params.compat_data);
-      if (!base.empty())
-        target = base / folder / "Plugins.txt";
-    }
-  } else {
-    target = PluginDb::Database::resolve_plugins_txt_target(
-        req.knowledge, req.game_id, req.steam_appid, req.platform, target);
-  }
-  if (target.empty()) {
-    params.launch_blocked = true;
-    params.launch_block_reason = "Cannot locate Plugins.txt for " + req.game_id +
-        ". Check the game's local application data directory or set "
-        "plugins_txt_path in instance.toml.";
-    return params;
-  }
 
   auto order = std::make_shared<PluginDb::LaunchOrder>();
   order->target = target;
@@ -1362,10 +1681,12 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
   if (order->profile.empty())
     order->profile = PluginDb::Database::kDefaultProfile;
   if (!order->prepare(inst, req.game_dir, *req.plugin_settings,
-                      params.launch_block_reason))
+                      params.launch_block_reason)) {
     params.launch_blocked = true;
-  else
+    params.launch_block_reason += params.rollback_local_saves();
+  } else {
     params.plugin_order = std::move(order);
+  }
   return params;
 }
 

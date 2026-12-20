@@ -58,6 +58,8 @@ public:
     std::filesystem::file_time_type launch_time;
     bool case_insensitive = false;
     bool overlay_launched = false;
+    // No waitable PID. Leave launch resources in place for manual recovery.
+    std::string recovery;
   };
 
   explicit HeadlessLauncher(const Config &config, engine::Platform *platform = nullptr);

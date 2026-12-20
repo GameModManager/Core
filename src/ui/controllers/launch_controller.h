@@ -3,11 +3,14 @@
 #include <QElapsedTimer>
 #include <QHash>
 #include <QObject>
+#include <QPointer>
 #include <QString>
 #include <QStringList>
+#include <QThread>
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -18,6 +21,11 @@
 namespace engine::profile {
 struct ModRename;
 struct ModRenamePlan;
+}
+
+namespace engine {
+class OutputDirectory;
+class OverlayStaging;
 }
 
 namespace ui {
@@ -96,6 +104,7 @@ class LaunchController : public QObject {
   Q_OBJECT
 public:
   explicit LaunchController(MainWindow *w, QObject *parent = nullptr);
+  ~LaunchController() override;
 
 public slots:
   // Reports failures to the user and returns true only on confirmed save.
@@ -131,6 +140,7 @@ public slots:
   void on_add_entry_requested();
   void check_running_process();
   void on_deploy_progress(int files_done, int files_total);
+  // Legacy timestamp-only requests cannot prove ownership of any files.
   void do_capture_overwrite(std::filesystem::file_time_type capture_time);
 
   // Plain members (not slots): connected via function pointers. Leaving
@@ -170,14 +180,16 @@ public:
   // Builds the InstanceOptionsParams snapshot for the current instance.
   // `valid` is false when no instance is loaded.
   [[nodiscard]] InstanceOptionsParams instance_options_params() const;
+  [[nodiscard]] engine::ArchiveInvalidationResult profile_archive_invalidation(
+      const engine::profile::ProfileManager &profile, bool apply) const;
   // Flushes the deferred disable/enable queue (delayed_disable games) by
   // writing/removing the on-disk disable sentinel for every queued mod. Runs
   // synchronously on the UI thread in launch_with_executable BEFORE the
   // DeployWorker starts, so the deploy (which reads on-disk sentinels) sees
   // the reconciled state. Also invoked by the Instance Options deploy
   // management (Force re-deploy / Remove) before its deploy worker starts, so
-  // a queued toggle followed by Force re-deploy is not ignored. Clears the
-  // queue after the flush.
+  // a queued toggle followed by Force re-deploy is not ignored. Failed edits
+  // stay queued for the next attempt.
   void flush_deferred_disable_queue();
 
 private:
@@ -187,6 +199,31 @@ private:
   void finish_launch(const engine::LaunchParams &lparams,
                      const engine::LaunchResult &lresult);
 
+  struct CaptureSession {
+    std::filesystem::path instance_root, game_dir, overwrite_dir, mods_dir;
+    std::filesystem::path cache_dir, scratch, output_mod;
+    std::shared_ptr<engine::OutputDirectory> scratch_handle, mod_handle;
+    std::string game_id, mods_subpath;
+    std::filesystem::file_time_type launch_time;
+    bool case_insensitive = false;
+    bool include_mod_id = false;
+    bool overlay = false;
+  };
+  QPointer<QThread> launch_worker_;
+  CaptureSession session_;
+  std::shared_ptr<engine::OverlayStaging> staging_;
+  std::optional<int> exit_code_;
+  bool launching_ = false;
+  bool checking_process_ = false;
+  bool capture_pending_ = false;
+  bool launch_busy() const;
+  bool matches_instance(const CaptureSession &session) const;
+  void start_launch(const QString &full_path, const std::filesystem::path &output_mod_dir,
+                    const QString &arguments, const QString &start_in,
+                    const QStringList &environment);
+  void schedule_capture();
+  void finish_capture(CaptureSession session);
+
   // Migration + materialization for toolbar shortcuts (Issue #34): after the
   // executables combo is populated, every pinned path that has no matching
   // Executables::Entry gets a minimal path-only entry materialized so the reference
@@ -195,6 +232,7 @@ private:
   void materialize_toolbar_shortcuts();
   void preparation_failed(const QString &message);
   quint64 pending_generation_ = 0;
+  quint64 pending_scan_generation_ = 0;
   std::filesystem::path pending_instance_;
   std::string pending_profile_;
   std::shared_ptr<std::function<bool()>> pending_plugin_writer_;
@@ -203,6 +241,7 @@ private:
   quint64 launch_plugin_generation_ = 0;
   QElapsedTimer empty_group_timer_;
   bool tracking_error_ = false;
+  bool launch_unconfirmed_ = false;
   std::filesystem::path session_stderr_;
   std::shared_ptr<void> game_process_;
   // Transient legacy-icon handoff between load_order() (toolbar restore runs

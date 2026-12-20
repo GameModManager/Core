@@ -2,7 +2,9 @@
 #error "This file should only be compiled on the correct platform"
 #endif
 
+#define GMM_POSIX_OUTPUT_IMPLEMENTATION
 #include "platform/linux/linux_platform.h"
+#undef GMM_POSIX_OUTPUT_IMPLEMENTATION
 
 #include "engine/game/detect/game_detector.h"
 #include "platform/file_type_dispatch.h"
@@ -592,7 +594,12 @@ LinuxPlatform::prefix_user_dir(const std::filesystem::path &prefix) {
 }
 
 std::filesystem::path LinuxPlatform::game_documents_dir(uint32_t steam_appid) const {
-  auto user = prefix_user_dir(resolve_proton_prefix(steam_appid));
+  return documents_for_prefix(resolve_proton_prefix(steam_appid));
+}
+
+std::filesystem::path
+LinuxPlatform::documents_for_prefix(const std::filesystem::path &prefix) const {
+  auto user = prefix_user_dir(prefix);
   if (user.empty())
     return {};
   return user / "Documents";
@@ -611,6 +618,8 @@ std::optional<std::filesystem::path> LinuxPlatform::launch_proton_prefix(
     if (it->compare(0, key.size(), key) == 0)
       return std::filesystem::path(it->substr(key.size()));
   }
+  if (const char *inherited = std::getenv("STEAM_COMPAT_DATA_PATH"))
+    return std::filesystem::path(inherited);
   return resolve_proton_prefix(steam_appid);
 }
 
@@ -922,8 +931,10 @@ namespace {
     return file.groups.back();
   }
 
-  void set_entry(MimeGroup &group, const std::string &key, const std::string &value,
-                 const std::string &newline) {
+  // MIME Applications lists are ordered. Promote our entry once, leaving the
+  // user's other choices in order so removing our ID restores the old default.
+  void prefer_handler(MimeGroup &group, const std::string &key, const std::string &id,
+                      const std::string &newline, bool association = false) {
     bool found = false;
     for (auto &line : group.lines) {
       if (!matches_key(line, key))
@@ -931,10 +942,22 @@ namespace {
       found = true;
       const auto begin = line.find('=') + 1;
       const auto end = line.find_last_not_of(" \t\r\n") + 1;
-      line.replace(begin, end - begin, value);
+      std::string_view rest(line.data() + begin, end - begin);
+      std::string alternatives;
+      while (!rest.empty()) {
+        const auto sep = rest.find(';');
+        const auto length = sep == rest.npos ? rest.size() : sep + 1;
+        if (trimmed(rest.substr(0, sep)) != id)
+          alternatives.append(rest.substr(0, length));
+        rest.remove_prefix(length);
+      }
+      if (alternatives.find_first_not_of(" ;\t") == std::string::npos)
+        alternatives.clear();
+      const auto separator = association || !alternatives.empty() ? ";" : "";
+      line.replace(begin, end - begin, id + separator + alternatives);
     }
     if (!found)
-      append_line(group, key + "=" + value, newline);
+      append_line(group, key + "=" + id + (association ? ";" : ""), newline);
   }
 
   bool set_mimeapps_scheme(const std::filesystem::path &path, const std::string &scheme,
@@ -949,10 +972,10 @@ namespace {
       const auto header = trimmed(group.header);
       if (header == "[Default Applications]") {
         found_defaults = true;
-        set_entry(group, scheme, app, file.newline);
+        prefer_handler(group, scheme, app, file.newline);
       } else if (header == "[Added Associations]") {
         if (!desktop_specific) {
-          set_entry(group, scheme, app + ";", file.newline);
+          prefer_handler(group, scheme, app, file.newline, true);
           continue;
         }
         // Desktop-specific files may only override defaults. Drop the invalid
@@ -991,7 +1014,7 @@ namespace {
 
   // Read in priority order. Explicit registration creates every applicable
   // user file, including the legacy file for older data-only consumers.
-  std::vector<MimeAppsFile> mimeapps_files() {
+  std::vector<MimeAppsFile> mimeapps_files(bool include_kde = false) {
     const char *home = std::getenv("HOME");
     if (!home)
       return {};
@@ -1000,7 +1023,7 @@ namespace {
     const auto data =
         xdg_dir_or("XDG_DATA_HOME", std::filesystem::path(home) / ".local" / "share");
     std::vector<MimeAppsFile> files;
-    if (kde_desktop())
+    if (include_kde || kde_desktop())
       files.push_back({config / "kde-mimeapps.list", true});
     files.push_back({config / "mimeapps.list", false});
     files.push_back({data / "applications" / "mimeapps.list", false});
@@ -1250,6 +1273,124 @@ static bool handler_registered(const std::filesystem::path &desktop,
   return runtime && (runtime->empty() || *runtime == id);
 }
 
+namespace {
+  // Pin each parent through the last rename/unlink. Reject redirects at every
+  // component, including XDG roots, even if they point to another owned file.
+  struct RemovalTarget {
+    int parent = -1;
+    DesktopFile file;
+    bool changed = false;
+
+    RemovalTarget() = default;
+    RemovalTarget(const RemovalTarget &) = delete;
+    RemovalTarget &operator=(const RemovalTarget &) = delete;
+    ~RemovalTarget() {
+      if (parent >= 0)
+        ::close(parent);
+    }
+
+    bool load(const std::filesystem::path &path, bool handler = false) {
+      if (!path.is_absolute())
+        return false;
+      constexpr int flags = O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+      parent = ::open("/", flags);
+      if (parent < 0)
+        return false;
+      for (const auto &part : path.parent_path().relative_path()) {
+        if (part == "..")
+          return false;
+        const int next = ::openat(parent, part.c_str(), flags);
+        if (next < 0)
+          return !handler && errno == ENOENT;
+        ::close(parent);
+        parent = next;
+      }
+      file.target = std::filesystem::path("/proc/self/fd") /
+                    std::to_string(parent) / path.filename();
+      struct stat st {};
+      if (::lstat(file.target.c_str(), &st) != 0)
+        return !handler && errno == ENOENT;
+      if (!S_ISREG(st.st_mode) || st.st_uid != ::geteuid() || st.st_nlink != 1 ||
+          (handler && st.st_size > 65536))
+        return false;
+      DesktopFile parsed;
+      file.original = st;
+      if (!read_desktop_file(file.target, parsed) || parsed.target != file.target ||
+          !parsed.original || !unchanged_target(file))
+        return false;
+      file = std::move(parsed);
+      return true;
+    }
+  };
+
+  bool remove_association(DesktopFile &file, const std::string &key,
+                          const std::string &id) {
+    bool changed = false;
+    for (auto &group : file.groups) {
+      const auto header = trimmed(group.header);
+      if (header != "[Default Applications]" && header != "[Added Associations]")
+        continue;
+      for (auto &line : group.lines) {
+        if (!matches_key(line, key))
+          continue;
+        const auto start = line.find('=') + 1;
+        const auto end = line.find_last_not_of(" \t\r\n") + 1;
+        std::string_view rest(line.data() + start, end - start);
+        std::string kept;
+        bool found = false;
+        while (!rest.empty()) {
+          const auto sep = rest.find(';');
+          const auto count = sep == rest.npos ? rest.size() : sep + 1;
+          if (trimmed(rest.substr(0, sep)) == id)
+            found = true;
+          else
+            kept.append(rest.substr(0, count));
+          rest.remove_prefix(count);
+        }
+        if (!found)
+          continue;
+        changed = true;
+        if (kept.find_first_not_of(" ;\t") == std::string::npos)
+          line.clear();
+        else
+          line.replace(start, end - start, kept);
+      }
+    }
+    return changed;
+  }
+
+  bool unregister_handler(const std::filesystem::path &desktop,
+                          const std::string &scheme) {
+    RemovalTarget handler;
+    if (!handler.load(desktop, true))
+      return false;
+    const auto exe = current_executable_path();
+    if (exe.empty() ||
+        desktop_contents(handler.file) != handler_entry(scheme, exe, current_appimage()))
+      return false;
+
+    // KDE overrides survive switching desktops. Preflight every file before
+    // writing, and leave the launcher available for retry on partial failure.
+    const auto paths = mimeapps_files(true);
+    if (paths.empty())
+      return false;
+    std::vector<RemovalTarget> targets(paths.size());
+    for (size_t i = 0; i < paths.size(); ++i) {
+      auto &target = targets[i];
+      if (!target.load(paths[i].path))
+        return false;
+      target.changed = remove_association(target.file, "x-scheme-handler/" + scheme,
+                                          desktop.filename().string());
+    }
+    for (const auto &target : targets) {
+      if (target.changed &&
+          (!unchanged_target(handler.file) || !write_desktop_file(target.file)))
+        return false;
+    }
+    return unchanged_target(handler.file) && ::unlink(handler.file.target.c_str()) == 0;
+  }
+} // namespace
+
 static std::filesystem::path nxm_desktop_path() {
   auto home = std::getenv("HOME");
   if (!home)
@@ -1271,19 +1412,7 @@ bool LinuxPlatform::register_nxm_handler(const std::filesystem::path &exe_path) 
 }
 
 bool LinuxPlatform::unregister_nxm_handler() {
-  auto desktop = nxm_desktop_path();
-  if (!desktop.empty()) {
-    std::error_code ec;
-    std::filesystem::remove(desktop, ec);
-  }
-
-  // Reset to the previous default (or remove)
-  std::string cmd =
-      "xdg-mime default org.gnome.Nautilus.desktop x-scheme-handler/nxm 2>/dev/null";
-  // Note: this is a best-effort reset; the user may have had a different handler
-  // A more correct approach would be to read the old value before registering
-  std::system(cmd.c_str());
-  return true;
+  return unregister_handler(nxm_desktop_path(), "nxm");
 }
 
 bool LinuxPlatform::is_nxm_handler_registered() {
@@ -1316,16 +1445,7 @@ bool LinuxPlatform::register_gmm_handler(const std::filesystem::path &exe_path) 
 }
 
 bool LinuxPlatform::unregister_gmm_handler() {
-  auto desktop = gmm_desktop_path();
-  if (!desktop.empty()) {
-    std::error_code ec;
-    std::filesystem::remove(desktop, ec);
-  }
-
-  std::string cmd =
-      "xdg-mime default org.gnome.Nautilus.desktop x-scheme-handler/gmm 2>/dev/null";
-  std::system(cmd.c_str());
-  return true;
+  return unregister_handler(gmm_desktop_path(), "gmm");
 }
 
 bool LinuxPlatform::is_gmm_handler_registered() {
@@ -1358,16 +1478,7 @@ bool LinuxPlatform::register_modl_handler(const std::filesystem::path &exe_path)
 }
 
 bool LinuxPlatform::unregister_modl_handler() {
-  auto desktop = modl_desktop_path();
-  if (!desktop.empty()) {
-    std::error_code ec;
-    std::filesystem::remove(desktop, ec);
-  }
-
-  std::string cmd =
-      "xdg-mime default org.gnome.Nautilus.desktop x-scheme-handler/modl 2>/dev/null";
-  std::system(cmd.c_str());
-  return true;
+  return unregister_handler(modl_desktop_path(), "modl");
 }
 
 bool LinuxPlatform::is_modl_handler_registered() {
@@ -1697,6 +1808,26 @@ DirectoryMatch pin_directory(const std::filesystem::path &path) {
     return ::fstat(*held, &expected) == 0 && ::lstat(candidate.c_str(), &actual) == 0 &&
            S_ISDIR(actual.st_mode) && actual.st_dev == expected.st_dev &&
            actual.st_ino == expected.st_ino;
+  };
+}
+
+SaveRedirectMatch pin_save_redirect(const std::filesystem::path &path) {
+  const int fd = ::open(path.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0)
+    return {};
+  const std::shared_ptr<int> held(new int(fd), [](int *value) {
+    ::close(*value);
+    delete value;
+  });
+  struct stat expected{};
+  if (::fstat(fd, &expected) != 0 || !S_ISREG(expected.st_mode) || expected.st_nlink != 1)
+    return {};
+  return [held, changed = expected.st_ctim](const std::filesystem::path &candidate) {
+    struct stat pinned{}, actual{};
+    return ::fstat(*held, &pinned) == 0 && ::lstat(candidate.c_str(), &actual) == 0 &&
+           S_ISREG(actual.st_mode) && actual.st_nlink == 1 &&
+           actual.st_dev == pinned.st_dev && actual.st_ino == pinned.st_ino &&
+           actual.st_ctim.tv_sec == changed.tv_sec && actual.st_ctim.tv_nsec == changed.tv_nsec;
   };
 }
 
@@ -2082,7 +2213,7 @@ bool recycle_with_recovery(const std::filesystem::path &path,
     if (!ec)
       return true;
     if (ec == std::errc::cross_device_link) {
-      auto parking = (parent / ".gmm-XXXXXX").string();
+      auto parking = (parent / ".gmm_trash-XXXXXX").string();
       if (::mkdtemp(parking.data())) {
         const auto parked = fs::path(parking) / "item";
         ec = rename_no_replace(source, parked);
@@ -2339,6 +2470,45 @@ bool poll_process_exit(std::int64_t pid, int &status) {
     status = -1;
   }
   return r != 0;
+}
+
+std::vector<GameProcessInfo> game_process_info(const std::vector<std::int64_t> &pids) {
+  std::vector<GameProcessInfo> result;
+  for (const auto pid : pids) {
+    std::ifstream stat("/proc/" + std::to_string(pid) + "/stat");
+    std::string line;
+    if (!std::getline(stat, line))
+      continue;
+    const auto begin = line.find('(');
+    const auto end = line.rfind(')');
+    if (begin == std::string::npos || end == std::string::npos || begin >= end)
+      continue;
+    char state;
+    long long parent;
+    if (std::sscanf(line.c_str() + end + 1, " %c %lld", &state, &parent) == 2)
+      result.push_back({pid, parent, line.substr(begin + 1, end - begin - 1), state});
+  }
+  return result;
+}
+
+bool poll_game_exit(std::int64_t pid, int &code) {
+  int status = -1;
+  if (!poll_process_exit(pid, status))
+    return false;
+  code = -1;
+  if (status >= 0 && WIFEXITED(status))
+    code = WEXITSTATUS(status);
+  else if (status >= 0 && WIFSIGNALED(status))
+    code = 128 + WTERMSIG(status);
+  return true;
+}
+
+bool terminate_game_group(std::int64_t pid) {
+  if (pid <= 1)
+    return false;
+  const auto group = -static_cast<pid_t>(pid);
+  return ::kill(group, SIGTERM) == 0 || errno == ESRCH ||
+         ::kill(group, SIGKILL) == 0 || errno == ESRCH;
 }
 
 void terminate_process(std::int64_t pid) {
@@ -3077,20 +3247,39 @@ LaunchResult spawn_launch_supervisor(const std::vector<uint8_t> &request,
     // retain ownership of the child and group until the final reap.
     (void)kill(supervisor, SIGTERM);
     const auto reap = [supervisor, cgroup] {
-      while (waitpid(supervisor, nullptr, 0) < 0 && errno == EINTR) {}
+      int status;
+      pid_t waited;
+      do {
+        waited = waitpid(supervisor, &status, 0);
+      } while (waited < 0 && errno == EINTR);
+      const bool finished = waited == supervisor && WIFEXITED(status) &&
+                            launch_membership(cgroup) == Membership::Empty;
       cgroup_remove(cgroup);
+      return finished;
     };
-    try {
-      std::thread(reap).detach();
-    } catch (const std::system_error &) {
-      reap();
+    // A negative reply is safe to unwind only after the subreaper has
+    // collected every descendant. Bound the wait even if a child is stuck.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+    auto state = supervisor_state(supervisor);
+    while (state == SupervisorState::Running && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      state = supervisor_state(supervisor);
     }
-    if (!received)
-      return launch_failure("The launch process ended before reporting a result.");
+    bool finished = false;
+    if (state == SupervisorState::Finished || state == SupervisorState::Signaled) {
+      finished = reap();
+    } else {
+      try {
+        std::thread(reap).detach();
+      } catch (const std::system_error &) {
+        finished = reap();
+      }
+    }
     wire.error[sizeof(wire.error) - 1] = '\0';
-    LaunchResult failed;
-    failed.error = wire.error[0] ? std::string(wire.error)
-                                 : std::string("The game could not be started.");
+    const char *reason = wire.error[0] ? wire.error : "The game could not be started.";
+    auto failed = launch_failure(received ? reason :
+        "The launch process ended before reporting a result.");
+    failed.ownership_uncertain = !received || !finished;
     return failed;
   }
 
@@ -3265,22 +3454,20 @@ int64_t spawn_overlay(OverlayLaunchArgs ca, const std::filesystem::path &log_pat
           fail(10);
         }
 
-        // Optional extra bind mount (e.g. per-profile local saves): mount the
-        // real source dir over the game-facing target dir so the game's writes
-        // to the target land in the source. Best-effort - a missing source or a
-        // mount failure logs to stderr but does not abort the launch (the game
-        // runs with plain (non-local) saves in that case).
-        if (ca->bind_mount_source[0] != '\0' && ca->bind_mount_target[0] != '\0') {
-          if (access(ca->bind_mount_source, R_OK | W_OK) == 0) {
-            if (mount(ca->bind_mount_source, ca->bind_mount_target, "", MS_BIND,
-                      NULL) != 0) {
-              write_err("Overlay: bind mount (local saves) failed, errno=", errno);
-            } else {
-              write_str("Overlay: bind mount (local saves) installed\n");
-            }
-          } else {
-            write_str("Overlay: bind mount (local saves) source missing, skipping\n");
+        // Never start the game against the shared saves when a profile
+        // requested its own directory. Report setup failure before exec.
+        if (ca->bind_mount_source[0] || ca->bind_mount_target[0]) {
+          if (!ca->bind_mount_source[0] || !ca->bind_mount_target[0]) {
+            write_str("Overlay: incomplete local save mount\n");
+            fail(18);
           }
+          if (access(ca->bind_mount_source, R_OK | W_OK | X_OK) != 0 ||
+              mount(ca->bind_mount_source, ca->bind_mount_target, "", MS_BIND,
+                    nullptr) != 0) {
+            write_err("Overlay: bind mount (local saves) failed, errno=", errno);
+            fail(18);
+          }
+          write_str("Overlay: bind mount (local saves) installed\n");
         }
 
         setsid();

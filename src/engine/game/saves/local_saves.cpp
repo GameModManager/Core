@@ -28,6 +28,8 @@ namespace {
   // ---------------------------------------------------------------------------
 
   std::string trim(std::string s) {
+    if (s.starts_with("\xef\xbb\xbf"))
+      s.erase(0, 3);
     auto first = s.find_first_not_of(" \t\r\n");
     if (first == std::string::npos)
       return {};
@@ -48,17 +50,26 @@ namespace {
 
   using Lines = std::vector<std::string>;
 
-  bool read_ini(const fs::path &path, Lines &lines) {
+  bool read_ini(const fs::path &path, Lines &lines,
+                std::optional<std::string> *bytes = nullptr) {
     std::error_code ec;
     auto status = fs::symlink_status(path, ec);
     if (ec == std::errc::no_such_file_or_directory)
       return true;
     if (ec || !fs::is_regular_file(status))
       return false;
-    std::ifstream in(path);
+    std::ifstream in(path, bytes ? std::ios::binary : std::ios::in);
+    if (bytes)
+      bytes->emplace();
     std::string line;
-    while (std::getline(in, line))
+    while (std::getline(in, line)) {
+      if (bytes) {
+        **bytes += line;
+        if (!in.eof())
+          **bytes += '\n';
+      }
       lines.push_back(line);
+    }
     return in.eof() && !in.bad();
   }
 
@@ -206,14 +217,42 @@ namespace {
     }
   }
 
-  bool write_ini(const fs::path &path, const Lines &lines) {
+  std::string ini_bytes(const Lines &lines) {
     std::string content;
     for (const auto &line : lines)
       content += line + "\n";
-    return profile::safe_write_file(path, content);
+    return content;
+  }
+
+  bool write_ini(const fs::path &path, const Lines &lines) {
+    return profile::safe_write_file(path, ini_bytes(lines));
   }
 
 }  // namespace
+
+LocalSaveRedirect::~LocalSaveRedirect() {
+  rollback();
+}
+
+std::string LocalSaveRedirect::rollback() {
+  if (!std::exchange(pending_, false))
+    return {};
+  std::error_code ec;
+  Lines lines;
+  std::optional<std::string> current;
+  const auto parent = path_.parent_path();
+  if (file_matches_ && parent_matches_(parent) && file_matches_(path_) &&
+      read_ini(path_, lines, &current) && current == prepared_ &&
+      parent_matches_(parent) && file_matches_(path_)) {
+    // Restore exact bytes (including a missing final newline) or absence.
+    // The persistent backup belongs to the user and survives this rollback.
+    if (original_ ? profile::safe_write_file(path_, *original_)
+                  : fs::remove(path_, ec) && !ec && sync_replacement_directory(parent))
+      return {};
+  }
+  Logger::instance().error(recovery_);
+  return recovery_;
+}
 
 // ---------------------------------------------------------------------------
 // resolve_local_saves
@@ -263,7 +302,8 @@ LocalSavesResult prepare_local_saves(const LocalSavesConfig &cfg) {
 
 LocalSavesResult prepare_local_saves(const LocalSavesConfig &cfg,
                                      const fs::path &instance_root,
-                                     std::string &recovery) {
+                                     std::string &recovery,
+                                     std::shared_ptr<LocalSaveRedirect> *redirect) {
   recovery.clear();
   using Result = LocalSavesResult;
   if (cfg.ini_path.empty() || cfg.backup_path.empty() ||
@@ -271,11 +311,17 @@ LocalSavesResult prepare_local_saves(const LocalSavesConfig &cfg,
     return Result::Error;
 
   Lines lines;
-  if (!read_ini(cfg.ini_path, lines))
+  std::optional<std::string> before;
+  if (!read_ini(cfg.ini_path, lines, redirect && cfg.enabled ? &before : nullptr))
     return Result::Error;
   bool duplicate = false;
   const auto path = ini_get(lines, kLocalSaveSection, kLocalSavesPathKey, &duplicate);
   const auto use = ini_get(lines, kLocalSaveSection, kLocalUseMyGamesKey, &duplicate);
+  if (duplicate) {
+    recovery = "Duplicate save keys or [General] sections in " + cfg.ini_path.string() +
+               ". Resolve the duplicates before retrying launch.";
+    return Result::Error;
+  }
   const std::string dummy = std::string(kLocalSavesDummy) + "\\";
   const bool local = iequals(path, dummy) || iequals(path, kLocalSavesDummy);
   if (!cfg.enabled && !local)
@@ -355,10 +401,12 @@ LocalSavesResult prepare_local_saves(const LocalSavesConfig &cfg,
     }
     // Both writers set this pair together. A changed flag or duplicate keys
     // make it unsafe to replace the user's current settings.
-    if (shared && (duplicate || use != "1"))
+    if (shared && use != "1")
       return ambiguous();
-    const auto old_path = ini_get(backup, kLocalSaveSection, kLocalSavesPathKey);
-    const auto old_use = ini_get(backup, kLocalSaveSection, kLocalUseMyGamesKey);
+    const auto old_path = ini_get(backup, kLocalSaveSection, kLocalSavesPathKey, &duplicate);
+    const auto old_use = ini_get(backup, kLocalSaveSection, kLocalUseMyGamesKey, &duplicate);
+    if (duplicate)
+      return ambiguous();
     if (legacy) {
       // The old append-only writer emitted exactly one path-first record.
       // Multiple records, absent paths and redirects cannot identify an original.
@@ -377,8 +425,33 @@ LocalSavesResult prepare_local_saves(const LocalSavesConfig &cfg,
     ini_set(lines, kLocalSaveSection, kLocalSavesPathKey, old_path);
     ini_set(lines, kLocalSaveSection, kLocalUseMyGamesKey, old_use);
   }
-  if (!write_ini(cfg.ini_path, lines))
+  if (redirect && cfg.enabled) {
+    auto change = std::make_shared<LocalSaveRedirect>();
+    change->path_ = cfg.ini_path;
+    change->parent_matches_ = pin_directory(cfg.ini_path.parent_path());
+    change->prepared_ = ini_bytes(lines);
+    change->recovery_ = "Cannot confirm restoration of " + cfg.ini_path.string() +
+                        ". After all game processes exit, check the save settings "
+                        "and any backup at " + cfg.backup_path.string() + ".";
+    Lines check;
+    std::optional<std::string> current;
+    if (!change->parent_matches_ || !read_ini(cfg.ini_path, check, &current) ||
+        current != before || !change->parent_matches_(cfg.ini_path.parent_path()))
+      return ambiguous();
+    change->original_ = std::move(before);
+    const auto written = profile::safe_write_file_result(cfg.ini_path, change->prepared_);
+    if (written == profile::SafeWriteResult::NotReplaced)
+      return Result::Error;
+    change->pending_ = true;
+    change->file_matches_ = pin_save_redirect(cfg.ini_path);
+    if (!change->file_matches_ || written != profile::SafeWriteResult::Replaced) {
+      recovery = change->rollback();
+      return Result::Error;
+    }
+    *redirect = std::move(change);
+  } else if (!write_ini(cfg.ini_path, lines)) {
     return Result::Error;
+  }
   if (!cfg.enabled && !backup.empty()) {
     Lines current;
     if (!read_ini(backup_path, current) || current != backup)

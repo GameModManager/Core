@@ -261,7 +261,8 @@ public slots:
 
 private:
   struct MetadataBatch;
-  void restore_order(const MetadataBatch *batch);
+  void restore_order(ModList &model, const MetadataBatch *batch);
+  void populate_profile_states(ModList &model);
   void queue_metadata(ui::ModScanResult result, quint64 generation, bool scan);
   void apply_scan(ui::ModScanResult result, const MetadataBatch &batch);
   std::shared_ptr<int> scan_ticket_;

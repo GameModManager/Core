@@ -45,6 +45,8 @@ public:
                        const std::vector<std::string> &environment) const override;
   [[nodiscard]] std::filesystem::path
   local_appdata_for_prefix(const std::filesystem::path &prefix) const override;
+  [[nodiscard]] std::filesystem::path
+  documents_for_prefix(const std::filesystem::path &prefix) const override;
   [[nodiscard]] std::filesystem::path native_documents_dir() const override;
   [[nodiscard]] std::filesystem::path native_appdata_dir() const override;
   [[nodiscard]] std::filesystem::path native_localappdata_dir() const override;

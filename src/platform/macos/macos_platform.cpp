@@ -2,7 +2,9 @@
 #error "This file should only be compiled on the correct platform"
 #endif
 
+#define GMM_POSIX_OUTPUT_IMPLEMENTATION
 #include "platform/macos/macos_platform.h"
+#undef GMM_POSIX_OUTPUT_IMPLEMENTATION
 #include "engine/game/detect/game_detector.h"
 
 #include "engine/deploy/launch/launcher.h"
@@ -988,6 +990,30 @@ bool poll_process_exit(std::int64_t pid, int &status) {
     status = -1;
   }
   return r != 0;
+}
+
+std::vector<GameProcessInfo> game_process_info(const std::vector<std::int64_t> &) {
+  return {};
+}
+
+bool poll_game_exit(std::int64_t pid, int &code) {
+  int status = -1;
+  if (!poll_process_exit(pid, status))
+    return false;
+  code = -1;
+  if (status >= 0 && WIFEXITED(status))
+    code = WEXITSTATUS(status);
+  else if (status >= 0 && WIFSIGNALED(status))
+    code = 128 + WTERMSIG(status);
+  return true;
+}
+
+bool terminate_game_group(std::int64_t pid) {
+  if (pid <= 1)
+    return false;
+  const auto group = -static_cast<pid_t>(pid);
+  return ::kill(group, SIGTERM) == 0 || errno == ESRCH ||
+         ::kill(group, SIGKILL) == 0 || errno == ESRCH;
 }
 
 void terminate_process(std::int64_t pid) {

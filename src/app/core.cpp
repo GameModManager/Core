@@ -15,6 +15,7 @@
 #include <QHBoxLayout>
 #include <QIcon>
 #include <QLabel>
+#include <QMessageBox>
 #include <QMessageLogContext>
 #include <QPushButton>
 #include <QStackedWidget>
@@ -253,8 +254,17 @@ public:
       started_ = launcher_.start();
       show();
     }
-    if (started_.pid <= 0)
+    if (started_.pid <= 0) {
+      if (!started_.recovery.empty()) {
+        QMessageBox warning(QMessageBox::Warning, QObject::tr("Game launch"),
+                            QObject::tr("GMM could not confirm whether the game started."),
+                            QMessageBox::Ok, this);
+        warning.setTextFormat(Qt::PlainText);
+        warning.setInformativeText(QString::fromStdString(started_.recovery));
+        warning.exec();
+      }
       return 3;
+    }
     kill_->setEnabled(true);
     status_->setText(QObject::tr("PID: %1").arg(started_.pid));
 

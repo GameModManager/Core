@@ -13,9 +13,31 @@
 namespace engine {
 
 class Platform;
+class LocalSaveRedirect;
 namespace PluginDb {
   struct LaunchOrder;
 }
+
+// Shared across queued GUI delivery and headless StartedLaunch copies.
+// Dropping an abandoned preparation releases only its own lowerdir.
+class OverlayStaging {
+ public:
+  static std::shared_ptr<OverlayStaging> reserve(const std::filesystem::path &instance,
+                                                 std::string &error);
+  ~OverlayStaging();
+  OverlayStaging(const OverlayStaging &) = delete;
+  OverlayStaging &operator=(const OverlayStaging &) = delete;
+  const std::filesystem::path &root() const { return root_; }
+  // Once launched, only confirmed session completion authorizes cleanup.
+  void retain() { retained_ = true; }
+  bool cleanup();
+
+ private:
+  OverlayStaging() = default;
+  std::filesystem::path root_;
+  std::filesystem::path marker_;
+  bool retained_ = false;
+};
 
 struct LaunchParams {
   std::filesystem::path executable;
@@ -90,12 +112,15 @@ struct LaunchParams {
   // a safe launch. Callers must surface this instead of invoking launch_game.
   bool launch_blocked = false;
   std::string launch_block_reason;
+  std::shared_ptr<OverlayStaging> overlay_staging;
 
   // Keep the worker's result copyable across the queued Qt signal. Only
   // the GUI or headless owner may commit it before spawning the game.
   std::optional<std::filesystem::path> compat_data;
   std::shared_ptr<const PluginDb::LaunchOrder> plugin_order;
   std::filesystem::path instance_root;
+  std::shared_ptr<LocalSaveRedirect> save_redirect;
+  std::string rollback_local_saves() const;
 };
 
 struct LaunchResult {
@@ -110,6 +135,8 @@ struct LaunchResult {
   // Why the launch failed (pid <= 0), user-presentable. Empty on success.
   // Crosses the fork pipe as a fixed-size char buffer (see LaunchResultWire).
   std::string error;
+  // A missing PID alone does not establish that setup left no descendants.
+  bool ownership_uncertain = false;
 };
 
 // ProcessRunner wraps the game launch logic into a class interface.
@@ -157,6 +184,8 @@ void apply_proton_env_defaults(
     const std::vector<std::pair<std::string, std::string>> &defaults,
     const std::vector<std::string> &user_entries = {});
 
+// Compatibility entry point for timestamp-only callers. Never harvest the
+// game tree without a record of which files the session wrote.
 void capture_overwrite(const std::filesystem::path &game_dir,
                        const std::filesystem::path &overwrite_dir,
                        std::filesystem::file_time_type capture_time,

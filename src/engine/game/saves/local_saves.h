@@ -15,6 +15,9 @@
 // the overlay launcher.
 
 #include <filesystem>
+#include <functional>
+#include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -64,10 +67,36 @@ enum class LocalSavesResult { Changed, Unchanged, Error };
 
 [[nodiscard]] LocalSavesResult prepare_local_saves(const LocalSavesConfig &cfg);
 
+// Shared by copies of one preparation. Abandoning it before dispatch is a
+// confirmed failure. A running or unverified launch must keep its redirect.
+class LocalSaveRedirect {
+ public:
+  LocalSaveRedirect() = default;
+  LocalSaveRedirect(const LocalSaveRedirect &) = delete;
+  LocalSaveRedirect &operator=(const LocalSaveRedirect &) = delete;
+  ~LocalSaveRedirect();
+  void retain() {
+    pending_ = false;
+    parent_matches_ = {};
+    file_matches_ = {};
+  }
+  std::string rollback();
+  const std::string &recovery() const { return recovery_; }
+
+ private:
+  friend LocalSavesResult prepare_local_saves(const LocalSavesConfig &,
+      const std::filesystem::path &, std::string &, std::shared_ptr<LocalSaveRedirect> *);
+  std::filesystem::path path_;
+  std::function<bool(const std::filesystem::path &)> parent_matches_, file_matches_;
+  std::optional<std::string> original_;
+  std::string prepared_, recovery_;
+  bool pending_ = false;
+};
+
 // Only the launcher knows the instance root used by pre-sidecar versions.
 [[nodiscard]] LocalSavesResult prepare_local_saves(
     const LocalSavesConfig &cfg, const std::filesystem::path &instance_root,
-    std::string &recovery);
+    std::string &recovery, std::shared_ptr<LocalSaveRedirect> *redirect = nullptr);
 
 // MO2 GamebryoLocalSavegames::prepareProfile equivalent. When `enable`:
 //   - creates the local saves dir,

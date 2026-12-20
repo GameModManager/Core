@@ -168,6 +168,22 @@ create_instance_for_game(const DetectedGame &game,
   return create_instance_for_game(game, default_instances_dir());
 }
 
+namespace profile {
+class ProfileManager;
+}
+
+struct ArchiveInvalidationResult {
+  bool supported = false;
+  std::string error;  // Nonempty aborts switch/launch. Unsupported is a no-op.
+};
+
+// Inspect the registered existing INI for the selected profile. Only switch
+// and launch pass apply=true. Tab refreshes must never modify the file.
+[[nodiscard]] ArchiveInvalidationResult archive_invalidation(
+    const profile::ProfileManager &selected, const std::string &game_id,
+    const GameKnowledge &knowledge, const Platform *platform, bool is_windows_exe,
+    bool apply, const std::optional<std::filesystem::path> &compat_data = {});
+
 // Snapshot of everything prepare_launch_params needs, captured on the calling
 // thread so a worker can run the deploy off the main thread (P8.4). Held by
 // value; GameKnowledge is a read-only key/value store copied cheaply.
@@ -309,7 +325,7 @@ effective_deploy_strategy(const std::filesystem::path &instance_root,
 
 // Prepare LaunchParams for launching a game from an instance.
 // If OverlayFS is supported on the instance:
-//   - Ensures .gmm_staging exists
+//   - Reserves a fresh session directory under .gmm_staging
 //   - Deploys all enabled mods to staging (creates symlinks)
 //   - Populates extra_lowerdirs with staging dir
 // Otherwise: returns basic LaunchParams with no extra lowerdirs.

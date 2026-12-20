@@ -5,7 +5,7 @@
 #include "engine/util/fs_utils.h"
 #include "engine/deploy/launch/overlay_launcher.h"
 #include "engine/deploy/launch/preload_interceptor.h"
-#include "engine/mod/overwrite/overwrite_utils.h"
+#include "engine/game/saves/local_saves.h"
 #include "platform/platform.h"
 #include "runtime/runtime.h"
 
@@ -38,6 +38,53 @@ using pid_t = int;
 namespace fs = std::filesystem;
 
 namespace engine {
+
+std::string LaunchParams::rollback_local_saves() const {
+  const auto error = save_redirect ? save_redirect->rollback() : std::string{};
+  return error.empty() ? error : "\n" + error;
+}
+
+static LaunchResult start_game(const LaunchParams &params);
+
+LaunchResult launch_game(const LaunchParams &params) {
+  LaunchResult result;
+  try {
+    result = start_game(params);
+  } catch (const std::exception &) {
+    result.error = "The launch ended without a reliable result.";
+    result.ownership_uncertain = true;
+  }
+  // Decide ownership before returning to a queued GUI callback. It may never
+  // run if the application closes while the supervisor is starting.
+  if (result.pid > 0 || result.ownership_uncertain) {
+    if (params.overlay_staging)
+      params.overlay_staging->retain();
+    if (params.save_redirect)
+      params.save_redirect->retain();
+  } else {
+    result.error += params.rollback_local_saves();
+  }
+  if (result.ownership_uncertain) {
+    result.error += "\nCannot verify game exit. Close the game and all helpers manually "
+                    "before restarting GMM.";
+    if (params.overlay_staging)
+      result.error += "\nStaging retained at " + params.overlay_staging->root().string();
+    const auto &output = params.output_capture_dir.empty() ? params.overwrite_dir
+                                                           : params.output_capture_dir;
+    if (params.use_overlay && !output.empty())
+      result.error += "\nOutput retained at " + output.string();
+    if (params.save_redirect)
+      result.error += "\n" + params.save_redirect->recovery();
+    Logger::instance().error(result.error);
+  }
+  return result;
+}
+
+void capture_overwrite(const fs::path &, const fs::path &, fs::file_time_type, bool) {
+  // Redirected writes are already captured. Plain runtimes record no output
+  // paths, and an mtime cannot attribute a game update to this session.
+  Logger::instance().debug("Overwrite capture: no recorded files to copy");
+}
 
 void apply_launch_env(const std::vector<std::string> &vars) {
   for (const auto &var : vars) {
@@ -149,6 +196,7 @@ std::vector<uint8_t> encode_launch(const LaunchParams &p, const CgroupHandle &gr
       {"appid", p.steam_appid}, {"windows", p.is_windows_exe}, {"platform", p.platform != nullptr},
       {"capture", p.output_capture_dir}, {"cache", p.cache_dir}, {"layers", p.extra_lowerdirs},
       {"overlay", p.use_overlay}, {"runner", p.proton_runner},
+      {"compat_data", p.compat_data ? Json(*p.compat_data) : Json(nullptr)},
       {"source", p.bind_mount_source}, {"target", p.bind_mount_target},
       {"environment", p.environment}, {"args", p.args}, {"cwd", p.cwd},
       {"elevation", elevation_to_string(p.elevation)}, {"saved", saved}, {"group", group.path}});
@@ -167,6 +215,8 @@ LaunchParams decode_launch(const Json &j, const Platform &platform) {
   j.at("layers").get_to(p.extra_lowerdirs);
   j.at("overlay").get_to(p.use_overlay);
   j.at("runner").get_to(p.proton_runner);
+  if (j.contains("compat_data") && !j.at("compat_data").is_null())
+    p.compat_data = j.at("compat_data").get<fs::path>();
   j.at("source").get_to(p.bind_mount_source);
   j.at("target").get_to(p.bind_mount_target);
   j.at("environment").get_to(p.environment);
@@ -219,7 +269,7 @@ const LaunchResult &ProcessRunner::last_result() const {
 
 // -- Backward-compatible free function --
 
-LaunchResult launch_game(const LaunchParams &params) {
+static LaunchResult start_game(const LaunchParams &params) {
   auto exec_path = params.executable;
   // Merged-view pre-check (same semantics as do_launch): the file may be
   // game-native (physical), deployed into .gmm_staging, or only visible
@@ -246,8 +296,10 @@ LaunchResult launch_game(const LaunchParams &params) {
   }
   auto result = spawn_launch_supervisor(request, std::move(group),
                                         Logger::instance().duplicate_launch_log());
-  if (result.pid <= 0)
-    return launch_failure(result.error);
+  if (result.pid <= 0) {
+    Logger::instance().error("Launch failed: " + result.error);
+    return result;
+  }
   Logger::instance().debug("launch_game spawned supervisor PID " + std::to_string(result.pid));
   return result;
 }
@@ -367,6 +419,11 @@ static LaunchResult do_launch(const LaunchParams &params) {
                                   params.platform, params.game_dir, params.steam_appid,
                                   params.compat_data),
                               params.environment);
+    if (params.compat_data) {
+      const auto *actual = std::getenv("STEAM_COMPAT_DATA_PATH");
+      if (!actual || *params.compat_data != actual)
+        return launch_failure("The Proton compatibility directory changed during launch.");
+    }
   }
 
   auto log_graphical_environment = [](const char *name) {
@@ -479,7 +536,7 @@ static LaunchResult do_launch(const LaunchParams &params) {
   if (requires_save_mount)
     return launch_failure("Cannot launch without the requested local saves mount.");
 
-  // Fallback: standard runtime launch + post-hoc capture
+  // Fallback: standard runtime launch without write redirection
   {
     // A native executable that exists only in the merged view (deployed
     // mod file) can only be run by the OverlayFS launcher - neither the
@@ -536,76 +593,6 @@ static LaunchResult do_launch(const LaunchParams &params) {
   }
 
   return {pid, false};
-}
-
-void capture_overwrite(const fs::path &game_dir, const fs::path &overwrite_dir,
-                       fs::file_time_type capture_time, bool case_insensitive) {
-  if (game_dir.empty() || overwrite_dir.empty())
-    return;
-
-  try {
-    std::error_code ec;
-    if (!fs::exists(overwrite_dir))
-      fs::create_directories(overwrite_dir, ec);
-
-    std::vector<std::string> captured;
-
-    // Walk game_dir and capture files written since capture_time
-    {
-      fs::recursive_directory_iterator it(
-          game_dir, fs::directory_options::skip_permission_denied, ec);
-      auto end = fs::recursive_directory_iterator();
-      while (it != end && !ec) {
-        auto &entry = *it;
-        if (entry.is_regular_file() && !entry.is_symlink()) {
-          auto ft = entry.last_write_time(ec);
-          if (!ec && ft >= capture_time) {
-            auto ext = entry.path().extension().string();
-            std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
-            if (ext != ".tmp" && ext != ".temp" && ext != ".bak") {
-              auto rel = fs::relative(entry.path(), game_dir, ec);
-              if (!ec) {
-                auto dest = overwrite_dir / rel;
-                fs::create_directories(dest.parent_path(), ec);
-                fs::copy_file(entry.path(), dest, fs::copy_options::overwrite_existing,
-                              ec);
-                if (!ec) {
-                  captured.push_back(rel.string());
-                }
-              }
-            }
-          }
-          ec.clear();
-        }
-        it.increment(ec);
-        if (ec) {
-          ec.clear();
-          it = fs::recursive_directory_iterator(
-              game_dir, fs::directory_options::skip_permission_denied, ec);
-        }
-      }
-    }
-
-    // Capture copies files. Empty directories in the game tree may predate
-    // this launch and are never ours to remove.
-
-    // The game's raw writes can split one logical directory across two
-    // casings ("Meshes" + "meshes" - the overlay upperdir is case-sensitive
-    // but Windows games resolve paths case-insensitively). Fold CI-equal
-    // directories back together so Overwrite follows the same rule the
-    // deploy and conflict registry use.
-    if (case_insensitive && normalize_overwrite_casing(overwrite_dir) > 0) {
-      Logger::instance().debug("Overwrite capture: merged case-insensitive directory "
-                               "duplicates in Overwrite");
-    }
-
-    if (!captured.empty()) {
-      Logger::instance().debug("Overwrite capture: " + std::to_string(captured.size()) +
-                               " file(s) copied to Overwrite after process exit");
-    }
-  } catch (const std::exception &e) {
-    Logger::instance().error("Overwrite capture failed: " + std::string(e.what()));
-  }
 }
 
 bool is_process_group_alive(int64_t pgid) {
@@ -793,19 +780,10 @@ const LaunchResult &ProcessRunner::last_result() const {
 
 // -- Backward-compatible free function --
 
-LaunchResult launch_game(const LaunchParams &params) {
+static LaunchResult start_game(const LaunchParams &params) {
   Logger::instance().debug("launch_game: Windows stub - launch not yet implemented");
   (void)params;
   return {};
-}
-
-// -- Overwrite capture (cross-platform std::filesystem, but cgroup path unused on
-// Windows) --
-
-void capture_overwrite(const fs::path & /*game_dir*/,
-                       const fs::path & /*overwrite_dir*/,
-                       fs::file_time_type /*capture_time*/, bool /*case_insensitive*/) {
-  // No-op on Windows until the Windows launch path is implemented.
 }
 
 // -- Cgroup v2 (Linux-only) --

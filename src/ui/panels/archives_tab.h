@@ -23,7 +23,7 @@ public:
   void set_archives(const QStringList &names, const QStringList &missing);
   void set_archives(const QStringList &names, const QStringList &missing,
                     const QStringList &verified);
-  void set_profile_invalidation(bool active);
+  void set_profile_invalidation(bool active, bool supported);
 
 private:
   QLabel *invalidation_ = nullptr;

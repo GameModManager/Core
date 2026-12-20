@@ -237,6 +237,7 @@ HeadlessLauncher::StartedLaunch HeadlessLauncher::start() {
 
   std::string plugin_error;
   if (lparams.plugin_order && !lparams.plugin_order->commit(plugin_error)) {
+    plugin_error += lparams.rollback_local_saves();
     engine::Logger::instance().error("Headless: launch blocked: " + plugin_error);
     return started;
   }
@@ -245,6 +246,11 @@ HeadlessLauncher::StartedLaunch HeadlessLauncher::start() {
   auto result         = engine::launch_game(lparams);
 
   if (result.pid <= 0) {
+    if (result.ownership_uncertain) {
+      started.recovery = result.error;
+      engine::Logger::instance().error("Headless: launch unconfirmed. " + started.recovery);
+      return started;
+    }
     engine::Logger::instance().error("Headless: failed to launch game" +
                                      (result.error.empty() ? std::string()
                                                            : ": " + result.error));
@@ -266,6 +272,18 @@ HeadlessLauncher::StartedLaunch HeadlessLauncher::start() {
 
 int HeadlessLauncher::finish(const StartedLaunch &started,
                              std::optional<int> polled_status) {
+  if (!started.recovery.empty())
+    return 1;
+  const auto unconfirmed = [&started] {
+    std::string message = "Cannot verify game exit. Skipping capture. Close the game "
+                          "and all helpers manually before restarting GMM.";
+    if (started.params.overlay_staging)
+      message += "\nStaging retained at " + started.params.overlay_staging->root().string();
+    if (started.overlay_launched)
+      message += "\nOutput retained at " + started.params.overwrite_dir.string();
+    engine::Logger::instance().error(message);
+    return 1;
+  };
   int status = polled_status.value_or(-1);
   if (!polled_status && engine::uses_launch_supervisor) {
     for (;;) {
@@ -275,12 +293,8 @@ int HeadlessLauncher::finish(const StartedLaunch &started,
         continue;
       }
       const auto members = engine::session_membership(supervisor, {started.cgroup_path});
-      if (members == engine::Membership::Unknown) {
-        engine::Logger::instance().error(
-            "Cannot verify game exit. Skipping capture. Close the game and all helpers "
-            "manually before restarting GMM.");
-        return 1;
-      }
+      if (members == engine::Membership::Unknown)
+        return unconfirmed();
       if (members == engine::Membership::Empty && poll_for_exit(started.pid, status))
         break;
       std::this_thread::sleep_for(std::chrono::milliseconds(500));
@@ -288,10 +302,8 @@ int HeadlessLauncher::finish(const StartedLaunch &started,
   } else if (!polled_status) {
     status = engine::wait_process_exit(started.pid);
   }
-  if (engine::uses_launch_supervisor && status < 0) {
-    engine::Logger::instance().error("Cannot confirm supervisor exit. Skipping capture.");
-    return 1;
-  }
+  if (engine::uses_launch_supervisor && status < 0)
+    return unconfirmed();
   // Remove the launch cgroup now that every process has exited (best-effort;
   // empty cgroup v2 dirs otherwise accumulate).
   engine::cgroup_remove({started.cgroup_path});
@@ -300,16 +312,12 @@ int HeadlessLauncher::finish(const StartedLaunch &started,
       "Headless: game exited, waiting 3s for delayed writes");
   std::this_thread::sleep_for(std::chrono::seconds(3));
 
-  // Only a plain fallback needs a scan. A successful overlay already
-  // captured its writes, and direct deployments keep writes in game_dir.
-  if (started.overlay_launched) {
-    if (started.case_insensitive)
-      engine::normalize_overwrite_casing(started.params.overwrite_dir);
-  } else if (started.params.use_overlay) {
-    engine::capture_overwrite(config_.game_dir, started.params.overwrite_dir,
-                              started.launch_time, started.case_insensitive);
-  }
-
+  // Headless launches have no private capture directory. Never normalize
+  // shared Overwrite, which can contain unrelated pre-existing files.
+  // Redirected writes are already in the upperdir. Plain launches have no
+  // record of the files they wrote, so leave the game directory untouched.
+  if (started.params.overlay_staging && !started.params.overlay_staging->cleanup())
+    return 1;
   engine::Logger::instance().debug("Headless: done");
   const int code = engine::process_exit_code(status, /*include_signal=*/false);
   return code < 0 ? 1 : code;
