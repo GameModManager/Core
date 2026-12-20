@@ -6,10 +6,17 @@
 #include <QPixmap>
 #include <QPoint>
 #include <QTimer>
+#include <cstddef>
 #include <filesystem>
 #include <memory>
 
 namespace ui::preview {
+
+// QImage wraps borrowed storage without checking the buffer length.
+inline bool valid_rgba_layer(int width, int height, std::size_t bytes) {
+  return width > 0 && height > 0 && bytes % 4 == 0 &&
+         bytes / 4 % width == 0 && bytes / 4 / width == std::size_t(height);
+}
 
 // Checkerboard transparency-grid styles shared by every image preview
 // (PreviewWindow, ImageViewer, hover PreviewWidget). The integer values are

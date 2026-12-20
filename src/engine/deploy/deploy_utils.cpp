@@ -479,7 +479,8 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
     auto folder = entry.path().filename().string();
 
     // Skip the special overwrite dir and merged dir
-    if (folder == "Overwrite" || folder == "MERGED" || folder == ".merged")
+    if (is_install_scratch(folder) || folder == "Overwrite" || folder == "MERGED" ||
+        folder == ".merged")
       continue;
 
     // Check disable sentinel
@@ -499,7 +500,7 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
     // staging root - the game root - instead of the data dir. A leading
     // Data/ folder inside such a mod lands in Data/ naturally.
     bool root_override = false;
-    int priority       = 999999;
+    int priority       = stored_priorities.get(folder, 999999);
     {
       std::error_code meta_ec;
       auto meta_ini = entry.path() / "meta.ini";

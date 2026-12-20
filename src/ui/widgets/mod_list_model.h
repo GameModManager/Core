@@ -327,6 +327,9 @@ public:
   void remove_mod(const QString &id);
   void remove_all_mods();
   void move_mod(const QString &id, int new_row);
+  void step_priorities(const QStringList &ids, int step);
+  void set_mods_enabled(const QStringList &ids, bool enabled,
+                        const std::function<void(const QStringList &, bool)> &sync);
   void toggle_mod(const QString &id);
   // Set a mod's enabled state directly (no toggle). Used when restoring a
   // profile's modlist.txt state after a scan. No-op for pseudo-rows

@@ -43,11 +43,40 @@ endif()
 # Without this a plugin calling gmm_mod_name()/gmm_instance_game_id() etc.
 # fails to load with "undefined symbol".
 #
-# abi_bridge.cpp is a static-archive member (gmm_engine STATIC) that nothing
-# references at link time, so the linker never pulls it in.  -u forces a
-# symbol out of the archive, which cascades to the whole object file.
+# Force extraction from gmm_engine even if accessors move to separate objects.
 if(APPLE)
     target_link_options(gamemodmanager PRIVATE -Wl,-export_dynamic -Wl,-u,_gmm_instance_game_id)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(gmm_v1_accessors
+        gmm_mod_id gmm_mod_name gmm_mod_version gmm_mod_state gmm_mod_set_state
+        gmm_mod_file_at gmm_mod_file_count
+        gmm_instance_game_id gmm_instance_root gmm_instance_path_for
+        gmm_conflict_add_file gmm_conflict_remove_mod gmm_conflict_winner
+        gmm_profile_add_mod gmm_profile_remove_mod gmm_profile_set_enabled
+        gmm_profile_move_mod gmm_profile_priority_of
+    )
+    target_link_options(gamemodmanager PRIVATE -rdynamic)
+    foreach(accessor IN LISTS gmm_v1_accessors)
+        target_link_options(gamemodmanager PRIVATE "-Wl,-u,${accessor}")
+    endforeach()
+
+    # Archive extraction alone does not guarantee dynamic visibility.
+    file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/check_abi_exports.cmake" CONTENT [=[
+cmake_minimum_required(VERSION 3.22)
+execute_process(COMMAND "@CMAKE_NM@" -D --defined-only -j "${executable}"
+            OUTPUT_VARIABLE exports COMMAND_ERROR_IS_FATAL ANY)
+string(REPLACE "\n" ";" exports "${exports}")
+set(accessors "@gmm_v1_accessors@")
+foreach(accessor IN LISTS accessors)
+    if(NOT accessor IN_LIST exports)
+        message(FATAL_ERROR "Missing dynamic ABI export ${accessor} in ${executable}")
+    endif()
+endforeach()
+]=] @ONLY)
+    add_custom_command(TARGET gamemodmanager POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" "-Dexecutable=$<TARGET_FILE:gamemodmanager>"
+                -P "${CMAKE_CURRENT_BINARY_DIR}/check_abi_exports.cmake"
+        VERBATIM)
 elseif(NOT WIN32)
     target_link_options(gamemodmanager PRIVATE -rdynamic -Wl,-u,gmm_instance_game_id)
 endif()

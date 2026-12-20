@@ -1,20 +1,25 @@
 #include "ui/controllers/mod_actions.h"
 #include "ui/controllers/downloads_controller.h"
+#include "ui/controllers/launch_controller.h"
 #include "ui/controllers/mod_store.h"
 #include "ui/panels/downloads_tab.h"
 #include "ui/widgets/mod_list_sort_proxy.h"
 #include "engine/backup/backup_service.h"
+#include "engine/game/registry/game_knowledge.h"
 #include "engine/instance/instance_utils.h"
+#include "engine/instance/toml_utils.h"
 #include "engine/log/logger.h"
-#include "platform/platform.h"
 #include "engine/mod/meta/categories.h"
 #include "engine/mod/meta/mod_meta.h"
+#include "engine/profile/profile.h"
 #include "engine/profile/profile_creation.h"
 #include "engine/plugin_host/category_factory.h"
 #include "engine/util/fs_utils.h"
+#include "platform/platform.h"
 #include "ui/main_window/main_window.h"
 #include "ui/settings/settings.h"
 #include "ui/widgets/error_popup.h"
+#include "ui/widgets/exec_controls_bar.h"
 #include "ui/widgets/right_panel.h"
 #include "ui/widgets/list_dialog.h"
 #include "ui/widgets/mod_list_model.h"
@@ -38,10 +43,12 @@
 #include <QRegularExpression>
 #include <QTemporaryDir>
 #include <QSet>
+#include <QUuid>
 #include <filesystem>
 #include <map>
 #include <memory>
 #include <optional>
+#include <vector>
 
 #include "ui/widgets/status_bar.h"
 
@@ -54,7 +61,7 @@ namespace {
     auto meta_path = mod_dir / "meta.ini";
     engine::ModMeta meta;
     std::error_code ec;
-    if (!std::filesystem::is_directory(mod_dir, ec))
+    if (!std::filesystem::is_directory(std::filesystem::symlink_status(mod_dir, ec)))
       return false;
     const auto status = std::filesystem::symlink_status(meta_path, ec);
     if (status.type() != std::filesystem::file_type::not_found) {
@@ -109,7 +116,11 @@ QStringList ModActions::selected_mod_ids() const {
 
 void ModActions::set_sync_mod_enable_state(
     std::function<void(const QString &, bool)> cb) {
-  sync_mod_enable_state_cb_ = std::move(cb);
+  set_sync_mod_enable_batch([cb = std::move(cb)](const QStringList &ids, bool enabled) {
+    if (cb)
+      for (const auto &id : ids)
+        cb(id, enabled);
+  });
 }
 
 void ModActions::set_refresh_data_tab(std::function<void()> cb) {
@@ -145,14 +156,23 @@ void ModActions::remove_selected_mods() {
     return;
 
   QStringList names;
+  QStringList ids;
+  QStringList skipped;
   for (const auto &idx : sel) {
     int r = to_source_row_cb_ ? to_source_row_cb_(idx) : idx.row();
     if (r < 0 || r >= w_->mod_model_->mods().size())
       continue;
-    if (w_->mod_model_->mods()[r].is_overwrite)
+    const auto &entry = w_->mod_model_->mods()[r];
+    const QString reason = ModStore::removal_block_reason(entry);
+    if (!reason.isEmpty()) {
+      skipped.append(reason);
       continue;
-    names.append(w_->mod_model_->mods()[r].name);
+    }
+    names.append(entry.name);
+    ids.append(entry.id);
   }
+  if (!skipped.isEmpty())
+    QMessageBox::warning(w_, QObject::tr("Remove Mods"), skipped.join("\n\n"));
   if (names.isEmpty())
     return;
 
@@ -160,8 +180,6 @@ void ModActions::remove_selected_mods() {
   configure_remove_mods_dialog(dlg, names);
   if (dlg.exec() != QMessageBox::Yes)
     return;
-
-  const QStringList ids = selected_mod_ids();
 
   const auto result = store_->remove(ids);
   if (!result.all_ok()) {
@@ -338,69 +356,22 @@ void ModActions::send_to_last_conflict(const QString &id) {
 }
 
 void ModActions::priority_move_selected(int step) {
-  const QStringList ids = selected_mod_ids();
-  if (ids.isEmpty())
-    return;
-
-  const int r      = w_->mod_model_->row_of(ids.first());
-  const auto &mods = w_->mod_model_->mods();
-  if (r < 0)
-    return;
-  const auto &e = mods[r];
-  if (e.is_separator || e.is_overwrite || e.is_merged)
-    return;
-
-  int target = r + step;
-  if (target < 0 || target >= mods.size())
-    return;
-  if (mods[target].is_separator || mods[target].is_overwrite || mods[target].is_merged)
-    return;
-
-  w_->mod_model_->move_mod(e.id, target);
+  w_->mod_model_->step_priorities(selected_mod_ids(), step);
 }
 
 void ModActions::toggle_selected_mods(bool enabled) {
-  // Ids, not rows: setData emits mod_list_changed, whose handlers can
-  // invalidate the sort proxy and shift rows under a half-finished loop.
-  for (const QString &id : selected_mod_ids()) {
-    const int r = w_->mod_model_->row_of(id);
-    if (r < 0)
-      continue;
-    const auto &entry = w_->mod_model_->mods()[r];
-    if (entry.is_separator || entry.is_overwrite || entry.is_game_native)
-      continue;
-    if (entry.enabled == enabled)
-      continue;
-
-    w_->mod_model_->setData(w_->mod_model_->index(r, ModList::Name),
-                            enabled ? Qt::Checked : Qt::Unchecked, Qt::CheckStateRole);
-    if (sync_mod_enable_state_cb_)
-      sync_mod_enable_state_cb_(id, enabled);
-  }
+  w_->mod_model_->set_mods_enabled(selected_mod_ids(), enabled, sync_mod_enable_batch_cb_);
 }
 
 void ModActions::toggle_all_mods(bool enabled) {
-  // The filter verdict decides inclusion, read off the model
-  // (ModList::is_row_filter_visible, recorded by apply_mod_filter before the
-  // fold override): MO2's setAllMatchingModsEnabled walks the model via
-  // flatIndex (modlistviewactions.cpp:214, modelutils.cpp:8-17), so mods
-  // inside folded separators are toggled even though the view hides them -
-  // the view's isRowHidden conflates the filter with folding and silently
-  // skipped those mods. Pseudo-rows never toggle, the same guard
-  // toggle_selected_mods applies.
-  const int rows = w_->mod_model_->rowCount();
-  for (int r = 0; r < rows; ++r) {
-    if (!w_->mod_model_->is_row_filter_visible(r))
-      continue;
-    const auto &entry = w_->mod_model_->mods()[r];
-    if (entry.is_separator || entry.is_overwrite || entry.is_game_native ||
-        entry.is_merged || entry.enabled == enabled)
-      continue;
-    w_->mod_model_->setData(w_->mod_model_->index(r, ModList::Name),
-                            enabled ? Qt::Checked : Qt::Unchecked, Qt::CheckStateRole);
-    if (sync_mod_enable_state_cb_)
-      sync_mod_enable_state_cb_(entry.id, enabled);
-  }
+  // Snapshot filter matches before changing any checkboxes. Folding alone
+  // hides a row in the view but does not exclude it from the operation.
+  auto *model = w_->mod_model_;
+  QStringList ids;
+  for (int r = 0; r < model->rowCount(); ++r)
+    if (model->is_row_filter_visible(r))
+      ids.append(model->mods()[r].id);
+  model->set_mods_enabled(ids, enabled, sync_mod_enable_batch_cb_);
 }
 
 void ModActions::reload_mod_list() {
@@ -462,7 +433,10 @@ void ModActions::reinstall_mod(const QString &mod_id) {
     return;
   }
 
-  if (!w_->pipeline_thread_) {
+  if (w_->install_pending_ || w_->downloads_->restart_pending())
+    return;
+  auto *worker = w_->pipeline_worker();
+  if (!worker) {
     ui::report_error(QObject::tr("Failed"), w_,
                      QObject::tr("Cannot reinstall %1: the install pipeline is "
                                  "not running.")
@@ -478,12 +452,13 @@ void ModActions::reinstall_mod(const QString &mod_id) {
   // install_canceled, the same contract the Downloads tab uses. OutputRequired
   // because the install's output is what completes it - MO2 overrides the
   // lock_gui setting for exactly this case.
+  w_->install_pending_ = true;
   w_->lock_ui(LockReason::OutputRequired);
   QMetaObject::invokeMethod(
-      w_->pipeline_thread_->worker(),
-      [this, archive, source_type, source_id, folder]() {
-        w_->pipeline_thread_->worker()->install_mod(folder, archive.string(),
-                                                    source_type, source_id, 0, folder);
+      worker,
+      [worker, archive, source_type, source_id, folder]() {
+        worker->install_mod(folder, archive.string(), source_type, source_id,
+                            0, folder);
       },
       Qt::QueuedConnection);
 }
@@ -515,49 +490,76 @@ void ModActions::restore_hidden_files(const QStringList &mod_ids) {
       return;
   }
 
-  int restored = 0;
-  int failed   = 0;
+  namespace fs = std::filesystem;
+  int restored    = 0;
+  int failed      = 0;
+  bool incomplete = false;
   for (const auto &mod_id : mod_ids) {
-    // The hidden list is derived, not stored: walk the mod folder and strip
-    // the suffix off everything that carries it. Same walk the has_hidden_files
-    // flag itself comes from, so the two can never disagree.
     const auto folder = w_->mods_dir_path() / mod_id.toStdString();
-    std::error_code ec;
-    for (std::filesystem::recursive_directory_iterator it(folder, ec), end; it != end;
-         it.increment(ec)) {
-      if (ec)
-        break;
-      std::error_code file_ec;
-      if (it->is_regular_file(file_ec) && !file_ec && engine::unhide_file(it->path()))
-        ++restored;
-      else if (file_ec)
-        ++failed;
-    }
+    // Finish traversal before changing any directory entries. Configured skip
+    // suffixes affect the row flag but only the two hide markers are reversible.
+    std::vector<fs::path> candidates;
     bool still_hidden = false;
-    std::error_code walk_ec;
-    for (std::filesystem::recursive_directory_iterator it(folder, walk_ec), end;
-         it != end && !still_hidden; it.increment(walk_ec)) {
-      if (walk_ec)
-        break;
-      std::error_code f_ec;
-      if (it->is_regular_file(f_ec) && !f_ec && engine::is_hidden_file(it->path()))
+    bool scan_error   = false;
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(folder, ec), end; !ec && it != end;
+         it.increment(ec)) {
+      const auto &path = it->path();
+      if (!engine::is_hidden_file(path))
+        continue;
+      std::error_code file_ec;
+      if (!it->is_regular_file(file_ec)) {
+        if (file_ec)
+          scan_error = true;
+        continue;
+      }
+      const auto ext = path.extension();
+      if (ext != engine::kGmmHiddenSuffix && ext != engine::kMo2HiddenSuffix) {
         still_hidden = true;
+        continue;
+      }
+      candidates.push_back(path);
     }
-    w_->mod_model_->set_hidden_files(mod_id, still_hidden);
-    // The renames invalidate this mod's cached conflict file list, exactly
+    scan_error = scan_error || ec;
+    incomplete = incomplete || scan_error;
+
+    for (const auto &hidden : candidates) {
+      auto visible = hidden;
+      visible.replace_extension();
+      // Claim the visible name only if it is still free, even on a
+      // filesystem that cannot create hard links.
+      if (!fs::is_regular_file(fs::symlink_status(hidden, ec)) ||
+          engine::rename_no_replace(hidden, visible)) {
+        ++failed;
+        still_hidden = true;
+        continue;
+      }
+      ++restored;
+      still_hidden = still_hidden || engine::is_hidden_file(visible);
+    }
+    // An incomplete walk cannot prove that the last hidden file is gone.
+    if (still_hidden || !scan_error)
+      w_->mod_model_->set_hidden_files(mod_id, still_hidden);
+    // Restores invalidate this mod's cached conflict file list, exactly
     // as a per-file hide does (ModListController::on_data_hide).
     w_->conflict_invalidate_pending_.insert(mod_id.toStdString());
   }
   if (refresh_data_tab_cb_)
     refresh_data_tab_cb_();
-  set_action_status(QObject::tr("Restored %n hidden file(s)", "", restored));
+  QStringList summary{QObject::tr("Restored %n hidden file(s)", "", restored)};
   if (failed)
-    set_action_status(QObject::tr("%1 file(s) could not be restored").arg(failed));
+    summary << QObject::tr("%1 file(s) could not be restored").arg(failed);
+  if (incomplete)
+    summary << QObject::tr("Some mod folders could not be fully scanned");
+  set_action_status(summary.join(QStringLiteral(". ")));
 }
 
 void ModActions::create_mod_backup(const QString &mod_id) {
   const auto folder = w_->mods_dir_path() / mod_id.toStdString();
-  const auto result = engine::backup::create_mod_backup(folder);
+  const auto marker = w_->knowledge_
+                          ? engine::disable_mechanism_for(*w_->knowledge_, w_->current_game_id_)
+                          : engine::kDefaultDisableMechanism;
+  const auto result = engine::backup::create_mod_backup(folder, marker);
   if (!result.ok) {
     QMessageBox::warning(w_, QObject::tr("Failed"),
                          QObject::tr("Failed to create backup of \"%1\":\n%2")
@@ -580,21 +582,23 @@ void ModActions::restore_mod_backup(const QString &mod_id) {
     return;
   const auto mods_dir   = w_->mods_dir_path();
   const auto backup_dir = mods_dir / mod_id.toStdString();
-  const auto target     = mods_dir / restored_name;
-  std::error_code ec;
-  // MO2 asks only when the original is still there (modlistviewactions.cpp:
-  // 1325-1329), and the answer decides between replacing and doing nothing at
-  // all, so there is nothing to ask about when there is no original.
-  if (std::filesystem::is_directory(target, ec) &&
-      QMessageBox::question(
-          w_, QObject::tr("Overwrite?"),
-          QObject::tr("This will replace the existing mod \"%1\". Continue?")
-              .arg(QString::fromStdString(restored_name)),
-          QMessageBox::Yes | QMessageBox::No) != QMessageBox::Yes)
-    return;
+  bool cancelled = false;
+  const auto confirm = [&] {
+    cancelled = QMessageBox::question(
+                    w_, QObject::tr("Overwrite?"),
+                    QObject::tr("This will replace the existing mod \"%1\". Continue?")
+                        .arg(QString::fromStdString(restored_name)),
+                    QMessageBox::Yes | QMessageBox::No) != QMessageBox::Yes;
+    return !cancelled;
+  };
 
+  const auto marker = w_->knowledge_
+                          ? engine::disable_mechanism_for(*w_->knowledge_, w_->current_game_id_)
+                          : engine::kDefaultDisableMechanism;
   const auto result =
-      engine::backup::restore_mod_backup(mods_dir, backup_dir, restored_name);
+      engine::backup::restore_mod_backup(mods_dir, backup_dir, restored_name, marker, confirm);
+  if (cancelled)
+    return;
   if (!result.ok) {
     QMessageBox::warning(w_, QObject::tr("Failed"),
                          QObject::tr("Failed to restore \"%1\":\n%2")
@@ -623,17 +627,35 @@ QString ModActions::create_separator_named(const QString &name, const QString &c
   if (mods_subpath.empty())
     return {};
 
-  // Guard against duplicate names
-  if (w_->mod_model_->existing_separator_names().contains(name))
+  // CSV names bypass the interactive sanitizer. Reject unsafe components
+  // without rewriting display names, and check the configured suffix too.
+  static const QRegularExpression invalid(R"([/\\:*?"<>|\x00-\x1f\x7f])");
+  const QString id = name + QString::fromStdString(separator_suffix);
+  if (name.trimmed().isEmpty() || name == "." || name == ".." ||
+      id.contains(invalid) || id.endsWith('.') || id.endsWith(' '))
     return {};
 
-  auto folder_name = name.toStdString() + separator_suffix;
-  auto sep_dir     = w_->mods_dir_path() / folder_name;
+  for (const auto &mod : w_->mod_model_->mods()) {
+    if (mod.id.compare(id, Qt::CaseInsensitive) == 0 ||
+        (mod.is_separator && mod.name.compare(name, Qt::CaseInsensitive) == 0))
+      return {};
+  }
 
-  // Create the separator folder
+  const auto mods_dir = w_->mods_dir_path();
   std::error_code ec;
-  const bool created = std::filesystem::create_directories(sep_dir, ec);
+  std::filesystem::create_directories(mods_dir, ec);
   if (ec)
+    return {};
+
+  // Include unindexed entries even on case-sensitive filesystems.
+  for (std::filesystem::directory_iterator it(mods_dir, ec), end; it != end;
+       it.increment(ec)) {
+    const auto entry = QString::fromStdString(it->path().filename().string());
+    if (entry.compare(id, Qt::CaseInsensitive) == 0)
+      return {};
+  }
+  const auto sep_dir = mods_dir / id.toStdString();
+  if (ec || !std::filesystem::create_directory(sep_dir, ec))
     return {};
 
   // MO2 writes separator metadata into the mod folder's meta.ini; the only
@@ -642,14 +664,12 @@ QString ModActions::create_separator_named(const QString &name, const QString &c
   // so no explicit name key is needed.
   if (!color.isEmpty()) {
     if (!write_separator_color_file(sep_dir, color)) {
-      if (created)
-        QDir().rmdir(QFile(sep_dir).fileName());
+      std::filesystem::remove(sep_dir, ec);
       return {};
     }
   }
 
   // Add to model
-  auto id = QString::fromStdString(folder_name);
   w_->mod_model_->add_separator(id, name, color);
   engine::Logger::instance().debug("Separator created: " + name.toStdString());
   return id;
@@ -852,7 +872,7 @@ void ModActions::apply_rename(int row, const QString &name) {
 
   if (row < 0 || row >= w_->mod_model_->mods().size())
     return;
-  const auto &entry = w_->mod_model_->mods()[row];
+  const auto entry = w_->mod_model_->mods()[row];
   if (entry.is_overwrite || entry.is_merged || entry.is_game_native) {
     revert();
     return;
@@ -863,20 +883,24 @@ void ModActions::apply_rename(int row, const QString &name) {
     return;
   }  // unchanged
 
-  // Instance-owned: the rename moves the folder under the instance mods dir
-  // (+ meta sidecar); no game dir required (Workspace-tnj).
-  if (!w_->knowledge_ || w_->current_game_id_.empty()) {
+  namespace fs = std::filesystem;
+  const auto mods_dir = w_->mods_dir_path();
+  std::error_code ec;
+  if (w_->current_instance_root_.empty() || mods_dir.empty() ||
+      !fs::is_directory(mods_dir, ec) || !w_->knowledge_ || w_->current_game_id_.empty()) {
+    QMessageBox::warning(w_, QObject::tr("Rename"),
+                         QObject::tr("The instance mods directory is unavailable."));
     revert();
     return;
   }
-
-  auto mods_subpath = w_->knowledge_->get(w_->current_game_id_, "mods_subpath", "");
+  if (!entry.is_separator && (w_->running_process_pid_ > 0 || w_->launch_prep_pending_)) {
+    QMessageBox::warning(w_, QObject::tr("Rename"),
+                         QObject::tr("Cannot rename a mod while the game is starting or running."));
+    revert();
+    return;
+  }
   auto separator_suffix =
       w_->knowledge_->get(w_->current_game_id_, "separator_suffix", "_separator");
-  if (mods_subpath.empty()) {
-    revert();
-    return;
-  }
 
   // Internal name = folder name on disk (MO2 makeInternalName): separators
   // get the suffix appended, everything else is the raw name.
@@ -909,83 +933,221 @@ void ModActions::apply_rename(int row, const QString &name) {
     }
   }
 
-  auto mods_dir       = w_->mods_dir_path();
-  const auto old_path = mods_dir / entry.id.toStdString();
-  const auto new_path = mods_dir / new_id.toStdString();
-
-  std::error_code ec;
-  if (std::filesystem::exists(new_path, ec)) {
-    QMessageBox::warning(
-        w_, QObject::tr("Rename"),
-        QObject::tr("A folder named %1 already exists in the mods directory.")
-            .arg(new_id));
+  const bool separator = entry.is_separator;
+  const auto old_id = entry.id.toStdString();
+  const auto old_path = mods_dir / old_id;
+  const auto new_path = mods_dir / internal;
+  const auto valid_leaf = [](const fs::path &leaf) {
+    return !leaf.empty() && !leaf.has_root_path() && !leaf.has_parent_path() &&
+           leaf != "." && leaf != "..";
+  };
+  if (!valid_leaf(old_id) || !valid_leaf(internal) ||
+      !fs::is_directory(fs::symlink_status(old_path, ec))) {
+    QMessageBox::warning(w_, QObject::tr("Rename"),
+                         QObject::tr("The source mod folder is unavailable or invalid."));
     revert();
     return;
   }
 
-  if (std::filesystem::exists(old_path, ec)) {
-    std::filesystem::rename(old_path, new_path, ec);
-    if (ec) {
+  using engine::profile::ModRename;
+  using engine::profile::folded_mod_id;
+  ModRename rename{old_id, internal, {}};
+  const auto old_key = folded_mod_id(old_id);
+  const auto new_key = folded_mod_id(internal);
+  bool conflict = false;
+  const auto inspect_id = [&](const std::string &id) {
+    if (id == old_id)
+      return;
+    const auto key = folded_mod_id(id);
+    if (key == new_key)
+      conflict = true;
+    if (key == old_key)
+      rename.peers.push_back(id);
+  };
+  for (const auto &mod : w_->mod_model_->mods())
+    inspect_id(mod.id.toStdString());
+  // A filtered or stale model may not include every sibling on disk.
+  bool exact_source = false;
+  for (fs::directory_iterator it(mods_dir, ec), end; !ec && it != end; it.increment(ec)) {
+    const auto id = it->path().filename().string();
+    exact_source |= id == old_id;
+    inspect_id(id);
+  }
+  auto executables = w_->right_panel_->exec_controls()->executable_entries();
+  bool reroute = false;
+  if (!separator) {
+    for (auto &exe : executables) {
+      const auto match = rename.match(exe.output_mod.toStdString());
+      if (match == ModRename::Match::Conflict)
+        conflict = true;
+      if (match == ModRename::Match::Source) {
+        exe.output_mod = new_id;
+        reroute = true;
+      }
+    }
+  }
+  for (const auto &toggle : w_->deferred_disable_queue_)
+    conflict |= rename.match(toggle.mod_id) == ModRename::Match::Conflict;
+  for (const auto &toggle : w_->pending_changes_)
+    conflict |= rename.match(toggle.mod_id.toStdString()) == ModRename::Match::Conflict;
+  if (ec || !exact_source || conflict ||
+      (w_->active_profile_ && !w_->active_profile_->can_rename_mod(rename))) {
+    QMessageBox::warning(w_, QObject::tr("Rename"),
+                         QObject::tr("Cannot uniquely identify the mod or its references."));
+    revert();
+    return;
+  }
+
+  // A case-insensitive lookup may resolve to the source directory itself.
+  // Never follow a destination symlink, including a dangling one.
+  const auto target = fs::symlink_status(new_path, ec);
+  const bool alias = fs::is_directory(target) &&
+                     entry.id.compare(new_id, Qt::CaseInsensitive) == 0 &&
+                     fs::equivalent(old_path, new_path, ec);
+  if (!alias && target.type() != fs::file_type::not_found) {
+    QMessageBox::warning(w_, QObject::tr("Rename"),
+                         QObject::tr("The destination %1 is in use or inaccessible.")
+                             .arg(new_id));
+    revert();
+    return;
+  }
+
+  const auto profiles_dir = w_->profiles_dir_path();
+  auto plan = engine::profile::prepare_mod_rename(profiles_dir, rename);
+  const auto report_failure = [&](const std::vector<std::string> &failed) {
+    QStringList names;
+    for (const auto &name : failed)
+      names << QString::fromStdString(name);
+    QMessageBox::warning(w_, QObject::tr("Rename"),
+                         QObject::tr("Cannot safely update these profiles or settings. "
+                                     "Check access and conflicting names.\n%1")
+                             .arg(names.join(", ")));
+    revert();
+  };
+  if (!plan.failed.empty()) {
+    report_failure(plan.failed);
+    return;
+  }
+  const auto settings = w_->current_instance_root_ / "instance.toml";
+  engine::profile::ModRenamePlan outputs;
+  if (!separator && !w_->launch_->prepare_output_rename(rename, outputs)) {
+    report_failure({settings.string()});
+    return;
+  }
+  if (w_->active_profile_ &&
+      !engine::profile::ProfileManager::flush_for_copy(w_->active_profile_->directory())) {
+    QMessageBox::warning(w_, QObject::tr("Rename"),
+                         QObject::tr("Cannot save pending changes to the active profile."));
+    revert();
+    return;
+  }
+
+  // A pending toggle may have replaced the active file since preflight.
+  if (w_->active_profile_) {
+    plan = engine::profile::prepare_mod_rename(profiles_dir, rename);
+    if (!plan.failed.empty()) {
+      report_failure(plan.failed);
+      return;
+    }
+  }
+  const bool settings_changed = !outputs.edits.empty();
+  for (auto &edit : outputs.edits)
+    plan.edits.push_back(std::move(edit));
+
+  const auto move_folder = [](const fs::path &from, const fs::path &to) {
+    return !engine::rename_no_replace(from, to);
+  };
+  auto source = old_path;
+  if (alias) {
+    source = mods_dir / (".gmm-rename-" +
+                         QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString());
+    if (!move_folder(old_path, source)) {
       QMessageBox::warning(w_, QObject::tr("Rename"),
-                           QObject::tr("Failed to rename mod folder."));
+                           QObject::tr("Failed to move the mod to a temporary folder."));
       revert();
       return;
     }
   }
-
-  // The folder moved, so the in-folder meta.ini moved with it - just
-  // re-stamp its [GameModManager] folder key to the new id.
-  if (!mods_dir.empty()) {
-    auto meta_path = mods_dir / new_id.toStdString() / "meta.ini";
-    if (std::filesystem::exists(meta_path, ec)) {
-      auto meta = engine::ModMeta::load(mods_dir, new_id.toStdString());
-      meta.set("GameModManager", "folder", new_id.toStdString());
-      meta.save(mods_dir, new_id.toStdString());
+  if (!move_folder(source, new_path)) {
+    if (alias && !move_folder(source, old_path)) {
+      QMessageBox::critical(w_, QObject::tr("Rename"),
+                            QObject::tr("Rename and rollback failed. Recover the mod from %1.")
+                                .arg(QString::fromStdString(source.string())));
+    } else {
+      QMessageBox::warning(w_, QObject::tr("Rename"),
+                           QObject::tr("Failed to rename mod folder."));
     }
+    revert();
+    return;
   }
 
-  // Every profile records a mod by its folder name, so the folder rename just
-  // orphaned this mod's entry in every profile but the active one: there it
-  // would silently come back as an unmanaged "new mod", losing both its load
-  // order and its enabled state (MO2 Profile::renameModInAllProfiles). The
-  // active profile is updated by the model below, so the rest are done here.
-  const auto profiles_dir = w_->profiles_dir_path();
-  if (!profiles_dir.empty()) {
-    const auto outcome = engine::profile::rename_mod_in_all_profiles(
-        profiles_dir, entry.id.toStdString(), new_id.toStdString());
-    if (outcome.rewritten > 0) {
-      engine::Logger::instance().debug("Mod rename propagated to " +
-                                       std::to_string(outcome.rewritten) +
-                                       " profile modlist file(s)");
+  const auto outcome = plan.apply();
+  if (settings_changed)
+    engine::invalidate_instance_toml_cache(settings);
+  if (!outcome.failed.empty()) {
+    auto recovery = outcome.rollback_failed;
+    auto location = new_path;
+    if (alias && move_folder(new_path, source))
+      location = source;
+    if ((alias && location == new_path) || !move_folder(location, old_path))
+      recovery.push_back(location.string());
+    if (!recovery.empty()) {
+      QStringList paths;
+      for (const auto &path : recovery)
+        paths << QString::fromStdString(path);
+      QMessageBox::critical(w_, QObject::tr("Rename"),
+                            QObject::tr("Rollback was incomplete. Check these paths "
+                                        "before launching:\n%1").arg(paths.join("\n")));
     }
-    // The rewrite is not atomic and there is no rollback - the folder is
-    // already renamed by now, so unwinding the modlists would orphan the mod
-    // everywhere instead of somewhere. A profile that kept the old name is
-    // therefore damaged, and the user is the only one who can fix or accept
-    // it, so say so plainly rather than logging a count at debug level.
-    if (!outcome.failed.empty()) {
-      QStringList failed;
-      for (const auto &name : outcome.failed)
-        failed << QString::fromStdString(name);
-      engine::Logger::instance().error("mod rename did not reach profile(s): " +
-                                       failed.join(", ").toStdString());
-      QMessageBox::warning(
-          w_, QObject::tr("Rename"),
-          QObject::tr("The mod folder was renamed, but %1 of %2 profile(s) that "
-                      "list this mod could not be updated:\n\n%3\n\nIn those "
-                      "profiles the mod now shows as missing, and it lost its "
-                      "load order and its enabled state. Re-add it there to "
-                      "restore them.")
-              .arg(QString::number(static_cast<int>(outcome.failed.size())),
-                   QString::number(
-                       static_cast<int>(outcome.rewritten + outcome.failed.size())))
-              .arg(failed.join(", ")));
+    report_failure(outcome.failed);
+    return;
+  }
+
+  if (w_->active_profile_)
+    w_->active_profile_->rename_cached_mod(rename);
+  if (settings_changed)
+    w_->launch_->load_executables();
+  if (reroute)
+    w_->launch_->publish_exec_entries(executables);
+  for (auto &toggle : w_->pending_changes_) {
+    if (rename.match(toggle.mod_id.toStdString()) == ModRename::Match::Source) {
+      toggle.mod_id = new_id;
+      if (toggle.content_dir.toStdString() == old_path.string())
+        toggle.content_dir = QString::fromStdString(new_path.string());
     }
+  }
+  for (auto &toggle : w_->deferred_disable_queue_) {
+    if (rename.match(toggle.mod_id) == ModRename::Match::Source) {
+      toggle.mod_id = internal;
+      if (toggle.content_dir == old_path.string())
+        toggle.content_dir = new_path.string();
+    }
+  }
+  if (entry.content_dir.toStdString() == old_path.string())
+    w_->mod_model_->set_content_dir(entry.id, QString::fromStdString(new_path.string()));
+
+  if (fs::exists(new_path / "meta.ini", ec)) {
+    auto meta = engine::ModMeta::load(mods_dir, internal);
+    meta.set("GameModManager", "folder", internal);
+    if (!meta.save(mods_dir, internal))
+      engine::Logger::instance().error("Failed to update renamed mod metadata: " + internal);
   }
 
   w_->mod_model_->rename_mod_in_place(row, new_id, display_name);
-  engine::Logger::instance().debug("Renamed mod: " + entry.name.toStdString() + " -> " +
-                                   display_name.toStdString());
+  engine::Logger::instance().debug("Renamed mod: " + old_id + " -> " + internal +
+                                   " in " + std::to_string(outcome.rewritten) + " profiles");
+
+  if (!separator) {
+    const auto config = engine::deploy_config_for(w_->current_instance_root_,
+                                                  w_->current_game_dir_, *w_->knowledge_,
+                                                  w_->current_game_id_);
+    if (!engine::retarget_deployed_mod(config, old_path, new_path)) {
+      QMessageBox::warning(
+          w_, QObject::tr("Rename"),
+          QObject::tr("The mod was renamed, but deployment needs reconciliation. "
+                      "Check deployed files and use Force re-deploy links before playing."));
+    }
+  }
 }
 
 void ModActions::delete_separator(int row) {
@@ -1040,28 +1202,27 @@ void ModActions::select_color_for_selected() {
   if (!color.isValid())
     return;
 
+  const QString hex = color.name(QColor::HexArgb);
   QStringList failed;
   bool saved = false;
-  const QString hex = color.name(QColor::HexArgb);
-
   for (const QString &id : ids) {
     const auto *mod = w_->mod_model_->find_mod(id);
     if (!mod || !mod->is_separator)
       continue;
     if (!write_separator_color_file(w_->mods_dir_path() / id.toStdString(), hex)) {
-      failed.append(id);
+      failed << id;
       continue;
     }
-    saved = true;
     w_->mod_model_->set_mod_color(id, color);
+    saved = true;
   }
-  if (saved)
+  if (!failed.isEmpty()) {
+    QMessageBox::warning(w_, QObject::tr("Select Color"),
+                         QObject::tr("Could not save the color for:\n\n%1")
+                             .arg(failed.join("\n")));
+  } else if (saved) {
     Settings::instance().set_previous_separator_color(color);
-  if (!failed.isEmpty())
-    QMessageBox::warning(w_, QObject::tr("Set Color"),
-                         QObject::tr("Could not save the color for these separators. "
-                                     "Check their meta.ini files and permissions:\n%1")
-                             .arg(failed.join('\n')));
+  }
 }
 
 void ModActions::reset_color_for_selected() {

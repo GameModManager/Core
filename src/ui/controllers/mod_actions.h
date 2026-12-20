@@ -7,6 +7,7 @@
 #include <QStringList>
 #include <filesystem>
 #include <functional>
+#include <utility>
 
 namespace ui {
 
@@ -42,6 +43,9 @@ public:
   // Set callbacks for cross-controller operations that remain in
   // ModListController.
   void set_sync_mod_enable_state(std::function<void(const QString &, bool)> cb);
+  void set_sync_mod_enable_batch(std::function<void(const QStringList &, bool)> cb) {
+    sync_mod_enable_batch_cb_ = std::move(cb);
+  }
   void set_refresh_data_tab(std::function<void()> cb);
   void set_apply_mod_filter(std::function<void()> cb);
   void set_to_source_row(std::function<int(const QModelIndex &)> cb);
@@ -138,7 +142,7 @@ private:
   ModStore *store_ = nullptr;
 
   // Callbacks for cross-controller operations.
-  std::function<void(const QString &, bool)> sync_mod_enable_state_cb_;
+  std::function<void(const QStringList &, bool)> sync_mod_enable_batch_cb_;
   std::function<void()> refresh_data_tab_cb_;
   std::function<void()> apply_mod_filter_cb_;
   std::function<void()> load_mods_from_game_cb_;

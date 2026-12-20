@@ -1,5 +1,6 @@
 #include "ui/controllers/mod_list_controller.h"
 #include "engine/deploy/deploy_utils.h"
+#include "engine/plugin_host/diagnostics_registry.h"
 #include "engine/plugin_host/plugin_loader.h"
 #include "engine/profile/profile_creation.h"
 #include "engine/source/nexus/auth.h"
@@ -33,7 +34,12 @@
 #include <QMessageBox>
 #include <QPalette>
 #include <QRegularExpression>
+#include <QScopedValueRollback>
 #include <QSet>
+#include <QFutureWatcher>
+#include <QPromise>
+#include <QScrollBar>
+#include <QSignalBlocker>
 #include <QTableWidget>
 #include <QTimer>
 #include <QEventLoop>
@@ -43,8 +49,7 @@
 #include <algorithm>
 #include <fstream>
 #include <iterator>
-#include <nlohmann/json.hpp>
-#include <regex>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <utility>
@@ -64,7 +69,7 @@
 #include "engine/mod/meta/categories.h"
 #include "engine/mod/meta/mod_meta.h"
 #include "engine/mod/meta/priority_store.h"
-#include "engine/mod/meta/xml_util.h"
+#include "engine/profile/safe_write_file.h"
 #include "engine/mod/overwrite/overwrite_utils.h"
 #include "engine/plugin_host/category_factory.h"
 #include "engine/plugin_host/plugin_loader.h"
@@ -84,6 +89,10 @@
 #include "ui/main_window/conflict_scan_worker.h"
 #include "ui/main_window/loot_sort_worker.h"
 #include "ui/main_window/mod_scan_worker.h"
+#include <nlohmann/json.hpp>
+#include <QPromise>
+#include <QFutureWatcher>
+#include <QSignalBlocker>
 #include "ui/main_window/plugin_db_load_worker.h"
 #include "ui/modinfo/mod_info_data.h"
 #include "ui/modinfo/mod_info_dialog.h"
@@ -110,6 +119,16 @@
 namespace ui {
 
 namespace {
+
+void apply_scanned_source(ModList *model, const QString &id,
+                          const engine::ScannedMod &mod) {
+  // External separators have the same ownership rules as ordinary mods.
+  if (!mod.content_dir.empty())
+    model->set_content_dir(id, QString::fromStdString(mod.content_dir.string()));
+  if (mod.is_mirrored || !mod.mirror_source_path.empty())
+    model->set_mirror_info(id, mod.is_mirrored, mod.mirror_source_missing,
+                           QString::fromStdString(mod.mirror_source_path));
+}
 
   // Mod row for `id` when it names a real folder-backed mod, else nullptr.
   // Shared by the plugins-tab double-click handlers (Workspace-aon) so Mod
@@ -182,25 +201,20 @@ namespace {
   // fields; instance.toml's legacy folded_separators/folded_mods/mod_parents
   // are only a one-release read-compat fallback (migrated in on load).
   struct SidecarUiState {
-    engine::ModMeta meta;  // loaded in-folder meta (empty when no file exists)
     bool has_folded = false;
     bool folded     = false;
     bool has_parent = false;
     QString parent_id;
   };
 
-  SidecarUiState load_sidecar_ui_state(const std::filesystem::path &mods_dir,
-                                       const QString &id) {
+  SidecarUiState sidecar_ui_state(const engine::ModMeta &meta) {
     SidecarUiState out;
-    if (mods_dir.empty())
-      return out;
-    out.meta = engine::ModMeta::load(mods_dir, id.toStdString());
-    for (const auto &key : out.meta.keys("GameModManager")) {
+    for (const auto &key : meta.keys("GameModManager")) {
       if (key == "folded") {
         out.has_folded = true;
-        out.folded     = out.meta.get("GameModManager", "folded") == "true";
+        out.folded     = meta.get("GameModManager", "folded") == "true";
       } else if (key == "parent_id") {
-        auto v = out.meta.get("GameModManager", "parent_id");
+        auto v = meta.get("GameModManager", "parent_id");
         if (!v.empty()) {
           out.has_parent = true;
           out.parent_id  = QString::fromStdString(v);
@@ -290,8 +304,8 @@ ModListController::ModListController(MainWindow *w, QObject *parent)
   // A debounced priority write must not be lost on quit.
   connect(qApp, &QCoreApplication::aboutToQuit, this,
           [this]() { sync_priorities_now(); });
-  mod_actions_->set_sync_mod_enable_state([this](const QString &mod_id, bool enabled) {
-    sync_mod_enable_state(mod_id, enabled);
+  mod_actions_->set_sync_mod_enable_batch([this](const QStringList &ids, bool enabled) {
+    sync_mod_enable_batch(ids, enabled);
   });
   mod_actions_->set_refresh_data_tab([this]() {
     refresh_data_tab();
@@ -453,7 +467,8 @@ void ModListController::setup_mod_list(QVBoxLayout *left_layout) {
             return;
           bool enabled =
               w_->mod_model_->data(topLeft, Qt::CheckStateRole).toInt() == Qt::Checked;
-          sync_mod_enable_state(entries[static_cast<size_t>(row)].id, enabled);
+          if (!updating_checkbox_)
+            sync_mod_enable_state(entries[static_cast<size_t>(row)].id, enabled);
 
           // Update the mod-list counter (enabled / total)
           update_mod_count_label();
@@ -617,7 +632,7 @@ void ModListController::setup_mod_list(QVBoxLayout *left_layout) {
   // Drag-and-drop archives onto the mod list to install manually
   connect(w_->mod_view_, &ModView::files_dropped, this,
           [this](const QStringList &paths) {
-            import_archives(paths);
+            w_->route_dropped_files(paths);
           });
 
   // Drag-and-drop files/folders out of the Overwrite info dialog onto a mod
@@ -966,6 +981,8 @@ void ModListController::switch_profile(const QString &profile) {
   // it to the game INI is a deploy concern outside this ticket.
   callbacks.set_archive_invalidation = {};
 
+  // Invalidate before the switcher can replace the live plugin order.
+  ++plugin_generation_;
   auto result = engine::profile::switch_profile(profiles_dir, profile.toStdString(),
                                                 w_->active_profile_.get(), state,
                                                 &w_->plugins_db_, callbacks);
@@ -1205,41 +1222,48 @@ void ModListController::set_mod_version(const QString &mod_id, const QString &ve
 }
 
 void ModListController::sync_mod_enable_state(const QString &mod_id, bool enabled) {
-  if (w_->loading_)
-    return;
-  if (!w_->knowledge_ || w_->current_game_id_.empty() || w_->current_game_dir_.empty())
+  sync_mod_enable_batch({mod_id}, enabled);
+}
+
+void ModListController::sync_mod_enable_batch(const QStringList &ids, bool enabled) {
+  if (w_->loading_ || !w_->knowledge_ || w_->current_game_id_.empty() ||
+      w_->current_game_dir_.empty())
     return;
 
-  // Separators don't have enable/disable on disk. Same pass captures the
-  // row's content_dir: the sentinel has to be written next to the real
-  // source, not into the instance stub/backup (Workspace-8tqw).
-  QString row_content_dir;
-  for (const auto &m : w_->mod_model_->mods()) {
-    if (m.id != mod_id)
-      continue;
-    if (m.is_separator)
-      return;
-    row_content_dir = m.content_dir;
-    break;
-  }
-
-  // Game is running - queue the change instead of writing to disk
   if (w_->running_process_pid_ > 0) {
-    // Remove any existing pending toggle for w_ mod (latest wins)
-    auto it = std::remove_if(w_->pending_changes_.begin(), w_->pending_changes_.end(),
-                             [&](const PendingToggle &pt) {
-                               return pt.mod_id == mod_id;
-                             });
-    w_->pending_changes_.erase(it, w_->pending_changes_.end());
-    w_->pending_changes_.push_back({mod_id, enabled, row_content_dir});
+    // Replace earlier requests for these IDs in one pass, latest state wins.
+    const QSet<QString> changed(ids.cbegin(), ids.cend());
+    auto &pending = w_->pending_changes_;
+    pending.erase(std::remove_if(pending.begin(), pending.end(),
+                                 [&](const PendingToggle &pt) {
+                                   return changed.contains(pt.mod_id);
+                                 }),
+                  pending.end());
+    for (const auto &id : ids) {
+      const int row = w_->mod_model_->row_of(id);
+      if (row < 0)
+        continue;
+      const auto &m = w_->mod_model_->mods()[row];
+      if (!m.is_separator && !is_phantom_row(m))
+        pending.push_back({id, enabled, m.content_dir});
+    }
     w_->queue_->update_queue_label();
-    engine::Logger::instance().debug(
-        "Queued toggle for " + mod_id.toStdString() + " -> " +
-        (enabled ? "enabled" : "disabled") + " (" +
-        std::to_string(w_->pending_changes_.size()) + " pending)");
     return;
   }
 
+  for (const auto &id : ids) {
+    const int row = w_->mod_model_->row_of(id);
+    if (row < 0)
+      continue;
+    const auto &m = w_->mod_model_->mods()[row];
+    if (!m.is_separator && !is_phantom_row(m))
+      apply_mod_enable_state(id, enabled, m.content_dir,
+                             installing_mod_id_ == id ? install_previous_enabled_ : !enabled);
+  }
+}
+
+void ModListController::apply_mod_enable_state(const QString &mod_id, bool enabled,
+                                                QString row_content_dir, bool previous_enabled) {
   // Delayed disable capability (plugin-declared hook, e.g. Isaac's Direct
   // deploy mode): skip the immediate on-disk sentinel write. The toggle is
   // recorded in the deferred queue (latest-wins per mod_id) and applied at the
@@ -1284,44 +1308,31 @@ void ModListController::sync_mod_enable_state(const QString &mod_id, bool enable
   auto mod_folder = w_->resolve_mod_folder(mod_id.toStdString(), mods_subpath,
                                            row_content_dir.toStdString());
 
-  if (enabled) {
-    // enable_mod reports false when the sentinel was already absent, which is
-    // the state the toggle asked for, not a failure - it leaves the reason
-    // empty, and an empty reason clears the badge.
-    std::string reason;
-    if (!engine::ModScanner::enable_mod(*w_->knowledge_, w_->current_game_id_,
-                                        mod_folder, &reason)) {
-      if (reason.empty())
-        engine::Logger::instance().debug("Toggle: '" + mod_id.toStdString() +
-                                         "' had no sentinel to remove in " +
-                                         mod_folder.string());
-      else
-        engine::Logger::instance().warn("Toggle: " + reason);
-    }
-  } else {
-    std::string reason;
-    if (!engine::ModScanner::disable_mod(*w_->knowledge_, w_->current_game_id_,
-                                         mod_folder, &reason)) {
-      // A sentinel that fails to write leaves the row reading disabled while
-      // the mod stays active on disk - a toggle that silently did nothing. For a
-      // game that reads its own sentinel out of the mod folder (Isaac) that is
-      // a lie the user would otherwise act on, so the row is flagged with the
-      // reason rather than the result being dropped. A game with no declared
-      // mechanism only consults the sentinel at deploy time, so there is
-      // nothing for the row to contradict - the log keeps the reason, the row
-      // does not claim one.
-      engine::Logger::instance().warn(
-          "Toggle: " +
-          (reason.empty() ? std::string("could not write the sentinel") : reason) +
-          " for '" + mod_id.toStdString() + "' - the mod is still active on disk");
-      w_->mod_model_->set_toggle_error(
-          mod_id, ui::toggle_badge_reason(engine::game_native_disable_for(
-                                              *w_->knowledge_, w_->current_game_id_),
-                                          reason));
-    } else {
-      w_->mod_model_->set_toggle_error(mod_id, QString());
-    }
+  std::string reason;
+  const bool changed =
+      enabled ? engine::ModScanner::enable_mod(*w_->knowledge_, w_->current_game_id_,
+                                               mod_folder, &reason)
+              : engine::ModScanner::disable_mod(*w_->knowledge_, w_->current_game_id_,
+                                                mod_folder, &reason);
+  // A missing marker already satisfies an enable request.
+  if (!changed && (!enabled || !reason.empty())) {
+    if (reason.empty())
+      reason = "could not write the sentinel";
+    engine::Logger::instance().warn("Toggle: " + mod_id.toStdString() + ": " + reason);
+    if (w_->status_bar_)
+      w_->status_bar_->set_status(tr("Could not change %1: %2")
+                                      .arg(mod_id, QString::fromStdString(reason)));
+
+    // A fresh profile entry starts disabled regardless of the marker. Restore
+    // the scanned state there too. Ordinary toggles leave the profile alone.
+    if (installing_mod_id_ == mod_id && w_->active_profile_)
+      w_->active_profile_->set_mod_enabled(mod_id.toStdString(), previous_enabled);
+    QScopedValueRollback<bool> guard(updating_checkbox_, true);
+    w_->mod_model_->set_mod_enabled(mod_id, previous_enabled);
+    w_->mod_model_->set_toggle_error(mod_id, QString::fromStdString(reason));
+    return;
   }
+  w_->mod_model_->set_toggle_error(mod_id, QString());
 
   // Persist the toggle to the active profile's modlist.txt (the per-profile
   // source of truth for enabled state; the disable.it write above is the
@@ -1358,8 +1369,8 @@ struct ModListController::PriorityJob {
     std::filesystem::path folder;
     int target = 0;
   };
-  std::filesystem::path mods_dir;
-  std::string game_id;
+  ScanTarget owner;
+  quint64 generation = 0;
   const engine::GameKnowledge *knowledge = nullptr;
   std::vector<std::pair<std::string, int>> all;  // every persistable row -> its index
   std::vector<std::pair<QString, bool>> dirty;   // (id, fires kModMoved)
@@ -1370,7 +1381,7 @@ struct ModListController::PriorityJob {
   std::vector<std::string> warnings;
 
   void run() {
-    const auto old_store = engine::PriorityStore::load(mods_dir);
+    const auto old_store = engine::PriorityStore::load(owner.mods);
     for (const auto &[id, notify] : dirty) {
       const std::string sid = id.toStdString();
       const auto t          = target.find(sid);
@@ -1380,10 +1391,10 @@ struct ModListController::PriorityJob {
       if (old_p >= 0 && old_p != t->second)
         moved.push_back({id, old_p, t->second});
     }
-    store_ok = engine::PriorityStore::save(mods_dir, all);
+    store_ok = engine::PriorityStore::save(owner.mods, all);
     for (const auto &n : native) {
       if (knowledge &&
-          !engine::ModScanner::set_priority(*knowledge, game_id, n.folder, n.target)) {
+          !engine::ModScanner::set_priority(*knowledge, owner.game, n.folder, n.target)) {
         warnings.push_back("Sort order not written for '" + n.id + "' in " +
                            n.folder.string());
       }
@@ -1437,10 +1448,10 @@ void ModListController::start_priority_flush() {
   if (dirty.isEmpty())
     return;
 
-  auto job       = std::make_shared<PriorityJob>();
-  job->mods_dir  = w_->mods_dir_path();
-  job->game_id   = w_->current_game_id_;
-  job->knowledge = &*w_->knowledge_;
+  auto job        = std::make_shared<PriorityJob>();
+  job->owner      = scan_target();
+  job->generation = w_->mod_scan_generation_;
+  job->knowledge  = &*w_->knowledge_;
   const auto mods_subpath = w_->knowledge_->get(w_->current_game_id_, "mods_subpath", "");
   const auto metadata_file =
       w_->knowledge_->get(w_->current_game_id_, "metadata_file", "meta.ini");
@@ -1468,7 +1479,7 @@ void ModListController::start_priority_flush() {
                                                     mod.content_dir.toStdString()),
                              i});
   }
-  if (job->mods_dir.empty() || job->all.empty())
+  if (job->owner.mods.empty() || job->all.empty())
     return;
 
   priority_flush_running_ = true;
@@ -1488,15 +1499,34 @@ void ModListController::finish_priority_flush(std::shared_ptr<PriorityJob> job) 
   priority_flush_running_ = false;
   for (const auto &w : job->warnings)
     engine::Logger::instance().warn(w);
+  const auto current = [&] {
+    return job->generation == w_->mod_scan_generation_ && job->owner == scan_target();
+  };
+  if (!job->store_ok)
+    engine::Logger::instance().warn(
+        "Load order could not be written to " +
+        engine::PriorityStore::file_for(job->owner.mods).string());
+  if (!current()) {
+    // A new instance's debounce timer may have fired while this job ran.
+    if (!w_->mod_model_->dirty_priority_ids().isEmpty())
+      sync_priorities();
+    return;
+  }
   if (!job->store_ok) {
-    engine::Logger::instance().warn("Load order could not be written to " +
-                                    engine::PriorityStore::file_for(job->mods_dir).string());
     for (const auto &d : job->dirty)
       w_->mod_model_->mark_priority_dirty(d.first);
+    return;  // Retry on the next change or blocking flush, never signal success.
+  }
+  if (legacy_order_pending_ && !w_->loading_ &&
+      w_->mod_model_->dirty_priority_ids().isEmpty()) {
+    legacy_order_pending_ = false;
+    save_order();
   }
   // P1.3 event bus: mirror MO2 onModMoved - fired only for real moves, on the
   // UI thread, after the priority persisted.
   for (const auto &m : job->moved) {
+    if (!current())  // A previous event handler may have switched instances.
+      break;
     engine::EventBus::instance().dispatch(
         engine::events::kModMoved, engine::json_obj({
                                        {"mod", m.id.toStdString()},
@@ -1534,19 +1564,8 @@ void ModListController::sort_mods() {
     info.folder_name  = mod.id.toStdString();
     info.display_name = mod.name.toStdString();
 
-    // Extract workshop ID from folder name
-    auto workshop_pattern =
-        w_->knowledge_->get(w_->current_game_id_, "workshop_id_pattern", "");
-    if (!workshop_pattern.empty()) {
-      try {
-        std::regex re(workshop_pattern);
-        std::smatch m;
-        if (std::regex_search(info.folder_name, m, re)) {
-          info.workshop_id = std::stoll(m[1].str());
-        }
-      } catch (...) {
-      }
-    }
+    info.workshop_id = engine::ModScanner::workshop_id(
+        *w_->knowledge_, w_->current_game_id_, info.folder_name);
 
     mod_infos.push_back(info);
   }
@@ -1674,17 +1693,18 @@ void ModListController::load_mods_from_game() {
   // the generation so its result is dropped when it lands. The scan itself
   // runs on ModScanThread - the main thread does no directory walking here
   // (P8.2, THREADING.md §3.5/§3.6).
+  scan_ticket_.reset();
+  refresh_ticket_.reset();
   w_->mod_scan_generation_ = w_->mod_scan_generation_ + 1;
 
-  // The same for an in-flight source update sweep: its verdicts describe the
-  // PREVIOUS game's mods, so drop them when they land rather than badge the
-  // new game's list with another instance's answer. The status-bar notice goes
-  // with them - "12 mods have updates" from a different game is worse than no
-  // notice at all. source_update_running_ is deliberately NOT cleared here: the
-  // worker thread really is busy, and the flag is cleared when its (dropped)
-  // result lands.
-  w_->source_update_generation_ = w_->source_update_generation_ + 1;
-  if (w_->status_bar_ && !w_->source_update_running_)
+  // A refresh can race a sweep's metadata writes. Keep its completion
+  // (including the metadata reread) unless the actual target changed.
+  const auto target = scan_target();
+  if (sweep_target_ != target)
+    sweep_refresh_pending_ = false;
+  if (w_->source_update_running_ && sweep_target_ != target)
+    ++w_->source_update_generation_;
+  if (w_->status_bar_ && (!w_->source_update_running_ || sweep_target_ != target))
     w_->status_bar_->set_update_notice(QString());
 
   ui::ModScanRequest request = build_mod_scan_request();
@@ -1694,6 +1714,10 @@ void ModListController::load_mods_from_game() {
             &ModListController::on_mod_scan_finished, Qt::UniqueConnection);
   }
   w_->mod_scan_thread_->start(std::move(request), w_->mod_scan_generation_);
+}
+
+ModListController::ScanTarget ModListController::scan_target() const {
+  return {w_->current_instance_root_, w_->current_game_id_, w_->mods_dir_path()};
 }
 
 ui::ModScanRequest ModListController::build_mod_scan_request() {
@@ -1812,18 +1836,21 @@ void ModListController::check_mod_updates(bool force) {
   const QString domain = current_nexus_domain();
   if (domain.isEmpty()) {
     request.skipped.push_back("Nexus: this game is not registered with Nexus Mods");
-  } else if (!engine::Source::Nexus::Auth::instance().has_api_key()) {
-    request.skipped.push_back("Nexus: no API key is configured - add one in "
-                              "Settings > Nexus");
   } else {
-    // Read the key ONCE here and hand the worker a copy. The worker never
-    // reaches the keyring, and the string exists off the GUI thread only
-    // inside this request snapshot.
+    // A browser session cannot authenticate the API sweep. Snapshot the
+    // actual credential once, including the case where the keyring read fails.
     ui::SourceUpdateEntry nexus;
     nexus.source_type = "nexus";
-    nexus.credential  = engine::Source::Nexus::Auth::instance().get_api_key();
-    request.entries.push_back(std::move(nexus));
-    request.game_domain = domain.toStdString();
+    auto &auth = engine::Source::Nexus::Auth::instance();
+    if (auth.has_api_key())
+      nexus.credential = auth.get_api_key();
+    if (nexus.credential.empty()) {
+      request.skipped.push_back("Nexus: no API key available - a web session alone "
+                                "cannot check updates. See Settings > Nexus");
+    } else {
+      request.entries.push_back(std::move(nexus));
+      request.game_domain = domain.toStdString();
+    }
   }
 
   // Every other registered provider that can answer joins the sweep. The
@@ -1839,7 +1866,8 @@ void ModListController::check_mod_updates(bool force) {
   }
 
   w_->source_update_generation_ = w_->source_update_generation_ + 1;
-  w_->source_update_running_    = true;
+  sweep_target_ = scan_target();
+  w_->source_update_running_ = true;
   if (w_->status_bar_)
     w_->status_bar_->set_status(force ? tr("Checking every mod for updates…")
                                       : tr("Checking for updates…"));
@@ -1857,15 +1885,19 @@ void ModListController::on_source_update_finished(ui::SourceUpdateResult result,
   // The worker thread is idle again whatever the generation says - that is
   // what the flag tracks, and it has to be cleared even for a dropped result
   // or the action would refuse forever.
+  const bool changed_target =
+      w_->source_update_running_ && sweep_target_ != scan_target();
   w_->source_update_running_ = false;
-  if (generation != w_->source_update_generation_)
+  if (generation != w_->source_update_generation_ || changed_target)
     return;  // a game switch superseded it; its verdict is about another game
 
   // The sweeps wrote newestversion / update_available / ignoredversion into
   // each mod's meta.ini, so re-reading the metas is what turns those into
   // badges. Read-only from here: load_meta_for_mods() spends no request and
   // decides no update of its own.
-  load_meta_for_mods();
+  sweep_refresh_pending_ = w_->loading_;
+  if (!sweep_refresh_pending_)
+    load_meta_for_mods();
 
   if (!w_->status_bar_)
     return;
@@ -1899,18 +1931,6 @@ void ModListController::on_source_update_finished(ui::SourceUpdateResult result,
     checked += static_cast<int>(outcome.report.total);
   }
 
-  if (failures > 0) {
-    QString message = first_bad;
-    if (failures > 1)
-      message += tr(" (+%1 more source(s) failed)").arg(failures - 1);
-    bar->set_update_notice(message, true);
-    return;
-  }
-  if (!first_partial.isEmpty()) {
-    bar->set_update_notice(first_partial, true);
-    return;
-  }
-
   // Skip notes: sources that could not be asked. They never stand alone as an
   // error - the sweep may still have checked other sources successfully.
   QString notes;
@@ -1920,18 +1940,32 @@ void ModListController::on_source_update_finished(ui::SourceUpdateResult result,
     notes += QString::fromStdString(note);
   }
 
-  if (updates > 0) {
-    QString message = tr("%n mod(s) have an update available", nullptr, updates);
+  const auto show_result = [&](QString message, bool warning) {
     if (!notes.isEmpty())
       message += tr(" (") + notes + tr(")");
-    bar->set_update_notice(message, false);
+    bar->set_update_notice(message, warning);
+  };
+
+  if (failures > 0) {
+    QString message = first_bad;
+    if (failures > 1)
+      message += tr(" (+%1 more source(s) failed)").arg(failures - 1);
+    show_result(message, true);
+    return;
+  }
+  if (!first_partial.isEmpty()) {
+    show_result(first_partial, true);
+    return;
+  }
+
+  if (updates > 0) {
+    QString message = tr("%n mod(s) have an update available", nullptr, updates);
+    show_result(message, false);
     return;
   }
   if (checked > 0) {
     QString message = tr("All %1 mods are up to date").arg(QString::number(checked));
-    if (!notes.isEmpty())
-      message += tr(" (") + notes + tr(")");
-    bar->set_update_notice(message, false);
+    show_result(message, false);
     return;
   }
   // Nothing checked anywhere: the skip notes are the whole answer.
@@ -1946,11 +1980,36 @@ void ModListController::on_source_update_finished(ui::SourceUpdateResult result,
 void ModListController::set_mod_update_ignored(const QString &mod_id, bool ignore) {
   auto *bar = w_->status_bar_;
 
-  // The engine refuses when there is no known newest version: there would be
-  // nothing to record, and an empty ignore suppresses nothing while looking
-  // exactly like a working control. So say why instead of going quiet.
-  if (!engine::Source::Nexus::UpdateCheck::set_ignored_version(
-          w_->mods_dir_path(), mod_id.toStdString(), ignore)) {
+  const auto *entry = openable_mod_row(w_->mod_model_, mod_id);
+  if (!entry)
+    return;
+  const auto row   = *entry;
+  const auto files = engine::ManagerMetadata::resolve(
+      w_->mods_dir_path(), w_->current_instance_root_, mod_id.toStdString(),
+      row.content_dir.toStdString());
+  auto save = [&]() {
+    if (files.target.empty())
+      return false;
+    engine::ModMeta meta;
+    if (!files.read(meta))
+      return false;
+    if (files.target == w_->mods_dir_path() / mod_id.toStdString() / "meta.ini")
+      return engine::Source::Nexus::UpdateCheck::set_ignored_version(
+          w_->mods_dir_path(), mod_id.toStdString(), ignore);
+    if (ignore) {
+      auto newest = meta.get("General", "newestversion");
+      if (newest.empty())
+        newest = meta.get("General", "newestVersion");
+      if (newest.empty())
+        return false;
+      meta.set("General", "ignoredVersion", newest);
+    } else {
+      meta.unset("General", "ignoredVersion");
+    }
+    meta.unset("General", "ignoredversion");
+    return files.save(meta);
+  };
+  if (!save()) {
     if (bar)
       bar->set_status(ignore
                           ? tr("This mod has no known newest version yet, so there "
@@ -1959,9 +2018,10 @@ void ModListController::set_mod_update_ignored(const QString &mod_id, bool ignor
     return;
   }
 
-  // Re-read the metas rather than poking the row: the verdict and the ignore
-  // both live in meta.ini, so this is the same path a finished sweep takes and
-  // the two can never drift. Local reads only - no request is spent.
+  // The gesture takes effect immediately. Reconcile a newer sweep from disk
+  // on the worker without blocking the menu on a full metadata pass.
+  w_->mod_model_->set_update_state(mod_id, row.update_available, row.newest_version,
+                                   ignore ? row.newest_version : QString{});
   load_meta_for_mods();
 
   if (bar)
@@ -1969,6 +2029,336 @@ void ModListController::set_mod_update_ignored(const QString &mod_id, bool ignor
                                 "one appears")
                            : tr("Stopped ignoring updates for this mod"));
 }
+
+struct ModListController::MetadataBatch {
+  ModScanResult result;
+  QHash<QString, ModEntry> rows;
+  QHash<QString, SidecarUiState> states;
+  engine::PriorityStore priorities;
+
+  int priority(const QString &id) const {
+    const auto it = rows.constFind(id);
+    return priorities.get(id.toStdString(), it == rows.cend() ? -1 : it->priority);
+  }
+
+  void read(const ModScanRequest &request, const std::weak_ptr<int> &ticket,
+            bool scan) {
+    if (request.mods_dir.empty())
+      return;
+    engine::Categories cats;
+    if (!request.instance_root.empty())
+      cats = engine::Categories::load(request.instance_root);
+    if (scan)
+      priorities = engine::PriorityStore::load(request.mods_dir);
+    for (auto &mod : result.scanned) {
+      if (ticket.expired())
+        return;
+      const auto &folder_name = mod.folder_name;
+      ModEntry row;
+      row.id = QString::fromStdString(folder_name);
+      if (mod.is_game_native || mod.is_overwrite || is_phantom_row(row) ||
+          folder_name.empty() || folder_name == "MERGED")
+        continue;
+      if (mod.is_separator) {
+        engine::ModMeta separator;
+        const auto files = engine::ManagerMetadata::resolve(
+            request.mods_dir, request.instance_root, folder_name, mod.content_dir);
+        if (!files.read(separator))
+          continue;
+        row.priority = separator.priority();
+        states.insert(row.id, sidecar_ui_state(separator));
+        rows.insert(row.id, row);
+        continue;
+      }
+      const auto files = engine::ManagerMetadata::resolve(
+          request.mods_dir, request.instance_root, folder_name, mod.content_dir);
+      engine::ModMeta meta;
+      std::string original;
+      if (!files.read(meta, &original))
+        continue;
+      const bool have_source = !original.empty();
+      if (meta.get("General", "validated") == "true") {
+        mod.validated    = true;
+        mod.no_metadata  = false;
+        mod.invalid_data = false;
+      }
+      // A folder name (even a numeric workshop suffix) is not evidence of
+      // ownership. Only enrich recognized records or native game metadata.
+      const bool recognized = meta.has_section("General") ||
+                              meta.has_section("GameModManager") || meta.is_mirrored();
+      const bool native =
+          mod.has_native_name || (!mod.content_dir.empty() && !mod.no_metadata &&
+                                  !mod.raw_name.empty() && mod.raw_name != folder_name);
+      bool dirty = false;
+      if (scan && (recognized || (native && !have_source))) {
+        const auto workshop =
+            mod.workshop_id > 0 ? std::to_string(mod.workshop_id) : std::string{};
+        if (!have_source) {
+          meta = engine::ModMeta::from_default(
+              folder_name, workshop.empty() ? "manual" : "steam", workshop);
+          if (!workshop.empty())
+            meta.set("SteamWorkshop", "workshop_id", workshop);
+          dirty = true;
+        }
+        if (native) {
+          if (!mod.version.empty() && meta.get("General", "version").empty()) {
+            meta.set("General", "version", mod.version);
+            dirty = true;
+          }
+          if (meta.get("General", "name").empty()) {
+            meta.set("General", "name", mod.raw_name);
+            dirty = true;
+          }
+          if (!mod.xml_tags_csv.empty() && meta.get("SteamWorkshop", "tags").empty()) {
+            meta.set("SteamWorkshop", "tags", mod.xml_tags_csv);
+            dirty = true;
+          }
+        }
+        const int mv = meta.meta_version();
+        if (mv < engine::ModMeta::CURRENT_META_VERSION) {
+          if (mv < 1 && !workshop.empty()) {
+            if (meta.get("SteamWorkshop", "workshop_id").empty())
+              meta.set("SteamWorkshop", "workshop_id", workshop);
+            if (meta.source_type().empty() && meta.source_id().empty()) {
+              meta.set("GameModManager", "source_type", "steam");
+              meta.set("GameModManager", "source_id",
+                       meta.get("SteamWorkshop", "workshop_id"));
+            }
+          }
+          meta.set_meta_version(engine::ModMeta::CURRENT_META_VERSION);
+          dirty = true;
+        }
+        // Lazy migration for the qvi6 fix: older installs stamped
+        // [GameModManager]source_type="modl" (modl was misregistered as a
+        // source). Re-derive the real source from the [Modl] file_url's host
+        // and stamp the right type, so the Source tab + icon + panel light
+        // up correctly. A no-op for any mod that has already been migrated
+        // (source_type != "modl").
+        //
+        // Known ceiling: mod.pub sometimes fronts downloads on a CDN
+        // (e.g. cdn.mod.pub, third-party mirrors). In that case
+        // extract_mod_id returns empty because file_url is a direct
+        // download, not a page URL - we cannot synthesize a valid
+        // [ModPub] section, so we downgrade to "manual" and the user
+        // can attach the source manually via the Add Source dialog.
+        if (meta.source_type() == "modl" && meta.has_section("Modl")) {
+          const std::string file_url = meta.get("Modl", "file_url");
+          const auto derived =
+              engine::Uri::Router::derive_source_from_direct_url(file_url);
+          if (derived.source_type == "modpub") {
+            // Commit "modpub" if we can extract a numeric mod id. The
+            // [ModPub] section is only seeded when absent - existing keys
+            // (from a manually-attached section or a previous qnmf run) are
+            // left alone. source_type is updated regardless so a stale
+            // "modl" never leaves the mod orphaned on the manual fallback.
+            const std::string mid =
+                engine::Source::ModPub::Provider::extract_mod_id(file_url);
+            if (mid.empty()) {
+              // CDN-fronted mod.pub download: file_url is not a page URL,
+              // we cannot extract the mod id. Downgrade to manual so
+              // source_info_for / FetchStage do not try to dispatch
+              // through a half-formed ModPub section.
+              meta.set("GameModManager", "source_type", "manual");
+              dirty = true;
+            } else {
+              meta.set("GameModManager", "source_type", "modpub");
+              if (!meta.has_section("ModPub")) {
+                meta.set("ModPub", "mod_id", mid);
+                if (!derived.page_url.empty())
+                  meta.set("ModPub", "page_url", derived.page_url);
+              }
+              dirty = true;
+            }
+          } else {
+            // No recognized host - downgrade to manual.
+            meta.set("GameModManager", "source_type", "manual");
+            dirty = true;
+          }
+        }
+
+        // "direct" was the modl transport provider, registered as a source only
+        // so a Source::Registry lookup would succeed. It never carried provenance
+        // - the host it came from was never attributable - so a mod stamped with
+        // it is exactly what "manual" means. Rewrite in place; there is no
+        // provider section to re-derive, because a direct-URL install never
+        // wrote one.
+        if (meta.source_type() == "direct") {
+          meta.set("GameModManager", "source_type", "manual");
+          dirty = true;
+        }
+      }
+      const auto st       = meta.source_type();
+      row.priority        = meta.priority();
+      row.source_type     = QString::fromStdString(st);
+      row.source_id       = QString::fromStdString(meta.source_id());
+      row.source_page_url = QString::fromStdString(meta.source_page_url());
+      if (st == "nexus" || st == "loverslab" || st == "modpub") {
+        auto newest = meta.get("General", "newestversion");
+        if (newest.empty())
+          newest = meta.get("General", "newestVersion");
+        row.newest_version = QString::fromStdString(newest);
+        row.update_available =
+            meta.get("General", st == "nexus" ? "nexus_update" : "update_available") ==
+            "true";
+        row.ignored_version = QString::fromStdString(
+            engine::Source::Nexus::UpdateCheck::read_ignored_version(meta));
+      }
+      const auto folder = files.source.parent_path() == request.mods_dir / folder_name
+                              ? request.mods_dir / folder_name
+                              : mod.content_dir;
+      row.is_git        = engine::Git::is_repository(folder);
+      if (row.is_git) {
+        const auto live    = engine::Git::remote_url(folder);
+        row.git_remote_url = QString::fromStdString(
+            live.empty() ? engine::Git::display_url(meta.git_remote_url()) : live);
+      }
+      // Category column: same resolution as the Categories tab - [General]
+      // "category" CSV primary first, else the Nexus category mapping. Both
+      // names come from the per-instance category DB.
+      QString category_name;
+      const auto csv   = QString::fromStdString(meta.get("General", "category"));
+      int primary      = 0;
+      const auto parts = csv.split(QLatin1Char(','), Qt::SkipEmptyParts);
+      if (!parts.isEmpty())
+        primary = parts.first().toInt();
+      if (primary <= 0) {
+        const int nexus_id =
+            QString::fromStdString(meta.get("Nexusmods", "nexuscategory")).toInt();
+        if (nexus_id > 0) {
+          if (const auto *cat = cats.category_for_nexus(nexus_id))
+            primary = cat->id;
+        }
+      }
+      if (primary > 0) {
+        if (const auto *cat = cats.find(primary))
+          category_name = QString::fromStdString(cat->name);
+      }
+
+      // Category ids for the filter panel: the full [General] "category" CSV
+      // (primary first). The Nexus fallback (no CSV) contributes the mapped
+      // internal id so the panel can filter those mods too.
+      QVector<int> category_ids;
+      for (const auto &p : parts) {
+        bool ok       = false;
+        const int cid = p.toInt(&ok);
+        if (ok && cid > 0)
+          category_ids.append(cid);
+      }
+      if (category_ids.isEmpty() && primary > 0)
+        category_ids.append(primary);
+
+      if (category_ids.isEmpty() && (csv.isEmpty() || csv == "0")) {
+        const auto tags   = meta.get("SteamWorkshop", "tags");
+        const auto mapped = tags.empty()
+                                ? mod.category_ids
+                                : engine::ModScanner::workshop_categories(
+                                      request.knowledge, request.game_id, tags);
+        QStringList ids;
+        for (int id : mapped) {
+          category_ids.append(id);
+          ids.append(QString::number(id));
+        }
+        if (!ids.isEmpty() && scan && (recognized || (native && !have_source))) {
+          meta.set("General", "category", ids.join(',').toStdString());
+          dirty = true;
+        }
+      }
+      row.category_ids = category_ids;
+      for (int cid : category_ids) {
+        if (const auto *cat = cats.find(cid))
+          row.category_names << QString::fromStdString(cat->name);
+      }
+      row.category = category_name;
+      if (row.category.isEmpty() && !row.category_names.isEmpty())
+        row.category = row.category_names.first();
+      row.separator_id = QString::fromStdString(meta.separator_id());
+      rows.insert(row.id, row);
+
+      if (scan)
+        states.insert(row.id, sidecar_ui_state(meta));
+      // Drop the write if the target moved or the input changed during enrichment.
+      if (!dirty || files.target.empty() || ticket.expired())
+        continue;
+      const auto current = engine::ManagerMetadata::resolve(
+          request.mods_dir, request.instance_root, folder_name, mod.content_dir);
+      engine::ModMeta checked;
+      std::string bytes;
+      if (files.source != current.source || files.target != current.target ||
+          !current.read(checked, &bytes) || bytes != original)
+        continue;
+      if (!ticket.expired() && !current.save(meta))
+        engine::Logger::instance().warn("Could not save metadata for " + folder_name);
+    }
+  }
+
+  void apply(ModList *model, const QVector<ModEntry> *baseline = nullptr) const {
+    int first = -1, last = -1;
+    {
+      QSignalBlocker block(model);
+      const auto &mods = model->mods();
+      for (int i = 0; i < mods.size(); ++i) {
+        const auto m  = mods[i];
+        const auto it = rows.constFind(m.id);
+        if (it == rows.cend() || m.is_separator || is_phantom_row(m))
+          continue;
+        // A refresh may overlap an edit or reorder. Never roll the edited
+        // row back to a snapshot taken before the gesture.
+        if (baseline) {
+          if (i >= baseline->size())
+            continue;
+          const auto &before = baseline->at(i);
+          if (before.id != m.id || before.source_type != m.source_type ||
+              before.source_id != m.source_id ||
+              before.category_ids != m.category_ids ||
+              before.separator_id != m.separator_id ||
+              before.ignored_version != m.ignored_version ||
+              before.newest_version != m.newest_version ||
+              before.update_available != m.update_available)
+            continue;
+        }
+        const auto &r = *it;
+        // Hold the ID across setters. A shared QVector can detach on write.
+        const auto id = m.id;
+        bool changed  = false;
+        if (m.source_type != r.source_type || m.source_id != r.source_id ||
+            m.source_page_url != r.source_page_url) {
+          model->set_source_info(id, r.source_type, r.source_id, r.source_page_url);
+          changed = true;
+        }
+        if (m.is_git != r.is_git || m.git_remote_url != r.git_remote_url) {
+          model->set_git_info(id, r.is_git, r.git_remote_url);
+          changed = true;
+        }
+        if (m.update_available != r.update_available ||
+            m.newest_version != r.newest_version ||
+            m.ignored_version != r.ignored_version) {
+          model->set_update_state(id, r.update_available, r.newest_version,
+                                  r.ignored_version);
+          changed = true;
+        }
+        if (m.category != r.category || m.category_names != r.category_names ||
+            m.category_ids != r.category_ids) {
+          model->set_category(id, r.category);
+          model->set_category_names(id, r.category_names);
+          model->set_category_ids(id, r.category_ids);
+          changed = true;
+        }
+        if (!r.separator_id.isEmpty() && m.separator_id != r.separator_id) {
+          model->set_separator_id(id, r.separator_id);
+          changed = true;
+        }
+        if (changed) {
+          if (first < 0)
+            first = i;
+          last = i;
+        }
+      }
+    }
+    if (first >= 0)
+      emit model->dataChanged(model->index(first, 0),
+                              model->index(last, model->columnCount() - 1));
+  }
+};
 
 void ModListController::on_mod_scan_finished(ui::ModScanResult result,
                                              quint64 generation) {
@@ -1979,6 +2369,49 @@ void ModListController::on_mod_scan_finished(ui::ModScanResult result,
     return;
   }
 
+  const auto target = scan_target();
+  const bool same_target = displayed_target_ == target;
+  if (!result.error.empty()) {
+    // After a switch the old rows would act on the wrong instance.
+    if (!same_target && !displayed_target_.instance.empty()) {
+      w_->mod_model_->remove_all_mods();
+      displayed_target_ = {};
+    }
+    w_->loading_ = false;
+    if (std::exchange(sweep_refresh_pending_, false) && same_target)
+      load_meta_for_mods();
+    engine::Logger::instance().warn(result.error);
+    if (w_->status_bar_)
+      w_->status_bar_->set_status(tr("%1. Refresh to retry.")
+                                      .arg(QString::fromStdString(result.error)));
+    return;
+  }
+
+  queue_metadata(std::move(result), generation, true);
+}
+
+void ModListController::apply_scan(ModScanResult result, const MetadataBatch &batch) {
+  const auto target = scan_target();
+  const bool same_target = displayed_target_ == target;
+  // Capture at completion so selections made while scanning also survive.
+  auto *selection = w_->mod_view_->selectionModel();
+  QSet<QString> selected_ids;
+  QString current_id;
+  int current_column = 0;
+  if (same_target && selection) {
+    auto id_for = [this](const QModelIndex &index) -> QString {
+      const auto source =
+          w_->sort_proxy_ ? w_->sort_proxy_->mapToSource(index) : index;
+      return source.isValid() ? w_->mod_model_->mods().at(source.row()).id : QString();
+    };
+    for (const auto &index : selection->selectedRows())
+      selected_ids.insert(id_for(index));
+    if (selection->currentIndex().isValid()) {
+      current_id = id_for(selection->currentIndex());
+      current_column = selection->currentIndex().column();
+    }
+  }
+  displayed_target_ = target;
   auto &scanned = result.scanned;
 
   // Apply the per-instance column visibility (defaults on first run; Name is
@@ -2031,20 +2464,11 @@ void ModListController::on_mod_scan_finished(ui::ModScanResult result,
       if (mod.is_empty) {
         w_->mod_model_->set_empty(id, true);
       }
-      if (!mod.content_dir.empty()) {
-        w_->mod_model_->set_content_dir(
-            id, QString::fromStdString(mod.content_dir.string()));
-      }
-      // Mirror/backup state (Workspace-0pi5): badge + tooltip. The
-      // source-missing uncheck happens below, after the profile states.
-      if (mod.is_mirrored) {
-        w_->mod_model_->set_mirror_info(id, true, mod.mirror_source_missing,
-                                        QString::fromStdString(mod.mirror_source_path));
-      }
       if (!mod.enabled) {
         w_->mod_model_->toggle_mod(id);
       }
     }
+    apply_scanned_source(w_->mod_model_, id, mod);
   }
 
   // Apply the active profile's modlist.txt enabled state (the per-profile
@@ -2053,9 +2477,7 @@ void ModListController::on_mod_scan_finished(ui::ModScanResult result,
   // same enabled/disabled state regardless of which profile is active.
   apply_profile_mod_states();
 
-  // Load/create meta for each mod. (The one-time MO2 meta.ini import ran on
-  // the worker thread as part of the scan; w_ only reads sidecars.)
-  load_meta_for_mods();
+  batch.apply(w_->mod_model_);
 
   // Mirror/backup source-missing handling (Workspace-0pi5): the row stays
   // but its checkbox is turned off, so the vanished source contributes
@@ -2103,56 +2525,10 @@ void ModListController::on_mod_scan_finished(ui::ModScanResult result,
     }
   }
 
-  // Read persisted priority from meta.ini for ALL entries (including
-  // separators, Overwrite). Mods without a persisted priority (e.g. freshly
-  // installed) get the bottom of the user band - MO2's rule: a new mod gets the
-  // highest regular priority, just above the pinned Overwrite/MERGED rows.
-  // set_priority() only writes the field; load_order() applies it.
-  {
-    auto mods_dir = w_->mods_dir_path();
-    if (!mods_dir.empty()) {
-      const auto stored_priorities = engine::PriorityStore::load(mods_dir);
-      // Game-native (unmanaged) mods own the top band, but a separator
-      // may sit ABOVE it (its fold hides the native mods): that
-      // separator keeps its persisted priority and the band shifts down
-      // past it. Natives fill the remaining top slots in declared order.
-      int native_priority = 0;
-      std::set<int> sep_priorities;
-      for (const auto &m : w_->mod_model_->mods()) {
-        if (!m.is_separator)
-          continue;
-        auto sep_meta = engine::ModMeta::load(mods_dir, m.id.toStdString());
-        int sp        = stored_priorities.get(m.id.toStdString(), sep_meta.priority());
-        if (sp >= 0)
-          sep_priorities.insert(sp);
-      }
-      for (const auto &m : w_->mod_model_->mods()) {
-        if (!m.is_game_native)
-          continue;
-        while (sep_priorities.count(native_priority))
-          ++native_priority;
-        w_->mod_model_->set_priority(m.id, native_priority++);
-      }
-
-      // Non-pinned rows (natives + user mods) span priorities 0..regular-1;
-      // a user mod without a persisted priority gets the highest one - just
-      // above the pinned Overwrite/MERGED block (MO2's new-mod rule).
-      int regular_rows = 0;
-      for (const auto &m : w_->mod_model_->mods()) {
-        if (!m.is_overwrite && !m.is_merged)
-          ++regular_rows;
-      }
-      int bottom_priority = std::max(0, regular_rows - 1);
-      for (const auto &m : w_->mod_model_->mods()) {
-        if (m.is_game_native)
-          continue;
-        auto meta = engine::ModMeta::load(mods_dir, m.id.toStdString());
-        int p     = stored_priorities.get(m.id.toStdString(), meta.priority());
-        if (p < 0)
-          p = bottom_priority;
-        w_->mod_model_->set_priority(m.id, p);
-      }
-    }
+  // Snapshot ranks also cover rows without manager metadata.
+  for (const auto &m : w_->mod_model_->mods()) {
+    if (!is_phantom_row(m))
+      w_->mod_model_->set_priority(m.id, batch.priority(m.id));
   }
 
   // Ensure MERGED pseudo-mod is present (after loading scanned mods, before
@@ -2166,7 +2542,32 @@ void ModListController::on_mod_scan_finished(ui::ModScanResult result,
   w_->settings_->apply_nesting_setting();
 
   // Sort by priority to restore saved order
-  load_order();
+  restore_order(&batch);
+
+  // load_order can reset the model. Map surviving IDs only after that
+  // reset, without unfolding groups or selecting a filtered-out row.
+  if (selection && (!selected_ids.isEmpty() || !current_id.isEmpty())) {
+    QItemSelection restored;
+    QModelIndex current;
+    const auto &mods = w_->mod_model_->mods();
+    for (int row = 0; row < mods.size(); ++row) {
+      const auto &id = mods.at(row).id;
+      if (!selected_ids.contains(id) && id != current_id)
+        continue;
+      auto index = w_->mod_model_->index(row, 0);
+      if (w_->sort_proxy_)
+        index = w_->sort_proxy_->mapFromSource(index);
+      if (!index.isValid())
+        continue;
+      if (selected_ids.contains(id))
+        restored.select(index, index);
+      if (id == current_id)
+        current = index.siblingAtColumn(current_column);
+    }
+    selection->select(restored, QItemSelectionModel::ClearAndSelect |
+                                    QItemSelectionModel::Rows);
+    selection->setCurrentIndex(current, QItemSelectionModel::NoUpdate);
+  }
 
   // Persist priorities to {modname}.ini - including the ones just assigned to
   // freshly installed mods above - so the order survives restarts. This also
@@ -2184,6 +2585,10 @@ void ModListController::on_mod_scan_finished(ui::ModScanResult result,
 
   engine::Logger::instance().debug("Loaded " + std::to_string(scanned.size()) +
                                    " mods for " + w_->current_game_name_);
+
+  // A sweep may have finished after this scan read the old badges.
+  if (std::exchange(sweep_refresh_pending_, false) && sweep_target_ == target)
+    load_meta_for_mods();
 
   // Update the mod-list counter after the game switch / refresh
   update_mod_count_label();
@@ -2259,19 +2664,32 @@ void ModListController::apply_profile_mod_states() {
 }
 
 void ModListController::add_installed_mod(const std::string &folder_name) {
+  sync_installed_mod(folder_name);
+}
+
+bool ModListController::sync_installed_mod(const std::string &folder_name) {
   if (folder_name.empty())
-    return;
+    return false;
   if (!w_->knowledge_ || w_->current_game_id_.empty())
-    return;
+    return false;
 
   // Scan just the one folder the install produced - not the whole mods dir.
-  auto scanned = engine::ModScanner::scan_folder(
-      *w_->knowledge_, w_->current_game_id_, w_->mods_dir_path(), folder_name,
-      w_->current_instance_root_.empty()
-          ? std::vector<std::filesystem::path>{}
-          : std::vector<std::filesystem::path>{w_->current_instance_root_});
+  std::vector<engine::ScannedMod> scanned;
+  try {
+    scanned = engine::ModScanner::scan_folder(
+        *w_->knowledge_, w_->current_game_id_, w_->mods_dir_path(), folder_name,
+        w_->current_instance_root_.empty()
+            ? std::vector<std::filesystem::path>{}
+            : std::vector<std::filesystem::path>{w_->current_instance_root_});
+  } catch (const std::filesystem::filesystem_error &e) {
+    engine::Logger::instance().warn(e.what());
+    if (w_->status_bar_)
+      w_->status_bar_->set_status(
+          tr("Could not scan installed mod. Refresh to retry."));
+    return false;
+  }
   if (scanned.empty())
-    return;
+    return false;
 
   const auto &mod = scanned.front();
 
@@ -2303,8 +2721,11 @@ void ModListController::add_installed_mod(const std::string &folder_name) {
         w_->mod_model_->set_invalid_data(id, true);
       if (mod.no_metadata)
         w_->mod_model_->set_no_metadata(id, true);
-      if (!mod.enabled)
+      if (!mod.enabled) {
+        // Seed the scanned state without treating it as a user toggle.
+        QScopedValueRollback<bool> guard(updating_checkbox_, true);
         w_->mod_model_->toggle_mod(id);
+      }
 
       // Persist the install-time default immediately. apply_profile_mod_states()
       // appends every mod missing from modlist.txt as DISABLED, so a row that
@@ -2331,12 +2752,20 @@ void ModListController::add_installed_mod(const std::string &folder_name) {
       }
 
       const bool enable = Settings::instance().enable_mods_on_install();
-      if (mod.enabled != enable)
-        w_->mod_model_->set_mod_enabled(id, enable);
-      sync_mod_enable_state(id, enable);
+      {
+        // The synchronous checkbox handler must also roll back the new profile
+        // entry if the install default cannot be applied on disk.
+        QScopedValueRollback<QString> installing(installing_mod_id_, id);
+        QScopedValueRollback<bool> previous(install_previous_enabled_, mod.enabled);
+        if (mod.enabled != enable)
+          w_->mod_model_->set_mod_enabled(id, enable);
+        else
+          sync_mod_enable_state(id, enable);
+      }
       if (w_->active_profile_)
         w_->active_profile_->write_modlist_now();
     }
+    apply_scanned_source(w_->mod_model_, id, mod);
     // Persist the freshly assigned priority (MO2 bottom-of-band) and
     // separator ids, mirroring the full-load tail.
     sync_priorities();
@@ -2403,6 +2832,7 @@ void ModListController::add_installed_mod(const std::string &folder_name) {
       std::to_string(mod.priority) + (mod.is_separator ? " separator=true" : "") +
       (mod.enabled ? "" : " enabled=false") +
       " rows=" + std::to_string(w_->mod_model_->mods().size()));
+  return true;
 }
 
 void ModListController::focus_installed_mod(const std::string &folder_name) {
@@ -2455,441 +2885,80 @@ void ModListController::load_meta_for_mods() {
 }
 
 void ModListController::load_mod_metadata(QVector<ModEntry> mods) {
-  if (mods.isEmpty())
+  if (!w_->mod_scan_thread_ || w_->loading_ || mods.isEmpty())
     return;
-  auto mods_dir = w_->mods_dir_path();
-  if (mods_dir.empty())
-    return;
-
-  // Workshop ID pattern - used to detect Steam Workshop mods from folder names
-  auto workshop_pattern =
-      w_->knowledge_->get(w_->current_game_id_, "workshop_id_pattern", "");
-
-  // Per-instance category DB (MO2's categories.dat/nexuscatmap.dat), loaded
-  // once per call for the Category column. Same resolution the Categories tab
-  // uses: [General] category CSV primary first, else the Nexus mapping.
-  engine::Categories cats;
-  if (!w_->current_instance_root_.empty())
-    cats = engine::Categories::load(w_->current_instance_root_);
-
-  for (const auto &mod : std::as_const(mods)) {
-    if (mod.is_separator || is_phantom_row(mod))
+  // A new ticket supersedes the pending read. Keep its rows too when
+  // a dialog edit overlaps a sweep or an earlier dialog refresh.
+  if (refresh_ticket_)
+    mods = w_->mod_model_->mods();
+  ModScanResult result;
+  for (const auto &row : std::as_const(mods)) {
+    if (row.is_separator || is_phantom_row(row))
       continue;
-
-    auto folder_name = mod.id.toStdString();
-    if (folder_name.empty())
-      continue;
-
-    // Phantom-row flags cover the known pseudo rows, but never mkdir here
-    // for a folder that is not on disk: a save below would promote a stale
-    // row into a real mod on the next scan (Workspace-pmrh H2). External
-    // game-dir mods (Isaac Steam Workshop mods live ONLY in
-    // game_dir/mods/) have no instance folder - but they may carry a GMM
-    // meta.ini next to themselves (migrated there by the scan worker,
-    // Workspace-7tjz). An instance stub is never created for these rows
-    // (Workspace-pmrh H1).
-    std::error_code dir_ec;
-    const bool in_instance =
-        std::filesystem::is_directory(mods_dir / folder_name, dir_ec);
-    bool is_external = false;
-    std::filesystem::path external_meta;
-    if (!in_instance) {
-      const auto game_mods_dir = w_->current_game_mods_dir();
-      if (!game_mods_dir.empty() &&
-          std::filesystem::is_directory(game_mods_dir / folder_name, dir_ec)) {
-        is_external   = true;
-        external_meta = game_mods_dir / folder_name / "meta.ini";
-      } else {
-        continue;
-      }
-    }
-
-    // Persist back where the meta was read from. External mods save to
-    // their game-dir meta.ini (the parent folder exists - no stub
-    // mkdir); instance mods save as before.
-    auto persist_meta = [&](const engine::ModMeta &m) {
-      if (is_external)
-        return m.save_file(external_meta);
-      return m.save(mods_dir, folder_name);
-    };
-
-    // Load existing meta (or empty if no file yet)
-    auto meta = is_external ? engine::ModMeta::load_file(external_meta)
-                            : engine::ModMeta::load(mods_dir, folder_name);
-
-    // A [Mirror]-only meta (mirrored folder whose source never had a
-    // manager meta) must survive the default-meta creation below: carry
-    // the marker across so the row keeps its mirror state.
-    const bool keep_mirror             = meta.is_mirrored();
-    const std::string keep_mirror_path = meta.mirror_source_path();
-    const int64_t keep_mirror_ts       = meta.mirror_source_timestamp();
-
-    // Enrich meta.ini from metadata.xml for games that use a non-meta.ini
-    // metadata file (Isaac uses metadata.xml). The scanner already parsed
-    // display_name/version during the scan, but meta.ini may not have these
-    // fields. Read metadata.xml from content_dir and merge missing fields.
-    if (!mod.content_dir.isEmpty()) {
-      auto metadata_file_key =
-          w_->knowledge_
-              ? w_->knowledge_->get(w_->current_game_id_, "metadata_file", "")
-              : "";
-      if (!metadata_file_key.empty() && metadata_file_key != "meta.ini") {
-        auto content_dir_path = std::filesystem::path(mod.content_dir.toStdString());
-        auto metadata_path    = content_dir_path / metadata_file_key;
-        std::error_code ec;
-        if (std::filesystem::exists(metadata_path, ec)) {
-          auto content = [&]() -> std::string {
-            std::ifstream f(metadata_path);
-            if (!f)
-              return {};
-            return std::string(std::istreambuf_iterator<char>(f),
-                               std::istreambuf_iterator<char>());
-          }();
-          if (!content.empty()) {
-            bool upgraded    = false;
-            auto version_tag = w_->knowledge_->get(w_->current_game_id_,
-                                                   "metadata_version_tag", "version");
-            auto name_tag =
-                w_->knowledge_->get(w_->current_game_id_, "metadata_name_tag", "name");
-            // Merge version if missing in meta.ini
-            auto xml_ver = engine::xml_find_tag(content, version_tag);
-            if (!xml_ver.empty() && meta.get("General", "version").empty()) {
-              meta.set("General", "version", xml_ver);
-              upgraded = true;
-            }
-            // Merge display name if missing in meta.ini
-            auto xml_name = engine::xml_find_tag(content, name_tag);
-            if (!xml_name.empty() && meta.get("General", "name").empty()) {
-              meta.set("General", "name", xml_name);
-              upgraded = true;
-            }
-            if (upgraded)
-              persist_meta(meta);
-          }
-        }
-      }
-    }
-
-    if (!meta.has_section("General") && !meta.has_section("GameModManager")) {
-      // No meta file exists - create a default one (already at
-      // CURRENT_META_VERSION). Detect Steam Workshop mods from the folder
-      // name pattern so the source column shows Steam, not "manual".
-      std::string source_type = "manual";
-      std::string source_id;
-      if (!workshop_pattern.empty()) {
-        try {
-          std::regex pattern(workshop_pattern);
-          std::smatch m;
-          if (std::regex_search(folder_name, m, pattern) && m.size() > 1) {
-            source_type = "steam";
-            source_id   = m[1].str();
-          }
-        } catch (...) {
-        }
-      }
-      meta = engine::ModMeta::from_default(folder_name, source_type, source_id);
-      if (keep_mirror)
-        meta.set_mirror(keep_mirror_path, keep_mirror_ts);
-      persist_meta(meta);
-
-    } else {
-      // Existing meta - check if upgrade is needed
-      bool upgraded = false;
-      int mv        = meta.meta_version();
-
-      if (mv < engine::ModMeta::CURRENT_META_VERSION) {
-        // v0 → v1: detect Steam Workshop mods and write
-        // [SteamWorkshop]workshop_id
-        if (mv < 1 && !workshop_pattern.empty()) {
-          try {
-            std::regex pattern(workshop_pattern);
-            std::smatch m;
-            if (std::regex_search(folder_name, m, pattern) && m.size() > 1) {
-              if (meta.get("SteamWorkshop", "workshop_id").empty()) {
-                meta.set("SteamWorkshop", "workshop_id", m[1].str());
-              }
-              // Register Steam source so the source column shows Steam
-              if (meta.source_type().empty() || meta.source_type() == "manual") {
-                meta.set("GameModManager", "source_type", "steam");
-                meta.set("GameModManager", "source_id", m[1].str());
-              }
-            }
-          } catch (...) {
-          }
-        }
-
-        // Future v1 → v2 upgrades go here
-
-        meta.set_meta_version(engine::ModMeta::CURRENT_META_VERSION);
-        upgraded = true;
-      }
-
-      // Lazy migration for the qvi6 fix: older installs stamped
-      // [GameModManager]source_type="modl" (modl was misregistered as a
-      // source). Re-derive the real source from the [Modl] file_url's host
-      // and stamp the right type, so the Source tab + icon + panel light
-      // up correctly. A no-op for any mod that has already been migrated
-      // (source_type != "modl").
-      //
-      // Known ceiling: mod.pub sometimes fronts downloads on a CDN
-      // (e.g. cdn.mod.pub, third-party mirrors). In that case
-      // extract_mod_id returns empty because file_url is a direct
-      // download, not a page URL - we cannot synthesize a valid
-      // [ModPub] section, so we downgrade to "manual" and the user
-      // can attach the source manually via the Add Source dialog.
-      if (meta.source_type() == "modl" && meta.has_section("Modl")) {
-        const std::string file_url = meta.get("Modl", "file_url");
-        const auto derived =
-            engine::Uri::Router::derive_source_from_direct_url(file_url);
-        if (derived.source_type == "modpub") {
-          // Commit "modpub" if we can extract a numeric mod id. The
-          // [ModPub] section is only seeded when absent - existing keys
-          // (from a manually-attached section or a previous qnmf run) are
-          // left alone. source_type is updated regardless so a stale
-          // "modl" never leaves the mod orphaned on the manual fallback.
-          const std::string mid =
-              engine::Source::ModPub::Provider::extract_mod_id(file_url);
-          if (mid.empty()) {
-            // CDN-fronted mod.pub download: file_url is not a page URL,
-            // we cannot extract the mod id. Downgrade to manual so
-            // source_info_for / FetchStage do not try to dispatch
-            // through a half-formed ModPub section.
-            meta.set("GameModManager", "source_type", "manual");
-            upgraded = true;
-          } else {
-            meta.set("GameModManager", "source_type", "modpub");
-            if (!meta.has_section("ModPub")) {
-              meta.set("ModPub", "mod_id", mid);
-              if (!derived.page_url.empty())
-                meta.set("ModPub", "page_url", derived.page_url);
-            }
-            upgraded = true;
-          }
-        } else {
-          // No recognized host - downgrade to manual.
-          meta.set("GameModManager", "source_type", "manual");
-          upgraded = true;
-        }
-      }
-
-      // "direct" was the modl transport provider, registered as a source only
-      // so a Source::Registry lookup would succeed. It never carried provenance
-      // - the host it came from was never attributable - so a mod stamped with
-      // it is exactly what "manual" means. Rewrite in place; there is no
-      // provider section to re-derive, because a direct-URL install never
-      // wrote one.
-      if (meta.source_type() == "direct") {
-        meta.set("GameModManager", "source_type", "manual");
-        upgraded = true;
-      }
-
-      if (upgraded) {
-        persist_meta(meta);
-      }
-    }
-
-    // Update ModEntry with source info.
-    auto st  = meta.source_type();
-    auto sid = meta.source_id();
-    if (!st.empty()) {
-      w_->mod_model_->set_source_info(mod.id, QString::fromStdString(st),
-                                      QString::fromStdString(sid),
-                                      QString::fromStdString(meta.source_page_url()));
-    }
-
-    // Source update state (Workspace-sc4z, generalized). The verdict itself
-    // was written by the source's sweep into this same meta.ini, so reading
-    // it here is what makes the badge appear after a sweep without
-    // re-querying the source. Read-only on the load path: a scan must never
-    // spend a request or decide an update on its own.
-    //
-    // Nexus writes [General] nexus_update; the page-scrape sources write
-    // [General] update_available. Both mean the same thing, and both pair
-    // with [General] newestversion - the ignored version is resolved by the
-    // engine either way, so the badge cannot end up disagreeing with the
-    // sweep that produced it.
-    if (st == "nexus" || st == "loverslab" || st == "modpub") {
-      auto newest = meta.get("General", "newestversion");
-      if (newest.empty())
-        newest = meta.get("General", "newestVersion");
-      const bool available =
-          meta.get("General", st == "nexus" ? "nexus_update" : "update_available") ==
-          "true";
-      w_->mod_model_->set_update_state(
-          mod.id, available, QString::fromStdString(newest),
-          QString::fromStdString(
-              engine::Source::Nexus::UpdateCheck::read_ignored_version(meta)));
-    }
-
-    // Git provenance, independent of source_type: a Nexus mod whose folder is
-    // also a git working copy keeps its Nexus badge AND gains the git one.
-    // A .git in the mod folder is the authoritative signal; the recorded
-    // [Git] remote is used when the repo has no configured origin (or when
-    // the .git is a worktree/submodule file, whose real repo lives outside
-    // the mod and still counts as git-managed for display purposes).
-    {
-      const std::filesystem::path mod_folder =
-          is_external ? w_->current_game_mods_dir() / folder_name
-                      : mods_dir / folder_name;
-      const bool is_git = engine::Git::is_repository(mod_folder);
-      QString git_remote;
-      if (is_git) {
-        const std::string live = engine::Git::remote_url(mod_folder);
-        git_remote = live.empty() ? QString::fromStdString(meta.git_remote_url())
-                                  : QString::fromStdString(live);
-      }
-      w_->mod_model_->set_git_info(mod.id, is_git, git_remote);
-    }
-
-    // Steam Workshop tags from metadata XML: games like Isaac put
-    // <tag id="Lua"/> elements in metadata.xml. The plugin declares the
-    // element name via the metadata_tag_element hook. Extract tag names
-    // and write them as [SteamWorkshop] tags so the workshop_tag_categories
-    // mapping below can convert them to category IDs.
-    // This runs AFTER the default/upgrade block to avoid being overwritten.
-    if (meta.get("SteamWorkshop", "tags").empty() && !mod.content_dir.isEmpty()) {
-      auto metadata_file_key =
-          w_->knowledge_
-              ? w_->knowledge_->get(w_->current_game_id_, "metadata_file", "")
-              : "";
-      auto tag_elem = w_->knowledge_ ? w_->knowledge_->get(w_->current_game_id_,
-                                                           "metadata_tag_element", "")
-                                     : "";
-      if (!metadata_file_key.empty() && metadata_file_key != "meta.ini" &&
-          !tag_elem.empty()) {
-        auto content_dir_path = std::filesystem::path(mod.content_dir.toStdString());
-        auto metadata_path    = content_dir_path / metadata_file_key;
-        std::error_code ec;
-        if (std::filesystem::exists(metadata_path, ec)) {
-          auto content = [&]() -> std::string {
-            std::ifstream f(metadata_path);
-            if (!f)
-              return {};
-            return std::string(std::istreambuf_iterator<char>(f),
-                               std::istreambuf_iterator<char>());
-          }();
-          if (!content.empty()) {
-            const std::string needle = "<" + tag_elem + " id=\"";
-            std::string tags_csv;
-            auto npos = std::string::size_type(0);
-            while ((npos = content.find(needle, npos)) != std::string::npos) {
-              npos += needle.size();
-              auto end = content.find('"', npos);
-              if (end == std::string::npos)
-                break;
-              if (!tags_csv.empty())
-                tags_csv += ',';
-              tags_csv += content.substr(npos, end - npos);
-              npos = end + 1;
-            }
-            if (!tags_csv.empty()) {
-              meta.set("SteamWorkshop", "tags", tags_csv);
-              persist_meta(meta);
-            }
-          }
-        }
-      }
-    }
-
-    // Category column: same resolution as the Categories tab - [General]
-    // "category" CSV primary first, else the Nexus category mapping. Both
-    // names come from the per-instance category DB.
-    QString category_name;
-    const auto csv   = QString::fromStdString(meta.get("General", "category"));
-    int primary      = 0;
-    const auto parts = csv.split(QLatin1Char(','), Qt::SkipEmptyParts);
-    if (!parts.isEmpty())
-      primary = parts.first().toInt();
-    if (primary <= 0) {
-      const int nexus_id =
-          QString::fromStdString(meta.get("Nexusmods", "nexuscategory")).toInt();
-      if (nexus_id > 0) {
-        if (const auto *cat = cats.category_for_nexus(nexus_id))
-          primary = cat->id;
-      }
-    }
-    if (primary > 0) {
-      if (const auto *cat = cats.find(primary))
-        category_name = QString::fromStdString(cat->name);
-    }
-    if (!category_name.isEmpty())
-      w_->mod_model_->set_category(mod.id, category_name);
-
-    // Category ids for the filter panel: the full [General] "category" CSV
-    // (primary first). The Nexus fallback (no CSV) contributes the mapped
-    // internal id so the panel can filter those mods too.
-    QVector<int> category_ids;
-    for (const auto &p : parts) {
-      bool ok       = false;
-      const int cid = p.toInt(&ok);
-      if (ok && cid > 0)
-        category_ids.append(cid);
-    }
-    if (category_ids.isEmpty() && primary > 0)
-      category_ids.append(primary);
-
-    // Workshop tag → category fallback: when [General] category is empty,
-    // check [SteamWorkshop] tags and map them via the workshop_tag_categories
-    // hook. This auto-assigns categories to mods downloaded from Steam Workshop
-    // based on their declared tags.
-    if (category_ids.isEmpty()) {
-      auto tags_csv = QString::fromStdString(meta.get("SteamWorkshop", "tags"));
-      if (!tags_csv.isEmpty()) {
-        auto tag_mapping =
-            w_->knowledge_->get(w_->current_game_id_, "workshop_tag_categories", "");
-        if (!tag_mapping.empty()) {
-          auto tags = tags_csv.split(QLatin1Char(','), Qt::SkipEmptyParts);
-          try {
-            auto mapping = nlohmann::json::parse(tag_mapping);
-            if (mapping.is_object()) {
-              for (const auto &tag : tags) {
-                auto lower_tag = tag.toLower().toStdString();
-                auto it        = mapping.find(lower_tag);
-                if (it != mapping.end() && it->is_number_integer()) {
-                  int cat_id = it->get<int>();
-                  if (!category_ids.contains(cat_id))
-                    category_ids.append(cat_id);
-                }
-              }
-              // Persist mapped categories to meta.ini so future scans
-              // don't need to re-map.
-              if (!category_ids.isEmpty()) {
-                QStringList id_strs;
-                for (int cid : category_ids)
-                  id_strs << QString::number(cid);
-                meta.set("General", "category",
-                         id_strs.join(QLatin1Char(',')).toStdString());
-                persist_meta(meta);
-                if (primary <= 0 && !category_ids.isEmpty())
-                  primary = category_ids.first();
-              }
-            }
-          } catch (...) {
-          }
-        }
-      }
-    }
-
-    if (!category_ids.isEmpty())
-      w_->mod_model_->set_category_ids(mod.id, category_ids);
-
-    // Names for the Category cell tooltip, which lists every category rather
-    // than the one the column shows. Ids the category DB does not know are
-    // dropped - a nameless entry would render as an empty item.
-    QStringList category_names;
-    for (const int cid : category_ids) {
-      if (const auto *cat = cats.find(cid))
-        category_names << QString::fromStdString(cat->name);
-    }
-    if (!category_names.isEmpty())
-      w_->mod_model_->set_category_names(mod.id, category_names);
-
-    // Update ModEntry with separator info from meta.ini
-    auto sep_id = meta.separator_id();
-    if (!sep_id.empty()) {
-      w_->mod_model_->set_separator_id(mod.id, QString::fromStdString(sep_id));
-    }
+    auto &mod       = result.scanned.emplace_back();
+    mod.folder_name = row.id.toStdString();
+    mod.content_dir = row.content_dir.toStdString();
   }
+  queue_metadata(std::move(result), w_->mod_scan_generation_, false);
+}
+
+void ModListController::queue_metadata(ModScanResult result, quint64 generation,
+                                       bool scan) {
+  // Serialize with the scanner's MO2 import. Only value snapshots cross the
+  // thread boundary. A superseding request drops the last strong ticket.
+  auto &owner               = scan ? scan_ticket_ : refresh_ticket_;
+  owner                     = std::make_shared<int>(0);
+  std::weak_ptr<int> ticket = owner;
+  // Reuse the read-only request fields only. Computing a deployment ledger
+  // is unrelated to metadata and may perform additional disk reads.
+  ModScanRequest request;
+  request.mods_dir      = w_->mods_dir_path();
+  request.instance_root = w_->current_instance_root_;
+  request.game_id       = w_->current_game_id_;
+  request.knowledge     = *w_->knowledge_;
+  auto promise          = std::make_shared<QPromise<MetadataBatch>>();
+  auto *watcher         = new QFutureWatcher<MetadataBatch>(this);
+  const auto baseline   = scan ? QVector<ModEntry>{} : w_->mod_model_->mods();
+  connect(watcher, &QFutureWatcher<MetadataBatch>::finished, this,
+          [this, watcher, ticket, generation, scan, baseline] {
+            watcher->deleteLater();
+            if (ticket.expired() || generation != w_->mod_scan_generation_ ||
+                watcher->isCanceled())
+              return;
+            if (!scan)
+              refresh_ticket_.reset();
+            auto batch = watcher->future().takeResult();
+            if (!batch.result.error.empty()) {
+              if (scan)
+                on_mod_scan_finished(std::move(batch.result), generation);
+              else
+                engine::Logger::instance().warn(batch.result.error);
+              return;
+            }
+            if (scan)
+              apply_scan(std::move(batch.result), batch);
+            else
+              batch.apply(w_->mod_model_, &baseline);
+          });
+  promise->start();
+  watcher->setFuture(promise->future());
+  QMetaObject::invokeMethod(
+      w_->mod_scan_thread_->worker(),
+      [promise, request = std::move(request), result = std::move(result), ticket,
+       scan]() mutable {
+        MetadataBatch batch;
+        batch.result = std::move(result);
+        try {
+          batch.read(request, ticket, scan);
+        } catch (const std::exception &e) {
+          batch.result.error = std::string("Metadata enrichment failed: ") + e.what();
+        } catch (...) {
+          batch.result.error = "Unknown metadata enrichment failure";
+        }
+        promise->addResult(std::move(batch));
+        promise->finish();
+      },
+      Qt::QueuedConnection);
 }
 
 void ModListController::restore_mod_column_visibility() {
@@ -3306,6 +3375,69 @@ void ModListController::on_data_add_executable(const QString &file_path,
   w_->launch_->save_executables();
 }
 
+void ModListController::update_hidden_flag(const QString &id,
+                                           const std::filesystem::path &folder,
+                                           bool hid_regular_file) {
+  if (hid_regular_file) {
+    hidden_scans_.remove(id);
+    w_->mod_model_->set_hidden_files(id, true);
+    return;
+  }
+
+  auto &scan = hidden_scans_[id];
+  scan = std::make_shared<HiddenScan>(HiddenScan{w_->mod_scan_generation_});
+  std::weak_ptr<HiddenScan> token = scan;
+  QPointer<ModListController> self(this);
+  const auto target = scan_target();
+  const auto instance = folder == w_->overwrite_dir_path() || target.mods.empty()
+                            ? folder
+                            : target.mods / id.toStdString();
+  QThreadPool::globalInstance()->start([self, id, folder, instance, token, target]() {
+    // The full scan unions external content with its optional instance copy.
+    // Only a complete traversal of both can clear the badge.
+    std::optional<bool> result;
+    try {
+      bool complete = true;
+      for (const auto &root : {folder, instance}) {
+        std::error_code ec;
+        if (root == instance && instance != folder &&
+            std::filesystem::symlink_status(root, ec).type() == std::filesystem::file_type::not_found)
+          continue;
+        std::filesystem::recursive_directory_iterator it(root, ec), end;
+        for (; !ec && it != end; it.increment(ec)) {
+          if (token.expired())
+            return;
+          if (engine::is_hidden_file(it->path()) && it->is_regular_file(ec)) {
+            result = true;
+            break;
+          }
+          if (ec)
+            break;
+        }
+        if (ec)
+          complete = false;
+        if (result || instance == folder)
+          break;
+      }
+      if (!result && complete)
+        result = false;
+    } catch (const std::exception &e) {
+      engine::Logger::instance().warn(std::string("Hidden file scan failed: ") + e.what());
+    }
+    QMetaObject::invokeMethod(
+        qApp, [self, id, token, result, target]() {
+          const auto active = token.lock();
+          if (!self || !active)
+            return;
+          self->hidden_scans_.remove(id);
+          if (result && active->generation == self->w_->mod_scan_generation_ &&
+              target == self->scan_target())
+            self->w_->mod_model_->set_hidden_files(id, *result);
+        },
+        Qt::QueuedConnection);
+  });
+}
+
 ui::ModInfoData ModListController::build_mod_info_data(const ModEntry &mod) {
   ui::ModInfoData data;
   data.id                = mod.id;
@@ -3381,42 +3513,22 @@ ui::ModInfoData ModListController::build_mod_info_data(const ModEntry &mod) {
     }
   }
 
-  // Persistence: the mod's in-folder meta.ini (mods/<id>/meta.ini,
-  // MO2-compatible - the same file the rest of MainWindow reads/writes).
-  // Tabs use GMM-canonical keys ([Nexusmods] etc.); MO2 ignores the unknown
-  // sections it does not understand. External game-dir mods (Workspace-7tjz)
-  // keep their meta next to themselves in the game-mods dir; saving into
-  // the instance mods dir would mkdir a stub the next scan picks up as a
-  // real mod (Workspace-pmrh H1).
-  const auto mods_dir      = w_->mods_dir_path();
-  const auto game_mods_dir = w_->current_game_mods_dir();
-  auto external_meta_file  = [game_mods_dir](const QString &id) {
-    if (game_mods_dir.empty())
-      return std::filesystem::path{};
-    std::error_code ec;
-    const auto folder = game_mods_dir / id.toStdString();
-    if (!std::filesystem::is_directory(folder, ec))
-      return std::filesystem::path{};
-    return folder / "meta.ini";
+  const auto mods_dir = w_->mods_dir_path();
+  const auto resolve  = [mods_dir, root = w_->current_instance_root_,
+                         id      = mod.id.toStdString(),
+                         content = mod.content_dir.toStdString()] {
+    return engine::ManagerMetadata::resolve(mods_dir, root, id, content);
   };
-  data.load_meta = [mods_dir, external_meta_file, mod_id = mod.id]() {
-    auto meta = engine::ModMeta::load(mods_dir, mod_id.toStdString());
-    if (!meta.has_section("General") && !meta.has_section("GameModManager")) {
-      const auto ext = external_meta_file(mod_id);
-      if (!ext.empty())
-        meta = engine::ModMeta::load_file(ext);
-    }
+  data.load_meta = [resolve]() {
+    engine::ModMeta meta;
+    if (!resolve().read(meta))
+      return engine::ModMeta{};
     return meta;
   };
-  data.save_meta = [mods_dir, external_meta_file,
-                    mod_id = mod.id](const engine::ModMeta &meta) {
-    std::error_code ec;
-    if (!std::filesystem::is_directory(mods_dir / mod_id.toStdString(), ec)) {
-      const auto ext = external_meta_file(mod_id);
-      if (!ext.empty())
-        return meta.save_file(ext);
-    }
-    return meta.save(mods_dir, mod_id.toStdString());
+  data.save_meta = [resolve](const engine::ModMeta &meta) {
+    const auto files = resolve();
+    engine::ModMeta existing;
+    return files.read(existing) && files.save(meta);
   };
 
   // Actions wired to MainWindow.
@@ -3440,21 +3552,16 @@ ui::ModInfoData ModListController::build_mod_info_data(const ModEntry &mod) {
   data.open_url = [](const QString &url) {
     WebLink::open(url);
   };
-  data.hide_file = [this, mod_id = mod.id, mod_folder](const QString &abs, bool hide) {
+  data.hide_file = [this, mod_id = mod.id, mod_folder, target = scan_target()](
+                       const QString &abs, bool hide) {
+    if (target != scan_target())
+      return false;
     const std::filesystem::path p(abs.toStdString());
-    bool ok = hide ? engine::hide_file(p) : engine::unhide_file(p);
-    if (ok) {
-      bool has_any_hidden = false;
-      std::error_code ec;
-      for (const auto &entry :
-           std::filesystem::recursive_directory_iterator(mod_folder, ec)) {
-        if (entry.is_regular_file() && engine::is_hidden_file(entry.path())) {
-          has_any_hidden = true;
-          break;
-        }
-      }
-      w_->mod_model_->set_hidden_files(mod_id, has_any_hidden);
-    }
+    std::error_code ec;
+    const bool hid_regular_file = hide && std::filesystem::is_regular_file(p, ec);
+    const bool ok = hide ? engine::hide_file(p) : engine::unhide_file(p);
+    if (ok)
+      update_hidden_flag(mod_id, mod_folder, hid_regular_file);
     return ok;
   };
   data.set_mod_color = [this, mod_id = mod.id](const QColor &c) {
@@ -3469,12 +3576,14 @@ ui::ModInfoData ModListController::build_mod_info_data(const ModEntry &mod) {
   data.refresh_conflicts = [this]() {
     recompute_conflicts();
   };
-  data.delete_mod = [this, mod_id = mod.id]() -> bool {
-    const auto result = mod_store_->remove({mod_id});
-    if (!result.all_ok())
-      QMessageBox::warning(w_, QObject::tr("Delete Mod"), result.failed.first().reason);
-    return result.all_ok();
-  };
+  if (!mod.is_separator && ModStore::removal_block_reason(mod).isEmpty()) {
+    data.delete_mod = [this, mod_id = mod.id]() -> bool {
+      const auto result = mod_store_->remove({mod_id});
+      if (!result.all_ok())
+        QMessageBox::warning(w_, QObject::tr("Delete Mod"), result.failed.first().reason);
+      return result.all_ok();
+    };
+  }
 
   // Live Nexus lookup for the Nexus tab's Refresh button. The source id
   // is read from the sidecar AT FETCH TIME, not from the dialog-open
@@ -3483,11 +3592,10 @@ ui::ModInfoData ModListController::build_mod_info_data(const ModEntry &mod) {
   // old (empty) id until the dialog is closed and reopened (Workspace-xdld).
   const QString domain  = data.nexus_domain;
   const QString src_id  = mod.source_id;
-  data.fetch_nexus_info = [domain, src_id, mods_dir, mod_id = mod.id]() {
+  data.fetch_nexus_info = [domain, src_id, load = data.load_meta]() {
     QString live_id = src_id;
-    if (!mods_dir.empty()) {
-      const QString sidecar_id = QString::fromStdString(
-          engine::ModMeta::load(mods_dir, mod_id.toStdString()).source_id());
+    if (load) {
+      const QString sidecar_id = QString::fromStdString(load().source_id());
       if (!sidecar_id.isEmpty())
         live_id = sidecar_id;
     }
@@ -3507,11 +3615,11 @@ ui::ModInfoData ModListController::build_mod_info_data(const ModEntry &mod) {
   // are re-read from the sidecar at fetch time (Workspace-xdld).
   const QString ll_src_id   = mod.source_id;
   const QString ll_page_url = mod.source_page_url;
-  data.fetch_loverslab_info = [ll_src_id, ll_page_url, mods_dir, mod_id = mod.id]() {
+  data.fetch_loverslab_info = [ll_src_id, ll_page_url, load = data.load_meta]() {
     QString live_id  = ll_src_id;
     QString live_url = ll_page_url;
-    if (!mods_dir.empty()) {
-      const auto meta          = engine::ModMeta::load(mods_dir, mod_id.toStdString());
+    if (load) {
+      const auto meta          = load();
       const QString sidecar_id = QString::fromStdString(meta.source_id());
       if (!sidecar_id.isEmpty())
         live_id = sidecar_id;
@@ -3537,11 +3645,11 @@ ui::ModInfoData ModListController::build_mod_info_data(const ModEntry &mod) {
   // re-read from the sidecar at fetch time (Workspace-xdld).
   const QString mp_src_id   = mod.source_id;
   const QString mp_page_url = mod.source_page_url;
-  data.fetch_modpub_info    = [mp_src_id, mp_page_url, mods_dir, mod_id = mod.id]() {
+  data.fetch_modpub_info    = [mp_src_id, mp_page_url, load = data.load_meta]() {
     QString live_id  = mp_src_id;
     QString live_url = mp_page_url;
-    if (!mods_dir.empty()) {
-      const auto meta          = engine::ModMeta::load(mods_dir, mod_id.toStdString());
+    if (load) {
+      const auto meta          = load();
       const QString sidecar_id = QString::fromStdString(meta.source_id());
       if (!sidecar_id.isEmpty())
         live_id = sidecar_id;
@@ -3627,6 +3735,14 @@ void ModListController::on_data_hide(const QString &file_path, const QString &mo
         tr("Failed to %1 the file.").arg(hide ? tr("hide") : tr("un-hide")));
     return;
   }
+  if (const auto *mod = w_->mod_model_->find_mod(mod_id)) {
+    auto folder = w_->mods_dir_path() / mod_id.toStdString();
+    if (mod->is_overwrite)
+      folder = w_->overwrite_dir_path();
+    else if (!mod->content_dir.isEmpty())
+      folder = std::filesystem::path(mod->content_dir.toStdString());
+    update_hidden_flag(mod_id, folder, false);
+  }
   // The rename happens inside a subdirectory (e.g. Data/...), which does NOT
   // change the mod root's quick token - the conflict cache would keep serving
   // the pre-rename file list and the tab would show the old name as a normal
@@ -3658,9 +3774,121 @@ void ModListController::refresh_conflicts_tab() {
                      w_->mod_model_->is_conflict_order_reversed());
 }
 
+void ModListController::queue_diagnostics() {
+  using Registry = engine::DiagnosticsRegistry;
+  using Messages = Registry::Messages;
+  auto &registry = Registry::instance();
+  auto job = registry.prepare(w_->current_game_id_, w_->plugins_db_);
+  if (!job)
+    return;
+
+  // Keep one running collection and only the newest pending refresh.
+  auto cancelled = std::make_shared<std::atomic_bool>(false);
+  diagnostics_cancelled_ = cancelled;
+  std::vector<std::string> names;
+  for (const auto &plugin : w_->plugins_db_.plugins())
+    names.push_back(plugin.name);
+  auto start = [this, job = std::move(job), cancelled, names = std::move(names),
+                game = w_->current_game_id_, dir = w_->current_game_dir_,
+                profile = w_->current_profile_name_, generation = registry.generation(),
+                preload = w_->plugin_db_generation_]() mutable {
+    diagnostics_running_ = true;
+    auto *watcher = new QFutureWatcher<Messages>(this);
+    connect(watcher, &QObject::destroyed, [cancelled]() { *cancelled = true; });
+    connect(watcher, &QFutureWatcher<Messages>::finished, this,
+            [this, watcher, cancelled, names = std::move(names), game, dir,
+             profile, generation, preload]() {
+      watcher->deleteLater();
+      diagnostics_running_ = false;
+      if (pending_diagnostics_) {
+        auto next = std::move(pending_diagnostics_);
+        pending_diagnostics_ = {};
+        next();
+        return;
+      }
+      if (*cancelled || w_->loading_ || game != w_->current_game_id_ ||
+          dir != w_->current_game_dir_ || profile != w_->current_profile_name_ ||
+          preload != w_->plugin_db_generation_ ||
+          generation != Registry::instance().generation())
+        return;
+
+      auto rows = watcher->future().takeResult();
+      auto &plugins = w_->plugins_db_.plugins_mutable();
+      if (rows.size() != plugins.size() || names.size() != plugins.size())
+        return;
+      for (size_t i = 0; i < names.size(); ++i)
+        if (names[i] != plugins[i].name)
+          return;
+      bool changed = false;
+      for (size_t i = 0; i < rows.size(); ++i) {
+        changed |= plugins[i].messages != rows[i];
+        plugins[i].messages = std::move(rows[i]);
+      }
+
+      auto *pt = w_->right_panel_ ? w_->right_panel_->plugins_tab() : nullptr;
+      if (!changed || !pt || pt != w_->plugins_tab_widget_)
+        return;
+      // PluginView renders tooltips and flags together during set_plugins.
+      auto *table = pt->table();
+      const auto selected = pt->selected_plugin_names();
+      const int y = table->verticalScrollBar()->value();
+      const int x = table->horizontalScrollBar()->value();
+      {
+        QSignalBlocker block(table);
+        pt->set_plugins(plugins);
+        for (int i = 0; i < table->rowCount(); ++i) {
+          auto *item = table->item(i, 0);
+          if (item && selected.contains(item->text()))
+            table->selectionModel()->select(table->model()->index(i, 0),
+                QItemSelectionModel::Select | QItemSelectionModel::Rows);
+        }
+      }
+      w_->right_panel_->reapply_current_filter();
+      table->verticalScrollBar()->setValue(y);
+      table->horizontalScrollBar()->setValue(x);
+      rebuild_plugin_highlight_index();
+      on_mod_selection_changed();
+      on_plugin_selection_changed();
+    });
+    auto promise = std::make_shared<QPromise<Messages>>();
+    promise->start();
+    watcher->setFuture(promise->future());
+    QThreadPool::globalInstance()->start([promise, job = std::move(job), cancelled]() {
+      try {
+        promise->addResult(job(*cancelled));
+      } catch (const std::exception &e) {
+        engine::Logger::instance().warn(std::string("Plugin diagnostics failed: ") + e.what());
+        promise->addResult(Messages{});
+      }
+      promise->finish();
+    });
+  };
+  if (diagnostics_running_)
+    pending_diagnostics_ = std::move(start);
+  else
+    start();
+}
+
 void ModListController::refresh_plugins_tab(bool write_back) {
   if (w_->loading_)
     return;
+  ++plugin_generation_;
+  if (diagnostics_cancelled_)
+    *diagnostics_cancelled_ = true;
+  pending_diagnostics_ = {};
+  // V2 reports game-wide problems, independent of ESP support or row count.
+  auto *pt = w_->right_panel_ ? w_->right_panel_->plugins_tab() : nullptr;
+  if (pt) {
+    QStringList problems;
+    if (w_->plugin_loader_ && !w_->current_game_id_.empty()) {
+      for (const auto &message :
+           w_->plugin_loader_->game_diagnostics(w_->current_game_id_))
+        problems.append(QString::fromStdString(message).toHtmlEscaped());
+    }
+    pt->setToolTip(problems.isEmpty() ? QString()
+                                      : QStringLiteral("<qt>%1</qt>").arg(
+                                            problems.join(QStringLiteral("<br>"))));
+  }
   if (!w_->knowledge_ || w_->current_game_id_.empty() ||
       w_->current_game_dir_.empty()) {
     w_->plugins_tab_widget_ = nullptr;
@@ -3675,7 +3903,7 @@ void ModListController::refresh_plugins_tab(bool write_back) {
     w_->plugins_db_ = engine::PluginDb::Database{};
     w_->plugin_owner_index_.clear();
     w_->plugin_row_by_name_.clear();
-    if (auto *pt = w_->right_panel_ ? w_->right_panel_->plugins_tab() : nullptr)
+    if (pt)
       pt->set_plugins({});
     return;
   }
@@ -3720,7 +3948,7 @@ void ModListController::refresh_plugins_tab(bool write_back) {
   }
   w_->plugins_db_.generate_mod_indexes();
   if (w_->plugin_loader_)  // plugin-supplied diagnostics land in the tooltip
-    w_->plugin_loader_->collect_diagnostics(w_->current_game_id_, w_->plugins_db_);
+    queue_diagnostics();
 
   // The Archives tab is a peek, not a work surface: only materialize it once
   // the user has actually opened it, so a game that never shows the tab pays
@@ -3729,7 +3957,6 @@ void ModListController::refresh_plugins_tab(bool write_back) {
   // The widget push runs only once the tab is built (Workspace-j6ty). The
   // tab_materialized handler re-runs this refresh on first show, so the
   // freshly built tab is populated from the already-refreshed model above.
-  auto *pt = w_->right_panel_ ? w_->right_panel_->plugins_tab() : nullptr;
   if (!pt)
     return;
   if (pt != w_->plugins_tab_widget_) {  // tab was (re)created - wire it
@@ -3851,8 +4078,8 @@ void ModListController::refresh_archives_tab() {
 }
 
 void ModListController::run_loot_sort() {
-  if (w_->loading_ || w_->current_game_id_.empty() || w_->current_game_dir_.empty() ||
-      !w_->knowledge_)
+  if (pending_loot_ || w_->loading_ || w_->current_game_id_.empty() ||
+      w_->current_game_dir_.empty() || !w_->knowledge_)
     return;
 
   const std::string loot_game_id =
@@ -3902,6 +4129,10 @@ void ModListController::run_loot_sort() {
     }
   }
 
+  pending_loot_ = LootContext{w_->current_instance_root_, request.game_dir,
+                              w_->profiles_dir_path(), request.game_id,
+                              w_->current_profile_name_, w_->plugin_db_generation_,
+                              plugin_generation_};
   if (!w_->loot_sort_thread_) {
     w_->loot_sort_thread_ = new ui::LootSortThread(w_);
     connect(w_->loot_sort_thread_->worker(), &ui::LootSortWorker::progress, this,
@@ -3928,13 +4159,6 @@ void ModListController::run_loot_sort() {
   // MO2's lockGUI gate over ProcessRunner (processrunner.cpp:873-880). Taken
   // here, after every refusal above, so no early return can strand it, and
   // released in on_loot_finished - the single point all exit paths reach.
-  //
-  // While it is engaged the sort cannot be started again: LootReportDialog is
-  // modeless (shown with show(), not exec()), so without this a second click
-  // queued a second sort behind the first (Workspace-y24o). LootSortThread
-  // delivers requests through a QueuedConnection, so the two would not have
-  // raced in memory - they would have run back to back, and on_loot_finished
-  // would have applied and saved the load order twice.
   loot_locked_ = w_->lock_ui(LockReason::LockUI);
   w_->loot_sort_thread_->start(std::move(request));
 }
@@ -3972,6 +4196,8 @@ void ModListController::on_loot_progress(int stage, const QString &) {
 }
 
 void ModListController::on_loot_finished(engine::Sorter::Loot::Result result) {
+  if (!pending_loot_)
+    return;
   // The run is over on every path below, failure included, so the bar comes
   // down here rather than at each exit. The message that replaces it is set
   // by whichever branch is taken.
@@ -3985,6 +4211,21 @@ void ModListController::on_loot_finished(engine::Sorter::Loot::Result result) {
   if (loot_locked_) {
     loot_locked_ = false;
     w_->unlock_ui();
+  }
+  const auto context = std::move(*pending_loot_);
+  pending_loot_.reset();
+  if (w_->loading_ || context.instance_root != w_->current_instance_root_ ||
+      context.game_dir != w_->current_game_dir_ || context.game_id != w_->current_game_id_ ||
+      context.profiles_dir != w_->profiles_dir_path() ||
+      context.profile != w_->current_profile_name_ ||
+      context.preload_generation != w_->plugin_db_generation_ ||
+      context.plugin_generation != plugin_generation_) {
+    const auto reason = tr("LOOT result discarded because the game, profile, or plugins changed.");
+    if (w_->status_bar_)
+      w_->status_bar_->set_status(reason);
+    if (loot_dialog_)
+      loot_dialog_->show_error(reason);
+    return;
   }
   if (!result.ok) {
     engine::Logger::instance().warn("LOOT sort failed: " + result.error);
@@ -4005,7 +4246,7 @@ void ModListController::on_loot_finished(engine::Sorter::Loot::Result result) {
       loot_dialog_->show_error(reason);
     return;
   }
-  w_->plugins_db_.save_profile(w_->profiles_dir_path(), w_->current_profile_name_);
+  w_->plugins_db_.save_profile(context.profiles_dir, context.profile);
   // Per-plugin LOOT findings (MO2 LootDialog::showReport -> addLootReport
   // parity, lootdialog.cpp:287-295): replace the previous run's reports so
   // tooltips and emblems reflect this sort.
@@ -4046,6 +4287,7 @@ void ModListController::on_plugin_toggle(const std::string &name, bool enabled) 
       QMessageBox::warning(w_, tr("Plugins"), QString::fromStdString(err));
     return;
   }
+  ++plugin_generation_;
   w_->plugins_db_.save_profile(w_->profiles_dir_path(), w_->current_profile_name_);
   auto *pt = w_->right_panel_->plugins_tab();
   if (pt)
@@ -4480,28 +4722,37 @@ void ModListController::import_archives(const QStringList &paths) {
   std::error_code ec;
   std::filesystem::create_directories(dl_dir, ec);
 
+  QStringList skipped;
   for (const auto &path : paths) {
     QFileInfo fi(path);
     auto dest = dl_dir / fi.fileName().toStdString();
 
-    // Copy archive to instance downloads folder
-    if (!QFile::exists(QString::fromStdString(dest.string()))) {
-      if (!QFile::copy(path, QString::fromStdString(dest.string()))) {
-        engine::Logger::instance().error("Failed to copy archive to downloads: " +
-                                         dest.string());
-        continue;
-      }
+    // A name collision is not proof that the existing file is this archive.
+    // Never mark an unrelated download complete or replace it implicitly.
+    const auto target = QString::fromStdString(dest.string());
+    if (QFile::exists(target)) {
+      w_->right_panel_->show_downloads_tab();
+      if (fi != QFileInfo(target))
+        skipped.append(fi.fileName());
+      continue;
+    }
+    if (!QFile::copy(path, target)) {
+      skipped.append(fi.fileName());
+      continue;
     }
 
-    auto mod_id = fi.completeBaseName().toStdString();
-
-    // Show in DownloadsTab immediately with file path, mark ready
-    auto *dt = w_->right_panel_->ensure_downloads_tab();
-    if (dt) {
-      dt->add_download(mod_id, mod_id, "Manual", dest);
-      dt->mark_complete(mod_id, true);
+    // Match the directory scanner's key, including the archive extension.
+    const auto id = fi.fileName().toStdString();
+    if (auto *dt = w_->right_panel_->ensure_downloads_tab()) {
+      if (dt->add_download(id, fi.completeBaseName().toStdString(), "Manual", dest))
+        dt->mark_complete(id, true);
+      w_->right_panel_->show_downloads_tab();
     }
   }
+  if (!skipped.isEmpty())
+    QMessageBox::warning(w_, tr("Import archives"),
+                         tr("These files already exist in Downloads or could not be copied:\n%1")
+                             .arg(skipped.join('\n')));
 }
 
 void ModListController::export_modlist() {
@@ -4763,25 +5014,45 @@ void ModListController::save_order() {
   if (toml_path == failed_order_load_)
     return;
 
-  const bool saved = engine::mutate_instance_toml(toml_path, [&](toml::table &tbl) {
-    // Priorities and fold/parent state now live in per-mod metadata.
-    for (const char *legacy : {"mod_order", "folded_separators", "folded_mods",
-                               "mod_parents", "toolbar_shortcut_icons"}) {
-      tbl.erase(legacy);
+  const auto update = [&](toml::table &tbl) {
+    // Drop legacy keys only after their replacements have been saved.
+    if (!legacy_order_pending_)
+      tbl.erase("mod_order");
+    if (ui_migration_complete_ && ui_state_dir_ == w_->mods_dir_path()) {
+      for (const char *legacy : {"folded_separators", "folded_mods", "mod_parents"})
+        tbl.erase(legacy);
     }
+    tbl.erase("toolbar_shortcut_icons");
 
     // Pins reference executables by game-relative path (Issue #34).
     toml::array shortcuts;
     for (const auto &path : w_->toolbar_shortcut_paths_)
       shortcuts.push_back(path.toStdString());
     tbl.insert_or_assign("toolbar_shortcuts", std::move(shortcuts));
-  });
-  if (!saved)
+  };
+
+  // Avoid rewriting on every model signal. For a real change, apply the
+  // same edit to the fresh, validated table read by the atomic writer.
+  if (auto tbl = engine::parse_instance_toml(toml_path)) {
+    const auto original = engine::serialize_instance_toml(*tbl);
+    update(*tbl);
+    if (engine::serialize_instance_toml(*tbl) == original)
+      return;
+  }
+  if (!engine::mutate_instance_toml(toml_path, update))
     engine::Logger::instance().error("Failed to save mod list settings to " +
                                      toml_path.string());
 }
 
 void ModListController::load_order() {
+  restore_order(nullptr);
+}
+
+void ModListController::restore_order(const MetadataBatch *batch) {
+  saved_ui_state_.clear();
+  legacy_order_pending_ = false;
+  ui_state_dir_ = w_->mods_dir_path();
+  ui_migration_complete_ = false;
   if (w_->current_instance_root_.empty())
     return;
 
@@ -4866,7 +5137,7 @@ void ModListController::load_order() {
   // fallback (one-release read-compat) ---
   //
   // folded + parent_id live in the manager sidecar
-  // ({instance_root}/meta/{folder_name}.ini, [GameModManager] section).
+  // (in-folder meta.ini, [GameModManager] section, with legacy fallback).
   // Legacy instance.toml keys (folded_separators/folded_mods/mod_parents)
   // are only consulted when a sidecar lacks the new key, and are migrated
   // into the sidecar here (self-healing). save_order() strips the legacy
@@ -4876,14 +5147,32 @@ void ModListController::load_order() {
   // id -> {folded, parent_id} effective values (sidecar wins, legacy fills
   // the gaps for one release).
   QHash<QString, std::pair<bool, QString>> ui_state;
-  bool migrated = false;
+  bool state_read_failed = false;
   for (auto &m : mods) {
     if (m.is_overwrite || m.is_merged || m.is_game_native)
       continue;
-    auto st     = load_sidecar_ui_state(mods_dir, m.id);
+    SidecarUiState st;
+    if (batch) {
+      auto it = batch->states.constFind(m.id);
+      if (it == batch->states.cend()) {
+        state_read_failed = true;
+        continue;
+      }
+      st = *it;
+    } else {
+      const auto files = engine::ManagerMetadata::resolve(
+          mods_dir, w_->current_instance_root_, m.id.toStdString(),
+          m.content_dir.toStdString());
+      engine::ModMeta meta;
+      if (!files.read(meta)) {
+        state_read_failed = true;
+        continue;
+      }
+      st = sidecar_ui_state(meta);
+    }
     bool folded = false;
     QString parent;
-    bool row_migrated = false;
+    saved_ui_state_.insert(m.id, {st.folded, st.parent_id});
     if (st.has_folded) {
       folded = st.folded;
     } else {
@@ -4893,8 +5182,6 @@ void ModListController::load_order() {
       for (const auto &fn : names) {
         if (m.name.toStdString() == fn) {
           folded = true;
-          st.meta.set_folded(true);
-          row_migrated = true;
           break;
         }
       }
@@ -4906,26 +5193,11 @@ void ModListController::load_order() {
       for (const auto &[child, par] : parent_links) {
         if (child == m.id.toStdString()) {
           parent = QString::fromStdString(par);
-          st.meta.set_parent_id(par);
-          row_migrated = true;
           break;
         }
       }
     }
-    if (row_migrated) {
-      if (st.meta.save(mods_dir, m.id.toStdString())) {
-        migrated = true;
-      } else {
-        engine::Logger::instance().error("Failed to migrate UI state sidecar for " +
-                                         m.id.toStdString());
-      }
-    }
     ui_state.insert(m.id, {folded, parent});
-  }
-  if (migrated) {
-    engine::Logger::instance().debug(
-        "Migrated folded/parent UI state from instance.toml to manager "
-        "sidecars");
   }
 
   // Apply fold state from the effective map (sidecar primary; legacy filled
@@ -4943,91 +5215,68 @@ void ModListController::load_order() {
       parent_map.insert(it.key(), it->second);
   }
 
-  if (!order.empty()) {
-    QMap<QString, int> id_to_idx;
-    for (int i = 0; i < mods.size(); ++i) {
-      if (!mods[i].is_overwrite && !mods[i].is_merged)
-        id_to_idx[mods[i].id] = i;
-    }
-    QVector<ModEntry> reordered;
-    // Saved order
-    int prio = 1;
-    for (const auto &folder_str : order) {
-      auto folder_id = QString::fromStdString(folder_str);
-      if (id_to_idx.contains(folder_id)) {
-        auto entry     = mods[id_to_idx[folder_id]];
-        entry.priority = prio++;
-        apply_fold(entry);
-        reordered.append(entry);
-        id_to_idx.remove(folder_id);
+  {
+    // Migrate old folder lists through the same slot assignment. Keep the
+    // original list until the replacement snapshot is safely on disk.
+    if (!order.empty()) {
+      legacy_order_pending_ = true;
+      QHash<QString, int> rows;
+      int rank = 0;
+      for (int i = 0; i < mods.size(); ++i) {
+        if (mods[i].is_overwrite || mods[i].is_merged) {
+          if (w_->mod_model_->is_conflict_order_reversed())
+            ++rank;
+          continue;
+        }
+        rows.insert(mods[i].id, i);
+        mods[i].priority = -1;
+        if (!is_phantom_row(mods[i]))
+          w_->mod_model_->mark_priority_dirty(mods[i].id);
+      }
+      for (const auto &folder : order) {
+        auto it = rows.find(QString::fromStdString(folder));
+        if (it != rows.end()) {
+          mods[it.value()].priority = rank++;
+          rows.erase(it);
+        }
       }
     }
-    // Remaining (new) entries
-    for (auto &m : mods) {
-      if (id_to_idx.contains(m.id)) {
-        m.priority = prio++;
-        apply_fold(m);
-        reordered.append(m);
-      }
-    }
-    // Game-native (unmanaged) mods own the top band: hoist them above the
-    // user entries, preserving relative order on both sides.
-    std::stable_partition(reordered.begin(), reordered.end(), [](const ModEntry &m) {
-      return m.is_game_native;
-    });
-    // Overwrite always first, MERGED always second (only for games that use it)
-    reordered.insert(0, ModEntry());
-    reordered[0].is_overwrite = true;
-    reordered[0].id           = kOverwriteModId;
-    reordered[0].name         = kOverwriteModName;
-    reordered[0].enabled      = true;
-    reordered[0].priority     = 0;
-    if (w_->mod_model_->uses_merged()) {
-      reordered.insert(1, ModEntry());
-      reordered[1].is_merged = true;
-      reordered[1].id        = kMergedModId;
-      reordered[1].name      = kMergedModName;
-      reordered[1].enabled   = true;
-      reordered[1].priority  = 1;
-    }
-    w_->mod_model_->reset_with_order(reordered);
-    w_->mod_model_->renumber_priorities();
-    engine::Logger::instance().debug("Migrated from mod_order (" +
-                                     std::to_string(order.size()) + " entries)");
-  } else {
-    // New path: sort by priority from meta.ini
+
+    // Reserve separator slots before assigning the native band. All rows
+    // then compare by one key, even if stale user ranks overlap that band.
     QVector<ModEntry> sorted = mods;
-    // Mods without a persisted priority (-1) sort to the bottom of the user
-    // band, never the top - otherwise a freshly installed mod would win the
-    // list (top = priority 0).
-    auto key = [](const ModEntry &e) {
-      return e.priority < 0 ? 1000000 : e.priority;
+    const bool reversed = w_->mod_model_->is_conflict_order_reversed();
+    int slot = 0;
+    std::set<int> separators;
+    for (const auto &m : sorted) {
+      if (reversed && (m.is_overwrite || m.is_merged))
+        ++slot;
+      if (m.is_separator && m.priority >= 0)
+        separators.insert(m.priority);
+    }
+    for (auto &m : sorted) {
+      if (!m.is_game_native)
+        continue;
+      while (separators.count(slot))
+        ++slot;
+      m.priority = slot++;
+    }
+    auto key = [slot, reversed](const ModEntry &m) -> std::pair<int, int> {
+      if (m.is_overwrite)
+        return {reversed ? -2 : 4, 0};
+      if (m.is_merged)
+        return {reversed ? -1 : 3, 0};
+      if (m.priority < 0)
+        return {2, 0};
+      if (m.is_game_native || (m.is_separator && m.priority < slot))
+        return {0, m.priority};
+      return {1, m.priority};
     };
     std::stable_sort(sorted.begin(), sorted.end(),
                      [&key](const ModEntry &a, const ModEntry &b) {
-                       if (a.is_overwrite)
-                         return false;
-                       if (b.is_overwrite)
-                         return true;
-                       if (a.is_merged)
-                         return false;
-                       if (b.is_merged)
-                         return true;
-                       // Game-native (unmanaged) mods form a fixed top band -
-                       // they can never sort below user mods, whatever priority
-                       // got persisted. A separator placed above the band
-                       // (lower priority than the natives) keeps its place so
-                       // its fold can hide the native mods.
-                       if (a.is_game_native != b.is_game_native) {
-                         if (a.is_separator)
-                           return key(a) < key(b);
-                         if (b.is_separator)
-                           return key(b) > key(a);
-                         return a.is_game_native;
-                       }
                        return key(a) < key(b);
                      });
-    bool needs_sort = false;
+    bool needs_sort = legacy_order_pending_;
     for (int i = 0; i < mods.size(); ++i) {
       if (mods[i].id != sorted[i].id) {
         needs_sort = true;
@@ -5038,8 +5287,9 @@ void ModListController::load_order() {
       for (auto &m : sorted)
         apply_fold(m);
       w_->mod_model_->reset_with_order(sorted);
-      w_->mod_model_->renumber_priorities();
     } else {
+      // Stale or missing ranks still need normalization on an ordered list.
+      w_->mod_model_->renumber_priorities();
       // Apply fold states directly to model
       for (int i = 0; i < w_->mod_model_->mods().size(); ++i) {
         ModEntry copy = w_->mod_model_->mods()[i];
@@ -5083,6 +5333,10 @@ void ModListController::load_order() {
 
   w_->loading_ = false;
 
+  // Commit one batch after validation, so a legacy dangling parent is
+  // never written and a stale sidecar link is cleared on its own row.
+  ui_migration_complete_ = !mods_dir.empty() && !state_read_failed;
+  sync_mod_ui_state();
   sync_separator_ids();
 }
 
@@ -5100,17 +5354,23 @@ void ModListController::sync_separator_ids() {
     if (m.is_separator) {
       current_sep_id = m.id;
       w_->mod_model_->set_separator_id(m.id, m.id);
-    } else if (m.is_overwrite) {
-      w_->mod_model_->set_separator_id(m.id, QString());
+    } else if (is_phantom_row(m)) {
+      w_->mod_model_->set_separator_id(m.id, m.is_game_native ? current_sep_id : QString());
     } else {
       QString new_sid = current_sep_id.isEmpty() ? QString() : current_sep_id;
       if (m.separator_id != new_sid) {
         w_->mod_model_->set_separator_id(m.id, new_sid);
         // Persist to meta.ini
-        auto folder_name = m.id.toStdString();
-        auto meta        = engine::ModMeta::load(mods_dir, folder_name);
+        if (is_phantom_row(m))
+          continue;
+        const auto files = engine::ManagerMetadata::resolve(
+            mods_dir, w_->current_instance_root_, m.id.toStdString(),
+            m.content_dir.toStdString());
+        engine::ModMeta meta;
+        if (!files.read(meta) || meta.sections().empty())
+          continue;
         meta.set_separator_id(new_sid.toStdString());
-        meta.save(mods_dir, folder_name);
+        files.save(meta);
       }
     }
   }
@@ -5125,34 +5385,71 @@ void ModListController::sync_mod_ui_state() {
   if (mods_dir.empty())
     return;
 
-  // Persist per-mod UI state (folded + parent_id) to the manager sidecar.
-  // Pseudo-rows (Overwrite/MERGED/game-native) never persist fold/parent.
-  // Only rows whose sidecar diverges from the model are written, so a
-  // steady-state mod_list_changed (e.g. a priority move) costs reads only.
-  const auto &mods = w_->mod_model_->mods();
-  for (const auto &m : mods) {
-    if (m.is_overwrite || m.is_merged || m.is_game_native)
+  if (ui_state_dir_ != mods_dir) {
+    saved_ui_state_.clear();
+    ui_state_dir_ = mods_dir;
+    ui_migration_complete_ = false;
+  }
+  // Diff in memory first. Read the latest metadata only for changed IDs,
+  // preserving unrelated fields written since the initial scan.
+  QHash<QString, std::pair<bool, QString>> snapshot;
+  QStringList dirty;
+  for (const auto &m : w_->mod_model_->mods()) {
+    if (is_phantom_row(m))
       continue;
-    auto st      = load_sidecar_ui_state(mods_dir, m.id);
-    bool changed = false;
-    if (!st.has_folded || st.folded != m.folded) {
-      st.meta.set_folded(m.folded);
-      changed = true;
+    const auto state = std::make_pair(m.folded, m.parent_id);
+    snapshot.insert(m.id, state);
+    const auto old = saved_ui_state_.constFind(m.id);
+    if (old == saved_ui_state_.constEnd() || old.value() != state)
+      dirty.append(m.id);
+  }
+  for (const auto &id : dirty) {
+    const std::filesystem::path folder(id.toStdString());
+    if (folder.empty() || folder.has_root_path() || folder.has_parent_path() ||
+        folder == "." || folder == "..") {
+      snapshot.remove(id);
+      ui_migration_complete_ = false;
+      engine::Logger::instance().warn("Skipping invalid mod folder ID for UI state");
+      continue;
     }
-    if (m.parent_id.isEmpty()) {
-      if (st.has_parent) {
-        st.meta.unset("GameModManager", "parent_id");
-        changed = true;
-      }
-    } else if (st.parent_id != m.parent_id) {
-      st.meta.set_parent_id(m.parent_id.toStdString());
-      changed = true;
+    const auto [folded, parent] = snapshot.value(id);
+    const int row = w_->mod_model_->row_of(id);
+    if (row < 0) {
+      snapshot.remove(id);
+      ui_migration_complete_ = false;
+      continue;
     }
-    if (changed && !st.meta.save(mods_dir, m.id.toStdString())) {
+    const auto files = engine::ManagerMetadata::resolve(
+        mods_dir, w_->current_instance_root_, id.toStdString(),
+        w_->mod_model_->mods()[row].content_dir.toStdString());
+    engine::ModMeta meta;
+    if (!files.read(meta)) {
+      snapshot.remove(id);
+      ui_migration_complete_ = false;
+      continue;
+    }
+    const auto st = sidecar_ui_state(meta);
+    if (st.folded == folded && st.parent_id == parent)
+      continue;
+    if (meta.sections().empty() && !w_->mod_model_->mods()[row].is_separator) {
+      // Do not turn an incidental folder into a managed mod during migration.
+      snapshot.remove(id);
+      ui_migration_complete_ = false;
+      continue;
+    }
+    meta.set_folded(folded);
+    if (parent.isEmpty())
+      meta.unset("GameModManager", "parent_id");
+    else
+      meta.set_parent_id(parent.toStdString());
+    if (!files.save(meta)) {
+      snapshot.remove(id);  // Retry on the next change, keep legacy data.
+      ui_migration_complete_ = false;
       engine::Logger::instance().error("Failed to persist UI state sidecar for " +
-                                       m.id.toStdString());
+                                       id.toStdString());
     }
   }
+  saved_ui_state_.swap(snapshot);
 }
 
 void ModListController::group_mods_by_separator() {
@@ -5178,9 +5475,7 @@ void ModListController::group_mods_by_separator() {
       overwrite_entry = m;
       has_overwrite   = true;
     } else {
-      // Read separator_id from w_ mod's meta.ini
-      auto meta = engine::ModMeta::load(mods_dir, m.id.toStdString());
-      auto sid  = QString::fromStdString(meta.separator_id());
+      const auto &sid = m.separator_id;
       if (!sid.isEmpty()) {
         grouped[sid].append(m);
       } else {

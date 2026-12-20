@@ -1,10 +1,14 @@
 #pragma once
 
+#include <chrono>
+#include <cstdio>
 #include <cstdint>
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
+#include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <system_error>
@@ -286,6 +290,56 @@ enum class ExclusiveWriteResult { Written, Exists, Failed };
 [[nodiscard]] bool atomic_replace(const std::filesystem::path &from,
                                   const std::filesystem::path &to);
 
+// Keep a real directory open so its identity cannot be recycled during a
+// confirmation dialog. An empty predicate means the directory was unsafe.
+using DirectoryMatch = std::function<bool(const std::filesystem::path &)>;
+[[nodiscard]] DirectoryMatch pin_directory(const std::filesystem::path &path);
+
+// Exclusively create a staging directory with owner-only access from creation.
+[[nodiscard]] bool create_private_directory(const std::filesystem::path &path);
+
+// Native paths and large-file offsets for archive readers and writers.
+// The caller owns the returned stream and closes it with std::fclose.
+[[nodiscard]] std::FILE *open_archive_input(const std::filesystem::path &path);
+[[nodiscard]] std::FILE *create_archive_output(const std::filesystem::path &path);
+[[nodiscard]] int64_t seek_archive_input(std::FILE *file, int64_t offset, int origin);
+
+// Keep libarchive out of the platform library. Its native narrow names
+// are filesystem bytes on Unix, but on Windows we need the UTF-8 accessor.
+template <typename Reader>
+constexpr Reader archive_name_reader([[maybe_unused]] Reader native,
+                                     [[maybe_unused]] Reader utf8) {
+#ifdef _WIN32
+  return utf8;
+#else
+  return native;
+#endif
+}
+
+inline void apply_archive_metadata(
+    const std::filesystem::path &path, bool executable,
+    std::optional<std::chrono::sys_time<std::chrono::nanoseconds>> mtime) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+#ifndef _WIN32
+  // Keep the process umask. Only restore owner execute, never special bits.
+  if (executable)
+    fs::permissions(path, fs::perms::owner_exec, fs::perm_options::add, ec);
+#else
+  (void)executable;
+#endif
+  if (mtime && *mtime >= std::chrono::sys_days{std::chrono::year{1902}/1/1}) {
+#ifdef _MSC_VER
+    const auto time = std::chrono::clock_cast<fs::file_time_type::clock>(
+        std::chrono::time_point_cast<fs::file_time_type::duration>(*mtime));
+#else
+    const auto time = fs::file_time_type::clock::from_sys(*mtime);
+#endif
+    fs::last_write_time(
+        path, std::chrono::time_point_cast<fs::file_time_type::duration>(time), ec);
+  }
+}
+
 // Maximum filename length in native path units, or zero when unknown.
 [[nodiscard]] std::size_t filename_limit(const std::filesystem::path &directory);
 
@@ -302,11 +356,21 @@ enum class ExclusiveWriteResult { Written, Exists, Failed };
 [[nodiscard]] bool create_truncated_file(const std::filesystem::path &path,
                                          std::error_code &ec);
 
-// Move `path` to the OS trash, so it stays recoverable: the Recycle Bin via
-// SHFileOperationW on Windows, the freedesktop.org Trash spec on Linux, and the
-// volume-local .Trashes/<uid> (falling back to ~/.Trash) on macOS. False when
-// the OS refused, in which case nothing was removed.
+// Move the entry to the OS trash. A failed cross-device cleanup may
+// leave an incomplete source alongside a complete, restorable trash entry.
 [[nodiscard]] bool move_to_recycle_bin(const std::filesystem::path &path);
+
+// On failure, report the parked original or published copy when available.
+#ifdef __linux__
+[[nodiscard]] bool recycle_with_recovery(const std::filesystem::path &path,
+                                         std::filesystem::path &recovery);
+#else
+[[nodiscard]] inline bool recycle_with_recovery(const std::filesystem::path &path,
+                                                std::filesystem::path &recovery) {
+  recovery.clear();
+  return move_to_recycle_bin(path);
+}
+#endif
 
 // Open `path` with the OS default handler for its file type: xdg-open on
 // Linux, `open` (LaunchServices) on macOS, ShellExecuteW "open" on Windows.
@@ -413,8 +477,9 @@ spawn_detached_process(const std::filesystem::path &executable,
                        const std::filesystem::path &stderr_log_path = {});
 
 // Non-blocking reap check for a detached child: true once it has exited and
-// been reaped, with its wait status in `status`. Terminate asks a child to
-// stop. Both live here so callers outside src/platform/ carry no OS headers.
+// been reaped, with its wait status in `status`. On POSIX an invalid PID or
+// ECHILD ends polling with status -1. Terminate asks a child to stop.
+// Both live here so callers outside src/platform/ carry no OS headers.
 [[nodiscard]] bool poll_process_exit(std::int64_t pid, int &status);
 void terminate_process(std::int64_t pid);
 
@@ -533,6 +598,10 @@ void unload_shared_library(void *handle) noexcept;
 // reports as "not installed by the installer", which is a visible report rather
 // than a silent wrong answer.
 [[nodiscard]] std::filesystem::path recorded_install_location();
+
+// Shared by instance storage and the Workshop cache, including headless startup.
+// Keeps existing installations in place without migrating files.
+[[nodiscard]] std::filesystem::path application_data_dir();
 
 // Centralized home dir lookup for code paths without a Platform pointer.
 inline std::filesystem::path safe_home_dir() {

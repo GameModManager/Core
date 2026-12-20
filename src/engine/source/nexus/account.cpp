@@ -6,9 +6,10 @@
 
 #include <nlohmann/json.hpp>
 
-#include <cctype>
+#include <algorithm>
 #include <cstdio>
 #include <string>
+#include <string_view>
 
 namespace engine::Source::Nexus::Account {
 
@@ -51,27 +52,30 @@ namespace {
 }  // namespace
 
 void parse_rate_limits(const std::string &headers) {
-  auto find_header_text = [&](const std::string &name) -> std::string {
-    auto pos = headers.find(name + ": ");
-    if (pos == std::string::npos) {
-      // try lowercase
-      std::string lower = name;
-      for (auto &c : lower)
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-      pos = headers.find(lower + ": ");
-      if (pos == std::string::npos)
+  auto find_header_text = [&](std::string_view name) -> std::string {
+    std::string_view rest(headers);
+    while (!rest.empty()) {
+      const auto end = rest.find_first_of("\r\n");
+      const auto line = rest.substr(0, end);
+      rest.remove_prefix(end == std::string_view::npos ? rest.size() : end + 1);
+
+      // The lookup names are lowercase ASCII. Match only a complete field name.
+      if (line.find(':') != name.size())
+        continue;
+      if (!std::equal(name.begin(), name.end(), line.begin(), [](char expected, char c) {
+            if (c >= 'A' && c <= 'Z')
+              c = static_cast<char>(c - 'A' + 'a');
+            return c == expected;
+          }))
+        continue;
+
+      const auto value = line.substr(name.size() + 1);
+      const auto first = value.find_first_not_of(" \t");
+      if (first == std::string_view::npos)
         return {};
+      return std::string(value.substr(first, value.find_last_not_of(" \t") - first + 1));
     }
-    pos = headers.find(':', pos) + 1;
-    while (pos < headers.size() && (headers[pos] == ' ' || headers[pos] == '\t'))
-      ++pos;
-    auto end      = headers.find('\r', pos);
-    const auto lf = headers.find('\n', pos);
-    if (end == std::string::npos || (lf != std::string::npos && lf < end))
-      end = lf;
-    if (end == std::string::npos)
-      end = headers.size();
-    return headers.substr(pos, end - pos);
+    return {};
   };
   auto find_header = [&](const std::string &name) -> int64_t {
     const std::string value = find_header_text(name);

@@ -10,6 +10,7 @@
 #include "runtime/runtime.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -22,12 +23,14 @@
 #ifndef _WIN32
 #include <signal.h>
 #endif
+#include <system_error>
 #include <thread>
 #ifndef _WIN32
 #include <unistd.h>  // getpid/getuid (was pulled in transitively by sys/prctl.h on Linux)
 #endif
 #include <unordered_set>
 #ifdef GMM_PLATFORM_LINUX
+#include "engine/util/process_utils.h"
 #include <sys/prctl.h>  // PR_SET_CHILD_SUBREAPER (Linux-only; macOS skips it)
 #endif
 #ifndef _WIN32
@@ -220,6 +223,13 @@ LaunchResult launch_game(const LaunchParams &params) {
   }
 
 #ifdef GMM_PLATFORM_LINUX
+  // HeadlessLauncher reads a normal exit code. Use shell convention for signals.
+  const auto exit_code = [](int status) {
+    if (WIFEXITED(status))
+      return WEXITSTATUS(status);
+    return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1;
+  };
+
   // Create cgroup v2 scope for reliable process tracking.
   // When delegation is available, all game descendants land in this
   // cgroup automatically (fork inherits the parent's cgroup).
@@ -234,7 +244,8 @@ LaunchResult launch_game(const LaunchParams &params) {
   // etc.) reparent to it instead of PID 1.  This keeps the PPID chain
   // intact for get_process_descendants() and the process-tree display.
   int result_pipe[2];
-  if (pipe(result_pipe) != 0)
+  // An exec'd game must not keep the pipe open if the reporter dies.
+  if (pipe_cloexec(result_pipe) != 0)
     return launch_failure(std::string("Could not create a pipe: ") + std::strerror(errno));
 
   pid_t supervisor = fork();
@@ -271,8 +282,27 @@ LaunchResult launch_game(const LaunchParams &params) {
       wire.pid             = lr.pid;
       wire.overlay_launched = lr.overlay_launched;
       std::strncpy(wire.error, lr.error.c_str(), sizeof(wire.error) - 1);
-      write(result_pipe[1], &wire, sizeof(wire));
+      const auto *bytes = reinterpret_cast<const char *>(&wire);
+      size_t sent = 0;
+      while (sent < sizeof(wire)) {
+        const ssize_t n = write(result_pipe[1], bytes + sent, sizeof(wire) - sent);
+        if (n < 0 && errno == EINTR)
+          continue;
+        if (n <= 0)
+          _exit(1);
+        sent += static_cast<size_t>(n);
+      }
       close(result_pipe[1]);
+      // Report startup immediately, then wait for the exact native child.
+      // A wrapper handoff can return our own PID instead of a waitable child.
+      if (!params.is_windows_exe && lr.pid > 0 && lr.pid != getpid()) {
+        int status;
+        pid_t waited;
+        do {
+          waited = waitpid(static_cast<pid_t>(lr.pid), &status, 0);
+        } while (waited < 0 && errno == EINTR);
+        _exit(waited > 0 ? exit_code(status) : 1);
+      }
       _exit(0);
     }
     close(result_pipe[1]);
@@ -286,11 +316,21 @@ LaunchResult launch_game(const LaunchParams &params) {
     // raw_append() bypasses the logger mutex + callbacks: this process
     // was forked from a multithreaded Qt app, so taking the mutex here
     // could deadlock on a lock a vanished thread held at fork time.
+    int result = params.is_windows_exe ? 0 : 1;
     while (true) {
       int status;
       pid_t p = waitpid(-1, &status, 0);
-      if (p < 0 && errno == ECHILD)
-        break;
+      if (p < 0) {
+        if (errno == EINTR)
+          continue;
+        _exit(errno == ECHILD ? result : 1);
+      }
+      // Adopted descendants may outlive the command. Only its launcher
+      // supplies the result, and Proton wrappers retain their old behavior.
+      if (!params.is_windows_exe && p == game) {
+        result = exit_code(status);
+        game = -1;
+      }
       std::string line;
       if (WIFEXITED(status)) {
         line = "[INF] [supervisor] reaped child " + std::to_string(p) +
@@ -304,24 +344,38 @@ LaunchResult launch_game(const LaunchParams &params) {
       }
       Logger::instance().raw_append(line + "\n");
     }
-    _exit(0);
   }
 
   // ---- parent (the returned caller) ----
   close(result_pipe[1]);
   LaunchResultWire wire;
-  ssize_t n = read(result_pipe[0], &wire, sizeof(wire));
+  auto *bytes = reinterpret_cast<char *>(&wire);
+  size_t received = 0;
+  while (received < sizeof(wire)) {
+    const ssize_t n = read(result_pipe[0], bytes + received, sizeof(wire) - received);
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n <= 0)
+      break;
+    received += static_cast<size_t>(n);
+  }
   close(result_pipe[0]);
 
-  if (n != sizeof(wire)) {
-    waitpid(supervisor, nullptr, 0);
-    return launch_failure("The launch process ended before reporting a result.");
-  }
-  // do_launch failed inside the child: the supervisor has nothing to supervise
-  // and exits. Returning its PID as if the game started made the caller think a
-  // launch had succeeded and then watch an already-dead process.
-  if (wire.pid <= 0) {
-    waitpid(supervisor, nullptr, 0);
+  if (received != sizeof(wire) || wire.pid <= 0) {
+    // Even a failed handshake can leave live descendants. No caller will
+    // track this supervisor, so reap it without blocking the GUI.
+    const auto reap = [supervisor](int options) {
+      while (waitpid(supervisor, nullptr, options) < 0 && errno == EINTR) {
+      }
+    };
+    try {
+      std::thread(reap, 0).detach();
+    } catch (const std::system_error &e) {
+      reap(WNOHANG);
+      Logger::instance().warn(std::string("Could not start supervisor reaper: ") + e.what());
+    }
+    if (received != sizeof(wire))
+      return launch_failure("The launch process ended before reporting a result.");
     wire.error[sizeof(wire.error) - 1] = '\0';
     LaunchResult failed;
     failed.error = wire.error[0] ? std::string(wire.error)
@@ -442,8 +496,7 @@ static LaunchResult do_launch(const LaunchParams &params) {
 
   // "Output to mod" sessions capture into a per-launch scratch dir instead
   // of the instance Overwrite folder. The xattr capability probe stays on
-  // overwrite_dir (same filesystem as the scratch dir - both live under the
-  // instance root).
+  // overwrite_dir, which may be on a different filesystem.
   auto capture_dir = params.output_capture_dir.empty() ? params.overwrite_dir
                                                        : params.output_capture_dir;
 
@@ -490,6 +543,9 @@ static LaunchResult do_launch(const LaunchParams &params) {
   // already linked into game_dir, so the overlay (and its write capture into
   // overwrite_dir) is neither needed nor wanted - game writes must land in
   // game_dir itself.
+  // Neither fallback can expose staged mods, even when the executable is
+  // on disk. Legacy capture-only launches have no layers and can fall back.
+  const bool requires_merged_view = params.use_overlay && !params.extra_lowerdirs.empty();
   if (params.use_overlay && OverlayFsLauncher::is_supported(params.overwrite_dir)) {
     if (params.elevation != Elevation::None) {
       // The overlay child is cloned with CLONE_NEWUSER, so it already runs in
@@ -518,7 +574,12 @@ static LaunchResult do_launch(const LaunchParams &params) {
         pid = OverlayFsLauncher::launch(
             proton, params.game_dir, capture_dir, ovl_args, params.extra_lowerdirs,
             params.bind_mount_source, params.bind_mount_target, work_dir);
+      } else if (!params.proton_runner.empty()) {
+        return launch_failure("The selected Proton runner could not be found: " +
+                              params.proton_runner);
       } else {
+        if (requires_merged_view)
+          return launch_failure("Proton was not found for the required OverlayFS launch.");
         Logger::instance().warn("OverlayFS: .exe but no Proton found, skipping");
       }
     } else {
@@ -553,8 +614,12 @@ static LaunchResult do_launch(const LaunchParams &params) {
           "double-launch)");
       return {getpid(), true};
     }
+    if (requires_merged_view)
+      return launch_failure("OverlayFS could not start the game with the staged mods.");
     Logger::instance().error("OverlayFS launcher returned failure, falling back");
-  } else {
+  } else if (params.use_overlay) {
+    if (requires_merged_view)
+      return launch_failure("OverlayFS is unavailable and is required for the staged mods.");
     Logger::instance().warn("OverlayFS not supported for this filesystem, skipping");
   }
 

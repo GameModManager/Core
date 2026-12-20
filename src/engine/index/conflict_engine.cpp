@@ -19,13 +19,8 @@ namespace engine {
 
 namespace {
 
-  // Version of the persisted conflict cache format. Bumped whenever the cache
-  // semantics change in a way that makes old entries unreliable - e.g. hiding a
-  // file inside a subdirectory renames it without changing the mod root's quick
-  // token, so pre-fix caches can hold file lists that no longer match disk.
-  // load_cache rejects mismatched versions, forcing a full re-walk that heals
-  // stale state on the first compute after an update.
-  inline constexpr int kCacheVersion = 2;
+  // Version 2 only checked the root and could miss nested changes.
+  inline constexpr int kCacheVersion = 3;
 
 }  // namespace
 
@@ -52,23 +47,28 @@ std::vector<std::string> ConflictEngine::split_csv(const std::string &csv) {
 
 std::string ConflictEngine::compute_quick_token(const std::filesystem::path &mod_path) {
   std::error_code ec;
-  auto ftime = std::filesystem::last_write_time(mod_path, ec);
-  if (ec)
-    return {};
-
-  // Count entries at the top level
-  int count = 0;
-  for (auto it = std::filesystem::directory_iterator(mod_path, ec);
-       it != std::filesystem::directory_iterator{}; ++it) {
-    if (!ec)
-      ++count;
+  // Only names affect conflicts. Sum path hashes so iteration order doesn't
+  // matter and same-tick renames are visible even on coarse filesystems.
+  size_t fingerprint = std::filesystem::hash_value(mod_path);
+  size_t count = 0;
+  const std::filesystem::recursive_directory_iterator end;
+  for (std::filesystem::recursive_directory_iterator it(mod_path, ec);
+       !ec && it != end; it.increment(ec)) {
+    if (it->is_directory(ec)) {
+      // Like walk_mod, skip excluded trees and never follow directory symlinks
+      // (the default for recursive_directory_iterator).
+      if (is_skipped_directory(it->path().filename().string()))
+        it.disable_recursion_pending();
+      continue;
+    }
+    if (ec)
+      return {};
+    fingerprint += std::filesystem::hash_value(it->path());
+    ++count;
   }
   if (ec)
     return {};
-
-  // Stable token: mtime epoch + entry count
-  auto epoch = ftime.time_since_epoch().count();
-  return std::to_string(static_cast<long long>(epoch)) + "_" + std::to_string(count);
+  return std::to_string(fingerprint) + "_" + std::to_string(count);
 }
 
 // ---------------------------------------------------------------------------
@@ -289,16 +289,25 @@ std::unordered_map<std::string, ConflictStats> ConflictEngine::compute(
     // Quick token must account for BOTH dirs so cache invalidates when
     // either one changes (e.g. instance has only meta.ini but game dir
     // content was updated by Steam).
-    std::string token = compute_quick_token(mod_path);
-    if (!extra_mods_dir.empty()) {
+    std::string token;
+    if (!cache_path.empty())
+      token = compute_quick_token(mod_path);
+    if (!token.empty() && !extra_mods_dir.empty()) {
       auto extra_path = extra_mods_dir / folder_name;
       if (std::filesystem::exists(extra_path, ec) && extra_path != mod_path) {
-        token += "|" + compute_quick_token(extra_path);
+        auto extra_token = compute_quick_token(extra_path);
+        if (extra_token.empty())
+          token.clear();
+        else
+          token += "|" + extra_token;
+      } else if (ec) {
+        token.clear();
       }
     }
 
     auto it = cache.find(folder_name);
-    if (it != cache.end() && it->second.token == token && !it->second.files.empty()) {
+    if (!token.empty() && it != cache.end() && it->second.token == token &&
+        !it->second.files.empty()) {
       // Cache hit - use stored files
       file_lists[folder_name] = it->second.files;
     } else {

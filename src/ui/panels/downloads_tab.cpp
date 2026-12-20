@@ -1,8 +1,11 @@
 #include "ui/panels/downloads_tab.h"
+#include "engine/mod/archive/archive_extractor.h"
 #include "ui/panels/panel_utils.h"
 #include "ui/settings/settings.h"
 
+#include "platform/platform.h"
 #include "engine/log/logger.h"
+#include "engine/uri/router.h"
 #include "engine/util/fs_utils.h"
 #include "engine/source/loverslab/provider.h"
 #include "engine/source/registry.h"
@@ -11,6 +14,7 @@
 #include "ui/widgets/web_link.h"
 
 #include <QAction>
+#include <QByteArray>
 #include <QCheckBox>
 #include <QColor>
 #include <QCoreApplication>
@@ -18,8 +22,10 @@
 #include <QDir>
 #include <QDragEnterEvent>
 #include <QDropEvent>
+#include <QFile>
 #include <QFileSystemWatcher>
 #include <QFileInfo>
+#include <QHash>
 #include <QHBoxLayout>
 #include <QInputDialog>
 #include <QJsonArray>
@@ -32,16 +38,22 @@
 #include <QMessageBox>
 #include <QMimeData>
 #include <QObject>
+#include <QPointer>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QSet>
+#include <QScopeGuard>
 #include <QSettings>
 #include <QTableWidget>
 #include <QTableWidgetItem>
+#include <QThreadPool>
 #include <QTimer>
+#include <QUuid>
 #include <QUrl>
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -50,6 +62,119 @@
 #include <unordered_map>
 
 namespace ui {
+
+namespace fs = std::filesystem;
+
+static QString file_key(const QString &name) {
+  return name.normalized(QString::NormalizationForm_C).toCaseFolded();
+}
+
+static bool safe_leaf(const QString &name) {
+  return !name.isEmpty() && !name.endsWith('.') && !name.endsWith(' ') &&
+         !name.contains(QChar::Null) && !name.contains('/') &&
+         !name.contains('\\') && !name.contains(':');
+}
+
+// Check claims before filtering out superseded, orphaned or failed rows.
+// A retry may repeat the exact same claim in the manifest and its sidecar.
+class DownloadClaims {
+public:
+  void protect_removal(const QString &id, const fs::path &archive,
+                       const fs::path &partial) {
+    removing_ = id;
+    for (const auto *path : {&archive, &partial}) {
+      if (path->empty())
+        continue;
+      const auto key = file_key(QString::fromStdString(path->filename().string()));
+      targets_.insert(key);
+      targets_.insert(key + ".meta");
+    }
+    if (targets_.isEmpty())
+      targets_.insert(file_key(id) + ".meta");
+  }
+
+  bool add(const QString &id, const QString &archive, const QString &partial) {
+    if (!targets_.isEmpty() && id != removing_) {
+      const auto base = !archive.isEmpty() ? archive : !partial.isEmpty() ? partial : id;
+      if (targets_.contains(file_key(id)) || targets_.contains(file_key(id) + ".meta") ||
+          targets_.contains(file_key(archive)) || targets_.contains(file_key(partial)) ||
+          targets_.contains(file_key(base) + ".meta"))
+        return false;
+    }
+    if (!archive.isEmpty())
+      archives_.insert(file_key(archive));
+    else if (partial.isEmpty())
+      archives_.insert(file_key(id));
+    if (partial.isEmpty())
+      return true;
+    if (!safe_leaf(partial) || !partial.endsWith(".unfinished") || id.isEmpty())
+      return false;
+    const auto key = file_key(partial);
+    if (partials_.contains(key))
+      return partials_.value(key) == std::make_pair(id, partial);
+    partials_.insert(key, std::make_pair(id, partial));
+    return true;
+  }
+
+  bool validate(const fs::path &directory) {
+    std::error_code ec;
+    fs::directory_iterator it(directory, ec);
+    if (ec == std::errc::no_such_file_or_directory)
+      ec.clear();
+    for (; !ec && it != fs::directory_iterator{}; it.increment(ec)) {
+      const auto &path = it->path();
+      const auto name = QString::fromStdString(path.filename().string());
+      const auto status = it->symlink_status(ec);
+      if (ec)
+        return false;
+      if (fs::is_symlink(status)) {
+        const auto dest = fs::weakly_canonical(path, ec);
+        if (ec)
+          return false;
+        archives_.insert(file_key(QString::fromStdString(dest.filename().string())));
+      }
+      if (name.endsWith(".meta", Qt::CaseInsensitive)) {
+        const auto base = name.chopped(5);
+        if (!fs::is_regular_file(status)) {
+          archives_.insert(file_key(base));
+          continue;
+        }
+        QSettings sidecar(QString::fromStdString(path.string()), QSettings::IniFormat);
+        const auto partial = sidecar.value("partialFile").toString();
+        const auto id = sidecar.value("id").toString();
+        if (sidecar.status() != QSettings::NoError ||
+            !add(id, base == partial ? QString{} : base, partial))
+          return false;
+      }
+      const auto key = file_key(name);
+      if (disk_.contains(key) || !fs::is_regular_file(status))
+        archives_.insert(key);
+      disk_.insert(key, name);
+    }
+    if (ec)
+      return false;
+    for (auto p = partials_.cbegin(); p != partials_.cend(); ++p) {
+      const auto &name = p.value().second;
+      if (archives_.contains(p.key()) ||
+          (disk_.contains(p.key()) && disk_.value(p.key()) != name))
+        return false;
+      const auto path = directory / name.toStdString();
+      const auto status = fs::symlink_status(path, ec);
+      if (status.type() == fs::file_type::not_found)
+        continue;
+      if (ec || !fs::is_regular_file(status) || fs::hard_link_count(path, ec) != 1 || ec)
+        return false;
+    }
+    return true;
+  }
+
+private:
+  QString removing_;
+  QSet<QString> targets_;
+  QSet<QString> archives_;
+  QHash<QString, QString> disk_;
+  QHash<QString, std::pair<QString, QString>> partials_;
+};
 
 // Helper: state to display string
 static QString state_label(DownloadState s) {
@@ -75,15 +200,6 @@ static QString state_label(DownloadState s) {
   return QCoreApplication::translate("DownloadsTab", "Unknown");
 }
 
-// Archive extensions the Downloads tab treats as installable: the untracked
-// scan surfaces them and external drops (MO2-style) import them into the
-// downloads dir.
-static const std::vector<std::string> &download_archive_exts() {
-  static const std::vector<std::string> exts = {".zip", ".7z",  ".tar", ".rar",
-                                                ".gz",  ".bz2", ".xz",  ".fomod"};
-  return exts;
-}
-
 // The suffix an in-progress download carries on disk until every byte has
 // arrived (MO2 downloadmanager.cpp:57). Kept next to the scanner so the name
 // the fetcher writes and the name the scanner skips cannot drift apart.
@@ -92,22 +208,8 @@ static constexpr const char *kUnfinishedSuffix = ".unfinished";
 // Case-insensitive check: does `path` carry one of the supported archive
 // extensions?
 static bool is_archive_path(const std::filesystem::path &path) {
-  // A partial download is never a finished archive, whatever it is named.
-  // MO2 filters the ".unfinished" name explicitly (downloadmanager.cpp:405);
-  // its own extension check alone would not, because the suffix replaces the
-  // real extension.
-  const std::string name = path.filename().string();
-  std::string lower_name;
-  for (char c : name)
-    lower_name.push_back(
-        static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-  if (lower_name.ends_with(kUnfinishedSuffix))
-    return false;
-  std::string lower;
-  for (char c : path.extension().string())
-    lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-  const auto &exts = download_archive_exts();
-  return std::find(exts.begin(), exts.end(), lower) != exts.end();
+  // The final extension excludes .unfinished partials and dedicated packs.
+  return engine::ArchiveExtractor::has_mod_archive_extension(path);
 }
 
 // Is this archive a finished download? Existence is not enough: a transfer that
@@ -149,7 +251,8 @@ static bool accepts_url_drop(const QMimeData *data) {
   for (const auto &url : urls) {
     if (!url.isLocalFile())
       return false;
-    if (!is_archive_path(url.toLocalFile().toStdString()))
+    const auto path = url.toLocalFile().toStdString();
+    if (!engine::ArchiveExtractor::drop_candidate(path))
       return false;
   }
   return true;
@@ -674,7 +777,7 @@ void DownloadsTab::update_filetime(DownloadEntry &entry) {
 }
 
 DownloadsTab::DownloadEntry &DownloadsTab::entry_for(const std::string &id) {
-  static DownloadEntry null_entry{-1};
+  static DownloadEntry null_entry{};
   auto it = downloads_.find(id);
   if (it != downloads_.end())
     return it->second;
@@ -908,7 +1011,97 @@ void DownloadsTab::mark_paused(const std::string &id) {
     return;
 
   entry.state = DownloadState::Paused;
+  entry.has_meta = true;
   replace_bar_with_label(id, tr("Paused"), QColor("#FF9800"), QColor(Qt::white));
+}
+
+// A sidecar can outlive its row. Require the exact local filename and an
+// explicit matching owner before touching an existing file.
+static bool safe_meta_target(const DownloadMeta &meta, const fs::path &directory) {
+  if (!meta.partial_file.empty() &&
+      (!safe_leaf(QString::fromStdString(meta.partial_file)) ||
+       !QString::fromStdString(meta.partial_file).endsWith(".unfinished")))
+    return false;
+  const auto path = download_meta_path(meta, directory);
+  const auto base = QString::fromStdString(path.stem().string());
+  if (directory.empty() || meta.id.empty() || !safe_leaf(base) ||
+      base.endsWith(".meta", Qt::CaseInsensitive) ||
+      file_key(base) == ".download_manifest.json" ||
+      path != directory / path.filename() ||
+      (meta.archive.empty() && meta.partial_file.empty() &&
+       !safe_leaf(QString::fromStdString(meta.id))))
+    return false;
+  std::error_code ec;
+  const auto status = fs::symlink_status(path, ec);
+  if (status.type() == fs::file_type::not_found)
+    return true;
+  if (ec || !fs::is_regular_file(status) || fs::hard_link_count(path, ec) != 1 || ec)
+    return false;
+  QSettings existing(QString::fromStdString(path.string()), QSettings::IniFormat);
+  return existing.value("id").toString().toStdString() == meta.id &&
+         existing.value("partialFile").toString().toStdString() == meta.partial_file &&
+         existing.status() == QSettings::NoError;
+}
+
+static bool remove_owned_meta(const DownloadMeta &meta, const fs::path &directory) {
+  if (!safe_meta_target(meta, directory))
+    return false;
+  std::error_code ec;
+  fs::remove(download_meta_path(meta, directory), ec);
+  return !ec;
+}
+
+bool DownloadsTab::can_remove_files(const std::string &id) const {
+  const auto &entry = downloads_.at(id);
+  DownloadMeta meta;
+  meta.id = id;
+  meta.archive = entry.file_path;
+  meta.partial_file = entry.partial_path.filename().string();
+  if (entry.state == DownloadState::Cancelled && entry.file_path.empty() &&
+      entry.partial_path.empty())
+    return true;  // Dismissing a cancelled row touches no files.
+  if (!safe_meta_target(meta, downloads_dir_))
+    return false;
+  DownloadClaims claims;
+  claims.protect_removal(QString::fromStdString(id), entry.file_path, entry.partial_path);
+  for (const auto &[other_id, row] : downloads_) {
+    if (!claims.add(QString::fromStdString(other_id),
+                    QString::fromStdString(row.file_path.filename().string()),
+                    QString::fromStdString(row.partial_path.filename().string())))
+      return false;
+  }
+  std::error_code ec;
+  const auto manifest = downloads_dir_ / ".download_manifest.json";
+  if (fs::exists(manifest, ec)) {
+    QFile file(manifest);
+    if (!file.open(QIODevice::ReadOnly))
+      return false;
+    const auto doc = QJsonDocument::fromJson(file.readAll());
+    if (file.error() != QFileDevice::NoError || !doc.isArray())
+      return false;
+    for (const auto &value : doc.array()) {
+      const auto row = value.toObject();
+      if (row["id"].toString().isEmpty() ||
+          (row.contains("file_path") && !row["file_path"].isString()) ||
+          (row.contains("partial_file") && !row["partial_file"].isString()) ||
+          !claims.add(row["id"].toString(), QFileInfo(row["file_path"].toString()).fileName(),
+                      row["partial_file"].toString()))
+        return false;
+    }
+  }
+  if (ec || !claims.validate(downloads_dir_))
+    return false;
+  for (const auto *path : {&entry.file_path, &entry.partial_path}) {
+    if (path->empty())
+      continue;
+    if (*path != downloads_dir_ / path->filename())
+      return false;
+    const auto status = fs::symlink_status(*path, ec);
+    if (status.type() != fs::file_type::not_found &&
+        (ec || !fs::is_regular_file(status) || fs::hard_link_count(*path, ec) != 1 || ec))
+      return false;
+  }
+  return true;
 }
 
 void DownloadsTab::mark_cancelled(const std::string &id) {
@@ -930,15 +1123,25 @@ void DownloadsTab::mark_cancelled(const std::string &id) {
   // A failure to delete is reported, never swallowed: leaving bytes on disk
   // the user asked to have removed is exactly the silent partial failure
   // this row's own history is about.
-  if (!entry.partial_path.empty() && std::filesystem::exists(entry.partial_path)) {
-    if (!engine::remove_path(entry.partial_path)) {
+  // Keep the partial identity until its sidecar is gone. A later manifest
+  // save must never reinterpret this cancelled row as "<id>.meta".
+  if (!entry.partial_path.empty()) {
+    DownloadMeta partial;
+    partial.id = id;
+    partial.partial_file = entry.partial_path.filename().string();
+    std::error_code ec;
+    if (!can_remove_files(id) || !safe_meta_target(partial, downloads_dir_) ||
+        (fs::exists(entry.partial_path, ec) && !engine::remove_path(entry.partial_path)) ||
+        ec || !remove_owned_meta(partial, downloads_dir_)) {
       QMessageBox::warning(
           this, tr("Cancel"),
-          tr("The transfer was cancelled, but \"%1\" could not be deleted.")
-              .arg(QString::fromStdString(entry.partial_path.filename().string())));
+          tr("The transfer was cancelled, but cleanup failed for \"%1\".")
+              .arg(QString::fromStdString(partial.partial_file)));
+    } else {
+      entry.partial_path.clear();
+      entry.saved_meta.reset();
     }
   }
-  entry.partial_path.clear();
 
   replace_bar_with_label(id, state_label(entry.state), QColor("#f44336"),
                          QColor(Qt::white));
@@ -1289,73 +1492,154 @@ bool DownloadsTab::add_downloads_dir_file(const std::filesystem::path &path) {
   return true;
 }
 
-bool DownloadsTab::import_dropped_file(const std::filesystem::path &source, bool move) {
+
+// Distinguish a free name from a failed lookup. Never follow a symlink
+// when deciding what a move may remove or an overwrite may replace.
+std::optional<DownloadsTab::DropFile>
+DownloadsTab::inspect_drop_file(const fs::path &path) {
   std::error_code ec;
-  if (!std::filesystem::is_regular_file(source, ec)) {
-    engine::Logger::instance().warn("drop: invalid source file " + source.string());
+  const auto status = fs::symlink_status(path, ec);
+  if (status.type() == fs::file_type::not_found)
+    return DropFile{};
+  if (ec || !fs::is_regular_file(status))
+    return std::nullopt;
+  const auto size = fs::file_size(path, ec);
+  if (ec)
+    return std::nullopt;
+  const auto modified = fs::last_write_time(path, ec);
+  if (ec)
+    return std::nullopt;
+  // A replacement may preserve both the size and last-write time.
+  const QFileInfo info(path);
+  return DropFile{true, size, modified, info.birthTime(), info.metadataChangeTime()};
+}
+
+bool DownloadsTab::transfer_drop(const fs::path &source, const fs::path &dest, bool move,
+                                 DropFile input, DropFile target) {
+  const auto unchanged = [&] {
+    return inspect_drop_file(source) == input && inspect_drop_file(dest) == target;
+  };
+  if (!unchanged())
     return false;
-  }
+  if (move && engine::atomic_replace(source, dest))
+    return true;
 
-  if (downloads_dir_.empty())
+  // Copy and cross-volume move share the same commit point. NewOnly gives
+  // this job exclusive ownership of the staging name even on a collision.
+  const auto temp = dest.parent_path() /
+                    (".drop-" + QUuid::createUuid().toString(QUuid::Id128).toStdString());
+  QFile in(source), out(temp);
+  if (!in.open(QIODevice::ReadOnly) || inspect_drop_file(source) != input ||
+      !out.open(QIODevice::WriteOnly | QIODevice::NewOnly))
     return false;
-  std::filesystem::create_directories(downloads_dir_, ec);
-  if (ec) {
-    engine::Logger::instance().error("drop: cannot create downloads dir " +
-                                     downloads_dir_.string() + ": " + ec.message());
-    return false;
-  }
-
-  auto dest = downloads_dir_ / source.filename();
-
-  // Dropping a file that already sits in the downloads dir: just surface it.
-  std::error_code cmp_ec;
-  const bool same_file =
-      std::filesystem::equivalent(source, dest, cmp_ec) || (!cmp_ec && source == dest);
-  if (same_file)
-    return add_downloads_dir_file(dest);
-
-  const bool exists = std::filesystem::exists(dest, ec);
-  if (exists) {
-    if (!conflict_resolver_)
+  auto cleanup = qScopeGuard([&] {
+    if (!out.remove())
+      engine::Logger::instance().warn("drop: cannot remove staging file " + temp.string());
+  });
+  QByteArray buffer(1024 * 1024, Qt::Uninitialized);
+  std::uintmax_t copied = 0;
+  for (;;) {
+    const auto count = in.read(buffer.data(), buffer.size());
+    if (count < 0 || (count > 0 && out.write(buffer.constData(), count) != count))
       return false;
-    switch (conflict_resolver_(dest, source)) {
-    case DropConflictAction::Ignore:
-      return false;
-    case DropConflictAction::Rename: {
-      // MO2's getDownloadFileName numbering: N_<name>, 1-based.
-      int i = 1;
-      while (std::filesystem::exists(
-          downloads_dir_ / (std::to_string(i) + "_" + source.filename().string()),
-          ec)) {
-        ++i;
-        ec.clear();
+    if (count == 0)
+      break;
+    copied += count;
+  }
+  if (in.error() != QFileDevice::NoError || copied != input.size || !out.flush())
+    return false;
+  in.close();
+  out.close();
+  if (out.error() != QFileDevice::NoError || !unchanged() ||
+      !engine::atomic_replace(temp, dest))
+    return false;
+  cleanup.dismiss();
+
+  if (move && (inspect_drop_file(source) != input || !in.remove()))
+    engine::Logger::instance().warn("drop: imported " + dest.string() +
+                                    " but could not safely remove " + source.string());
+  return true;
+}
+
+void DownloadsTab::process_drops() {
+  if (drop_running_)
+    return;
+  drop_running_ = true;
+  while (!pending_drops_.empty()) {
+    const auto drop = pending_drops_.front();
+    pending_drops_.pop_front();
+    if (drop.directory.empty() || drop.directory != downloads_dir_)
+      continue;
+
+    std::error_code ec;
+    fs::create_directories(drop.directory, ec);
+    auto dest = drop.directory / drop.source.filename();
+    auto target = inspect_drop_file(dest);
+    if (ec || !target || inspect_drop_file(drop.source) != drop.input) {
+      engine::Logger::instance().error("drop: cannot verify paths for " +
+                                       drop.source.string());
+      continue;
+    }
+    QPointer<DownloadsTab> self(this);
+    if (target->exists) {
+      if (fs::equivalent(drop.source, dest, ec)) {
+        add_downloads_dir_file(dest);
+        apply_installed_filter();
+        continue;
       }
-      dest = downloads_dir_ / (std::to_string(i) + "_" + source.filename().string());
-      break;
+      if (ec || !conflict_resolver_)
+        continue;
+      const auto resolve = conflict_resolver_;
+      const auto action = resolve(dest, drop.source);
+      if (!self)  // The modal dialog may have outlived the tab.
+        return;
+      if (action == DropConflictAction::Ignore || drop.directory != downloads_dir_)
+        continue;
+      if (action == DropConflictAction::Rename) {
+        // MO2's getDownloadFileName numbering: N_<name>, 1-based.
+        for (int i = 1; target && target->exists; ++i) {
+          dest = drop.directory /
+                 (std::to_string(i) + "_" + drop.source.filename().string());
+          target = inspect_drop_file(dest);
+        }
+        if (!target)
+          continue;
+      }
     }
-    case DropConflictAction::Overwrite:
-      break;
-    }
-  }
 
-  bool ok = false;
-  if (move) {
-    ok = engine::move_path(source, dest);
-  } else {
-    std::error_code copy_ec;
-    std::filesystem::copy_file(
-        source, dest, std::filesystem::copy_options::overwrite_existing, copy_ec);
-    if (!copy_ec)
-      ok = true;
-    else
-      engine::Logger::instance().error("drop: failed to copy " + source.string() +
-                                       " -> " + dest.string() + ": " +
-                                       copy_ec.message());
-  }
-  if (!ok)
-    return false;
+    // A file already in this folder may itself be part of the drag. Keep
+    // every source reserved until the entire batch has drained, in either order.
+    if (target->exists && std::any_of(drop_sources_.begin(), drop_sources_.end(),
+                                      [&](const auto &source) {
+                                        std::error_code error;
+                                        return fs::equivalent(source, dest, error) ||
+                                               (error && error != std::errc::no_such_file_or_directory);
+                                      }))
+      continue;
 
-  return add_downloads_dir_file(dest);
+    QThreadPool::globalInstance()->start([self, drop, dest, target] {
+      const bool ok = transfer_drop(drop.source, dest, drop.move, drop.input, *target);
+      if (!ok)
+        engine::Logger::instance().error("drop: failed to import " + drop.source.string() +
+                                         " -> " + dest.string());
+      QMetaObject::invokeMethod(
+          QCoreApplication::instance(),
+          [self, dest, directory = drop.directory, ok] {
+            if (!self)
+              return;
+            if (ok && self->downloads_dir_ == directory) {
+              self->add_downloads_dir_file(dest);
+              self->apply_installed_filter();
+            }
+            self->drop_running_ = false;
+            self->process_drops();
+          },
+          Qt::QueuedConnection);
+    });
+    return;
+  }
+  drop_sources_.clear();
+  drop_running_ = false;
 }
 
 void DownloadsTab::dragEnterEvent(QDragEnterEvent *event) {
@@ -1384,18 +1668,53 @@ void DownloadsTab::dropEvent(QDropEvent *event) {
     event->ignore();
     return;
   }
+  using Extractor = engine::ArchiveExtractor;
+  QStringList mods, packs, rejected;
+  for (const auto &url : event->mimeData()->urls()) {
+    const auto path = url.toLocalFile();
+    switch (Extractor::inspect_drop(path.toStdString())) {
+    case Extractor::DropKind::Mod: mods.append(path); break;
+    case Extractor::DropKind::Pack: packs.append(path); break;
+    case Extractor::DropKind::Unsupported: rejected.append(path); break;
+    }
+  }
+  // The source must retain packs and rejected files. Only take ownership
+  // of individual mod archives we successfully move ourselves.
   const bool move = event->proposedAction() == Qt::MoveAction;
-  if (move) {
-    // Tell the source we take ownership of the file (MO2 does the same
-    // so the file manager does not also move it).
-    event->setDropAction(Qt::TargetMoveAction);
+  if (!move && !event->possibleActions().testFlag(Qt::CopyAction)) {
+    event->ignore();
+    return;
   }
 
-  // accepts_url_drop already guarantees every URL is a local archive file.
+  // Reserve every source, including packs and rejected files, so an
+  // overwrite cannot destroy another member of this drag.
   for (const auto &url : event->mimeData()->urls())
-    import_dropped_file(url.toLocalFile().toStdString(), move);
-  apply_installed_filter();
-  event->accept();
+    drop_sources_.push_back(url.toLocalFile().toStdString());
+  bool queued = false;
+  for (const auto &path : mods) {
+    const fs::path source = path.toStdString();
+    const auto input = inspect_drop_file(source);
+    if (!input || !input->exists) {
+      engine::Logger::instance().error("drop: cannot verify source " + source.string());
+      continue;
+    }
+    pending_drops_.push_back({source, *input, downloads_dir_, move});
+    queued = true;
+  }
+  if (queued || !packs.isEmpty()) {
+    event->setDropAction(move ? Qt::TargetMoveAction : Qt::CopyAction);
+    event->accept();
+  } else {
+    event->ignore();
+  }
+  QPointer<DownloadsTab> self(this);
+  process_drops();
+  if (!self)
+    return;
+  if (!packs.isEmpty())
+    emit packs_dropped(packs);
+  if (self && !rejected.isEmpty())
+    QMessageBox::warning(this, tr("Unsupported archives"), rejected.join('\n'));
 }
 
 void DownloadsTab::apply_installed_filter() {
@@ -1918,6 +2237,11 @@ void DownloadsTab::remove_entry(const std::string &id) {
     return;
   auto &entry = it->second;
 
+  if (!can_remove_files(id)) {
+    engine::Logger::instance().warn("downloads: refusing unsafe removal for " + id);
+    return;
+  }
+
   // Trash whatever bytes the row owns: the archive when it completed, and the
   // "<archive>.unfinished" partial when it did not. A paused Nexus/modl/URL row
   // has an EMPTY file_path, so before partial_path existed this trashed
@@ -1944,8 +2268,12 @@ void DownloadsTab::remove_entry(const std::string &id) {
   removed_meta.partial_file = entry.partial_path.empty()
                                   ? std::string{}
                                   : entry.partial_path.filename().string();
-  std::error_code meta_ec;
-  std::filesystem::remove(download_meta_path(removed_meta, downloads_dir_), meta_ec);
+  if ((!entry.file_path.empty() || !entry.partial_path.empty() ||
+       entry.state != DownloadState::Cancelled) &&
+      !remove_owned_meta(removed_meta, downloads_dir_)) {
+    QMessageBox::warning(this, tr("Remove"), tr("Failed to remove download metadata."));
+    return;
+  }
 
   const int removed_row = entry.row;
   table_->removeRow(removed_row);
@@ -1985,6 +2313,12 @@ bool write_download_meta(const DownloadMeta &meta,
                          const std::filesystem::path &meta_path) {
   std::error_code ec;
   std::filesystem::create_directories(meta_path.parent_path(), ec);
+  if (ec)
+    return false;
+
+  const auto status = fs::symlink_status(meta_path, ec);
+  if (status.type() != fs::file_type::not_found && (ec || !fs::is_regular_file(status)))
+    return false;
 
   // MO2's own read path is `QSettings metaFile(metaFileName, IniFormat)`;
   // writing through the same class keeps the on-disk bytes identical in
@@ -2070,7 +2404,7 @@ std::optional<DownloadMeta> read_download_meta(const std::filesystem::path &meta
   meta.source        = s.value("repository").toString().toStdString();
   meta.page_url      = s.value("url").toString().toStdString();
   meta.parent_mod_id = s.value("modID").toString().toStdString();
-  meta.file_id       = s.value("fileID").toInt();
+  meta.file_id       = s.value("fileID").toString().toInt();
   meta.nexus_domain  = s.value("gameName").toString().toStdString();
   meta.category      = s.value("category").toString().toStdString();
   meta.total_size    = static_cast<int64_t>(s.value("totalSize").toLongLong());
@@ -2165,16 +2499,41 @@ static bool meta_is_orphan(const DownloadMeta &meta,
 
 std::vector<DownloadMeta>
 read_download_metas(const std::filesystem::path &downloads_dir) {
+  return read_download_metas(downloads_dir, true);
+}
+
+std::vector<DownloadMeta>
+read_download_metas(const std::filesystem::path &downloads_dir, bool sweep_orphans) {
+  std::error_code ec;
   std::vector<DownloadMeta> out;
-  if (downloads_dir.empty() || !std::filesystem::is_directory(downloads_dir))
+  if (downloads_dir.empty() || !std::filesystem::is_directory(downloads_dir, ec))
     return out;
   const QStringList files = QDir(QString::fromStdString(downloads_dir.string()))
-                                .entryList({QStringLiteral("*.meta")}, QDir::Files);
-  int orphans             = 0;
+                                .entryList({QStringLiteral("*.meta")},
+                                           QDir::Files | QDir::Hidden | QDir::NoSymLinks);
+  DownloadClaims claims;
+  const bool safe_partials = claims.validate(downloads_dir);
+  int orphans = 0;
   for (const auto &f : files) {
     auto meta_path = downloads_dir / f.toStdString();
+    // Hidden archives have hidden sidecars too. Do not treat arbitrary
+    // hidden INI files as downloads or sweep them as abandoned metadata.
+    const QFileInfo info(meta_path);
+    if (f.startsWith('.') || info.isHidden()) {
+      QSettings candidate(info.filePath(), QSettings::IniFormat);
+      if (!candidate.contains("id") || !candidate.contains("partialFile") ||
+          !candidate.contains("repository") || !candidate.contains("fileID") ||
+          candidate.status() != QSettings::NoError)
+        continue;
+    }
     if (auto meta = read_download_meta(meta_path)) {
+      if (!safe_partials && !meta->partial_file.empty())
+        continue;
       if (meta_is_orphan(*meta, downloads_dir)) {
+        // During recovery an orphan may still identify a superseded legacy row.
+        if (!sweep_orphans || !safe_partials ||
+            !safe_meta_target(*meta, downloads_dir))
+          continue;
         // MO2 uses shellDelete(orphans, true) here, i.e. the trash bin, so the
         // deletion is recoverable. Same call, same default (permanent=false).
         if (!engine::remove_path(meta_path))
@@ -2213,11 +2572,11 @@ bool write_download_metas(const std::vector<DownloadMeta> &metas,
     // it would resurrect the row on the next launch with no bytes behind it.
     // Remove any meta a previous build left behind instead.
     if (meta.state == DownloadState::Failed || meta.state == DownloadState::Cancelled) {
-      std::error_code remove_ec;
-      std::filesystem::remove(path, remove_ec);
+      if (!remove_owned_meta(meta, downloads_dir))
+        all_ok = false;
       continue;
     }
-    if (!write_download_meta(meta, path)) {
+    if (!safe_meta_target(meta, downloads_dir) || !write_download_meta(meta, path)) {
       engine::Logger::instance().warn("downloads: could not write meta for '" +
                                       meta.id + "'");
       all_ok = false;
@@ -2234,6 +2593,11 @@ bool migrate_download_state(const std::vector<DownloadMeta> &metas,
   // manifest fully intact and the next run simply repeats the migration
   // (writing the same meta twice is idempotent), so the user is never left
   // with neither the old state nor a valid new one.
+  for (const auto &meta : metas) {
+    if (meta.state == DownloadState::Failed || meta.state == DownloadState::Cancelled ||
+        meta.state == DownloadState::Removed)
+      return false;
+  }
   if (!write_download_metas(metas, downloads_dir)) {
     engine::Logger::instance().warn("downloads: migration incomplete - '" +
                                     legacy_manifest.string() +
@@ -2241,6 +2605,8 @@ bool migrate_download_state(const std::vector<DownloadMeta> &metas,
     return false;
   }
   std::error_code ec;
+  if (!fs::is_regular_file(fs::symlink_status(legacy_manifest, ec)) || ec)
+    return false;
   std::filesystem::remove(legacy_manifest, ec);
   if (ec)
     engine::Logger::instance().warn("downloads: could not remove migrated '" +
@@ -2314,6 +2680,21 @@ std::vector<DownloadMeta> DownloadsTab::to_metas() const {
   return metas;
 }
 
+void DownloadsTab::remember_restored_metas() {
+  for (const auto &meta : to_metas())
+    downloads_.at(meta.id).saved_meta = meta;
+}
+
+void DownloadsTab::save_changed_metas(const fs::path &directory) {
+  for (const auto &meta : to_metas()) {
+    auto &saved = downloads_.at(meta.id).saved_meta;
+    if (meta.state == DownloadState::Cancelled || saved == meta)
+      continue;
+    if (write_download_metas({meta}, directory))
+      saved = meta;
+  }
+}
+
 std::string DownloadsTab::serialize() const {
   QJsonArray arr;
   for (const auto &[id, entry] : downloads_) {
@@ -2346,6 +2727,148 @@ std::string DownloadsTab::serialize() const {
   return doc.toJson(QJsonDocument::Compact).toStdString();
 }
 
+bool DownloadsTab::migrate_legacy_manifest(
+    const QByteArray &json, const std::filesystem::path &downloads_dir,
+    const std::filesystem::path &legacy_manifest) {
+  // Normal restore tolerates missing fields and merges duplicate ids. Neither
+  // is proof that every row in the only copy of a legacy manifest survived.
+  const auto doc = QJsonDocument::fromJson(json);
+  if (!doc.isArray())
+    return false;
+
+  const QDir dir(QString::fromStdString(downloads_dir.string()));
+  const auto manifest_name = QString::fromStdString(legacy_manifest.filename().string())
+                                 .toCaseFolded();
+  DownloadClaims claims;
+  // Only an explicit, readable sidecar id proves that a row already migrated.
+  // The normal restore also accepts fallback ids derived from archive names.
+  QSet<QString> persisted;
+  for (const auto &meta : to_metas()) {
+    if (!claims.add(QString::fromStdString(meta.id),
+                    QString::fromStdString(meta.archive.filename().string()),
+                    QString::fromStdString(meta.partial_file)))
+      return false;
+    if (meta.state == DownloadState::Failed ||
+        (meta.state == DownloadState::Uninstalled &&
+         !archive_is_complete(meta.archive, meta.total_size)))
+      continue;
+    const auto path =
+        QString::fromStdString(download_meta_path(meta, downloads_dir).string());
+    const QFileInfo info(path);
+    if (!info.isFile() || info.isSymLink())
+      continue;
+    QSettings existing(path, QSettings::IniFormat);
+    const auto id = QString::fromStdString(meta.id);
+    if (existing.value("id").toString() == id &&
+        existing.status() == QSettings::NoError)
+      persisted.insert(id);
+  }
+
+  bool complete = true;
+  QJsonArray rows;
+  QSet<QString> pending;
+  QSet<QString> ids;
+  QSet<QString> targets;
+  for (const auto &value : doc.array()) {
+    auto obj = value.toObject();
+    const auto id = obj["id"].toString();
+    const int state = obj["state"].toInt(-1);
+    if (id.trimmed().isEmpty() || id.contains(QChar::Null) || ids.contains(id) ||
+        state < 0 || state > static_cast<int>(DownloadState::Uninstalled))
+      return false;
+    ids.insert(id);
+
+    for (const auto *key : {"name", "source", "size", "file_path", "partial_file",
+                            "parent_mod_id", "domain", "category", "version",
+                            "page_url", "direct_url"}) {
+      if (obj.contains(key) && !obj[key].isString())
+        return false;
+    }
+    if ((obj.contains("hidden") && !obj["hidden"].isBool()) ||
+        (obj.contains("file_id") && obj["file_id"].toInt(-1) < 0) ||
+        (obj.contains("total_size") && obj["total_size"].toInteger(-1) < 0))
+      return false;
+
+    // A sidecar must be discoverable by the downloads directory scan. Two
+    // different ids targeting one sidecar would silently overwrite each other.
+    const auto archive = obj["file_path"].toString();
+    const auto partial = obj["partial_file"].toString();
+    if (!claims.add(id, QFileInfo(archive).fileName(), partial))
+      return false;
+    QString base = partial.isEmpty() ? id : partial;
+    if (!archive.isEmpty()) {
+      const QFileInfo info(archive);
+      if (archive.contains(QChar::Null) ||
+          (!safe_leaf(archive) && info.absolutePath() != dir.absolutePath()))
+        return false;
+      base = info.fileName();
+      const QFileInfo local(dir.filePath(base));
+      if (local.isSymLink() || (local.exists() && !local.isFile()))
+        return false;
+      // The sidecar reader treats a partial named after its archive as an
+      // unfinished transfer. Preserve contradictory legacy state for repair.
+      if (!partial.isEmpty() &&
+          base.normalized(QString::NormalizationForm_C).toCaseFolded() ==
+              partial.normalized(QString::NormalizationForm_C).toCaseFolded())
+        return false;
+      obj["file_path"] = dir.absoluteFilePath(base);
+    }
+    const auto target = file_key(base);
+    if (!safe_leaf(base) || target.endsWith(".meta") || targets.contains(target) ||
+        target == manifest_name || partial.toCaseFolded() == manifest_name)
+      return false;
+    targets.insert(target);
+
+    // A retry can find the same id under a new filename (e.g. a resumed
+    // partial). Never replay the old state over the current download.
+    if (downloads_.count(id.toStdString())) {
+      if (!persisted.contains(id))
+        complete = false;
+      continue;
+    }
+    const QFileInfo sidecar(dir.filePath(base + ".meta"));
+    if (sidecar.isSymLink() || sidecar.exists()) {
+      complete = false;
+      continue;
+    }
+    // Explicit removal takes both archive and sidecar. Keep the recovery
+    // copy, but don't recreate a missing finished download as a failed row.
+    const auto status = static_cast<DownloadState>(state);
+    if (status == DownloadState::Removed || status == DownloadState::Cancelled ||
+        ((status == DownloadState::Complete || status == DownloadState::Installed ||
+          status == DownloadState::Uninstalled) &&
+         (archive.isEmpty() || !QFileInfo(dir.filePath(base)).isFile()))) {
+      complete = false;
+      continue;
+    }
+    pending.insert(id);
+    rows.append(obj);
+  }
+
+  if (!claims.validate(downloads_dir))
+    return false;
+
+  deserialize(QJsonDocument(rows).toJson(QJsonDocument::Compact).toStdString(),
+              downloads_dir);
+  std::vector<DownloadMeta> converted;
+  for (const auto &meta : to_metas()) {
+    if (!pending.contains(QString::fromStdString(meta.id)))
+      continue;
+    // Never pass a demoted transfer to the save path that deletes its meta.
+    if (meta.state == DownloadState::Failed || meta.state == DownloadState::Cancelled ||
+        meta.state == DownloadState::Removed ||
+        (meta.state == DownloadState::Uninstalled &&
+         !archive_is_complete(meta.archive, meta.total_size)))
+      continue;
+    converted.push_back(meta);
+  }
+  if (!complete || converted.size() != static_cast<size_t>(pending.size())) {
+    write_download_metas(converted, downloads_dir);
+    return false;
+  }
+  return migrate_download_state(converted, downloads_dir, legacy_manifest);
+}
+
 void DownloadsTab::deserialize(const std::string &json,
                                const std::filesystem::path &downloads_dir) {
   auto doc = QJsonDocument::fromJson(QString::fromStdString(json).toUtf8());
@@ -2361,7 +2884,7 @@ void DownloadsTab::deserialize(const std::string &json,
     auto file_path = std::filesystem::path(obj["file_path"].toString().toStdString());
     const auto partial_file  = obj["partial_file"].toString().toStdString();
     auto state               = static_cast<DownloadState>(obj["state"].toInt());
-    auto total_size          = static_cast<int64_t>(obj["total_size"].toDouble());
+    auto total_size          = static_cast<int64_t>(obj["total_size"].toInteger());
     const auto file_id       = obj["file_id"].toInt();
     const auto parent_mod_id = obj["parent_mod_id"].toString().toStdString();
     const auto nexus_domain  = obj["domain"].toString().toStdString();
@@ -2435,7 +2958,9 @@ void DownloadsTab::deserialize(const std::string &json,
                                : existing.partial_path.filename().string();
       stale.id           = id;
       std::error_code stale_ec;
-      std::filesystem::remove(download_meta_path(stale, downloads_dir), stale_ec);
+      if (stale.partial_file.empty() &&
+          !fs::exists(downloads_dir / ".download_manifest.json", stale_ec) && !stale_ec)
+        remove_owned_meta(stale, downloads_dir);
       const int stale_row = existing.row;
       table_->removeRow(stale_row);
       for (auto &[eid, e] : downloads_) {
@@ -2467,8 +2992,14 @@ void DownloadsTab::deserialize(const std::string &json,
           "marked failed");
       state = DownloadState::Failed;
     } else if (state == DownloadState::Paused) {
+      const auto *end = parent_mod_id.data() + parent_mod_id.size();
+      int64_t mod_id = 0;
+      const auto parsed = std::from_chars(parent_mod_id.data(), end, mod_id);
+      engine::Uri::NxmLink link;
+      link.nexus_domain = nexus_domain;
       const bool nexus_rebuildable =
-          !parent_mod_id.empty() && file_id > 0 && !nexus_domain.empty();
+          parsed.ec == std::errc{} && parsed.ptr == end && mod_id > 0 &&
+          file_id > 0 && link.valid();
       if (!nexus_rebuildable && direct_url.empty()) {
         engine::Logger::instance().warn(
             "downloads: '" + id +
