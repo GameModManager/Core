@@ -10,7 +10,9 @@ class PluginLoader;
 // Safe to call multiple times - only initializes once.
 bool python_init();
 
-// Load a .py plugin file and call its register() function.
+// Load trusted plugins only. Import executes arbitrary code with host
+// permissions before registration, without sandboxing or signature checks.
+// See docs/ABI.md for callback lifetimes and the discovery trust boundary.
 // Lazily initializes the interpreter on first use (production startup never
 // calls python_init() explicitly), so all callers benefit. Idempotent init.
 // Returns true on success.

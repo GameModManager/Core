@@ -32,8 +32,12 @@ namespace {
       return out;
     std::vector<std::pair<uint32_t, std::pair<std::string, std::string>>> specs;
     for (const auto &p : loader->game_plugins()) {
-      if (p.steam_appid > 0)
-        specs.push_back({p.steam_appid, {p.game_id, p.game_display_name}});
+      auto ids = loader->game_lists(p.game_id).steam_appids;
+      if (ids.empty())
+        ids.push_back(p.steam_appid);
+      for (const auto id : ids)
+        if (id > 0)
+          specs.push_back({id, {p.game_id, p.game_display_name}});
     }
     auto installed = engine::GameDetector::detect_steam_games_multi(specs);
     for (const auto &g : installed) {

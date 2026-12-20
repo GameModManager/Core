@@ -342,6 +342,14 @@ public:
     return games;
   }
 
+  // Owned copies of the v3 lists that have no scalar legacy equivalent.
+  struct GameLists {
+    std::vector<uint32_t> steam_appids;
+    std::vector<std::string> aliases;
+    std::vector<std::string> executables;
+  };
+  [[nodiscard]] GameLists game_lists(const std::string &game_id) const;
+
   // Variants a registered game has named (e.g. "Steam" / "GOG" / "Epic"
   // for SkyrimSE). Returns the first plugin's list for the given
   // game_id; empty when no plugin declared variants. Used by the
@@ -374,7 +382,7 @@ public:
 
   // v3 P4: run any registered game validator (v2 game_validator_fn or v3
   // detection.validator capability) for game_id against dir. Returns true when
-  // no validator is registered (default valid) or any validator accepts.
+  // no validator rejects or fails. Unsupported methods abstain.
   [[nodiscard]] bool validate_game_dir(const std::string &game_id,
                                        const std::filesystem::path &dir) const {
     return validate_game_dir_impl(game_id, dir);
@@ -432,10 +440,14 @@ public:
     return image_diff_;
   }
 
-  // Run every registered diagnostics provider for game_id over db, replacing
+  // Run every registered v1 diagnostics provider for game_id over db, replacing
   // each plugin's GamePlugin::messages. Call after the plugin database
   // refreshes so the Plugins tab tooltip can render them.
   void collect_diagnostics(const std::string &game_id, PluginDb::Database &db);
+
+  // V2 reports game-wide problems. Copy plugin-owned strings before returning.
+  [[nodiscard]] std::vector<std::string>
+  game_diagnostics(const std::string &game_id) const;
 
 private:
   void *dlopen_handle(const std::string &path);

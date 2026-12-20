@@ -1,6 +1,7 @@
 #include "engine/plugin_host/plugin_loader.h"
 #include "engine/events/event_bus.h"
 #include "engine/log/logger.h"
+#include "engine/instance/instance.h"
 #include "engine/util/fs_utils.h"
 #include "engine/vfs/path_resolver.h"
 #include "engine/game/esp/plugin_database.h"
@@ -47,6 +48,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <system_error>
 
@@ -101,6 +103,26 @@ namespace {
     ActiveStage &operator=(const ActiveStage &) = delete;
     ~ActiveStage() { current = previous; }
   };
+
+  // Check identity on the entry thread before touching a borrowed context.
+  thread_local const void *g_registration = nullptr;
+
+  template <typename Context>
+  RegistrationBridge *active_bridge(Context *ctx) {
+    if (!ctx || ctx != g_registration)
+      return nullptr;
+    return static_cast<RegistrationBridge *>(ctx->user_data);
+  }
+
+  template <typename Context, typename Entry>
+  void invoke_registration(Context &ctx, Entry entry) {
+    struct Restore {
+      const void *previous = g_registration;
+      ~Restore() { g_registration = previous; }
+    } restore;
+    g_registration = &ctx;
+    entry(&ctx);
+  }
 
   // Minimal JSON string escaping for the host->plugin result payloads.
   std::string json_escape(const std::string &s) {
@@ -178,13 +200,53 @@ ProfileModel *stage_handles::profile(const void *token) {
   return stage && token && token == stage->profile_h ? stage->ctx.profile : nullptr;
 }
 
+
+// Only InstallStage knows the final folder after sanitization and Rename.
+extern "C" const char *gmm_stage_mod_dir(GmmModHandle mod) {
+  if (!stage_handles::mod(mod))
+    return nullptr;
+  auto *ctx = &ActiveStage::current->ctx;
+  if (ctx->installed_mod_folder.empty())
+    return nullptr;
+  auto root = ctx->mods_dir;
+  if (root.empty() && ctx->instance)
+    root = ctx->instance->path_for(InstanceKind::Mods);
+  if (root.empty())
+    return nullptr;
+  static thread_local std::string path;
+  path = (root / ctx->installed_mod_folder).string();
+  return path.c_str();
+}
+
+// Mirror DeployStage's target selection without creating directories.
+extern "C" const char *gmm_stage_deploy_target(GmmModHandle mod) {
+  auto *m = stage_handles::mod(mod);
+  if (!m)
+    return nullptr;
+  auto *ctx = &ActiveStage::current->ctx;
+  if (ctx->game_dir.empty())
+    return nullptr;
+  const auto &root = ctx->staging_dir.empty() ? ctx->game_dir : ctx->staging_dir;
+  auto target = root / ctx->deploy_prefix;
+  const auto resolved = vfs::PathResolver(root).resolve(ctx->deploy_prefix);
+  std::error_code ec;
+  if (resolved && resolved->exists() &&
+      std::filesystem::is_directory(resolved->absolute(), ec))
+    target = resolved->absolute();
+  if (ctx->deploy_include_mod_id)
+    target /= m->id;
+  static thread_local std::string path;
+  path = target.string();
+  return path.c_str();
+}
+
 // ABI callback implementations
 static void cb_register_identity(GmmRegistrationCtx *ctx, uint32_t steam_appid,
                                  const char *gog_id, const char *epic_namespace,
                                  const char *nexus_domain, const char *display_name,
                                  const char *exe_windows, const char *exe_linux,
                                  const char *exe_macos) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
+  auto *bridge = active_bridge(ctx);
   if (!bridge || !bridge->current_plugin)
     return;
 
@@ -219,7 +281,7 @@ static void cb_register_identity(GmmRegistrationCtx *ctx, uint32_t steam_appid,
 
 static void cb_register_meta(GmmRegistrationCtx *ctx, const char *author,
                              const char *version, const char *description) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
+  auto *bridge = active_bridge(ctx);
   if (!bridge || !bridge->current_plugin)
     return;
 
@@ -227,7 +289,7 @@ static void cb_register_meta(GmmRegistrationCtx *ctx, const char *author,
 }
 
 static void cb_register_category(GmmRegistrationCtx *ctx, const char *category) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
+  auto *bridge = active_bridge(ctx);
   if (!bridge || !bridge->current_plugin)
     return;
 
@@ -237,15 +299,16 @@ static void cb_register_category(GmmRegistrationCtx *ctx, const char *category) 
 static void cb_register_categories(GmmRegistrationCtx *ctx, const int *ids,
                                    const char *const *names, const int *parent_ids,
                                    size_t count) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
-  RegistrationSink::categories_register(
-      bridge && bridge->current_plugin ? bridge->current_plugin : nullptr, ids, names,
-      parent_ids, count);
+  auto *bridge = active_bridge(ctx);
+  if (!bridge || !bridge->current_plugin)
+    return;
+  RegistrationSink::categories_register(bridge->current_plugin, ids, names, parent_ids,
+                                        count);
 }
 
 static void cb_register_settings(GmmRegistrationCtx *ctx, const char *const *keys,
                                  const char *const *values, size_t count) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
+  auto *bridge = active_bridge(ctx);
   if (!bridge || !bridge->current_plugin || !keys || !values)
     return;
 
@@ -256,7 +319,7 @@ static void cb_register_settings_tab(GmmRegistrationCtx *ctx, const char *title,
                                      const char *const *keys, const char *const *types,
                                      const char *const *defaults,
                                      const char *const *options, size_t count) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
+  auto *bridge = active_bridge(ctx);
   if (!bridge || !bridge->current_plugin || !title || !keys || !types)
     return;
 
@@ -266,7 +329,7 @@ static void cb_register_settings_tab(GmmRegistrationCtx *ctx, const char *title,
 
 static void cb_register_diagnostics(GmmRegistrationCtx *ctx, GmmDiagnosticsFn fn,
                                     void *user_data) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
+  auto *bridge = active_bridge(ctx);
   if (!bridge || !bridge->current_plugin)
     return;
 
@@ -276,7 +339,7 @@ static void cb_register_diagnostics(GmmRegistrationCtx *ctx, GmmDiagnosticsFn fn
 
 static void cb_register_save_parser(GmmRegistrationCtx *ctx, const char *game_id,
                                     GmmSaveParserFn fn, int priority, void *user_data) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
+  auto *bridge = active_bridge(ctx);
   if (!bridge || !bridge->current_plugin)
     return;
 
@@ -326,7 +389,7 @@ static void cb_register_animation_parser(GmmRegistrationCtx *ctx, const char *ga
                                          const char *file_extension,
                                          GmmAnimationParserFn fn, int priority,
                                          void *user_data) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
+  auto *bridge = active_bridge(ctx);
   if (!bridge || !bridge->current_plugin)
     return;
 
@@ -387,7 +450,7 @@ static void cb_register_game_feature(GmmRegistrationCtx *ctx, const char *game_i
                                      size_t folder_count,
                                      const char *const *file_extensions,
                                      size_t extension_count) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
+  auto *bridge = active_bridge(ctx);
   if (!bridge || !bridge->current_plugin)
     return;
 
@@ -399,7 +462,7 @@ static void cb_register_game_feature_data(GmmRegistrationCtx *ctx, const char *g
                                           const char *feature_type, int priority,
                                           const char *const *keys,
                                           const char *const *values, size_t count) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
+  auto *bridge = active_bridge(ctx);
   if (!bridge || !bridge->current_plugin)
     return;
 
@@ -409,7 +472,7 @@ static void cb_register_game_feature_data(GmmRegistrationCtx *ctx, const char *g
 
 static void cb_subscribe_event(GmmRegistrationCtx *ctx, const char *event_id,
                                GmmEventFn fn, void *user_data) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
+  auto *bridge = active_bridge(ctx);
   if (!bridge || !bridge->current_plugin)
     return;
   if (!event_id || !fn) {
@@ -487,7 +550,7 @@ static int cb_fomod_wizard_v2(void *mod, char *out_json, size_t out_capacity) {
 
 static void cb_register_stage_claim(GmmRegistrationCtx *ctx, const char *stage_name,
                                     GmmStageFn fn, int priority) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
+  auto *bridge = active_bridge(ctx);
   if (!bridge || !bridge->current_plugin)
     return;
 
@@ -504,7 +567,7 @@ static void cb_register_wildcard_stage_claim(GmmRegistrationCtx *ctx,
                                              const char *game_id,
                                              const char *stage_name, GmmStageFn fn,
                                              int priority) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
+  auto *bridge = active_bridge(ctx);
   if (!bridge || !bridge->current_plugin)
     return;
 
@@ -520,7 +583,7 @@ static void cb_register_wildcard_stage_claim(GmmRegistrationCtx *ctx,
 
 static void cb_register_hook(GmmRegistrationCtx *ctx, const char *tag, const char *data,
                              GmmHookFn fn, int priority, void *user_data) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
+  auto *bridge = active_bridge(ctx);
   if (!bridge || !bridge->current_plugin)
     return;
 
@@ -531,30 +594,27 @@ static void cb_register_hook(GmmRegistrationCtx *ctx, const char *tag, const cha
   // Store as game knowledge - key=tag, value=data
   bridge->sink->knowledge_set(game_id, hook_tag, hook_data);
 
-  // Register the hook function into HookRegistry so the engine can fire
-  // it at pipeline points (before_deploy, after_scan, conflict_resolution).
-  // Note: GmmHookFn expects void* data, so we const_cast the string data.
+  // Retain registration for explicit registry callers only.
   bridge->sink->hook_register(hook_tag, hook_data, reinterpret_cast<void *>(fn),
                               priority, user_data);
 }
 
 static void cb_register_order_encoding(GmmRegistrationCtx *ctx, GmmOrderEncodingFn fn) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
+  auto *bridge = active_bridge(ctx);
   if (!bridge)
     return;
 
-  // TODO: Store order encoding callback in plugin info for pipeline use
-  Logger::instance().debug("Plugin registered order encoding hook");
+  Logger::instance().warn("V1 order encoding is unsupported and ignored");
   (void)fn;
 }
 
 static void cb_register_deploy_strategy(GmmRegistrationCtx *ctx, GmmDeployFn deploy_fn,
                                         GmmRemoveFn remove_fn) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
+  auto *bridge = active_bridge(ctx);
   if (!bridge)
     return;
 
-  Logger::instance().debug("Plugin registered deploy strategy");
+  Logger::instance().warn("V1 deploy and removal callbacks are unsupported and ignored");
   (void)deploy_fn;
   (void)remove_fn;
 }
@@ -566,7 +626,7 @@ static void cb_register_deploy_strategy(GmmRegistrationCtx *ctx, GmmDeployFn dep
 static void cb_register_tool(GmmRegistrationCtx *ctx, const char *tool_id,
                              const char *kind, void (*invoke_fn)(void *),
                              void *user_data) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
+  auto *bridge = active_bridge(ctx);
   if (!bridge || !bridge->current_plugin)
     return;
 
@@ -580,7 +640,7 @@ static void cb_register_tool(GmmRegistrationCtx *ctx, const char *tool_id,
 
 static void cb_register_image_diff(GmmRegistrationCtx *ctx, GmmImageDiffFn fn,
                                    void *user_data) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
+  auto *bridge = active_bridge(ctx);
   if (!bridge)
     return;
 
@@ -591,7 +651,7 @@ static void cb_register_image_diff(GmmRegistrationCtx *ctx, GmmImageDiffFn fn,
 
 static void cb_register_sort_provider(GmmRegistrationCtx *ctx, const char *game_id,
                                       SortFn sort_fn, void *user_data) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
+  auto *bridge = active_bridge(ctx);
   if (!bridge)
     return;
 
@@ -613,7 +673,7 @@ static void cb_register_capability(GmmRegistrationCtx *ctx, const char *capabili
                                    const char *protocol_handler,
                                    const char *website_domain,
                                    const char *supported_platforms) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
+  auto *bridge = active_bridge(ctx);
   if (!bridge || !bridge->current_plugin)
     return;
 
@@ -627,7 +687,7 @@ static void cb_register_tab(GmmRegistrationCtx *ctx, const char *capability,
                             const char *description, const char *protocol_handler,
                             const char *website_domain, const char *supported_platforms,
                             const char *insert_before, const char *insert_after) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
+  auto *bridge = active_bridge(ctx);
   if (!bridge || !bridge->current_plugin)
     return;
 
@@ -647,7 +707,7 @@ static void cb_register_tab(GmmRegistrationCtx *ctx, const char *capability,
 // ---------------------------------------------------------------------------
 
 static void cb_v2_register_plugin(GmmRegistrationCtxV2 *ctx, GmmPluginInfo info) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
+  auto *bridge = active_bridge(ctx);
   if (!bridge || !bridge->current_plugin)
     return;
 
@@ -656,7 +716,7 @@ static void cb_v2_register_plugin(GmmRegistrationCtxV2 *ctx, GmmPluginInfo info)
 
 static void cb_v2_register_settings(GmmRegistrationCtxV2 *ctx, const char *const *keys,
                                     const char *const *values, size_t count) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
+  auto *bridge = active_bridge(ctx);
   if (!bridge || !bridge->current_plugin || !keys || !values)
     return;
 
@@ -669,7 +729,7 @@ static void cb_v2_register_settings_tab(GmmRegistrationCtxV2 *ctx, const char *t
                                         const char *const *types,
                                         const char *const *defaults,
                                         const char *const *options, size_t count) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
+  auto *bridge = active_bridge(ctx);
   if (!bridge || !bridge->current_plugin || !title || !keys || !types)
     return;
 
@@ -679,7 +739,7 @@ static void cb_v2_register_settings_tab(GmmRegistrationCtxV2 *ctx, const char *t
 
 static void cb_v2_register_requirements(GmmRegistrationCtxV2 *ctx, GmmRequirementsFn fn,
                                         void *user_data) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
+  auto *bridge = active_bridge(ctx);
   if (!bridge || !bridge->current_plugin || !fn)
     return;
 
@@ -688,7 +748,7 @@ static void cb_v2_register_requirements(GmmRegistrationCtxV2 *ctx, GmmRequiremen
 
 static void cb_v2_register_diagnostics(GmmRegistrationCtxV2 *ctx, const char *game_id,
                                        GmmDiagnoseFn fn, void *user_data) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
+  auto *bridge = active_bridge(ctx);
   if (!bridge || !bridge->current_plugin || !fn)
     return;
 
@@ -696,7 +756,7 @@ static void cb_v2_register_diagnostics(GmmRegistrationCtxV2 *ctx, const char *ga
 }
 
 static void cb_v2_register_game(GmmRegistrationCtxV2 *ctx, GmmGameInfo info) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
+  auto *bridge = active_bridge(ctx);
   if (!bridge || !bridge->current_plugin)
     return;
 
@@ -735,7 +795,7 @@ static void cb_v2_register_game_feature(GmmRegistrationCtxV2 *ctx,
                                         size_t folder_count,
                                         const char *const *file_extensions,
                                         size_t extension_count) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
+  auto *bridge = active_bridge(ctx);
   if (!bridge || !bridge->current_plugin)
     return;
 
@@ -748,7 +808,7 @@ static void cb_v2_register_game_feature_data(GmmRegistrationCtxV2 *ctx,
                                              const char *feature_type, int priority,
                                              const char *const *keys,
                                              const char *const *values, size_t count) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
+  auto *bridge = active_bridge(ctx);
   if (!bridge || !bridge->current_plugin)
     return;
 
@@ -759,7 +819,7 @@ static void cb_v2_register_game_feature_data(GmmRegistrationCtxV2 *ctx,
 static void cb_v2_register_hook(GmmRegistrationCtxV2 *ctx, const char *tag,
                                 const char *data, GmmHookFnV2 fn, int priority,
                                 void *user_data) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
+  auto *bridge = active_bridge(ctx);
   if (!bridge || !bridge->current_plugin)
     return;
 
@@ -770,25 +830,17 @@ static void cb_v2_register_hook(GmmRegistrationCtxV2 *ctx, const char *tag,
   // Store as game knowledge (data payload) - the v1 path's behaviour.
   bridge->sink->knowledge_set(game_id, hook_tag, hook_data);
 
-  // Register the hook function into the instance-based engine::HookRegistry
-  // (v1-style) so the engine can fire it at pipeline points
-  // (before_deploy, after_scan, conflict_resolution) through the existing
-  // fire() path. The hook fires with the tag + data + user_data the plugin
-  // provided.
+  // Preserve both legacy registry APIs. Neither is a runtime event source.
   bridge->sink->hook_register(hook_tag, hook_data, reinterpret_cast<void *>(fn),
                               priority, user_data);
 
-  // Also register the raw v2 ABI hook into the v2 HookRegistry singleton so
-  // the pipeline can dispatch it directly via
-  // HookRegistry::instance().dispatch() with an arbitrary data pointer (the v2
-  // GmmHookFnV2 contract).
   bridge->sink->hook_register_v2(tag, reinterpret_cast<void *>(fn), priority, user_data,
                                  bridge->current_plugin->path.c_str());
 }
 
 static void cb_v2_register_order_encoding(GmmRegistrationCtxV2 *ctx,
                                           GmmOrderEncodingFnV2 fn, void *user_data) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
+  auto *bridge = active_bridge(ctx);
   if (!bridge || !bridge->current_plugin)
     return;
 
@@ -798,7 +850,7 @@ static void cb_v2_register_order_encoding(GmmRegistrationCtxV2 *ctx,
 static void cb_v2_register_deploy_strategy(GmmRegistrationCtxV2 *ctx,
                                            GmmDeployFnV2 deploy_fn,
                                            GmmRemoveFnV2 remove_fn, void *user_data) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
+  auto *bridge = active_bridge(ctx);
   if (!bridge || !bridge->current_plugin)
     return;
 
@@ -809,7 +861,7 @@ static void cb_v2_register_deploy_strategy(GmmRegistrationCtxV2 *ctx,
 
 static void cb_v2_register_file_mapper(GmmRegistrationCtxV2 *ctx, const char *game_id,
                                        GmmFileMapperFn fn, void *user_data) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
+  auto *bridge = active_bridge(ctx);
   if (!bridge || !bridge->current_plugin || !fn)
     return;
 
@@ -818,7 +870,7 @@ static void cb_v2_register_file_mapper(GmmRegistrationCtxV2 *ctx, const char *ga
 
 static void cb_v2_register_sort_provider(GmmRegistrationCtxV2 *ctx, GmmSortFn sort_fn,
                                          void *user_data) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
+  auto *bridge = active_bridge(ctx);
   if (!bridge)
     return;
 
@@ -837,7 +889,7 @@ static void cb_v2_register_sort_provider(GmmRegistrationCtxV2 *ctx, GmmSortFn so
 static void cb_v2_register_stage_claim(GmmRegistrationCtxV2 *ctx,
                                        const char *stage_name, GmmStageFnV2 fn,
                                        int priority) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
+  auto *bridge = active_bridge(ctx);
   if (!bridge || !bridge->current_plugin)
     return;
 
@@ -854,7 +906,7 @@ static void cb_v2_register_wildcard_stage_claim(GmmRegistrationCtxV2 *ctx,
                                                 const char *game_id,
                                                 const char *stage_name, GmmStageFnV2 fn,
                                                 int priority) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
+  auto *bridge = active_bridge(ctx);
   if (!bridge || !bridge->current_plugin)
     return;
 
@@ -865,6 +917,11 @@ static void cb_v2_register_wildcard_stage_claim(GmmRegistrationCtxV2 *ctx,
 
   bridge->sink->stage_claim_register(
       gid, stage, make_stage_fn(fn), priority);
+}
+
+// Optional matching release for hosts exporting the Core extension symbols.
+extern "C" void gmm_release_resolved_file(char *path) {
+  std::free(path);
 }
 
 static char *cb_v2_resolve_file(const char *root, const char *relative_path,
@@ -886,7 +943,7 @@ static char *cb_v2_resolve_file(const char *root, const char *relative_path,
 static void cb_v2_register_preview(GmmRegistrationCtxV2 *ctx,
                                    const char *file_extension, void *preview_data,
                                    GmmPreviewFn fn, void *user_data) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
+  auto *bridge = active_bridge(ctx);
   Logger::instance().debug(
       "[PluginLoader] cb_v2_register_preview: ctx=" +
       std::to_string(reinterpret_cast<uintptr_t>(ctx)) +
@@ -910,7 +967,7 @@ static void cb_v2_register_preview(GmmRegistrationCtxV2 *ctx,
 
 static void cb_v2_register_tool(GmmRegistrationCtxV2 *ctx, const char *tool_id,
                                 const char *kind, GmmToolInvokeFn fn, void *user_data) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
+  auto *bridge = active_bridge(ctx);
   if (!bridge || !bridge->current_plugin)
     return;
 
@@ -924,7 +981,7 @@ static void cb_v2_register_tool(GmmRegistrationCtxV2 *ctx, const char *tool_id,
 
 static void cb_v2_register_modpage(GmmRegistrationCtxV2 *ctx, const char *url,
                                    GmmModPageDownloadFn fn, void *user_data) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
+  auto *bridge = active_bridge(ctx);
   if (!bridge || !bridge->current_plugin || !fn)
     return;
 
@@ -934,7 +991,7 @@ static void cb_v2_register_modpage(GmmRegistrationCtxV2 *ctx, const char *url,
 static void cb_v2_register_save_parser(GmmRegistrationCtxV2 *ctx, const char *game_id,
                                        GmmSaveParserFnV2 fn, int priority,
                                        void *user_data) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
+  auto *bridge = active_bridge(ctx);
   if (!bridge || !bridge->current_plugin)
     return;
 
@@ -1070,7 +1127,7 @@ static void cb_v2_register_save_parser(GmmRegistrationCtxV2 *ctx, const char *ga
 static void cb_v2_register_game_validator(GmmRegistrationCtxV2 *ctx,
                                           const char *game_id, GmmLooksValidFn fn,
                                           void *user_data) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
+  auto *bridge = active_bridge(ctx);
   if (!bridge || !bridge->current_plugin)
     return;
 
@@ -1081,7 +1138,7 @@ static void cb_v2_register_game_validator(GmmRegistrationCtxV2 *ctx,
 static void cb_v2_register_game_variant(GmmRegistrationCtxV2 *ctx, const char *game_id,
                                         const char *variant_id,
                                         const char *display_name) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
+  auto *bridge = active_bridge(ctx);
   if (!bridge || !bridge->current_plugin)
     return;
 
@@ -1091,7 +1148,7 @@ static void cb_v2_register_game_variant(GmmRegistrationCtxV2 *ctx, const char *g
 static void cb_v2_register_save_overlay(GmmRegistrationCtxV2 *ctx, const char *game_id,
                                         GmmSaveOverlayFnV2 fn, int priority,
                                         void *user_data) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
+  auto *bridge = active_bridge(ctx);
   if (!bridge || !bridge->current_plugin)
     return;
 
@@ -1104,7 +1161,7 @@ static void cb_v2_register_animation_parser(GmmRegistrationCtxV2 *ctx,
                                             const char *file_extension,
                                             GmmAnimationParserFnV2 fn, int priority,
                                             void *user_data) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
+  auto *bridge = active_bridge(ctx);
   if (!bridge || !bridge->current_plugin)
     return;
 
@@ -1249,7 +1306,7 @@ static void cb_v2_register_animation_parser(GmmRegistrationCtxV2 *ctx,
 }
 
 static void cb_v2_register_category(GmmRegistrationCtxV2 *ctx, const char *category) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
+  auto *bridge = active_bridge(ctx);
   if (!bridge || !bridge->current_plugin)
     return;
 
@@ -1259,10 +1316,11 @@ static void cb_v2_register_category(GmmRegistrationCtxV2 *ctx, const char *categ
 static void cb_v2_register_categories(GmmRegistrationCtxV2 *ctx, const int *ids,
                                       const char *const *names, const int *parent_ids,
                                       size_t count) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
-  RegistrationSink::categories_register(
-      bridge && bridge->current_plugin ? bridge->current_plugin : nullptr, ids, names,
-      parent_ids, count);
+  auto *bridge = active_bridge(ctx);
+  if (!bridge || !bridge->current_plugin)
+    return;
+  RegistrationSink::categories_register(bridge->current_plugin, ids, names, parent_ids,
+                                        count);
 }
 
 static void cb_v2_register_tab(GmmRegistrationCtxV2 *ctx, const char *capability,
@@ -1271,7 +1329,7 @@ static void cb_v2_register_tab(GmmRegistrationCtxV2 *ctx, const char *capability
                                const char *website_domain,
                                const char *supported_platforms,
                                const char *insert_before, const char *insert_after) {
-  auto *bridge = static_cast<RegistrationBridge *>(ctx->user_data);
+  auto *bridge = active_bridge(ctx);
   if (!bridge || !bridge->current_plugin)
     return;
 
@@ -1369,7 +1427,7 @@ static bool load_legacy_v1(void *handle, const std::string &path, PluginLoader &
 
   ctx.user_data = &bridge;
 
-  register_fn(&ctx);
+  invoke_registration(ctx, register_fn);
 
   info.registered = true;
   loader.add_loaded_plugin(info);
@@ -1430,7 +1488,7 @@ static bool load_legacy_v2(void *handle, const std::string &path, PluginLoader &
   ctx.register_game_variant         = cb_v2_register_game_variant;
   ctx.register_save_overlay         = cb_v2_register_save_overlay;
 
-  register_fn(&ctx);
+  invoke_registration(ctx, register_fn);
 
   info.registered = true;
   loader.add_loaded_plugin(info);
@@ -1438,6 +1496,14 @@ static bool load_legacy_v2(void *handle, const std::string &path, PluginLoader &
   Logger::instance().debug("Plugin (v2) registered: " + info.game_display_name + " (" +
                            path + ", game=" + info.game_id + ")");
   return true;
+}
+
+// The descriptor and its capability objects remain plugin-owned until unload.
+static void invoke_v3_tool(void *data) {
+  const auto &cap = *static_cast<const GmmCapabilityObject *>(data);
+  const auto status = cap.invoke(cap.self, GMM_TOOL_INVOKE, nullptr, nullptr);
+  if (status != GMM_OK)
+    Logger::instance().warn("V3 tool invocation returned " + std::to_string(status));
 }
 
 // ---- v3 adapter: OOP/ECS desc blob (gmm_entry) ----
@@ -1484,20 +1550,19 @@ static bool load_v3(void *handle, const std::string &path, PluginLoader &loader,
   if (desc->description)
     info.description = desc->description;
 
+  if ((desc->cap_count && !desc->caps) || (desc->game_count && !desc->games)) {
+    Logger::instance().error("Missing v3 descriptor array: " + path);
+    engine::unload_shared_library(handle);
+    return false;
+  }
+
   info.v3_desc      = desc;
   info.v3_cap_count = desc->cap_count;
   info.v3_caps      = desc->caps;
 
-  RegistrationBridge bridge;
-  bridge.loader         = &loader;
-  bridge.current_plugin = &info;
-
   RegistrationSink sink(loader, info);
-  bridge.sink = &sink;
-
-  // Capabilities: validate against the manifest and attach to the existing
-  // registries. Unknown ids warn and drop; functional ids with a NULL invoke
-  // refuse the whole desc.
+  // Validate and select tool winners before publishing any callbacks.
+  std::map<std::string, const GmmCapabilityObject *> tools;
   for (uint32_t i = 0; i < desc->cap_count; ++i) {
     const GmmCapabilityObject &c      = desc->caps[i];
     const char *cid                   = c.id ? c.id : "";
@@ -1513,35 +1578,45 @@ static bool load_v3(void *handle, const std::string &path, PluginLoader &loader,
       engine::unload_shared_library(handle);
       return false;
     }
-    if (c.version > me->payload_version) {
-      Logger::instance().warn("v3 plugin " + path + ": capability '" +
-                              std::string(cid) + "' payload version " +
-                              std::to_string(c.version) + " newer than host " +
-                              std::to_string(me->payload_version) + " - dropped");
+    if (c.version != me->payload_version) {
+      Logger::instance().warn("V3 plugin " + path + ": unsupported version " +
+                              std::to_string(c.version) + " for " + cid);
       continue;
     }
-    // Attach dispatch: feed the existing registries based on id.
-    std::string gid = c.game_id ? c.game_id : "";
-    if (gid.empty() && desc->game_count > 0 && desc->games)
-      gid = desc->games[0].game_id ? desc->games[0].game_id : "";
-    if (std::string(cid) == "detection.validator") {
-      // Rescued validator: store on the plugin (v2-compatible slot) so the
-      // instance-creation browse + secondary detection pass can consume it.
-      info.game_validator_fn        = reinterpret_cast<void *>(c.invoke);
-      info.game_validator_user_data = c.self;
-    } else if (std::string(cid) == "tool") {
-      // Feed PluginToolRegistry via the sink. tool_id defaults to game_id when
-      // the cap carries no explicit id (the ABI cap has no payload field).
-      std::string tid = gid.empty() ? std::string(cid) : gid;
-      sink.tool_register(tid.c_str(), "tool", reinterpret_cast<void *>(c.invoke),
-                         c.self, true);
-    } else if (std::string(cid) == "preview.file") {
-      // preview registry needs an extension; without payload we register
-      // nothing here (the cap's invoke is still reachable via v3_caps).
-    } else if (std::string(cid) == "event.subscribe") {
-      // EventBus: store the invoke; consumers dispatch through v3_caps.
+    if (std::strcmp(cid, GMM_CAPID_TOOL) == 0) {
+      auto &winner = tools[c.game_id ? c.game_id : ""];
+      if (!winner || c.priority > winner->priority)
+        winner = &c;
+    } else if (std::strcmp(cid, GMM_CAPID_DETECTION_VALIDATOR) != 0) {
+      Logger::instance().warn("V3 plugin " + path + ": unsupported capability " + cid);
     }
-    // Other ids: validated + accepted; consumers read v3_caps directly.
+  }
+
+  // Preserve descriptor order for distinct bindings.
+  for (uint32_t i = 0; i < desc->cap_count; ++i) {
+    const auto &cap = desc->caps[i];
+    if (!cap.id || std::strcmp(cap.id, GMM_CAPID_TOOL) != 0 || cap.version != 1)
+      continue;
+
+    ExternalTool tool;
+    tool.game_id = cap.game_id ? cap.game_id : "";
+    if (tools.at(tool.game_id) != &cap)
+      continue;
+    tool.tool_id = tool.game_id.empty() ? GMM_CAPID_TOOL : tool.game_id;
+    tool.display_name = tool.tool_id;
+    // The registry has a mutable userdata slot. The adapter only reads the cap.
+    if (!PluginToolRegistry::instance().try_register_tool(
+            tool.tool_id, "tool", invoke_v3_tool,
+            const_cast<GmmCapabilityObject *>(&cap), path, true,
+            PluginToolRegistry::V3Binding{&loader, tool.game_id, cap.priority}))
+      continue;
+    // Menu entries may outlive the library. Resolve the live owner on each click.
+    tool.invoke_fn = [id = tool.tool_id, path](void *) {
+      const auto entry = PluginToolRegistry::instance().find(id);
+      if (entry && entry->plugin_path == path && entry->fn == invoke_v3_tool)
+        entry->fn(entry->user_data);
+    };
+    loader.tool_registry().register_tool(tool);
   }
 
   // Games: one record per GmmGameEntity, via the sink (same registries).
@@ -1785,6 +1860,19 @@ void PluginLoader::collect_diagnostics(const std::string &game_id,
   DiagnosticsRegistry::instance().collect(game_id, db);
 }
 
+std::vector<std::string>
+PluginLoader::game_diagnostics(const std::string &game_id) const {
+  std::vector<std::string> messages;
+  for (const auto &problem : DiagnoseRegistry::instance().collect_diagnostics(game_id)) {
+    const auto &summary = problem.short_description;
+    if (summary && !summary->empty())
+      messages.push_back(*summary);
+    else if (problem.full_description && !problem.full_description->empty())
+      messages.push_back(*problem.full_description);
+  }
+  return messages;
+}
+
 void PluginLoader::unload_all() {
   // Removing Python claims copies surviving native handlers. Keep their
   // libraries loaded until all such registry updates have finished.
@@ -1837,10 +1925,41 @@ void PluginLoader::unload_all() {
   plugins_.clear();
 }
 
+PluginLoader::GameLists PluginLoader::game_lists(const std::string &game_id) const {
+  GameLists lists;
+  for (const auto &plugin : plugins_) {
+    const auto *desc = static_cast<const GmmPluginDesc *>(plugin.v3_desc);
+    if (!desc || !std::any_of(plugin.games.begin(), plugin.games.end(),
+                              [&](const auto &game) {
+                                return game.game_support && game.game_id == game_id;
+                              }))
+      continue;
+    for (uint32_t i = 0; i < desc->game_count; ++i) {
+      const auto &game = desc->games[i];
+      if (!game.game_id || game_id != game.game_id)
+        continue;
+      if (game.steam_appids)
+        lists.steam_appids.assign(game.steam_appids,
+                                  game.steam_appids + game.steam_appid_count);
+      for (uint32_t j = 0; game.aliases && j < game.alias_count; ++j)
+        if (game.aliases[j])
+          lists.aliases.emplace_back(game.aliases[j]);
+      for (uint32_t j = 0; game.executables && j < game.executable_count; ++j)
+        if (game.executables[j])
+          lists.executables.emplace_back(game.executables[j]);
+      return lists;
+    }
+  }
+  return lists;
+}
+
 std::string PluginLoader::display_name_for(const std::string &game_id) const {
   for (const auto &p : plugins_) {
     if (p.game_id == game_id)
       return p.game_display_name;
+    for (const auto &game : p.games)
+      if (game.game_support && game.game_id == game_id)
+        return game.game_display_name;
   }
   // Fallback: resolve via fuzzy match
   auto resolved = resolve_game_id(game_id);
@@ -1854,6 +1973,26 @@ std::string PluginLoader::resolve_game_id(const std::string &game_id) const {
   for (const auto &p : plugins_)
     if (p.game_id == game_id)
       return game_id;
+
+  // Explicit identities take precedence over legacy aliases and fuzzy matches.
+  for (const auto &p : plugins_)
+    for (const auto &game : p.games)
+      if (game.game_support && game.game_id == game_id)
+        return game_id;
+  if (!game_id.empty()) {
+    for (const auto &p : plugins_) {
+      if (!p.v3_desc)
+        continue;
+      for (const auto &game : p.games) {
+        if (!game.game_support)
+          continue;
+        const auto lists = game_lists(game.game_id);
+        if (std::find(lists.aliases.begin(), lists.aliases.end(), game_id) !=
+            lists.aliases.end())
+          return game.game_id;
+      }
+    }
+  }
 
   // Fuzzy: check if any plugin's game_id contains the query or vice versa
   // (handles shortname→fullname renames like "isaac" ↔
@@ -1891,53 +2030,39 @@ std::string PluginLoader::resolve_game_id(const std::string &game_id) const {
 
 bool PluginLoader::validate_game_dir_impl(const std::string &game_id,
                                           const std::filesystem::path &dir) const {
-  bool any = false;
-  bool ok  = true;
+  bool ok = true;
   for (const auto &p : plugins_) {
-    // v2 validator
-    if (p.game_validator_fn && (p.game_id == game_id || p.game_id.empty())) {
-      any     = true;
-      auto fn = reinterpret_cast<GmmLooksValidFn>(p.game_validator_fn);
-      if (!fn(dir.string().c_str(), p.game_validator_user_data))
-        ok = false;
-    }
-    // v3 detection.validator capability
-    if (p.v3_caps) {
-      const auto *caps = static_cast<const GmmCapabilityObject *>(p.v3_caps);
-      for (uint32_t i = 0; i < p.v3_cap_count; ++i) {
-        const auto &c = caps[i];
-        if (!c.id || std::string(c.id) != "detection.validator")
-          continue;
-        std::string cid = c.game_id ? c.game_id : "";
-        if (!cid.empty() && cid != game_id)
-          continue;
-        if (!c.invoke)
-          continue;
-        any = true;
-        struct Args {
-          const char *dir;
-        } args{dir.string().c_str()};
-        int result = 0;
-        struct Out {
-          int result;
-        } out{0};
-        if (c.invoke(c.self, 1 /*GMM_VALIDATE_DIR*/, &args, &out) == 0) {
-          result = out.result;
-        } else {
-          // Fallback convention: args is the dir string, out is int*.
-          int r   = 0;
-          void *o = &r;
-          // Re-invoke with alternate convention only if first produced nothing?
-          // Keep first result.
-          result = r;
-        }
-        if (!result)
+    if (!p.v3_desc && !p.v3_caps) {
+      if (p.game_validator_fn && (p.game_id == game_id || p.game_id.empty())) {
+        auto fn = reinterpret_cast<GmmLooksValidFn>(p.game_validator_fn);
+        if (!fn(dir.string().c_str(), p.game_validator_user_data))
           ok = false;
       }
+      continue;
+    }
+
+    if (!p.v3_caps)
+      continue;
+    const auto *caps = static_cast<const GmmCapabilityObject *>(p.v3_caps);
+    for (uint32_t i = 0; i < p.v3_cap_count; ++i) {
+      const auto &cap = caps[i];
+      if (!cap.id || std::strcmp(cap.id, GMM_CAPID_DETECTION_VALIDATOR) != 0 ||
+          cap.version != 1 || !cap.invoke ||
+          (cap.game_id && *cap.game_id && game_id != cap.game_id))
+        continue;
+
+      // Match the bundled SDK's detection_validator_thunk exactly.
+      std::filesystem::path input = dir;
+      char valid = 0;
+      const auto status = cap.invoke(cap.self, GMM_VALIDATE_DIR, &input, &valid);
+      if (status == GMM_UNSUPPORTED)
+        continue;
+      if (status != GMM_OK)
+        Logger::instance().warn("V3 directory validation failed for " + p.path);
+      if (status != GMM_OK || !valid)
+        ok = false;
     }
   }
-  if (!any)
-    return true;
   return ok;
 }
 

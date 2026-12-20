@@ -22,9 +22,9 @@ namespace Sorter {
     const char *const *sorted =
         sort_fn_(mod_folders.data(), mod_folders.size(), user_data_);
 
-    // Copy sorted results
+    // A permutation cannot exceed the input count. Accept an earlier sentinel.
     if (sorted) {
-      for (size_t i = 0; sorted[i] != nullptr; ++i) {
+      for (size_t i = 0; i < mods.size() && sorted[i] != nullptr; ++i) {
         result.sorted_folders.push_back(sorted[i]);
       }
     }

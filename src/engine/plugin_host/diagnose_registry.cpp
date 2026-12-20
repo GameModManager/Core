@@ -103,6 +103,8 @@ DiagnoseRegistry::collect_diagnostics(const std::string &game_id) const {
 }
 
 void DiagnoseRegistry::clear_plugin(const std::string &plugin_path) {
+  if (plugin_path.empty())
+    return;
   std::lock_guard lock(mutex_);
   auto it = std::remove_if(entries_.begin(), entries_.end(), [&](const auto &e) {
     return e->plugin_path == plugin_path;
