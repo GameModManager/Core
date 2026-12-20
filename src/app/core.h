@@ -4,7 +4,9 @@
 #include <string>
 
 #include <QApplication>
+#include <QPointer>
 #include <QString>
+#include <QStringList>
 
 #include <filesystem>
 
@@ -19,6 +21,10 @@ class ManagedGames;
 class MultiProcess;
 }  // namespace engine
 
+namespace ui {
+class MainWindow;
+}
+
 namespace Core {
 
 class Application {
@@ -29,7 +35,17 @@ public:
   int run();
 
 private:
-  QApplication app_;
+  class DesktopApplication final : public QApplication {
+  public:
+    using QApplication::QApplication;
+    bool event(QEvent *event) override;
+    void attach(ui::MainWindow &window);
+    QStringList links;
+
+  private:
+    void drain_links();
+    QPointer<ui::MainWindow> target_;
+  } app_;
   cli::CommandLine command_line_;
 
   std::unique_ptr<engine::Platform> platform_;

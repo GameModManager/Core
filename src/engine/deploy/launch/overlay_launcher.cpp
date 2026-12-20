@@ -211,6 +211,9 @@ bool OverlayFsLauncher::is_supported(const std::filesystem::path &upper_dir) {
                             std::string(strerror(errno)));
     return false;
   }
+  const std::string data = std::string("lowerdir=") + lower_template +
+                           ",upperdir=" + upper_template + ",workdir=" +
+                           work_template + ",userxattr";
   pid_t probe = fork();
   if (probe == 0) {
     close(result_pipe[0]);
@@ -219,9 +222,6 @@ bool OverlayFsLauncher::is_supported(const std::filesystem::path &upper_dir) {
       (void)write(result_pipe[1], result, sizeof(result));
       close(result_pipe[1]);
     };
-    std::string data = std::string("lowerdir=") + lower_template +
-                       ",upperdir=" + upper_template + ",workdir=" + work_template +
-                       ",userxattr";
     execlp("unshare", "unshare", "-Urnm", "mount", "-t", "overlay", "overlay",
            merge_template, "-o", data.c_str(), nullptr);
     report_probe_failure(1);
@@ -512,6 +512,9 @@ int64_t OverlayFsLauncher::launch(
       break;
     case 17:
       reason = "stderr redirection failed";
+      break;
+    case 18:
+      reason = "bind mount for local saves failed";
       break;
     case 6:
       reason = "open(/proc/self/uid_map) failed";

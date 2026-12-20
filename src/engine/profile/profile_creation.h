@@ -65,6 +65,8 @@ ProfileCreationResult create_fresh_profile(const std::filesystem::path &profiles
 // Profile::createPtrFrom(name, reference, gamePlugin)).
 //
 // - Validates the new name and fails when the target already exists.
+// - Flushes live modlist writers. Only direct, profile-internal relative links
+//   are supported. settings.ini must not be a link.
 // - Recursively copies the source profile directory (modlist.txt,
 //   plugins.txt, loadorder.txt, lockedorder.txt, archives.txt, saves/, game
 //   INIs - all mod/plugin state is preserved verbatim).
@@ -76,11 +78,11 @@ ProfileCreationResult copy_profile(const std::filesystem::path &profiles_dir,
                                    const std::string &new_name,
                                    const std::filesystem::path &source_dir);
 
-// Rename an existing profile directory (MO2's Profile::rename). Validates the
-// new name, fails when the target already exists, renames the directory, and
-// updates the ProfileName key in settings.ini so the copy is
-// self-describing. On failure the profile directory is left untouched and
-// false is returned with *error set (when provided).
+// Rename an inactive profile and update ProfileName in settings.ini. The
+// caller owns the active-profile check. Validate both names and reject occupied
+// destinations except for a spelling change of the same directory. Restore the
+// original directory on pre-publication failure. If restoration is blocked or
+// publication may have succeeded, return false with recovery details in *error.
 [[nodiscard]] bool rename_profile(const std::filesystem::path &profiles_dir,
                                   const std::string &old_name,
                                   const std::string &new_name,
@@ -91,40 +93,49 @@ ProfileCreationResult copy_profile(const std::filesystem::path &profiles_dir,
 [[nodiscard]] std::vector<std::string>
 list_profiles(const std::filesystem::path &profiles_dir);
 
-// Validate a profile name: non-empty, no path separators, not "." / "..",
-// no NUL. Returns false with *error set when invalid.
+// Missing optional state is valid. Existing files must be fully readable.
+[[nodiscard]] bool profile_settings_readable(const std::filesystem::path &dir,
+                                             std::string *error = nullptr);
+[[nodiscard]] bool profile_state_readable(const std::filesystem::path &dir,
+                                          std::string *error = nullptr);
+
+// Exact directory spelling wins. Otherwise only a unique NFC case-folded
+// match is usable. An empty path signals a lookup failure. First-run callers
+// may request the prospective path when no match exists with allow_missing.
+[[nodiscard]] std::filesystem::path
+resolve_profile_directory(const std::filesystem::path &root, const std::string &name,
+                          std::string *error = nullptr, bool allow_missing = false);
+
+// One valid UTF-8 component of 1–255 bytes. Reject leading dots, trailing
+// dots/spaces, controls, reserved filename characters and Windows devices.
+// New destinations must also be unique under NFC Unicode case folding.
 [[nodiscard]] bool is_valid_profile_name(const std::string &name,
                                          std::string *error = nullptr);
 
-// Outcome of rename_mod_in_all_profiles. `rewritten` counts the profile
-// files that took the new name; `failed` names the profiles that list the mod
-// but could NOT be updated (the modlist could not be read, or the write was
-// refused). A name in `failed` means that profile still refers to the mod by
-// its old folder name, so the mod resolves there as missing and loses its load
-// order and enabled state - which is the damage this function exists to
-// prevent. It is never safe to leave a failure unreported.
+struct ModRename;
 struct ProfileModRenameResult {
   std::size_t rewritten = 0;
   std::vector<std::string> failed;
+  std::vector<std::string> rollback_failed;
 };
 
-// Rewrite `old_name` to `new_name` in every profile's modlist.txt under
-// profiles_dir (MO2's Profile::renameModInAllProfiles, profile.cpp:317).
-//
-// A mod's identity is its folder name, and every profile records that name in
-// its own modlist.txt with the mod's priority and enabled state. Renaming the
-// folder therefore orphans the entry in every profile but the active one: the
-// mod silently reverts to "new mod" defaults in those profiles, losing both
-// its load order and its enabled state. Every profile is updated here, so the
-// rename stays true everywhere.
-//
-// There is NO rollback and NO all-or-nothing guarantee, and deliberately so:
-// the caller has already renamed the folder by the time this runs, so
-// unwinding the modlists alone would orphan the mod in every profile instead
-// of some - strictly worse. A profile whose modlist.txt is missing or does not
-// mention the mod is skipped, not a failure: that profile does not use the
-// mod. A profile that lists the mod but cannot be read or written IS a failure
-// and comes back in `failed` for the caller to tell the user about.
+// Prepare all replacements before moving the folder. Keep original bytes for
+// rollback, including mixed line endings and any missing final newline.
+struct ModRenameEdit {
+  std::filesystem::path path;
+  std::string before, after;
+};
+struct ModRenamePlan {
+  std::vector<ModRenameEdit> edits;
+  std::vector<std::string> failed;
+  // Profile-scoped journals can outlive a missing or empty modlist.
+  std::vector<std::filesystem::path> profile_dirs;
+  [[nodiscard]] ProfileModRenameResult apply() const;
+};
+
+[[nodiscard]] ModRenamePlan prepare_mod_rename(const std::filesystem::path &profiles_dir,
+                                                const ModRename &rename);
+
 ProfileModRenameResult
 rename_mod_in_all_profiles(const std::filesystem::path &profiles_dir,
                            const std::string &old_name, const std::string &new_name);

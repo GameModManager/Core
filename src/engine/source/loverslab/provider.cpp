@@ -1,6 +1,7 @@
 #include "engine/source/loverslab/provider.h"
 #include "engine/log/logger.h"
 #include "engine/network/network_manager.h"
+#include "engine/source/html_scan.h"
 #include "engine/source/http_util.h"
 
 #include <nlohmann/json.hpp>
@@ -9,7 +10,6 @@
 #include <cctype>
 #include <cstring>
 #include <regex>
-#include <sstream>
 #include <string>
 
 namespace engine::Source::LoversLab {
@@ -67,34 +67,7 @@ namespace {
   // string does not carry "&quot;" etc. Only used as a last-resort fallback
   // when JSON-LD is missing or malformed.
   std::string read_meta(const std::string &html, const std::string &attr) {
-    // Build a tolerant regex that matches any attribute order. Real HTML
-    // pages emit either:
-    //   <meta property="og:..." content="...">
-    //   <meta content="..." property="og:...">
-    // and the same two with name= instead of property=. We allow any
-    // whitespace between attributes and accept both orderings via two
-    // alternatives joined with `|`. The capture group is the content= value.
-    std::string body      = html;
-    const std::string key = "(?:property|name)";
-    const std::regex kMeta("<meta\\s+(?:"
-                               // property/name first, content second
-                               + key + "=[\"']" + attr +
-                               "[\"']\\s+content=[\"']([^\"']*)[\"']"
-                               "|" +
-                               // content first, property/name second
-                               "content=[\"']([^\"']*)[\"']\\s+" + key + "=[\"']" +
-                               attr +
-                               "[\"']"
-                               ")",
-                           std::regex::icase);
-    std::smatch m;
-    if (!std::regex_search(body, m, kMeta))
-      return {};
-    // Pick whichever capture group the match populated. Attribute values
-    // are HTML-encoded - decode entities (shared helper, also covers the
-    // numeric forms the old inline list missed) so the result does not
-    // carry "&quot;" etc.
-    std::string raw = m[1].matched ? m[1].str() : m[2].str();
+    std::string raw(HtmlScan::meta(html, attr));
     return trim(Http::decode_html_entities(raw));
   }
 
@@ -132,22 +105,11 @@ namespace {
 
   // Locate the JSON-LD block whose @type is "WebApplication" (the schema
   // Invision Community emits for mod pages). Returns the JSON text, or
-  // empty when none is found. The regex is intentionally simple: anything
-  // tagged application/ld+json whose body parses to an object with
-  // @type=WebApplication wins. We never evaluate HTML or scripts.
+  // empty when none is found. We never evaluate HTML or scripts.
   std::string find_webapp_json_ld(const std::string &html) {
-    // Match <script type="application/ld+json"> ... </script>, non-greedy.
-    // Use DOTALL-ish behavior with [\s\S]*?; the regex grammar here is
-    // std::regex (ECMAScript), where . does not match newlines by default.
-    static const std::regex kScript(
-        R"(<script[^>]*type=["']application/ld\+json["'][^>]*>([\s\S]*?)</script>)",
-        std::regex::icase);
-    auto begin = std::sregex_iterator(html.begin(), html.end(), kScript);
-    auto end   = std::sregex_iterator();
-    for (auto it = begin; it != end; ++it) {
-      std::string body = (*it)[1].str();
-      // Trim leading whitespace - some pages prefix a BOM or newline.
-      body = trim(body);
+    size_t pos = 0;
+    while (auto script = HtmlScan::json_ld(html, pos)) {
+      std::string body = trim(std::string(*script));
       if (body.empty())
         continue;
       try {
@@ -204,10 +166,10 @@ namespace {
   // ui/modinfo/bbcode.cpp::is_url_scheme_ok). javascript:, data:, etc.
   // are dropped - the link text survives as plain text and the
   // surrounding page is never handed an executable URL.
-  bool is_safe_description_url(const std::string &url) {
+  bool is_safe_description_url(std::string_view url) {
     if (url.empty())
       return false;
-    auto starts_with_ci = [](const std::string &s, const char *prefix) {
+    auto starts_with_ci = [](std::string_view s, const char *prefix) {
       const size_t n = std::strlen(prefix);
       if (s.size() < n)
         return false;
@@ -235,158 +197,12 @@ namespace {
   // structure the renderer receives stays intact. Anchors without an
   // href carry no navigation and are left alone.
   void sanitize_anchors_in_html(std::string &html) {
-    // One regex covering both quote styles: group 1/2 is the href
-    // (double- or single-quoted), group 3 the link text. Non-greedy body
-    // so the first </a> closes the tag.
-    static const std::regex kAnchor(
-        "<a\\b[^>]*\\bhref\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')[^>]*>"
-        "([\\s\\S]*?)</a>",
-        std::regex::icase);
-    std::string out;
-    out.reserve(html.size());
-    size_t pos = 0;
-    while (pos < html.size()) {
-      const std::string rest = html.substr(pos);
-      std::smatch m;
-      if (!std::regex_search(rest, m, kAnchor))
-        break;
-      const size_t mpos      = static_cast<size_t>(m.position());
-      const std::string href = m[1].matched ? m[1].str() : m[2].str();
-      out.append(rest, 0, mpos);
-      // Safe: keep the whole <a ...>...</a> tag. Unsafe: keep only the
-      // visible text so no executable URL reaches the renderer.
-      out += is_safe_description_url(href) ? m[0].str() : m[3].str();
-      pos += mpos + static_cast<size_t>(m.length());
-    }
-    out += html.substr(pos);
-    html.swap(out);
-  }
-
-  // Convert a single HTML anchor tag into a BBCode [url=...]text[/url] or,
-  // when the href is unsafe, into the visible text alone. Operates on the
-  // first match in `html`; the caller iterates until no match remains.
-  // Returns true if a replacement was made.
-  //
-  // Retained for the BBCode-path callers (mod.pub carries its own copy;
-  // this one stays for any future BBCode consumer). Not used by the raw-
-  // HTML description path, hence [[maybe_unused]].
-  [[maybe_unused]] bool convert_anchor_once(std::string &html) {
-    // Two regexes: double-quoted href, then single-quoted. Both use a
-    // non-greedy body so the first </a> closes the tag.
-    static const std::regex kAnchorDq(
-        "<a\\b[^>]*\\bhref\\s*=\\s*\"([^\"]*)\"[^>]*>([\\s\\S]*?)</a>",
-        std::regex::icase);
-    static const std::regex kAnchorSq(
-        "<a\\b[^>]*\\bhref\\s*=\\s*'([^']*)'[^>]*>([\\s\\S]*?)</a>", std::regex::icase);
-    std::smatch m;
-    if (std::regex_search(html, m, kAnchorDq)) {
-      const std::string href = m[1].str();
-      const std::string text = m[2].str();
-      const std::string repl = is_safe_description_url(href)
-                                   ? ("[url=" + href + "]" + text + "[/url]")
-                                   : text;
-      html.replace(m.position(), m.length(), repl);
-      return true;
-    }
-    if (std::regex_search(html, m, kAnchorSq)) {
-      const std::string href = m[1].str();
-      const std::string text = m[2].str();
-      const std::string repl = is_safe_description_url(href)
-                                   ? ("[url=" + href + "]" + text + "[/url]")
-                                   : text;
-      html.replace(m.position(), m.length(), repl);
-      return true;
-    }
-    return false;
-  }
-
-  // Strip every HTML tag from `html` EXCEPT <a>, <br>, and <p> which are
-  // converted to BBCode equivalents (the anchor pass already converted
-  // <a>). Other tags - IPS chrome (<span>, <strong>, etc.) - are
-  // stripped and their inner text preserved. Single paragraph breaks
-  // survive; anything more (the <p> pass introduces runs, pretty-printed
-  // HTML leaves whitespace-only lines between block tags) collapses.
-  //
-  // Retained for the BBCode-path callers. Not used by the raw-HTML
-  // description path, hence [[maybe_unused]].
-  [[maybe_unused]] void strip_unwanted_tags(std::string &html) {
-    // Normalize CRLF/CR -> LF first. Real page bodies use \r\n and the
-    // <br>-adjacency dedup + whitespace-line collapse below only make
-    // sense on a single canonical form (bbcode_to_html normalizes too,
-    // but it runs after we stringify, which is too late for the dedup).
-    std::string norm;
-    norm.reserve(html.size());
-    for (size_t i = 0; i < html.size();) {
-      if (html[i] == '\r') {
-        norm += '\n';
-        i += (i + 1 < html.size() && html[i + 1] == '\n') ? 2 : 1;
-      } else {
-        norm += html[i];
-        ++i;
-      }
-    }
-    html.swap(norm);
-    // <br> -> '\n' with adjacency dedup (mirrors ui/modinfo/bbcode.cpp::
-    // br_tags_to_newlines): pretty-printed HTML puts a literal newline
-    // right after every <br>, and without consuming one adjacent '\n'
-    // each soft break inflates into a visible blank line under pre-wrap.
-    // Trail pass first so an already-consumed "<br>\n" cannot re-match
-    // the lead pattern's "\n<br>" shape.
-    static const std::regex kBrTrail("<\\s*br\\s*/?\\s*>\\n", std::regex::icase);
-    html = std::regex_replace(html, kBrTrail, "\n");
-    static const std::regex kBrLead("\\n<\\s*br\\s*/?\\s*>", std::regex::icase);
-    html = std::regex_replace(html, kBrLead, "\n");
-    static const std::regex kBr("<\\s*br\\s*/?\\s*>", std::regex::icase);
-    html = std::regex_replace(html, kBr, "\n");
-    // <p ...>...</p> -> "\n\n" + inner. Open <p> tags without a matching
-    // close (malformed HTML) are dropped by the kAnyTag pass below.
-    static const std::regex kP("<p\\b[^>]*>([\\s\\S]*?)</p>", std::regex::icase);
-    html = std::regex_replace(html, kP, "\n\n$1\n\n");
-    // Any remaining tag is dropped.
-    static const std::regex kAnyTag("<[^>]+>");
-    html = std::regex_replace(html, kAnyTag, "");
-    // Strip leading/trailing whitespace from each line. Pretty-printed HTML
-    // has indentation whitespace between tags that is meaningless when tags
-    // are stripped but shows up as visible tabs in plain text.
-    {
-      std::string cleaned;
-      cleaned.reserve(html.size());
-      std::istringstream stream(html);
-      std::string line;
-      bool first = true;
-      while (std::getline(stream, line)) {
-        auto start = line.find_first_not_of(" \t\r");
-        if (start == std::string::npos) {
-          // Empty or whitespace-only line: keep as blank
-          if (!first)
-            cleaned += '\n';
-          first = false;
-          continue;
-        }
-        auto end = line.find_last_not_of(" \t\r");
-        if (!first)
-          cleaned += '\n';
-        first = false;
-        cleaned += line.substr(start, end - start + 1);
-      }
-      html.swap(cleaned);
-    }
-    // Collapse whitespace-only lines: pretty-printed HTML leaves
-    // indentation between block tags ("</p>\n    <p>") which would
-    // otherwise render as stray blank-ish rows under pre-wrap. Only
-    // lines with no visible content collapse (this subsumes the old
-    // "\n{3,}" run collapse); leading indentation on content lines
-    // (e.g. indented code) is preserved.
-    static const std::regex kWsLines("\n(?:[ \\t]*\\n)+");
-    html = std::regex_replace(html, kWsLines, "\n\n");
-    // Trim surrounding whitespace.
-    auto first = html.find_first_not_of(" \t\r\n");
-    if (first == std::string::npos) {
-      html.clear();
-      return;
-    }
-    auto last = html.find_last_not_of(" \t\r\n");
-    html      = html.substr(first, last - first + 1);
+    HtmlScan::rewrite(html, "a", "/a",
+                      [](std::string &out, const HtmlScan::Tag &tag,
+                         std::string_view text, std::string_view whole) {
+      auto href = tag.attribute("href");
+      out += !href || is_safe_description_url(*href) ? whole : text;
+    });
   }
 
   // Public: extract the first "About This File" rich-text block from the
@@ -405,59 +221,20 @@ namespace {
   std::string extract_rich_description(const std::string &html_body) {
     if (html_body.empty())
       return {};
-    // Locate the first `<div ...class="...ipsType_richText..." ...>` open
-    // tag. We do not bother matching the full `<div ...>...</div>` because
-    // nesting is unreliable; once we have the open we walk to the next
-    // `</div>` at the same depth by counting opens. That keeps the
-    // matching depth-aware in the simple case where ipsType_richText
-    // contains inline `<div>`s for embeds.
-    // Match either single- or double-quoted class attribute - LL pages
-    // have rendered both shapes over the years (and mod.pub sometimes
-    // uses single quotes). The character class ["'] matches the open
-    // quote, the back-ref via ["'] keeps the close quote the same.
-    static const std::regex kOpen(
-        "<div\\b[^>]*\\bclass\\s*=\\s*[\"'][^\"']*ipsType_richText[^\"']*[\"'][^>]*>",
-        std::regex::icase);
-    std::smatch m;
-    if (!std::regex_search(html_body, m, kOpen))
-      return {};
-    const size_t open_end = m.position() + m.length();
-    // Depth-aware walk to the matching </div>.
-    size_t depth = 1;
-    size_t pos   = open_end;
-    static const std::regex kDivOpen("<div\\b", std::regex::icase);
-    static const std::regex kDivClose("</div\\s*>", std::regex::icase);
-    while (depth > 0 && pos < html_body.size()) {
-      auto find_next = [&](const std::regex &re) -> size_t {
-        const std::string rest = html_body.substr(pos);
-        std::smatch r;
-        return std::regex_search(rest, r, re) ? size_t(r.position()) + pos
-                                              : std::string::npos;
-      };
-      const size_t next_open  = find_next(kDivOpen);
-      const size_t next_close = find_next(kDivClose);
-      if (next_close == std::string::npos)
-        break;  // malformed; bail out
-      if (next_open != std::string::npos && next_open < next_close) {
-        ++depth;
-        pos = next_open + std::strlen("<div");
-      } else {
-        --depth;
-        pos = next_close + std::strlen("</div");
-        if (depth == 0) {
-          // `pos` is one past the closing </div>. Inner HTML is
-          // [open_end, pos - strlen("</div")).
-          std::string inner =
-              html_body.substr(open_end, (pos - std::strlen("</div")) - open_end);
-          // Raw inner HTML for the renderer's set_description path (no
-          // BBCode conversion, no tag stripping). Unsafe anchor hrefs
-          // are neutralized; the markup itself renders as authored.
-          sanitize_anchors_in_html(inner);
-          return inner;
-        }
-      }
+    size_t open_end = 0;
+    while (auto div = HtmlScan::next(html_body, open_end, "div")) {
+      auto classes = div->attribute("class");
+      if (classes && HtmlScan::has_classes(*classes, "ipsType_richText"))
+        break;
     }
-    return {};
+    if (open_end >= html_body.size())
+      return {};
+    auto contents = HtmlScan::div_content(html_body, open_end);
+    if (!contents)
+      return {};
+    std::string inner(*contents);
+    sanitize_anchors_in_html(inner);
+    return inner;
   }
 
 }  // namespace
@@ -546,7 +323,8 @@ ModInfoResult Provider::parse_mod_info(const std::string &html_body) {
   return result;
 }
 
-ModInfoResult Provider::fetch_mod_info(const std::string &file_id_or_url) {
+ModInfoResult Provider::fetch_mod_info(const std::string &file_id_or_url,
+                                       const std::function<bool()> &cancelled) {
   ModInfoResult result;
   if (file_id_or_url.empty())
     return result;
@@ -587,6 +365,7 @@ ModInfoResult Provider::fetch_mod_info(const std::string &file_id_or_url) {
   req.caller          = NET_CALLER;
   req.timeout         = std::chrono::seconds(15);
   req.follow_redirect = true;
+  req.should_abort    = cancelled;
   // Cap the response body. LoversLab mod pages are well under 100 KB; the
   // write callback aborts the transfer if append_body() exceeds kMaxBodyBytes.
   // Belt-and-braces: Network:: also enforces a separate ceiling via
@@ -594,7 +373,11 @@ ModInfoResult Provider::fetch_mod_info(const std::string &file_id_or_url) {
   req.max_bytes = static_cast<std::int64_t>(kMaxBodyBytes);
   req.headers.push_back("User-Agent: GameModManager/0.1 (LoversLab Provider)");
 
+  if (cancelled && cancelled())
+    return {};
   auto resp = network::instance().request(req);
+  if (cancelled && cancelled())
+    return {};
   if (!resp.error.empty()) {
     Logger::instance().debug("LoversLabProvider: fetch_mod_info curl error: " +
                              resp.error);

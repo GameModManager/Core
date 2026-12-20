@@ -39,6 +39,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -340,6 +341,18 @@ TEST_CASE("A toggle that cannot reach disk leaves the reason on the row",
   const int row = find_mod_row_by_id(model, QStringLiteral("SampleMod"));
   REQUIRE(row >= 0);
 
+  // Observe the live profile directly, before its debounced write to disk.
+  auto profile = std::make_unique<engine::profile::ProfileManager>(
+      world.case_root.root / "toggle-profile");
+  profile->refresh_mod_status({"SampleMod"});
+  profile->set_mod_enabled("SampleMod", true);
+  auto *active = profile.get();
+  world.w.set_active_profile(std::move(profile));
+  REQUIRE(active->mods().size() == 1);
+  REQUIRE(active->mods().front().enabled);
+  const auto name = model->index(row, ui::ModList::Name);
+  REQUIRE(name.data(Qt::CheckStateRole).toInt() == Qt::Checked);
+
   // Pull the folder out from under the row. No rescan is triggered by a tick,
   // so the row survives and its resolved target is a path that is not there.
   std::error_code ec;
@@ -348,6 +361,9 @@ TEST_CASE("A toggle that cannot reach disk leaves the reason on the row",
 
   model->setData(model->index(row, ui::ModList::Name), QVariant(Qt::Unchecked),
                  Qt::CheckStateRole);
+
+  CHECK(name.data(Qt::CheckStateRole).toInt() == Qt::Checked);
+  CHECK(active->mods().front().enabled);
 
   // The row carries the reason, verbatim from the engine: which file, which
   // folder, and what the OS said. The mod id is the folder name, so the reason
@@ -374,11 +390,10 @@ TEST_CASE("A toggle that cannot reach disk leaves the reason on the row",
   // this, a badge that is set once and never cleared would pass the case above
   // while warning about resolved problems forever.
   fs::create_directories(world.mods_dir / "SampleMod");
-  model->setData(model->index(row, ui::ModList::Name), QVariant(Qt::Checked),
-                 Qt::CheckStateRole);
-  model->setData(model->index(row, ui::ModList::Name), QVariant(Qt::Unchecked),
-                 Qt::CheckStateRole);
+  model->setData(name, QVariant(Qt::Unchecked), Qt::CheckStateRole);
 
+  CHECK(name.data(Qt::CheckStateRole).toInt() == Qt::Unchecked);
+  CHECK_FALSE(active->mods().front().enabled);
   CHECK(fs::exists(world.mods_dir / "SampleMod" / kSentinel));
   CHECK(model->mods()[static_cast<size_t>(row)].toggle_error.isEmpty());
   // The Flags tooltip still carries this mod's unrelated flags (it holds only

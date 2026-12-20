@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <chrono>
 
 namespace fs = std::filesystem;
 
@@ -16,6 +17,22 @@ static void touch(const fs::path &p) {
 
 static bool path_is(const fs::path &got, const fs::path &want) {
   return got.lexically_normal() == want.lexically_normal();
+}
+
+TEST_CASE("directory names preserve distinct UTF-8 and reject malformed bytes", "[engine]") {
+  using engine::sanitize_directory_name;
+
+  REQUIRE(sanitize_directory_name("Mod雪") == "Mod雪");
+  REQUIRE(sanitize_directory_name("Mod海") == "Mod海");
+  REQUIRE(sanitize_directory_name("Café🌙") == "Café🌙");
+  REQUIRE(sanitize_directory_name("Mod\xe2\x82").empty());
+  REQUIRE(sanitize_directory_name("Mod\xc3(").empty());
+  REQUIRE(sanitize_directory_name("Mod\xed\xa0\x80").empty());
+  REQUIRE(sanitize_directory_name("cOn") == "_cOn");
+  REQUIRE(sanitize_directory_name("LPT9") == "_LPT9");
+  REQUIRE(sanitize_directory_name("COM².txt") == "_COM².txt");
+  REQUIRE(sanitize_directory_name("..Mod/:*Name. ") == "Mod_Name");
+  REQUIRE(sanitize_directory_name("Mod 1.2") == "Mod 1.2");
 }
 
 TEST_CASE("fs utils", "[engine]") {
@@ -168,4 +185,37 @@ TEST_CASE("fs utils", "[engine]") {
 
   std::printf("fs_utils_test: all checks passed\n");
   fs::remove_all(base);
+}
+
+TEST_CASE("permanent removal distinguishes missing entries, errors and links", "[engine]") {
+  const auto root = fs::temp_directory_path() /
+      ("gmm-remove-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  REQUIRE(fs::create_directory(root));
+  struct Cleanup {
+    fs::path path;
+    ~Cleanup() {
+      std::error_code ec;
+      fs::remove_all(path, ec);
+    }
+  } cleanup{root};
+
+  const auto file = root / "file";
+  touch(file);
+  REQUIRE(fs::is_regular_file(file));
+  REQUIRE(engine::remove_path(root / "missing", true));
+  REQUIRE_FALSE(engine::remove_path(file / "child", true));
+
+  const auto link = root / "link";
+  std::error_code ec;
+  fs::create_symlink(file, link, ec);
+  if (!ec) {
+    REQUIRE(engine::remove_path(link, true));
+    REQUIRE(fs::symlink_status(link).type() == fs::file_type::not_found);
+    REQUIRE(fs::is_regular_file(file));
+
+    fs::create_symlink(root / "missing", link);
+    REQUIRE(fs::is_symlink(link));
+    REQUIRE(engine::remove_path(link, true));
+    REQUIRE(fs::symlink_status(link).type() == fs::file_type::not_found);
+  }
 }
