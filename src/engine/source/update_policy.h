@@ -1,17 +1,7 @@
 #pragma once
 
-// updatePolicy engine - two-tier version resolution for mod sources.
-//
-// exact:  pin to a specific fileId/version/hash captured at pack authoring
-//         time. Hash match proceeds silently; mismatch surfaces as a
-//         non-blocking integrity warning and install proceeds with whatever
-//         was actually obtained.
-// latest: fetch whatever the source currently reports as newest. No
-//         pack-declared hash to check; the resolved hash is recorded for
-//         future incremental comparison.
-//
-// Source-agnostic - works for nexus, loverslab, modpub, steam_workshop,
-// direct, or any future provider.
+// A supplied digest is binding even for latest. Prefer refers to the pinned
+// file only: an explicit provider fallback selects a different identity.
 
 #include <cstdint>
 #include <string>
@@ -26,6 +16,8 @@ namespace engine::Source {
 enum class UpdatePolicy {
   Exact,   // pin to specific fileId/version/hash
   Latest,  // fetch whatever source currently has
+  Prefer,
+  Invalid,
 };
 
 // ---------------------------------------------------------------------------
@@ -39,6 +31,7 @@ struct SourcePin {
   int64_t file_id   = 0;
   int64_t file_size = 0;
   std::string file_name;
+  bool size_declared = false;
 };
 
 // ---------------------------------------------------------------------------
@@ -49,7 +42,7 @@ struct ResolvedIdentity {
   std::string version;
   std::string sha256;  // computed after download
   int64_t file_id   = 0;
-  int64_t file_size = 0;
+  int64_t file_size = -1;  // unknown, distinct from an empty file
 };
 
 // ---------------------------------------------------------------------------
@@ -57,11 +50,10 @@ struct ResolvedIdentity {
 // ---------------------------------------------------------------------------
 
 enum class PinVerdict {
-  Match,       // exact: hash matches - proceed silently
-  Mismatch,    // exact: hash mismatch - non-blocking warning, install
-               //        proceeds with actual file
-  NoPin,       // latest: nothing to check against
-  Incomplete,  // exact: pin missing required fields (sha256/version)
+  Match,
+  Mismatch,
+  NoPin,
+  Incomplete,  // declared evidence missing or unreadable
 };
 
 struct VerifyResult {
@@ -73,16 +65,10 @@ struct VerifyResult {
 // Core API
 // ---------------------------------------------------------------------------
 
-// Parse a source JSON object into a SourcePin. Extracts updatePolicy, version,
-// sha256, fileId, fileSize, and fileName. Unknown or absent updatePolicy
-// defaults to Exact. Returns an empty pin on malformed input.
+// Only an absent policy defaults to Exact. Invalid input fails verification.
 SourcePin parse_source_pin(const std::string &source_json);
 
-// Verify a resolved download against the declared pin.
-// For Exact policy: compares sha256 if present, file_id if present, file_size
-//   if present. At least one match field must be present; if sha256 is present
-//   it takes precedence.
-// For Latest policy: always returns NoPin (nothing to check).
+// All declared byte constraints and pinned file IDs must be comparable and agree.
 VerifyResult verify_resolved(const SourcePin &pin, const ResolvedIdentity &resolved);
 
 // Verify a downloaded file's SHA-256 against an expected hash.

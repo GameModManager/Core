@@ -213,6 +213,8 @@ public:
   std::optional<std::string> destination;
   int priority  = 0;
   bool isFolder = false;
+  bool alwaysInstall = false;
+  bool installIfUsable = false;
 
   bool deserialize(pugi::xml_node &node) override;
 };

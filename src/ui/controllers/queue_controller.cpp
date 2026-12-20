@@ -4,16 +4,19 @@
 
 #include <QCryptographicHash>
 #include <QDateTime>
+#include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
 #include <QJsonDocument>
 #include <QLabel>
 #include <QSaveFile>
+#include <QSet>
 
 #include "engine/game/detect/mod_scanner.h"
 #include "engine/events/event_bus.h"
 #include "engine/log/logger.h"
+#include "engine/profile/profile_creation.h"
 #include "engine/uri/router.h"
 #include "engine/game/registry/game_knowledge.h"
 #include "ui/main_window/main_window.h"
@@ -26,21 +29,26 @@ QueueController::QueueController(MainWindow *w, QObject *parent)
     : QObject(parent), w_(w) {}
 
 namespace {
-bool read_journal(const QString &path, QJsonObject &records) {
+bool read_journal(const QString &path, QJsonObject &records, QByteArray *original = nullptr) {
   if (path.isEmpty())
     return false;
-  QFileInfo info(path);
+  const QFileInfo info(path);
   if (info.isSymLink())
     return false;
-  if (!info.exists())
+  std::error_code ec;
+  const auto status = std::filesystem::symlink_status(info.filesystemFilePath(), ec);
+  if (status.type() == std::filesystem::file_type::not_found)
     return true;
   QFile file(path);
-  if (!info.isFile() || !file.open(QIODevice::ReadOnly))
+  if (ec || !std::filesystem::is_regular_file(status) || !file.open(QIODevice::ReadOnly))
     return false;
-  const auto doc = QJsonDocument::fromJson(file.readAll());
+  const auto bytes = file.readAll();
+  const auto doc = QJsonDocument::fromJson(bytes);
   if (file.error() != QFileDevice::NoError || !doc.isObject())
     return false;
   records = doc.object();
+  if (original)
+    *original = bytes;
   return true;
 }
 
@@ -57,8 +65,12 @@ QString QueueController::journal_path() const {
       !w_->knowledge_ || !w_->mod_model_ || w_->current_game_id_.empty() ||
       w_->current_game_dir_.empty())
     return {};
+  return journal_path(w_->active_profile_->directory());
+}
+
+QString QueueController::journal_path(const std::filesystem::path &directory) const {
   // Keep the journal outside the profile so copies never inherit pending edits.
-  const QFileInfo profile(w_->active_profile_->directory());
+  const QFileInfo profile(directory);
   if (!profile.isDir() || !profile.birthTime().isValid() ||
       profile.canonicalFilePath().isEmpty())
     return {};
@@ -75,9 +87,8 @@ QJsonObject QueueController::toggle_record(const ModEntry &row, bool enabled,
       row.mirror_source_missing || row.id.isEmpty() || row.id == "." || row.id == ".." ||
       QFileInfo(row.id).fileName() != row.id)
     return {};
-  const auto subpath = w_->knowledge_->get(w_->current_game_id_, "mods_subpath", "");
   const auto marker = engine::disable_mechanism_for(*w_->knowledge_, w_->current_game_id_);
-  if (subpath.empty() || marker.empty() || marker == "." || marker == ".." ||
+  if (marker.empty() || marker == "." || marker == ".." ||
       std::filesystem::path(marker).filename() != marker)
     return {};
 
@@ -87,14 +98,70 @@ QJsonObject QueueController::toggle_record(const ModEntry &row, bool enabled,
                           : std::filesystem::path(row.content_dir.toStdString());
   const QFileInfo target(folder);
   const auto canonical = target.canonicalFilePath();
-  if (!folder.is_absolute() || !target.isDir() || canonical.isEmpty() ||
-      !target.birthTime().isValid())
+  if (!folder.is_absolute() || target.isSymLink() || !target.isDir() ||
+      canonical.isEmpty() || !target.birthTime().isValid())
     return {};
   return {{"game", QString::fromStdString(w_->current_game_id_)},
           {"source", row.content_dir}, {"folder", canonical},
           {"created", QString::number(target.birthTime().toMSecsSinceEpoch())},
           {"marker", QString::fromStdString(marker)}, {"enabled", enabled},
           {"exit", at_exit}};
+}
+
+void QueueController::prepare_toggle_rename(const ModEntry &row,
+                                            const engine::profile::ModRename &rename,
+                                            engine::profile::ModRenamePlan &plan) const {
+  using Match = engine::profile::ModRename::Match;
+  const auto new_id = QString::fromStdString(rename.to);
+  const auto mods = w_->mods_dir_path();
+  const bool local = row.content_dir.isEmpty() ||
+                     row.content_dir.toStdString() == (mods / rename.from).string();
+  for (const auto &directory : plan.profile_dirs) {
+    const auto path = journal_path(directory);
+    QJsonObject records;
+    QByteArray original;
+    if (!read_journal(path, records, &original)) {
+      plan.failed.push_back(directory.string());
+      continue;
+    }
+
+    // Apply the modlist's exact-peer rule to the entire journal before
+    // replacing any key, including for a case-only rename.
+    QString source;
+    bool conflict = false;
+    for (auto it = records.constBegin(); it != records.constEnd(); ++it) {
+      const auto match = rename.match(it.key().toStdString());
+      if (match == Match::Conflict || (match == Match::Source && !source.isEmpty())) {
+        conflict = true;
+        break;
+      }
+      if (match == Match::Source)
+        source = it.key();
+    }
+    if (!conflict && source.isEmpty())
+      continue;
+    auto record = records.value(source).toObject();
+    // Each profile owns its own intent. Only the scanned row can establish
+    // the old folder, creation time, game and marker for that intent.
+    if (conflict || record.isEmpty() ||
+        record != toggle_record(row, record.value("enabled").toBool(),
+                                record.value("exit").toBool())) {
+      plan.failed.push_back(path.toStdString());
+      continue;
+    }
+    // External content stays in place. Local content moves with its folder,
+    // retaining the original creation time for replay's identity check.
+    if (local) {
+      const auto parent = QFileInfo(record.value("folder").toString()).absoluteDir();
+      record.insert("folder", parent.filePath(new_id));
+      if (!row.content_dir.isEmpty())
+        record.insert("source", QString::fromStdString((mods / rename.to).string()));
+    }
+    records.remove(source);
+    records.insert(new_id, record);
+    plan.edits.push_back({QFileInfo(path).filesystemFilePath(), original.toStdString(),
+                          QJsonDocument(records).toJson(QJsonDocument::Compact).toStdString()});
+  }
 }
 
 bool QueueController::queue_toggle(const QString &id, bool enabled) {
@@ -148,6 +215,9 @@ void QueueController::complete_immediate_toggle(const QString &id) {
 }
 
 bool QueueController::queue_profile() {
+  // An automatic profile sync must not supersede a blocked user edit.
+  if (has_unresolved_toggles())
+    return false;
   const auto path = journal_path();
   QJsonObject records;
   if (!read_journal(path, records))
@@ -163,11 +233,11 @@ bool QueueController::queue_profile() {
         toggle_record(row, desired.value(row.id), w_->running_process_pid_ > 0);
     if (record.isEmpty())
       continue;
-    auto previous = records.value(row.id).toObject();
     if (records.contains(row.id)) {
-      previous.insert("enabled", desired.value(row.id));
-      previous.insert("exit", w_->running_process_pid_ > 0);
-      if (previous != record)
+      const auto previous = records.value(row.id).toObject();
+      auto expected = record;
+      expected.insert("exit", previous.value("exit").toBool());
+      if (previous != expected)
         continue;
     }
     records.insert(row.id, record);
@@ -175,37 +245,43 @@ bool QueueController::queue_profile() {
   if (!save_journal(path, records))
     return false;
   restore_toggles();
-  return true;
+  return !has_unresolved_toggles();
 }
 
 void QueueController::restore_toggles() { reconcile(Replay::Restore); }
 
-void QueueController::flush_before_launch() { reconcile(Replay::Launch); }
+bool QueueController::flush_before_launch() { return reconcile(Replay::Launch); }
 
 void QueueController::flush_pending_changes() {
+  const auto generation = w_->instance_generation_;
+  const auto scan = w_->mod_scan_generation_;
   if (w_->mod_model_)
     w_->mod_list_->sync_priorities_now();
-  reconcile(Replay::Exit);
+  // Priority synchronization can process a profile switch or a new scan.
+  if (generation == w_->instance_generation_ && scan == w_->mod_scan_generation_)
+    reconcile(Replay::Exit);
 }
 
-void QueueController::reconcile(Replay mode) {
+bool QueueController::reconcile(Replay mode) {
+  const auto path = journal_path();
+  QJsonObject records;
+  unresolved_toggles_ = false;
+  if (!w_->active_profile_)
+    return w_->pending_changes_.empty() && w_->deferred_disable_queue_.empty();
+  if (!read_journal(path, records)) {
+    unresolved_toggles_ = true;
+    engine::Logger::instance().warn("Could not read pending mod changes");
+    return false;
+  }
   w_->pending_changes_.clear();
   w_->deferred_disable_queue_.clear();
   update_queue_label();
-  const auto path = journal_path();
-  QJsonObject records;
-  if (path.isEmpty())
-    return;
-  if (!read_journal(path, records)) {
-    engine::Logger::instance().warn("Could not read pending mod changes");
-    return;
-  }
   if (records.isEmpty())
-    return;
+    return true;
 
   // A scan restores intent only. After restart the old game may still be alive.
   bool apply = mode != Replay::Restore && w_->running_process_pid_ <= 0 &&
-               !w_->loading_ && !w_->launch_prep_pending_;
+               !w_->loading_ && (mode == Replay::Launch || !w_->launch_prep_pending_);
   if (apply && !w_->active_profile_->flush_modlist_checked()) {
     w_->active_profile_->write_modlist();
     engine::Logger::instance().warn(
@@ -218,6 +294,7 @@ void QueueController::reconcile(Replay mode) {
       desired.insert(QString::fromStdString(pm.mod_id), pm.enabled);
   std::vector<PendingToggle> events;
   const auto count = records.size();
+  QSet<QString> matched;
   for (const auto &row : w_->mod_model_->mods()) {
     if (!records.contains(row.id) || !desired.contains(row.id))
       continue;
@@ -227,6 +304,7 @@ void QueueController::reconcile(Replay mode) {
     const auto current = toggle_record(row, enabled, at_exit);
     if (record.isEmpty() || record != current)
       continue;
+    matched.insert(row.id);
     if (apply && (mode == Replay::Launch || at_exit)) {
       // The persisted path is never used as authority for a filesystem write.
       const auto folder = row.content_dir.isEmpty()
@@ -270,17 +348,28 @@ void QueueController::reconcile(Replay mode) {
       w_->deferred_disable_queue_.push_back(
           {row.id.toStdString(), enabled, row.content_dir.toStdString()});
   }
+  // Missing rows, malformed records and replacement folders have no safe
+  // in-memory operation. Keep their journal entries and block reconciliation
+  // until a fresh scan verifies them or an explicit edit supersedes them.
+  unresolved_toggles_ = matched.size() != count;
   update_queue_label();
   if (records.size() != count && !save_journal(path, records)) {
     engine::Logger::instance().warn("Could not save reconciled toggles, will retry");
-    return;
+    return false;
   }
-  for (const auto &pt : events)
+  const auto generation = w_->instance_generation_;
+  const auto scan = w_->mod_scan_generation_;
+  for (const auto &pt : events) {
     engine::EventBus::instance().dispatch(engine::events::kModStateChanged,
                                           engine::json_obj({
                                               {"mod", pt.mod_id.toStdString()},
                                               {"enabled", pt.enabled ? "1" : "0"},
                                           }));
+    if (generation != w_->instance_generation_ || scan != w_->mod_scan_generation_)
+      return false;
+  }
+  return !unresolved_toggles_ && w_->pending_changes_.empty() &&
+         w_->deferred_disable_queue_.empty();
 }
 
 void QueueController::update_queue_label() {

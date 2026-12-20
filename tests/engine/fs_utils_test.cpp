@@ -19,6 +19,22 @@ static bool path_is(const fs::path &got, const fs::path &want) {
   return got.lexically_normal() == want.lexically_normal();
 }
 
+TEST_CASE("directory names preserve distinct UTF-8 and reject malformed bytes", "[engine]") {
+  using engine::sanitize_directory_name;
+
+  REQUIRE(sanitize_directory_name("Mod雪") == "Mod雪");
+  REQUIRE(sanitize_directory_name("Mod海") == "Mod海");
+  REQUIRE(sanitize_directory_name("Café🌙") == "Café🌙");
+  REQUIRE(sanitize_directory_name("Mod\xe2\x82").empty());
+  REQUIRE(sanitize_directory_name("Mod\xc3(").empty());
+  REQUIRE(sanitize_directory_name("Mod\xed\xa0\x80").empty());
+  REQUIRE(sanitize_directory_name("cOn") == "_cOn");
+  REQUIRE(sanitize_directory_name("LPT9") == "_LPT9");
+  REQUIRE(sanitize_directory_name("COM².txt") == "_COM².txt");
+  REQUIRE(sanitize_directory_name("..Mod/:*Name. ") == "Mod_Name");
+  REQUIRE(sanitize_directory_name("Mod 1.2") == "Mod 1.2");
+}
+
 TEST_CASE("fs utils", "[engine]") {
   using namespace engine;
 

@@ -348,6 +348,12 @@ public:
   void clear_mod_color(const QString &id);
   void set_conflict_stats(const QString &id, int wins, int losses);
   void set_conflict_redundant(const QString &id, bool redundant);
+  struct ConflictSummary {
+    int wins = 0;
+    int losses = 0;
+    bool redundant = false;
+  };
+  void apply_conflict_summary(const QVector<ConflictSummary> &by_row);
   void set_hidden_files(const QString &id, bool has_hidden);
   void set_empty(const QString &id, bool on);
   void set_fomod(const QString &id, bool on);
@@ -521,6 +527,9 @@ public:
 
   void set_view(QAbstractItemView *view) { mod_view_ = view; }
   void reset_with_order(const QVector<ModEntry> &entries);
+  // Publish a fully ordered, enriched scan in one reset. Views and model
+  // connections stay attached to this model for its entire lifetime.
+  void adopt_scan(ModList &incoming, bool same_target);
   void set_conflict_order_reversed(bool reversed);
   void set_uses_merged(bool on);
   [[nodiscard]] bool is_conflict_order_reversed() const {
@@ -643,7 +652,13 @@ private:
   bool conflict_order_reversed_ = false;
   bool uses_merged_             = false;
   bool nesting_enabled_         = false;
+  // A row has descendants iff at least one child points to it. Rebuild
+  // once per structural change, not once for every fold icon Qt requests.
+  mutable QSet<QString> parent_ids_;
+  mutable bool parent_ids_dirty_ = true;
   QSet<QString> selected_mod_ids_;
+  QSet<QString> selected_winners_;
+  QSet<QString> selected_losers_;
   // Ids a selected separator's band conflicts with (Collapsible Separators >
   // "from separators"); empty when no separator is selected or the setting is
   // off. Rebuilt by set_selected_mods().

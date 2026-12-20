@@ -7,10 +7,13 @@
 #include <QString>
 #include <QTimer>
 #include <QStringList>
+#include <atomic>
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "engine/source/nexus/update_check.h"
@@ -63,6 +66,7 @@ public slots:
   void setup_mod_list_context_menu();
   void load_mods_from_game();
   void add_installed_mod(const std::string &folder_name);
+  bool sync_installed_mod(const std::string &folder_name);
   // Scroll the just-installed mod into view and select it, opening the
   // separator band it sits in first if that band is folded. Navigation only -
   // it never moves the mod. MO2 ModListView::onModInstalled
@@ -263,6 +267,10 @@ private:
   std::shared_ptr<int> refresh_ticket_;
 
   void sync_mod_enable_batch(const QStringList &ids, bool enabled);
+
+  void load_mod_metadata(QVector<ModEntry> mods);
+  std::unordered_map<std::string, std::vector<std::string>> conflict_paths_by_owner_;
+
   // Recomputes the enabled-mod count and updates the mod-list QLCDNumber
   // (w_->mod_count_enabled_). Called on dataChanged (toggles) and
   // mod_list_changed (add/remove/move/load).
@@ -282,6 +290,7 @@ private:
   bool updating_checkbox_ = false;
 
   MainWindow *w_ = nullptr;
+  std::filesystem::path failed_order_load_;
 
   // Replacing a token cancels only that mod's previous hidden-file scan.
   struct HiddenScan {
@@ -326,6 +335,21 @@ private:
   // deleted by the user closing it - QPointer so a closed popup goes null
   // instead of dangling.
   QPointer<LootReportDialog> loot_dialog_;
+
+  // The worker returns no request ID. Keep one outstanding sort even when
+  // GUI locking is disabled. The preload generation alone misses live edits.
+  struct LootContext {
+    std::filesystem::path instance_root, game_dir, profiles_dir;
+    std::string game_id, profile;
+    quint64 preload_generation, plugin_generation;
+  };
+  std::optional<LootContext> pending_loot_;
+  quint64 plugin_generation_ = 0;
+
+  void queue_diagnostics();
+  bool diagnostics_running_ = false;
+  std::shared_ptr<std::atomic_bool> diagnostics_cancelled_;
+  std::function<void()> pending_diagnostics_;
 
   // True only while the gated LockUI lock taken by run_loot_sort() is actually
   // engaged, i.e. while Settings::lock_gui() is on. Guards the matching

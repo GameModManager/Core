@@ -42,6 +42,7 @@ namespace {
   constexpr const char *kKeyUpdate = "nexus_update";
 
   constexpr int64_t kDay   = 86400;
+  constexpr int64_t kWeek  = 7 * kDay;
   constexpr int64_t kMonth = 30 * kDay;
 
   std::string utc_iso8601(int64_t unix_seconds) {
@@ -77,7 +78,6 @@ namespace {
   // never the same as an empty answer.
   struct HttpReply {
     bool ok        = false;
-    bool refused   = false;  // 429 / 403: the key is out of budget
     long http_code = 0;
     std::string body;
   };
@@ -96,10 +96,6 @@ namespace {
     if (resp_headers.size() > 20)  // sanity check - don't parse empty/trivial
       Account::parse_rate_limits(resp_headers);
 
-    if (reply.http_code == 429 || reply.http_code == 403) {
-      reply.refused = true;
-      return reply;
-    }
     reply.ok = transport && reply.http_code == 200;
     return reply;
   }
@@ -108,8 +104,12 @@ namespace {
   // failure path in the sweep funnels through here, so no mod can fail without
   // a name and a reason attached to it.
   std::string describe(const HttpReply &r) {
-    if (r.refused)
-      return "Nexus refused the request (API budget exhausted)";
+    if (r.http_code == 401)
+      return "API key rejected by Nexus (HTTP 401)";
+    if (r.http_code == 403)
+      return "Access denied by Nexus (HTTP 403)";
+    if (r.http_code == 429)
+      return "Rate limited by Nexus (HTTP 429)";
     if (r.http_code == 0)
       return "the request never reached Nexus";
     return "Nexus answered HTTP " + std::to_string(r.http_code);
@@ -163,10 +163,29 @@ namespace {
   // badge, and an inline copy of this fallback there is a third place to fix
   // the next time the spelling is wrong. Defined below, in the namespace.
 
+  struct Snapshot {
+    std::string source_id;
+    std::string domain;
+    std::string legacy_domain;
+    std::string version;
+
+    bool matches(const ModMeta &meta, const InstalledMod &mod) const {
+      return meta.source_type() == "nexus" && meta.source_id() == source_id &&
+             meta.get(kSecNexus, "gameDomain") == domain &&
+             meta.get(kSecNexus, "game_domain") == legacy_domain &&
+             to_i64(meta.get(kSecNexus, kKeyModId)) == mod.mod_id &&
+             to_i64(meta.get(kSecNexus, kKeyFileId)) == mod.installed_file_id &&
+             parse_iso8601(meta.get(kSecNexus, kKeyLastQuery)) == mod.last_checked &&
+             read_newest_version(meta) == mod.newest_version;
+    }
+  };
+  using Snapshots = std::unordered_map<std::string, Snapshot>;
+
   // Every Nexus-sourced mod in the instance, read off its own meta.ini, plus
   // the oldest `lastnexusquery` among them (0 when none was ever checked).
   std::vector<InstalledMod> read_installed(const std::filesystem::path &mods_dir,
-                                           int64_t &oldest_checked) {
+                                           int64_t &oldest_checked,
+                                           Snapshots &snapshots) {
     std::vector<InstalledMod> out;
     oldest_checked = 0;
     std::error_code ec;
@@ -192,6 +211,10 @@ namespace {
       mod.ignored_version   = read_ignored_version(meta);
       if (mod.mod_id <= 0)
         continue;
+      snapshots.emplace(folder, Snapshot{meta.source_id(),
+                                         meta.get(kSecNexus, "gameDomain"),
+                                         meta.get(kSecNexus, "game_domain"),
+                                         meta.get(kSecGeneral, "version")});
       out.push_back(std::move(mod));
     }
 
@@ -201,20 +224,6 @@ namespace {
         oldest_checked = mod.last_checked;
     }
     return out;
-  }
-
-  // Re-stamp a mod we decided from the cache. Without this the stored time
-  // never advances, the chosen window keeps growing past the point it can
-  // actually cover, and updates get silently skipped - the failure this design
-  // cannot have. One small INI write, once a sweep, per Nexus mod.
-  bool stamp(const std::filesystem::path &mods_dir, const std::string &folder,
-             int64_t now) {
-    auto meta = ModMeta::load(mods_dir, folder);
-    meta.set(kSecNexus, kKeyLastQuery, utc_iso8601(now));
-    if (!meta.save(mods_dir, folder))
-      Logger::instance().warn("[NexusUpdateCheck] could not write meta.ini for " +
-                              folder);
-    return true;
   }
 
   // ---------------------------------------------------------------------------
@@ -635,8 +644,8 @@ Period period_for(int64_t seconds_since_oldest_check) {
   // wider window costs the same single request - so erring wide is free and
   // cannot miss an update. A month is the widest the endpoint offers, which
   // is why full_recheck_required() has to take over past that point.
-  if (seconds_since_oldest_check <= 0)
-    return Period::Month;  // never checked (or the clock went backwards)
+  if (seconds_since_oldest_check <= 0 || seconds_since_oldest_check >= kWeek)
+    return Period::Month;
   if (seconds_since_oldest_check >= kDay)
     return Period::Week;
   return Period::Day;
@@ -658,8 +667,9 @@ Report run(const std::string &nexus_domain, const std::string &api_key,
     return report;
   }
 
+  Snapshots snapshots;
   int64_t oldest_checked = 0;
-  const auto installed   = read_installed(mods_dir, oldest_checked);
+  const auto installed   = read_installed(mods_dir, oldest_checked, snapshots);
   report.total           = static_cast<int>(installed.size());
   if (installed.empty()) {
     // Nothing of ours is on Nexus, so there is nothing to ask about: a
@@ -680,18 +690,10 @@ Report run(const std::string &nexus_domain, const std::string &api_key,
                 api_key);
   ++report.requests;
 
-  if (reply.refused) {
-    report.rate_limited = true;
-    report.message =
-        "Nexus refused the update check: API request limit reached. Whether "
-        "updates exist is unknown.";
-    Logger::instance().warn("[NexusUpdateCheck] " + report.message);
-    return report;
-  }
   if (!reply.ok) {
-    report.message = "Nexus update check failed (HTTP " +
-                     std::to_string(reply.http_code) +
-                     "). Whether updates exist is unknown.";
+    report.rate_limited = reply.http_code == 429;
+    report.message = "Nexus update check failed: " + describe(reply) +
+                     ". Whether updates exist is unknown.";
     Logger::instance().warn("[NexusUpdateCheck] " + report.message);
     return report;
   }
@@ -736,7 +738,7 @@ Report run(const std::string &nexus_domain, const std::string &api_key,
     if (!files.ok) {
       // Leave that mod's meta alone, lastnexusquery unbumped: the next sweep
       // retries it. Counting it as current would be the one lie that matters.
-      if (files.refused)
+      if (files.http_code == 429)
         report.rate_limited = true;
       unanswerable(mod, describe(files));
       continue;
@@ -771,28 +773,23 @@ Report run(const std::string &nexus_domain, const std::string &api_key,
     const bool same_version =
         !installed_version.empty() && installed_version == newest_version;
     const bool has_update = state.state == Verdict::Update && !same_version;
-    const bool visible =
-        update_visible(has_update, newest_version, mod.ignored_version);
-
-    auto meta = ModMeta::load(mods_dir, mod.folder);
-    meta.set(kSecNexus, kKeyLastQuery, utc_iso8601(now));
-    meta.set(kSecGeneral, kKeyUpdate, has_update ? "true" : "false");
-    if (!newest_version.empty())
-      meta.set(kSecGeneral, kKeyNewest, newest_version);
-    // The INSTALLED version, from the same response. The Version column reads
-    // [General] version (mod_scanner.cpp:560), and an install that had no
-    // version to record put a fabricated "1.0" there
-    // (ModMeta::write_game_metadata, mod_meta.cpp) - so every MO2-style game,
-    // whose archives carry no XML version manifest, displayed 1.0 for every
-    // mod. Nexus names the version of the exact file we installed, which is
-    // what MO2 stores (downloadmanager.cpp:2274-2276) and reads back
-    // (modinforegular.cpp:94), so this is the authoritative value arriving at
-    // no extra cost. Only written when Nexus stated one: an absent version
-    // means "unknown", and overwriting a good recorded value with nothing
-    // would trade one wrong display for another.
-    if (!installed_version.empty())
-      meta.set(kSecGeneral, "version", installed_version);
-    if (!meta.save(mods_dir, mod.folder)) {
+    const auto &initial = snapshots.at(mod.folder);
+    bool visible = false;
+    const auto merge = [&](ModMeta &meta) {
+      if (!initial.matches(meta, mod))
+        return false;
+      visible = update_visible(has_update, newest_version, read_ignored_version(meta));
+      meta.set(kSecNexus, kKeyLastQuery, utc_iso8601(now));
+      meta.set(kSecGeneral, kKeyUpdate, has_update ? "true" : "false");
+      if (!newest_version.empty())
+        meta.set(kSecGeneral, kKeyNewest, newest_version);
+      // Nexus can correct a placeholder installed version, but an edit
+      // made while the request was in flight takes precedence.
+      if (!installed_version.empty() && meta.get(kSecGeneral, "version") == initial.version)
+        meta.set(kSecGeneral, "version", installed_version);
+      return true;
+    };
+    if (!ModMeta::update_existing(mods_dir, mod.folder, merge)) {
       unanswerable(mod, "the verdict could not be written to its meta.ini");
       continue;
     }
@@ -808,8 +805,16 @@ Report run(const std::string &nexus_domain, const std::string &api_key,
   // would then skip it as recently looked-at - turning a transient outage into
   // a permanent silent miss.
   for (const auto &mod : installed) {
-    if (stamped.count(mod.folder) == 0 && unresolved.count(mod.folder) == 0)
-      stamp(mods_dir, mod.folder, now);
+    if (stamped.count(mod.folder) || unresolved.count(mod.folder))
+      continue;
+    const auto stamp = [&](ModMeta &meta) {
+      if (!snapshots.at(mod.folder).matches(meta, mod))
+        return false;
+      meta.set(kSecNexus, kKeyLastQuery, utc_iso8601(now));
+      return true;
+    };
+    if (!ModMeta::update_existing(mods_dir, mod.folder, stamp))
+      unanswerable(mod, "the check time could not be written to its meta.ini");
   }
 
   report.ok = true;

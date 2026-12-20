@@ -14,6 +14,7 @@
 #include <exception>
 #include <sstream>
 #include <system_error>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
@@ -121,17 +122,23 @@ static ModScanResult scan_mods(const ModScanRequest &request) {
       auto ext_scanned = engine::ModScanner::scan_dir(
           knowledge, game_id, external, std::vector<std::filesystem::path>{});
       const auto kept = scanned.size();
-      std::unordered_set<std::string> existing;
-      for (const auto &m : scanned)
-        existing.insert(m.folder_name);
+      // Store indices so adding external rows cannot invalidate earlier matches.
+      std::unordered_map<std::string, std::size_t> existing;
+      existing.reserve(scanned.size());
+      for (std::size_t i = 0; i < scanned.size(); ++i)
+        existing.emplace(scanned[i].folder_name, i);
       int upgraded = 0;
       for (auto &m : ext_scanned) {
-        auto it = existing.find(m.folder_name);
-        if (it == existing.end()) {
+        const auto [it, added] = existing.try_emplace(m.folder_name, scanned.size());
+        if (added) {
           // New mod from external dir - set its content_dir to the external
           // path (the actual game files live there).
           m.content_dir = external / m.folder_name;
-          existing.insert(m.folder_name);
+          // A legacy marker on the external source can survive unmirroring.
+          // Only an instance backup can establish that a mirror exists.
+          m.is_mirrored = false;
+          m.mirror_source_path.clear();
+          m.mirror_source_missing = false;
           scanned.push_back(std::move(m));
         } else {
           // Duplicate: instance version exists. When the instance version
@@ -140,50 +147,37 @@ static ModScanResult scan_mods(const ModScanRequest &request) {
           // external metadata. This handles Isaac: instance/mods/ has a
           // stub folder with only meta.ini, while game_dir/mods/ has the
           // real metadata.xml, content files, version, etc.
-          for (auto &inst : scanned) {
-            if (inst.folder_name != m.folder_name)
-              continue;
-            if (inst.no_metadata && !m.no_metadata) {
-              // Upgrade metadata from external scan. Emptiness and
-              // hidden-file state are NOT upgraded here - they union
-              // across both locations below.
-              inst.display_name = m.display_name;
-              inst.raw_name     = m.raw_name;
-              inst.version      = m.version;
-              inst.no_metadata  = false;
-              inst.invalid_data = m.invalid_data;
-              inst.category_ids = m.category_ids;
-              inst.workshop_id  = m.workshop_id;
-              ++upgraded;
-            }
-            // Content lives in the external dir regardless of metadata.
-            // Path resolution (file open, mod info) needs this.
-            inst.content_dir = external / inst.folder_name;
-            // Emptiness is a union across both locations: the merged row
-            // is empty only when NEITHER side has real files. A
-            // meta.ini-only instance stub must not mark a healthy
-            // external mod empty (Workspace-5jk3 prune + Flags badge),
-            // and real files staged in the instance folder must not be
-            // masked by an emptied external source either. Hidden-file
-            // state unions the same way.
-            inst.content_unknown |= m.content_unknown;
-            inst.has_native_name |= m.has_native_name;
-            if (inst.xml_tags_csv.empty())
-              inst.xml_tags_csv = m.xml_tags_csv;
-            inst.is_empty         = inst.is_empty && m.is_empty;
-            inst.has_hidden_files = inst.has_hidden_files || m.has_hidden_files;
-            // Mirror/backup marker (Workspace-0pi5): the external source's
-            // [Mirror] section marks the merged row mirrored while the
-            // source is present (badge, no behavior change). The instance
-            // backup carries the same section, so a rescan after a source
-            // deletion still flags the row source-missing via its own meta.
-            if (m.is_mirrored) {
-              inst.is_mirrored           = true;
-              inst.mirror_source_path    = m.mirror_source_path;
-              inst.mirror_source_missing = false;
-            }
-            break;
+          auto &inst = scanned[it->second];
+          if (inst.no_metadata && !m.no_metadata) {
+            // Upgrade metadata from external scan. Emptiness and
+            // hidden-file state are NOT upgraded here - they union
+            // across both locations below.
+            inst.display_name = m.display_name;
+            inst.raw_name     = m.raw_name;
+            inst.version      = m.version;
+            inst.no_metadata  = false;
+            inst.invalid_data = m.invalid_data;
+            inst.category_ids = m.category_ids;
+            inst.workshop_id  = m.workshop_id;
+            ++upgraded;
           }
+          // Content lives in the external dir regardless of metadata.
+          // Path resolution (file open, mod info) needs this.
+          inst.content_dir = external / inst.folder_name;
+          // Emptiness is a union across both locations: the merged row
+          // is empty only when NEITHER side has real files. A
+          // meta.ini-only instance stub must not mark a healthy
+          // external mod empty (Workspace-5jk3 prune + Flags badge),
+          // and real files staged in the instance folder must not be
+          // masked by an emptied external source either. Hidden-file
+          // state unions the same way.
+          inst.content_unknown |= m.content_unknown;
+          inst.has_native_name |= m.has_native_name;
+          if (inst.xml_tags_csv.empty())
+            inst.xml_tags_csv = m.xml_tags_csv;
+          inst.is_empty         = inst.is_empty && m.is_empty;
+          inst.has_hidden_files = inst.has_hidden_files || m.has_hidden_files;
+          // Preserve the backup's own verified source and missing flag.
         }
       }
       engine::Logger::instance().debug(

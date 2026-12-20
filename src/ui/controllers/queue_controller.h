@@ -6,6 +6,10 @@
 
 #include "ui/main_window/main_window.h"
 
+namespace engine::profile {
+struct ModRenamePlan;
+}
+
 namespace ui {
 
 struct ModEntry;
@@ -22,7 +26,10 @@ public:
   bool queue_profile();
   void complete_immediate_toggle(const QString &id);
   void restore_toggles();
-  void flush_before_launch();
+  [[nodiscard]] bool has_unresolved_toggles() const { return unresolved_toggles_; }
+  bool flush_before_launch();
+  void prepare_toggle_rename(const ModEntry &row, const engine::profile::ModRename &rename,
+                             engine::profile::ModRenamePlan &plan) const;
 
 public slots:
   void flush_pending_changes();
@@ -31,9 +38,11 @@ public slots:
 
 private:
   enum class Replay { Restore, Exit, Launch };
-  void reconcile(Replay mode);
+  bool reconcile(Replay mode);
   QString journal_path() const;
+  QString journal_path(const std::filesystem::path &directory) const;
   QJsonObject toggle_record(const ModEntry &row, bool enabled, bool at_exit) const;
+  bool unresolved_toggles_ = false;
   MainWindow *w_ = nullptr;
 };
 

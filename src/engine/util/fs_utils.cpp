@@ -7,14 +7,13 @@
 #include <ctime>
 #include <fstream>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
 #include <algorithm>
 #include <atomic>
-#include <cctype>
 #include <cerrno>
-#include <cstring>
 #include <memory>
 
 namespace engine {
@@ -79,27 +78,47 @@ std::string sanitize_directory_name(std::string name) {
   if (name.empty())
     return {};
 
-  const std::string invalid_chars = ":<>\"?*|/\\";
-  for (auto &c : name) {
-    unsigned char uc = static_cast<unsigned char>(c);
-    if (invalid_chars.find(c) != std::string::npos || !std::isprint(uc)) {
-      c = '_';
-    }
-  }
-
-  // Collapse consecutive underscores into a single one.
+  constexpr std::string_view invalid_chars = ":<>\"?*|/\\";
   std::string result;
   result.reserve(name.size());
-  bool last_underscore = false;
-  for (char c : name) {
-    if (c == '_') {
-      if (!last_underscore)
-        result += c;
-      last_underscore = true;
-    } else {
-      result += c;
-      last_underscore = false;
+  bool previous_invalid = false;
+  for (size_t i = 0; i < name.size();) {
+    const auto lead = static_cast<unsigned char>(name[i]);
+    if (lead < 0x80) {
+      char c = name[i++];
+      const bool invalid = lead < 0x20 || lead == 0x7f ||
+                           invalid_chars.find(c) != std::string_view::npos;
+      if (!invalid || !previous_invalid)
+        result += invalid ? '_' : c;
+      previous_invalid = invalid;
+      continue;
     }
+
+    // Reject malformed UTF-8 instead of mapping unrelated names to one folder.
+    if (lead < 0xc2 || lead > 0xf4)
+      return {};
+    const size_t width = lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
+    if (name.size() - i < width)
+      return {};
+    for (size_t j = 1; j < width; ++j) {
+      if ((name[i + j] & 0xc0) != 0x80)
+        return {};
+    }
+    // Exclude overlong encodings, surrogates and values above U+10FFFF.
+    const auto second = static_cast<unsigned char>(name[i + 1]);
+    if ((lead == 0xe0 && second < 0xa0) || (lead == 0xed && second >= 0xa0) ||
+        (lead == 0xf0 && second < 0x90) || (lead == 0xf4 && second >= 0x90))
+      return {};
+
+    if (lead == 0xc2 && second < 0xa0) {  // C1 controls
+      if (!previous_invalid)
+        result += '_';
+      previous_invalid = true;
+    } else {
+      previous_invalid = false;
+      result.append(name, i, width);
+    }
+    i += width;
   }
   name = std::move(result);
 
@@ -112,26 +131,54 @@ std::string sanitize_directory_name(std::string name) {
   if (name.empty())
     return {};
 
-  // Reserved Windows device names (case-insensitive).
-  const auto is_reserved = [](const std::string &n) {
-    static const char *const reserved[] = {
-        "con",  "prn",  "aux",  "nul",  "com1", "com2", "com3", "com4",
-        "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3",
-        "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9"};
-    for (const auto *r : reserved) {
-      if (n.size() == std::strlen(r) &&
-          std::equal(n.begin(), n.end(), r, [](char a, char b) {
-            return std::tolower(static_cast<unsigned char>(a)) ==
-                   std::tolower(static_cast<unsigned char>(b));
-          })) {
-        return true;
-      }
+  // Windows also reserves COM/LPT with superscript digits 1, 2 or 3,
+  // including when followed by an extension.
+  const auto is_reserved = [](std::string_view n) {
+    n = n.substr(0, n.find('.'));
+    while (!n.empty() && n.back() == ' ')
+      n.remove_suffix(1);
+    if (n.size() < 3 || n.size() > 5)
+      return false;
+    std::string prefix(n.substr(0, 3));
+    for (char &c : prefix) {
+      if (c >= 'A' && c <= 'Z')
+        c = static_cast<char>(c + ('a' - 'A'));
     }
-    return false;
+    if (n.size() == 3)
+      return prefix == "con" || prefix == "prn" || prefix == "aux" || prefix == "nul";
+    if (prefix != "com" && prefix != "lpt")
+      return false;
+    const auto digit = n.substr(3);
+    return (digit.size() == 1 && digit[0] >= '1' && digit[0] <= '9') ||
+           digit == "\xc2\xb9" || digit == "\xc2\xb2" || digit == "\xc2\xb3";
   };
   if (is_reserved(name))
     name = "_" + name;
 
+  return name;
+}
+
+bool is_install_scratch(const std::string &name) {
+  return name.starts_with(".gmm_") || name.ends_with(".gmm_new") ||
+         name.ends_with(".gmm_old");
+}
+
+std::string sanitize_mod_folder(std::string name) {
+  name = sanitize_directory_name(std::move(name));
+  // Leave 15 bytes of a 255-byte component for replacement and backup suffixes.
+  constexpr size_t limit = 240;
+  if (name.size() > limit) {
+    size_t end = limit;
+    while ((name[end] & 0xc0) == 0x80)
+      --end;
+    name.resize(end);
+    // Trimming a newly exposed run of spaces can reveal a device stem.
+    name = sanitize_directory_name(std::move(name));
+  }
+  // Leading dots were stripped above. Escape the replacement suffix so
+  // a user-provided name cannot disappear from the scanner after install.
+  if (is_install_scratch(name))
+    name[name.rfind('.')] = '_';
   return name;
 }
 
@@ -140,6 +187,13 @@ bool create_empty_file(const std::filesystem::path &path, std::error_code &ec) {
 }
 
 bool remove_path(const std::filesystem::path &path, bool permanent) {
+  std::filesystem::path recovery;
+  return remove_path_with_recovery(path, permanent, recovery);
+}
+
+bool remove_path_with_recovery(const std::filesystem::path &path, bool permanent,
+                               std::filesystem::path &recovery) {
+  recovery.clear();
   if (path.empty())
     return false;
 
@@ -166,10 +220,14 @@ bool remove_path(const std::filesystem::path &path, bool permanent) {
     return true;
   }
 
-  if (move_to_recycle_bin(path))
+  if (recycle_with_recovery(path, recovery))
     return true;
 
-  Logger::instance().error("Failed to move " + path.string() + " to the trash");
+  if (!recovery.empty())
+    Logger::instance().error("Incomplete cleanup of " + path.string() +
+                             ". Recover from " + recovery.string());
+  else
+    Logger::instance().error("Failed to move " + path.string() + " to the trash");
   return false;
 }
 

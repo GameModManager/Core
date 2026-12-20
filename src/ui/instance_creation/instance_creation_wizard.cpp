@@ -32,8 +32,12 @@ namespace {
       return out;
     std::vector<std::pair<uint32_t, std::pair<std::string, std::string>>> specs;
     for (const auto &p : loader->game_plugins()) {
-      if (p.steam_appid > 0)
-        specs.push_back({p.steam_appid, {p.game_id, p.game_display_name}});
+      auto ids = loader->game_lists(p.game_id).steam_appids;
+      if (ids.empty())
+        ids.push_back(p.steam_appid);
+      for (const auto id : ids)
+        if (id > 0)
+          specs.push_back({id, {p.game_id, p.game_display_name}});
     }
     auto installed = engine::GameDetector::detect_steam_games_multi(specs);
     for (const auto &g : installed) {
@@ -214,7 +218,7 @@ void InstanceCreationWizard::on_next() {
       QMessageBox::warning(this, tr("Error"), tr("Instance name is required."));
       return;
     }
-    std::string sanitized = engine::sanitize_directory_name(name.toStdString());
+    std::string sanitized = engine::instance_folder_name(name.toStdString());
     if (sanitized.empty()) {
       QMessageBox::warning(this, tr("Error"), tr("Invalid instance name."));
       return;
@@ -250,19 +254,19 @@ void InstanceCreationWizard::on_next() {
     options_.profile_seed.archive_invalidation =
         archive_invalidation_check_ ? archive_invalidation_check_->isChecked() : true;
     // Paths overrides
-    if (mods_dir_edit_ && !mods_dir_edit_->text().trimmed().isEmpty())
+    if (mods_dir_edit_)
       options_.mods_dir =
           std::filesystem::path(mods_dir_edit_->text().trimmed().toStdString());
-    if (downloads_dir_edit_ && !downloads_dir_edit_->text().trimmed().isEmpty())
+    if (downloads_dir_edit_)
       options_.downloads_dir =
           std::filesystem::path(downloads_dir_edit_->text().trimmed().toStdString());
-    if (cache_dir_edit_ && !cache_dir_edit_->text().trimmed().isEmpty())
+    if (cache_dir_edit_)
       options_.cache_dir =
           std::filesystem::path(cache_dir_edit_->text().trimmed().toStdString());
-    if (profiles_dir_edit_ && !profiles_dir_edit_->text().trimmed().isEmpty())
+    if (profiles_dir_edit_)
       options_.profiles_dir =
           std::filesystem::path(profiles_dir_edit_->text().trimmed().toStdString());
-    if (overwrite_dir_edit_ && !overwrite_dir_edit_->text().trimmed().isEmpty())
+    if (overwrite_dir_edit_)
       options_.overwrite_dir =
           std::filesystem::path(overwrite_dir_edit_->text().trimmed().toStdString());
 
@@ -280,17 +284,8 @@ void InstanceCreationWizard::on_next() {
     std::filesystem::path instances_dir = instance_parent_dir_.empty()
                                               ? engine::default_instances_dir()
                                               : instance_parent_dir_;
-    // validate picked dir exists or creatable
+    // The engine validates all overrides before creating the parent.
     std::error_code ec;
-    if (!std::filesystem::exists(instances_dir, ec)) {
-      // try create
-      std::filesystem::create_directories(instances_dir, ec);
-      if (ec) {
-        QMessageBox::warning(this, tr("Error"),
-                             tr("Instance parent directory cannot be created."));
-        return;
-      }
-    }
     // final root must not already exist
     std::filesystem::path final_root = instances_dir / sanitized;
     if (std::filesystem::exists(final_root / "instance.toml", ec)) {
@@ -421,7 +416,7 @@ void InstanceCreationWizard::on_page_entered(int index) {
   }
   if (index == PageConfirm && confirm_label_) {
     QString name          = name_edit_ ? name_edit_->text().trimmed() : QString();
-    std::string sanitized = engine::sanitize_directory_name(name.toStdString());
+    std::string sanitized = engine::instance_folder_name(name.toStdString());
     if (sanitized.empty())
       sanitized = "New Instance";
     std::filesystem::path parent = instance_parent_dir_.empty()
@@ -437,7 +432,7 @@ void InstanceCreationWizard::on_page_entered(int index) {
   }
   if (index == PagePaths && instance_location_edit_) {
     QString name          = name_edit_ ? name_edit_->text().trimmed() : QString();
-    std::string sanitized = engine::sanitize_directory_name(name.toStdString());
+    std::string sanitized = engine::instance_folder_name(name.toStdString());
     if (sanitized.empty())
       sanitized = "New Instance";
     std::filesystem::path parent = instance_parent_dir_.empty()
@@ -477,9 +472,9 @@ QString InstanceCreationWizard::name_validation_message() const {
     }
     return tr("Name cannot contain: %1").arg(chars);
   }
-  std::string sanitized = engine::sanitize_directory_name(text.toStdString());
+  std::string sanitized = engine::instance_folder_name(text.toStdString());
   if (sanitized.empty())
-    return tr("Name cannot be empty.");
+    return tr("Invalid instance name.");
   auto existing = engine::scan_instances();
   if (std::find(existing.begin(), existing.end(), sanitized) != existing.end())
     return tr("An instance named \"%1\" already exists.")
@@ -618,7 +613,7 @@ QWidget *InstanceCreationWizard::build_paths_page() {
       if (!instance_location_edit_)
         return;
       QString name          = name_edit_->text().trimmed();
-      std::string sanitized = engine::sanitize_directory_name(name.toStdString());
+      std::string sanitized = engine::instance_folder_name(name.toStdString());
       if (sanitized.empty())
         sanitized = "New Instance";
       std::filesystem::path parent = instance_parent_dir_.empty()
@@ -674,7 +669,7 @@ QWidget *InstanceCreationWizard::build_paths_page() {
       }
       // update preview
       QString name          = name_edit_ ? name_edit_->text().trimmed() : QString();
-      std::string sanitized = engine::sanitize_directory_name(name.toStdString());
+      std::string sanitized = engine::instance_folder_name(name.toStdString());
       if (sanitized.empty())
         sanitized = "New Instance";
       std::filesystem::path parent = instance_parent_dir_.empty()

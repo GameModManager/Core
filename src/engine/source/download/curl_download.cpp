@@ -19,10 +19,75 @@
 #include "engine/network/network_manager.h"
 #include "engine/source/http_util.h"  // encode_url_path (shared URL helper)
 
+#include <QStandardPaths>
+#include <QTemporaryDir>
+
 #include <chrono>
 #include <filesystem>
 
 namespace engine::download {
+
+std::filesystem::path game_cache_root() {
+  const auto base = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation);
+  if (base.isEmpty())
+    return {};
+  return std::filesystem::path(base.toStdString()) / "GameModManager";
+}
+
+bool valid_game_component(const std::string &id) {
+  return !id.empty() && id.find_first_not_of(
+      "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") ==
+      std::string::npos;
+}
+
+bool safe_cache_path(const std::filesystem::path &path) {
+  namespace fs = std::filesystem;
+  const auto root = game_cache_root();
+  if (!root.is_absolute() || !path.is_absolute())
+    return false;
+  for (auto part = path; part != part.root_path(); part = part.parent_path()) {
+    std::error_code ec;
+    const auto status = fs::symlink_status(part, ec);
+    if ((ec && ec != std::errc::no_such_file_or_directory) || fs::is_symlink(status) ||
+        part.filename() == ".." || part.filename() == ".")
+      return false;
+    if (part == root)
+      return true;
+  }
+  return false;
+}
+
+bool refresh_game_asset(const std::string &url, const std::filesystem::path &path,
+                        bool (*validate)(const std::filesystem::path &),
+                        std::string &error) {
+  namespace fs = std::filesystem;
+  if (!network::valid_download_url(url) || !safe_cache_path(path)) {
+    error = "invalid game cache path or HTTPS URL";
+    return false;
+  }
+  std::error_code ec;
+  fs::create_directories(path.parent_path(), ec);
+  if (ec) {
+    error = ec.message();
+    return false;
+  }
+  QTemporaryDir staging(QString::fromStdString(
+      (path.parent_path() / ".download-XXXXXX").string()));
+  if (!staging.isValid()) {
+    error = staging.errorString().toStdString();
+    return false;
+  }
+  const auto temp = fs::path(staging.path().toStdString()) / path.filename();
+  long code = 0;
+  if (!curl_download(url, temp, code, {}, nullptr, 0, nullptr, NET_CALLER) ||
+      code != 200 || !validate(temp)) {
+    error = "failed or invalid game asset download (HTTP " + std::to_string(code) + ")";
+    return false;
+  }
+  fs::rename(temp, path, ec);
+  error = ec ? ec.message() : std::string{};
+  return !ec;
+}
 
 namespace {
 
@@ -218,6 +283,12 @@ std::string parse_content_disposition_filename(const std::string &header_value) 
 bool curl_download(const std::string &url, const std::filesystem::path &dest_path,
                    long &http_code, const Options &opts, Progress *progress,
                    int64_t resume_from, bool *aborted, const std::string &caller) {
+  if (!network::valid_download_url(url)) {
+    http_code = 0;
+    if (aborted)
+      *aborted = false;
+    return false;
+  }
   // Network:: records the same request already redacted; these lines are
   // separate entries, so a signed URL (Nexus key=, LoversLab csrfKey=) has to
   // go through the redactor here too or it lands in the log file verbatim.
