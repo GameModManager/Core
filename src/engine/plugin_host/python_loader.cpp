@@ -1271,6 +1271,9 @@ public:
   register_settings(const std::vector<std::pair<std::string, std::string>> &settings) {
     require_active();
     pending_.providers.has_settings = true;
+    for (const auto &setting : settings)
+      if (!engine::PluginSettingsRegistry::valid_component(setting.first))
+        throw py::value_error("register_settings: invalid settings key");
     plugin_->settings = settings;
 
     // Mirror into the process-wide settings registry so the host callbacks
@@ -1320,7 +1323,9 @@ public:
       if (py::len(t) < 3)
         continue;
       engine::PluginInfo::SettingTabEntry entry;
-      entry.key           = py::cast<std::string>(t[0]);
+      entry.key = py::cast<std::string>(t[0]);
+      if (!engine::PluginSettingsRegistry::valid_component(entry.key))
+        throw py::value_error("register_settings_tab: invalid settings key");
       entry.type          = py::cast<std::string>(t[1]);
       entry.default_value = py::cast<std::string>(t[2]);
       std::string opt;
@@ -1330,6 +1335,9 @@ public:
             entry.choices.push_back(o);
           std::string joined;
           for (size_t i = 0; i < entry.choices.size(); ++i) {
+            if (entry.choices[i].find_first_of("\r\n\0", 0, 3) != std::string::npos)
+              throw py::value_error(
+                  "register_settings_tab: choice labels cannot contain newlines or NUL");
             if (i)
               joined += '\n';
             joined += entry.choices[i];
@@ -1360,7 +1368,7 @@ public:
         keys.push_back(e.key.c_str());
         types.push_back(e.type.c_str());
         defaults.push_back(e.default_value.c_str());
-        options.push_back(owned_options[i].empty() ? nullptr : owned_options[i].c_str());
+        options.push_back(owned_options[i].empty() && e.choices.empty() ? nullptr : owned_options[i].c_str());
       }
 
       engine::PluginSettingsRegistry::instance().register_settings_tab(

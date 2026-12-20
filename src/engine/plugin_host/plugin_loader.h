@@ -8,6 +8,7 @@
 
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -244,29 +245,27 @@ struct PluginInfo {
   //
   // Feature bitmask discovered at load time by dlsym'ing the optional
   // gmm_abi_features symbol on the plugin's .so. Plugins built before
-  // v2.1 do NOT export it; treat its absence as "no new features" and
-  // read only the pre-v2.1 fields. Bits are defined in this file next
-  // to the canonical feature names; the canonical enum will move into
-  // gmm_abi_v2.h once the ABI ships the bit definitions.
-  //
+  // v2.1 omit it. Only copy advertised optional legacy fields.
   // See GMM_FEATURE_* constants below.
   uint64_t features = 0;
 
-  // Per-game save overlay builder (GmmSaveOverlayFnV2). Set by
-  // register_save_overlay. The save-parser wrapper invokes this after
-  // each successful parse and copies the returned kv rows into
-  // SaveGame::overlay. Null when no overlay is registered (engine
-  // falls back to the default metadata view in the Saves tab).
-  // Stored as void* to avoid dragging the full v2 header into this
-  // forward-declared header; cast back to GmmSaveOverlayFnV2 in the
-  // .cpp.
-  void *save_overlay_fn        = nullptr;
-  void *save_overlay_user_data = nullptr;
+  // Borrowed GmmPluginExtensionsV1, valid until this module unloads.
+  const void *v2_extensions = nullptr;
+
+  // A module may register multiple games or aliases. Keep each binding
+  // with the module that owns its callback and overlay release function.
+  struct SaveOverlay {
+    std::string game_id;
+    void *fn;  // GmmSaveOverlayFnV2
+    int priority;
+    void *user_data;
+  };
+  std::vector<SaveOverlay> save_overlays;
 
   // Per-game validator (GmmLooksValidFn) and named variants
   // (Steam/GOG/Epic), both set by the matching v2.1 register_* slots.
   // The validator is stored as void* for the same forward-decl reason
-  // as save_overlay_fn; cast to GmmLooksValidFn in the .cpp. variants
+  // as SaveOverlay::fn; cast to GmmLooksValidFn in the .cpp. variants
   // is plain data (no callbacks) and lives here.
   void *game_validator_fn        = nullptr;
   void *game_validator_user_data = nullptr;
@@ -279,9 +278,7 @@ struct PluginInfo {
 
 // ---- v2.1 feature bits (probe via dlsym "gmm_abi_features") ----
 //
-// Discovered at load time on a per-plugin basis. Bit values are stable;
-// future additions go in the next free bit. The canonical enum will
-// move into gmm_abi_v2.h when the ABI ships the bit definitions.
+// Core checks these stable values against gmm_abi_extensions.h when available.
 static constexpr uint64_t GMM_FEATURE_SAVE_SCREENSHOT =
     1ull << 0;  // GmmSaveDataV2.screenshot_rgba
 static constexpr uint64_t GMM_FEATURE_SAVE_ALL_FILES = 1ull
@@ -293,6 +290,17 @@ static constexpr uint64_t GMM_FEATURE_SAVE_OVERLAY  = 1ull
 static constexpr uint64_t GMM_FEATURE_GAME_VARIANTS = 1ull
                                                       << 4;  // register_game_variant
 
+struct DiscoveryResult {
+  enum class Kind {
+    Loaded, Disabled, Interrupted, Unavailable, Failed, AbiMismatch,
+    DuplicateGame, UnmetRequirement
+  };
+  Kind kind;
+  std::string path;
+  std::string detail;
+  std::function<bool()> retry = {};
+};
+
 class PluginLoader {
 public:
   PluginLoader() = default;
@@ -300,6 +308,20 @@ public:
 
   PluginLoader(const PluginLoader &)            = delete;
   PluginLoader &operator=(const PluginLoader &) = delete;
+
+  using LoadGuard = std::function<bool(const std::string &, const std::function<bool()> &)>;
+  void set_load_guard(LoadGuard guard) { load_guard_ = std::move(guard); }
+  void report(DiscoveryResult result) { discovery_.push_back(std::move(result)); }
+  const std::vector<DiscoveryResult> &discovery() const { return discovery_; }
+
+  bool retry_on_restart(size_t index) {
+    auto &result = discovery_.at(index);
+    if (!result.retry || !result.retry())
+      return false;
+    result.retry = {};
+    result.detail = "Retry requested. Restart GameModManager to load this plugin.";
+    return true;
+  }
 
   bool load_plugin(const std::string &path);
   bool load_directory(const std::string &dir_path);
@@ -438,6 +460,9 @@ public:
   void collect_diagnostics(const std::string &game_id, PluginDb::Database &db);
 
 private:
+  LoadGuard load_guard_;
+  std::vector<DiscoveryResult> discovery_;
+  bool load_native(const std::string &path);
   void *dlopen_handle(const std::string &path);
   bool validate_game_dir_impl(const std::string &game_id,
                               const std::filesystem::path &dir) const;

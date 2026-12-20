@@ -95,7 +95,9 @@ struct InstanceSnapshot {
   // A nonempty manifest must match local entries with known deployment kinds
   // or apply fails before writing. The local ledger is always preserved.
   // Writes instance.toml, mod_state.json, and all profile files.
-  // Missing profile directories are created; existing ones are overwritten.
+  // Requires exclusive access. Only named files are replaced. On failure,
+  // attempt to restore previous bytes and remove newly created files and
+  // empty directories. Rollback errors are logged. No crash recovery.
   [[nodiscard]] bool apply(const Instance &instance) const;
 
   // JSON serialization.
