@@ -1,5 +1,6 @@
 #include "ui/controllers/mod_list_controller.h"
 #include "engine/deploy/deploy_utils.h"
+#include "engine/plugin_host/diagnostics_registry.h"
 #include "engine/plugin_host/plugin_loader.h"
 #include "engine/profile/profile_creation.h"
 #include "engine/source/nexus/auth.h"
@@ -34,6 +35,10 @@
 #include <QPalette>
 #include <QRegularExpression>
 #include <QSet>
+#include <QFutureWatcher>
+#include <QPromise>
+#include <QScrollBar>
+#include <QSignalBlocker>
 #include <QTableWidget>
 #include <QTimer>
 #include <QEventLoop>
@@ -965,6 +970,8 @@ void ModListController::switch_profile(const QString &profile) {
   // it to the game INI is a deploy concern outside this ticket.
   callbacks.set_archive_invalidation = {};
 
+  // Invalidate before the switcher can replace the live plugin order.
+  ++plugin_generation_;
   auto result = engine::profile::switch_profile(profiles_dir, profile.toStdString(),
                                                 w_->active_profile_.get(), state,
                                                 &w_->plugins_db_, callbacks);
@@ -3662,9 +3669,121 @@ void ModListController::refresh_conflicts_tab() {
                      w_->mod_model_->is_conflict_order_reversed());
 }
 
+void ModListController::queue_diagnostics() {
+  using Registry = engine::DiagnosticsRegistry;
+  using Messages = Registry::Messages;
+  auto &registry = Registry::instance();
+  auto job = registry.prepare(w_->current_game_id_, w_->plugins_db_);
+  if (!job)
+    return;
+
+  // Keep one running collection and only the newest pending refresh.
+  auto cancelled = std::make_shared<std::atomic_bool>(false);
+  diagnostics_cancelled_ = cancelled;
+  std::vector<std::string> names;
+  for (const auto &plugin : w_->plugins_db_.plugins())
+    names.push_back(plugin.name);
+  auto start = [this, job = std::move(job), cancelled, names = std::move(names),
+                game = w_->current_game_id_, dir = w_->current_game_dir_,
+                profile = w_->current_profile_name_, generation = registry.generation(),
+                preload = w_->plugin_db_generation_]() mutable {
+    diagnostics_running_ = true;
+    auto *watcher = new QFutureWatcher<Messages>(this);
+    connect(watcher, &QObject::destroyed, [cancelled]() { *cancelled = true; });
+    connect(watcher, &QFutureWatcher<Messages>::finished, this,
+            [this, watcher, cancelled, names = std::move(names), game, dir,
+             profile, generation, preload]() {
+      watcher->deleteLater();
+      diagnostics_running_ = false;
+      if (pending_diagnostics_) {
+        auto next = std::move(pending_diagnostics_);
+        pending_diagnostics_ = {};
+        next();
+        return;
+      }
+      if (*cancelled || w_->loading_ || game != w_->current_game_id_ ||
+          dir != w_->current_game_dir_ || profile != w_->current_profile_name_ ||
+          preload != w_->plugin_db_generation_ ||
+          generation != Registry::instance().generation())
+        return;
+
+      auto rows = watcher->future().takeResult();
+      auto &plugins = w_->plugins_db_.plugins_mutable();
+      if (rows.size() != plugins.size() || names.size() != plugins.size())
+        return;
+      for (size_t i = 0; i < names.size(); ++i)
+        if (names[i] != plugins[i].name)
+          return;
+      bool changed = false;
+      for (size_t i = 0; i < rows.size(); ++i) {
+        changed |= plugins[i].messages != rows[i];
+        plugins[i].messages = std::move(rows[i]);
+      }
+
+      auto *pt = w_->right_panel_ ? w_->right_panel_->plugins_tab() : nullptr;
+      if (!changed || !pt || pt != w_->plugins_tab_widget_)
+        return;
+      // PluginView renders tooltips and flags together during set_plugins.
+      auto *table = pt->table();
+      const auto selected = pt->selected_plugin_names();
+      const int y = table->verticalScrollBar()->value();
+      const int x = table->horizontalScrollBar()->value();
+      {
+        QSignalBlocker block(table);
+        pt->set_plugins(plugins);
+        for (int i = 0; i < table->rowCount(); ++i) {
+          auto *item = table->item(i, 0);
+          if (item && selected.contains(item->text()))
+            table->selectionModel()->select(table->model()->index(i, 0),
+                QItemSelectionModel::Select | QItemSelectionModel::Rows);
+        }
+      }
+      w_->right_panel_->reapply_current_filter();
+      table->verticalScrollBar()->setValue(y);
+      table->horizontalScrollBar()->setValue(x);
+      rebuild_plugin_highlight_index();
+      on_mod_selection_changed();
+      on_plugin_selection_changed();
+    });
+    auto promise = std::make_shared<QPromise<Messages>>();
+    promise->start();
+    watcher->setFuture(promise->future());
+    QThreadPool::globalInstance()->start([promise, job = std::move(job), cancelled]() {
+      try {
+        promise->addResult(job(*cancelled));
+      } catch (const std::exception &e) {
+        engine::Logger::instance().warn(std::string("Plugin diagnostics failed: ") + e.what());
+        promise->addResult(Messages{});
+      }
+      promise->finish();
+    });
+  };
+  if (diagnostics_running_)
+    pending_diagnostics_ = std::move(start);
+  else
+    start();
+}
+
 void ModListController::refresh_plugins_tab(bool write_back) {
   if (w_->loading_)
     return;
+  ++plugin_generation_;
+  if (diagnostics_cancelled_)
+    *diagnostics_cancelled_ = true;
+  pending_diagnostics_ = {};
+  // V2 reports game-wide problems, independent of ESP support or row count.
+  auto *pt = w_->right_panel_ ? w_->right_panel_->plugins_tab() : nullptr;
+  if (pt) {
+    QStringList problems;
+    if (w_->plugin_loader_ && !w_->current_game_id_.empty()) {
+      for (const auto &message :
+           w_->plugin_loader_->game_diagnostics(w_->current_game_id_))
+        problems.append(QString::fromStdString(message).toHtmlEscaped());
+    }
+    pt->setToolTip(problems.isEmpty() ? QString()
+                                      : QStringLiteral("<qt>%1</qt>").arg(
+                                            problems.join(QStringLiteral("<br>"))));
+  }
   if (!w_->knowledge_ || w_->current_game_id_.empty() ||
       w_->current_game_dir_.empty()) {
     w_->plugins_tab_widget_ = nullptr;
@@ -3679,7 +3798,7 @@ void ModListController::refresh_plugins_tab(bool write_back) {
     w_->plugins_db_ = engine::PluginDb::Database{};
     w_->plugin_owner_index_.clear();
     w_->plugin_row_by_name_.clear();
-    if (auto *pt = w_->right_panel_ ? w_->right_panel_->plugins_tab() : nullptr)
+    if (pt)
       pt->set_plugins({});
     return;
   }
@@ -3724,7 +3843,7 @@ void ModListController::refresh_plugins_tab(bool write_back) {
   }
   w_->plugins_db_.generate_mod_indexes();
   if (w_->plugin_loader_)  // plugin-supplied diagnostics land in the tooltip
-    w_->plugin_loader_->collect_diagnostics(w_->current_game_id_, w_->plugins_db_);
+    queue_diagnostics();
 
   // The Archives tab is a peek, not a work surface: only materialize it once
   // the user has actually opened it, so a game that never shows the tab pays
@@ -3733,7 +3852,6 @@ void ModListController::refresh_plugins_tab(bool write_back) {
   // The widget push runs only once the tab is built (Workspace-j6ty). The
   // tab_materialized handler re-runs this refresh on first show, so the
   // freshly built tab is populated from the already-refreshed model above.
-  auto *pt = w_->right_panel_ ? w_->right_panel_->plugins_tab() : nullptr;
   if (!pt)
     return;
   if (pt != w_->plugins_tab_widget_) {  // tab was (re)created - wire it
@@ -3855,8 +3973,8 @@ void ModListController::refresh_archives_tab() {
 }
 
 void ModListController::run_loot_sort() {
-  if (w_->loading_ || w_->current_game_id_.empty() || w_->current_game_dir_.empty() ||
-      !w_->knowledge_)
+  if (pending_loot_ || w_->loading_ || w_->current_game_id_.empty() ||
+      w_->current_game_dir_.empty() || !w_->knowledge_)
     return;
 
   const std::string loot_game_id =
@@ -3906,6 +4024,10 @@ void ModListController::run_loot_sort() {
     }
   }
 
+  pending_loot_ = LootContext{w_->current_instance_root_, request.game_dir,
+                              w_->profiles_dir_path(), request.game_id,
+                              w_->current_profile_name_, w_->plugin_db_generation_,
+                              plugin_generation_};
   if (!w_->loot_sort_thread_) {
     w_->loot_sort_thread_ = new ui::LootSortThread(w_);
     connect(w_->loot_sort_thread_->worker(), &ui::LootSortWorker::progress, this,
@@ -3932,13 +4054,6 @@ void ModListController::run_loot_sort() {
   // MO2's lockGUI gate over ProcessRunner (processrunner.cpp:873-880). Taken
   // here, after every refusal above, so no early return can strand it, and
   // released in on_loot_finished - the single point all exit paths reach.
-  //
-  // While it is engaged the sort cannot be started again: LootReportDialog is
-  // modeless (shown with show(), not exec()), so without this a second click
-  // queued a second sort behind the first (Workspace-y24o). LootSortThread
-  // delivers requests through a QueuedConnection, so the two would not have
-  // raced in memory - they would have run back to back, and on_loot_finished
-  // would have applied and saved the load order twice.
   loot_locked_ = w_->lock_ui(LockReason::LockUI);
   w_->loot_sort_thread_->start(std::move(request));
 }
@@ -3976,6 +4091,8 @@ void ModListController::on_loot_progress(int stage, const QString &) {
 }
 
 void ModListController::on_loot_finished(engine::Sorter::Loot::Result result) {
+  if (!pending_loot_)
+    return;
   // The run is over on every path below, failure included, so the bar comes
   // down here rather than at each exit. The message that replaces it is set
   // by whichever branch is taken.
@@ -3989,6 +4106,21 @@ void ModListController::on_loot_finished(engine::Sorter::Loot::Result result) {
   if (loot_locked_) {
     loot_locked_ = false;
     w_->unlock_ui();
+  }
+  const auto context = std::move(*pending_loot_);
+  pending_loot_.reset();
+  if (w_->loading_ || context.instance_root != w_->current_instance_root_ ||
+      context.game_dir != w_->current_game_dir_ || context.game_id != w_->current_game_id_ ||
+      context.profiles_dir != w_->profiles_dir_path() ||
+      context.profile != w_->current_profile_name_ ||
+      context.preload_generation != w_->plugin_db_generation_ ||
+      context.plugin_generation != plugin_generation_) {
+    const auto reason = tr("LOOT result discarded because the game, profile, or plugins changed.");
+    if (w_->status_bar_)
+      w_->status_bar_->set_status(reason);
+    if (loot_dialog_)
+      loot_dialog_->show_error(reason);
+    return;
   }
   if (!result.ok) {
     engine::Logger::instance().warn("LOOT sort failed: " + result.error);
@@ -4009,7 +4141,7 @@ void ModListController::on_loot_finished(engine::Sorter::Loot::Result result) {
       loot_dialog_->show_error(reason);
     return;
   }
-  w_->plugins_db_.save_profile(w_->profiles_dir_path(), w_->current_profile_name_);
+  w_->plugins_db_.save_profile(context.profiles_dir, context.profile);
   // Per-plugin LOOT findings (MO2 LootDialog::showReport -> addLootReport
   // parity, lootdialog.cpp:287-295): replace the previous run's reports so
   // tooltips and emblems reflect this sort.
@@ -4050,6 +4182,7 @@ void ModListController::on_plugin_toggle(const std::string &name, bool enabled) 
       QMessageBox::warning(w_, tr("Plugins"), QString::fromStdString(err));
     return;
   }
+  ++plugin_generation_;
   w_->plugins_db_.save_profile(w_->profiles_dir_path(), w_->current_profile_name_);
   auto *pt = w_->right_panel_->plugins_tab();
   if (pt)
@@ -4771,53 +4904,48 @@ void ModListController::save_order() {
   if (w_->current_instance_root_.empty())
     return;
 
-  // Save the ordered list of folder names (including separators) to
-  // instance.toml
-  auto toml_path = w_->current_instance_root_ / "instance.toml";
-
-  // Read-modify-write: preserve every other key in the file.
-  auto tbl = engine::parse_instance_toml(toml_path);
-  if (!tbl)
-    tbl = toml::table{};
-
-  // Remove old mod_order / folded_separators / folded_mods / mod_parents /
-  // toolbar_shortcut_icons keys. The three UI-state keys
-  // (folded_separators/folded_mods/mod_parents) are no longer written - per-mod
-  // fold/parent state lives in the manager sidecar (Issue #35) - but legacy
-  // keys are stripped here so the next save heals old instance.toml files.
-  // The icons key is only stripped for backward compat with pre-#34 files; it
-  // is no longer written either.
-  for (const char *legacy : {"mod_order", "folded_separators", "folded_mods",
-                             "mod_parents", "toolbar_shortcut_icons"}) {
-    tbl->erase(legacy);
-  }
-
-  // Toolbar shortcuts (Issue #34): game-relative executable paths referencing
-  // the executables list. The icon, args/cwd/env, output mod and title are
-  // inherited from the referenced Executables::Entry - no per-shortcut config
-  // is duplicated here anymore. toolbar_shortcut_icons was removed with the
-  // schema change (legacy files are migrated on load).
-  auto ts = toml::array{};
-  for (const auto &path : w_->toolbar_shortcut_paths_)
-    ts.push_back(path.toStdString());
-  tbl->insert_or_assign("toolbar_shortcuts", std::move(ts));
-
-  std::ofstream out(toml_path);
-  if (!out)
+  const auto toml_path = w_->current_instance_root_ / "instance.toml";
+  // A repaired file may contain pins and legacy state we never loaded.
+  if (toml_path == failed_order_load_)
     return;
-  out << engine::serialize_instance_toml(*tbl);
-  out.flush();
-  engine::invalidate_instance_toml_cache(toml_path);
+
+  const bool saved = engine::mutate_instance_toml(toml_path, [&](toml::table &tbl) {
+    // Priorities and fold/parent state now live in per-mod metadata.
+    for (const char *legacy : {"mod_order", "folded_separators", "folded_mods",
+                               "mod_parents", "toolbar_shortcut_icons"}) {
+      tbl.erase(legacy);
+    }
+
+    // Pins reference executables by game-relative path (Issue #34).
+    toml::array shortcuts;
+    for (const auto &path : w_->toolbar_shortcut_paths_)
+      shortcuts.push_back(path.toStdString());
+    tbl.insert_or_assign("toolbar_shortcuts", std::move(shortcuts));
+  });
+  if (!saved)
+    engine::Logger::instance().error("Failed to save mod list settings to " +
+                                     toml_path.string());
 }
 
 void ModListController::load_order() {
   if (w_->current_instance_root_.empty())
     return;
 
-  auto toml_path = w_->current_instance_root_ / "instance.toml";
-  auto tbl       = engine::parse_instance_toml(toml_path);
-  if (!tbl)
-    return;
+  const auto toml_path = w_->current_instance_root_ / "instance.toml";
+  auto tbl = engine::parse_instance_toml(toml_path);
+  failed_order_load_.clear();
+  if (!tbl) {
+    std::error_code ec;
+    if (std::filesystem::symlink_status(toml_path, ec).type() !=
+        std::filesystem::file_type::not_found) {
+      failed_order_load_ = toml_path;
+      engine::Logger::instance().error(
+          "Cannot read mod list settings. Repair and reload before saving: " +
+          toml_path.string());
+    }
+    // Still restore priorities, folds and parent links from per-mod metadata.
+    tbl.emplace();
+  }
 
   std::vector<std::string> order;  // migrated from mod_order (for backward compat)
   std::vector<std::string> folded_names;

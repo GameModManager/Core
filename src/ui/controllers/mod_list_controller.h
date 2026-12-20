@@ -6,9 +6,11 @@
 #include <QString>
 #include <QTimer>
 #include <QStringList>
+#include <atomic>
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -267,6 +269,7 @@ private:
                                  const QString &relative_path) const;
 
   MainWindow *w_ = nullptr;
+  std::filesystem::path failed_order_load_;
 
   // Extracted sub-controllers for mod actions and context menu.
   struct PriorityJob;
@@ -287,6 +290,21 @@ private:
   // deleted by the user closing it - QPointer so a closed popup goes null
   // instead of dangling.
   QPointer<LootReportDialog> loot_dialog_;
+
+  // The worker returns no request ID. Keep one outstanding sort even when
+  // GUI locking is disabled. The preload generation alone misses live edits.
+  struct LootContext {
+    std::filesystem::path instance_root, game_dir, profiles_dir;
+    std::string game_id, profile;
+    quint64 preload_generation, plugin_generation;
+  };
+  std::optional<LootContext> pending_loot_;
+  quint64 plugin_generation_ = 0;
+
+  void queue_diagnostics();
+  bool diagnostics_running_ = false;
+  std::shared_ptr<std::atomic_bool> diagnostics_cancelled_;
+  std::function<void()> pending_diagnostics_;
 
   // True only while the gated LockUI lock taken by run_loot_sort() is actually
   // engaged, i.e. while Settings::lock_gui() is on. Guards the matching

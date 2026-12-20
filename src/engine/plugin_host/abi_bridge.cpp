@@ -2,12 +2,10 @@
 // gmm_abi_v1.h so plugin stage-claim callbacks can actually inspect and
 // mutate the Mod / Instance / ConflictIndex / Profile they are given.
 //
-// Handles are raw pointers to the real engine objects: a GmmModHandle is a
-// engine::Mod*, a GmmInstanceHandle is a engine::Instance*, etc.  The engine
-// owns them for the lifetime of the callback - plugins must not cache them.
-// Every accessor is null-safe: plugin code can run against a context that
-// lacks an instance / conflict index / profile.
+// Resolve only live tokens of the expected kind before accessing any object.
+// Invalid tokens use the same defaults as missing optional context objects.
 
+#include "engine/plugin_host/plugin_loader.h"
 #include "gmm_abi_v1.h"
 
 #include "engine/instance/instance.h"
@@ -15,12 +13,13 @@
 #include "engine/mod/model/mod.h"
 #include "engine/mod/model/profile.h"
 
+#include <optional>
 #include <string>
 
 namespace engine {
 
-// Thread-local scratch for string returns. The ABI contract is that the
-// engine owns returned strings for the duration of the callback only.
+// Root, path_for and winner share this buffer. Copy before the next
+// call to any of the three on this thread, even within a callback.
 static thread_local std::string g_tls_str;
 
 static GmmModState to_gmm_state(ModState state) {
@@ -39,7 +38,7 @@ static GmmModState to_gmm_state(ModState state) {
   return GMM_MOD_DOWNLOADED;
 }
 
-static InstanceKind to_instance_kind(GmmInstanceKind kind) {
+static std::optional<InstanceKind> to_instance_kind(GmmInstanceKind kind) {
   switch (kind) {
   case GMM_INSTANCE_MODS:
     return InstanceKind::Mods;
@@ -56,23 +55,7 @@ static InstanceKind to_instance_kind(GmmInstanceKind kind) {
   case GMM_INSTANCE_MASTERLISTS:
     return InstanceKind::Masterlists;
   }
-  return InstanceKind::Mods;
-}
-
-// Handles are opaque by ABI design; the engine-side representation is a raw
-// pointer to the real object.  reinterpret_cast is required because the ABI
-// struct types (GmmMod, GmmInstance, ...) are unrelated incomplete types.
-static Mod *as_mod(GmmModHandle h) {
-  return reinterpret_cast<Mod *>(h);
-}
-static Instance *as_instance(GmmInstanceHandle h) {
-  return reinterpret_cast<Instance *>(h);
-}
-static ConflictIndex *as_conflict(GmmConflictIndexHandle h) {
-  return reinterpret_cast<ConflictIndex *>(h);
-}
-static Profile *as_profile(GmmProfileHandle h) {
-  return reinterpret_cast<Profile *>(h);
+  return std::nullopt;
 }
 
 }  // namespace engine
@@ -84,79 +67,84 @@ extern "C" {
 /* -- Mod API -- */
 
 const char *gmm_mod_id(GmmModHandle h) {
-  auto *mod = as_mod(h);
+  auto *mod = stage_handles::mod(h);
   if (!mod)
     return "";
   return mod->id.c_str();
 }
 
 const char *gmm_mod_name(GmmModHandle h) {
-  auto *mod = as_mod(h);
+  auto *mod = stage_handles::mod(h);
   if (!mod)
     return "";
   return mod->name.c_str();
 }
 
 const char *gmm_mod_version(GmmModHandle h) {
-  auto *mod = as_mod(h);
+  auto *mod = stage_handles::mod(h);
   if (!mod)
     return "";
   return mod->version.c_str();
 }
 
 GmmModState gmm_mod_state(GmmModHandle h) {
-  auto *mod = as_mod(h);
+  auto *mod = stage_handles::mod(h);
   if (!mod)
     return GMM_MOD_DOWNLOADED;
   return to_gmm_state(mod->state);
 }
 
 void gmm_mod_set_state(GmmModHandle h, GmmModState state) {
-  auto *mod = as_mod(h);
+  auto *mod = stage_handles::mod(h);
   if (!mod)
     return;
-  switch (state) {
-  case GMM_MOD_DOWNLOADED:
-    mod->state = ModState::Downloaded;
+  // Stage callbacks may advance one pipeline step. Repeating the
+  // current state, skipping a step and moving backwards are all no-ops.
+  switch (mod->state) {
+  case ModState::Downloaded:
+    if (state == GMM_MOD_EXTRACTED)
+      mod->state = ModState::Extracted;
     break;
-  case GMM_MOD_EXTRACTED:
-    mod->state = ModState::Extracted;
+  case ModState::Extracted:
+    if (state == GMM_MOD_INSTALLED)
+      mod->state = ModState::Installed;
     break;
-  case GMM_MOD_INSTALLED:
-    mod->state = ModState::Installed;
+  case ModState::Installed:
+    if (state == GMM_MOD_STAGED)
+      mod->state = ModState::Staged;
     break;
-  case GMM_MOD_STAGED:
-    mod->state = ModState::Staged;
+  case ModState::Staged:
+    if (state == GMM_MOD_DEPLOYED)
+      mod->state = ModState::Deployed;
     break;
-  case GMM_MOD_DEPLOYED:
-    mod->state = ModState::Deployed;
+  case ModState::Deployed:
     break;
   }
 }
 
 GmmModFile gmm_mod_file_at(GmmModHandle h, size_t index) {
-  auto *mod = as_mod(h);
+  auto *mod = stage_handles::mod(h);
   if (!mod || index >= mod->files.size())
     return {nullptr, 0};
   return {mod->files[index].relative_path.c_str(), mod->files[index].size};
 }
 
 size_t gmm_mod_file_count(GmmModHandle h) {
-  auto *mod = as_mod(h);
+  auto *mod = stage_handles::mod(h);
   return mod ? mod->files.size() : 0;
 }
 
 /* -- Instance API -- */
 
 const char *gmm_instance_game_id(GmmInstanceHandle h) {
-  auto *inst = as_instance(h);
+  auto *inst = stage_handles::instance(h);
   if (!inst)
     return "";
   return inst->info().game_id.c_str();
 }
 
 const char *gmm_instance_root(GmmInstanceHandle h) {
-  auto *inst = as_instance(h);
+  auto *inst = stage_handles::instance(h);
   if (!inst)
     return "";
   g_tls_str = inst->info().root.string();
@@ -164,32 +152,71 @@ const char *gmm_instance_root(GmmInstanceHandle h) {
 }
 
 const char *gmm_instance_path_for(GmmInstanceHandle h, GmmInstanceKind kind) {
-  auto *inst = as_instance(h);
+  auto *inst = stage_handles::instance(h);
   if (!inst)
     return "";
-  g_tls_str = inst->path_for(to_instance_kind(kind)).string();
+  const auto resolved = to_instance_kind(kind);
+  if (!resolved)
+    return "";
+  g_tls_str = inst->path_for(*resolved).string();
   return g_tls_str.c_str();
+}
+
+// Optional Core symbols. Keep the published V1 enum and table layouts intact.
+const char *gmm_instance_active_profile(GmmInstanceHandle h) {
+  auto *inst = stage_handles::instance(h);
+  return inst && !inst->info().active_profile.empty()
+             ? inst->info().active_profile.c_str()
+             : nullptr;
+}
+
+const char *gmm_instance_game_dir(GmmInstanceHandle h) {
+  auto *inst = stage_handles::instance(h);
+  if (!inst || inst->info().game_dir.empty())
+    return nullptr;
+  g_tls_str = inst->info().game_dir.string();
+  return g_tls_str.c_str();
+}
+
+const char *gmm_instance_extra_path(GmmInstanceHandle h, const char *key) {
+  auto *inst = stage_handles::instance(h);
+  if (!inst || !key)
+    return nullptr;
+  const std::string name(key);
+  InstanceKind kind;
+  if (name == "overwrite")
+    kind = InstanceKind::Overwrite;
+  else if (name == "plugins")
+    kind = InstanceKind::Plugins;
+  else if (name == "cache_archives")
+    kind = InstanceKind::CacheArchives;
+  else if (name == "cache_thumbnails")
+    kind = InstanceKind::CacheThumbnails;
+  else
+    return nullptr;
+  g_tls_str = inst->path_for(kind).string();
+  return g_tls_str.empty() ? nullptr : g_tls_str.c_str();
 }
 
 /* -- ConflictIndex API -- */
 
 void gmm_conflict_add_file(GmmConflictIndexHandle h, const char *relative_path,
                            const char *mod_id, uint32_t priority) {
-  auto *index = as_conflict(h);
-  if (!index || !relative_path || !mod_id)
+  auto *index = stage_handles::conflict(h);
+  if (!index || !relative_path || !mod_id || !*mod_id)
     return;
   index->add_file(relative_path, mod_id, priority);
 }
 
 void gmm_conflict_remove_mod(GmmConflictIndexHandle h, const char *mod_id) {
-  auto *index = as_conflict(h);
+  auto *index = stage_handles::conflict(h);
   if (!index || !mod_id)
     return;
   index->remove_mod(mod_id);
 }
 
 const char *gmm_conflict_winner(GmmConflictIndexHandle h, const char *relative_path) {
-  auto *index = as_conflict(h);
+  auto *index = stage_handles::conflict(h);
   if (!index || !relative_path)
     return "";
   g_tls_str = index->winner(relative_path);
@@ -199,21 +226,21 @@ const char *gmm_conflict_winner(GmmConflictIndexHandle h, const char *relative_p
 /* -- Profile API -- */
 
 void gmm_profile_add_mod(GmmProfileHandle h, const char *mod_id, int enabled) {
-  auto *profile = as_profile(h);
+  auto *profile = stage_handles::profile(h);
   if (!profile || !mod_id)
     return;
   profile->add_mod(mod_id, enabled != 0);
 }
 
 void gmm_profile_remove_mod(GmmProfileHandle h, const char *mod_id) {
-  auto *profile = as_profile(h);
+  auto *profile = stage_handles::profile(h);
   if (!profile || !mod_id)
     return;
   profile->remove_mod(mod_id);
 }
 
 void gmm_profile_set_enabled(GmmProfileHandle h, const char *mod_id, int enabled) {
-  auto *profile = as_profile(h);
+  auto *profile = stage_handles::profile(h);
   if (!profile || !mod_id)
     return;
   profile->set_enabled(mod_id, enabled != 0);
@@ -221,14 +248,14 @@ void gmm_profile_set_enabled(GmmProfileHandle h, const char *mod_id, int enabled
 
 void gmm_profile_move_mod(GmmProfileHandle h, const char *mod_id,
                           uint32_t new_position) {
-  auto *profile = as_profile(h);
+  auto *profile = stage_handles::profile(h);
   if (!profile || !mod_id)
     return;
   profile->move_mod(mod_id, new_position);
 }
 
 uint32_t gmm_profile_priority_of(GmmProfileHandle h, const char *mod_id) {
-  auto *profile = as_profile(h);
+  auto *profile = stage_handles::profile(h);
   if (!profile || !mod_id)
     return 0;
   return profile->priority_of(mod_id);

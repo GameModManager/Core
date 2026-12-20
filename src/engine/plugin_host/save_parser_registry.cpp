@@ -1,9 +1,25 @@
 #include "engine/plugin_host/save_parser_registry.h"
 
+#include "engine/game/saves/save_reader.h"
+#include "engine/plugin_host/plugin_loader.h"
+
 #include <algorithm>
 #include <mutex>
 
 namespace engine {
+
+static SaveGame invoke_parser(const SaveParserFn &fn, const std::filesystem::path &path,
+                              const std::string &game_id) {
+  try {
+    return fn(path, game_id);
+  } catch (const SaveParseError &) {
+    throw;  // Preserve fast-parser requests for a full parse.
+  } catch (const std::exception &e) {
+    throw SaveParseError(e.what());
+  } catch (...) {
+    throw SaveParseError("Plugin save parser threw");
+  }
+}
 
 SaveParserRegistry &SaveParserRegistry::instance() {
   static SaveParserRegistry inst;
@@ -52,6 +68,7 @@ SaveParserRegistry::parse_save(const std::filesystem::path &path,
   // Resolve the highest-priority parser under the lock, then release it
   // before invoking the (potentially slow, plugin-owned) parser so concurrent
   // scans don't serialize on the registry mutex.
+  PluginCallbackScope call;
   SaveParserFn fn;
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -67,7 +84,7 @@ SaveParserRegistry::parse_save(const std::filesystem::path &path,
       return std::nullopt;
     fn = best->fn;
   }
-  return fn(path, game_id);
+  return invoke_parser(fn, path, game_id);
 }
 
 void SaveParserRegistry::register_fast_parser(std::string game_id, int priority,
@@ -93,6 +110,7 @@ SaveParserRegistry::parse_save_fast(const std::filesystem::path &path,
                                     const std::string &game_id) const {
   // Same resolve-then-release shape as parse_save: the fast parser is still
   // plugin-owned code and must not run under the registry mutex.
+  PluginCallbackScope call;
   SaveParserFn fn;
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -108,7 +126,7 @@ SaveParserRegistry::parse_save_fast(const std::filesystem::path &path,
       return std::nullopt;
     fn = best->fn;
   }
-  return fn(path, game_id);
+  return invoke_parser(fn, path, game_id);
 }
 
 }  // namespace engine

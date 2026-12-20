@@ -384,13 +384,13 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
 // SettingsController, LaunchController, ...) are destroyed here, where every
 // controller header is included (complete types are available).
 MainWindow::~MainWindow() {
-  // Application exit can bypass closeEvent. Join before controllers and
-  // session state captured by pipeline callbacks are destroyed.
-  if (pipeline_thread_ && pipeline_thread_->worker()) {
-    draining_pipeline_ = true;
-    downloads_->cancel_install_prompts();
+  // Application exit can bypass closeEvent. Keep controllers and session
+  // state alive until all blocking pipeline callbacks have returned.
+  draining_pipeline_ = true;
+  downloads_->cancel_install_prompts();
+  if (pipeline_thread_)
     pipeline_thread_->stop();
-  }
+  downloads_->stop_metadata_jobs();
   // The EventBus is a process-wide singleton, so this subscription would
   // outlive the window and fire into freed memory if a game-finished event
   // landed during shutdown.
@@ -725,6 +725,14 @@ void MainWindow::closeEvent(QCloseEvent *event) {
     return;
   }
 
+  // Install prompts arrange their own queued close after cancellation.
+  // Other modal callbacks must unwind before we join their caller.
+  if (auto *modal = QApplication::activeModalWidget(); modal && !install_pending_) {
+    close_after_modal_ = modal;
+    event->ignore();
+    return;
+  }
+
   const bool restarting = restarting_;
   restarting_           = false;
   if (!close_confirmed_ && !restarting && !downloads_->confirm_close()) {
@@ -737,21 +745,22 @@ void MainWindow::closeEvent(QCloseEvent *event) {
 
   close_confirmed_ = true;
   quitting_ = true;
+  draining_pipeline_ = true;
   if (source_update_thread_)
     source_update_thread_->cancel();
 
+  downloads_->stop_metadata_jobs();
   if (pipeline_thread_ && pipeline_thread_->worker()) {
-    draining_pipeline_ = true;
     pipeline_thread_->worker()->request_stop();
     if (!downloads_->cancel_install_prompts()) {
       draining_pipeline_ = false;
       event->ignore();
       return;
     }
+    disconnect(pipeline_thread_->worker(), nullptr, this, nullptr);
     pipeline_thread_->stop();
     draining_pipeline_ = false;
   }
-
   downloads_->save_download_manifest();
   settings_->save_app_state();
 
@@ -769,6 +778,11 @@ void MainWindow::closeEvent(QCloseEvent *event) {
 }
 
 bool MainWindow::eventFilter(QObject *obj, QEvent *event) {
+  // Progress dialogs can hide without emitting QDialog::finished.
+  if (obj == close_after_modal_ && event->type() == QEvent::Hide) {
+    close_after_modal_.clear();
+    QTimer::singleShot(0, this, [this] { close(); });
+  }
   if (settings_->handle_global_event(obj, event))
     return true;
 

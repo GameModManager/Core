@@ -22,6 +22,9 @@ namespace ui {
 
 class TaskDialog;
 
+void show_plugin_discovery(QWidget *parent, engine::PluginLoader &loader);
+void add_discovery_guidance(QWidget *parent, engine::PluginLoader *loader);
+
 // Testable seam for the instance-switch restart confirmation
 // (Workspace-nef3, MO2 U044 parity): fills a TaskDialog with the restart
 // title, the must-restart main/content text, a Question icon, and
