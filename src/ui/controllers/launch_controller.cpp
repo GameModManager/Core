@@ -28,7 +28,11 @@
 #include <QProcess>
 #include <QPushButton>
 #include <QRegularExpression>
+#include <QScrollBar>
+#include <QSet>
 #include <QStandardPaths>
+#include <QTreeWidgetItemIterator>
+#include <QUuid>
 #include <QTextStream>
 #include <QThread>
 #include <QTimer>
@@ -41,6 +45,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
+#include <iomanip>
 #include <iterator>
 #include <memory>
 #include <sstream>
@@ -102,10 +107,25 @@ namespace {
                        }) != text.end();
   }
 
+  // Preserve the ABI's string field and round-trip through split_launch_arguments.
+  std::string event_arguments(const std::vector<std::string> &args) {
+    std::ostringstream out;
+    bool first = true;
+    for (const auto &arg : args) {
+      if (!first)
+        out << ' ';
+      first = false;
+      if (arg.empty() || arg.find_first_of(" \t\r\n\v\f'\"\\") != std::string::npos)
+        out << std::quoted(arg);
+      else
+        out << arg;
+    }
+    return out.str();
+  }
+
   // Emit the captured game stderr as ordinary log messages, each with the
   // severity its own text declares, instead of flattening it into one error.
-  void log_game_session_end(int code, const std::filesystem::path &cache_dir,
-                            std::filesystem::file_time_type launch_time) {
+  void log_game_session_end(std::int64_t code, const std::filesystem::path &chosen) {
     auto &log = engine::Logger::instance();
     if (code == 0)
       log.info("game exited code 0");
@@ -114,22 +134,9 @@ namespace {
     else
       log.error("game exited code " + std::to_string(code));
 
-    std::filesystem::path chosen;
-    std::filesystem::file_time_type chosen_mtime{};
-    for (const char *name : {".gmm_overlay_stderr.log", ".gmm_proton_stderr.log"}) {
-      auto p = cache_dir / name;
-      std::error_code lec;
-      if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(p, lec)))
-        continue;
-      auto mt = std::filesystem::last_write_time(p, lec);
-      if (lec || mt < launch_time)
-        continue;
-      if (chosen.empty() || mt > chosen_mtime) {
-        chosen       = p;
-        chosen_mtime = mt;
-      }
-    }
-    if (chosen.empty())
+    std::error_code ec;
+    if (chosen.empty() ||
+        !std::filesystem::is_regular_file(std::filesystem::symlink_status(chosen, ec)))
       return;
 
     // Debug Wine traces can be large. Keep the complete file on disk and
@@ -910,8 +917,29 @@ void LaunchController::on_launch_params_prepared(engine::LaunchParams lparams) {
 
   trace.begin_stage("launch", "Launch executable");
   w_->launch_time_ = std::filesystem::file_time_type::clock::now();
+  // Both stderr writers use fixed names. Give this launch its own cache
+  // directory, even when two instances share the same configured cache.
+  session_stderr_.clear();
+  if (lparams.is_windows_exe || lparams.use_overlay) {
+    std::error_code ec;
+    if (lparams.cache_dir.empty())
+      lparams.cache_dir = std::filesystem::temp_directory_path(ec);
+    if (!ec) {
+      const auto id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+      lparams.cache_dir /= "launch-" + id.toStdString();
+      std::filesystem::create_directories(lparams.cache_dir, ec);
+    }
+    if (ec)
+      engine::Logger::instance().warn("Could not create session log directory: " + ec.message());
+  }
   if (!engine::uses_launch_supervisor) {
-    finish_launch(exec_path, engine::launch_game(lparams));
+    auto result = [&] {
+      engine::GameProcessCapture capture;
+      auto launched = engine::launch_game(lparams);
+      game_process_ = capture.take(launched.pid);
+      return launched;
+    }();
+    finish_launch(lparams, result);
     return;
   }
   // Keep the deploy guard through the supervisor reply. Only the value
@@ -922,27 +950,29 @@ void LaunchController::on_launch_params_prepared(engine::LaunchParams lparams) {
   // otherwise just dismiss the overlay while the game continues starting.
   w_->unlock_button_->setEnabled(false);
   w_->kill_button_->setEnabled(false);
+  auto params = std::make_shared<const engine::LaunchParams>(std::move(lparams));
   auto result = std::make_shared<engine::LaunchResult>();
-  auto *worker = QThread::create([params = std::move(lparams), result] {
+  auto *worker = QThread::create([params, result] {
     try {
-      *result = engine::launch_game(params);
+      *result = engine::launch_game(*params);
     } catch (const std::exception &) {
       result->error = "Could not prepare the launch.";
     }
   });
   worker->setParent(this);
-  connect(worker, &QThread::finished, this, [this, exec_path, result] {
+  connect(worker, &QThread::finished, this, [this, params, result] {
     w_->launch_prep_pending_ = false;
     w_->unlock_button_->setEnabled(true);
     w_->kill_button_->setEnabled(true);
-    finish_launch(exec_path, *result);
+    finish_launch(*params, *result);
   });
   connect(worker, &QThread::finished, worker, &QObject::deleteLater);
   worker->start();
 }
 
-void LaunchController::finish_launch(const std::filesystem::path &exec_path,
+void LaunchController::finish_launch(const engine::LaunchParams &lparams,
                                      const engine::LaunchResult &lresult) {
+  const auto &exec_path = lparams.executable;
   auto &trace = engine::TraceRecorder::instance();
   const auto binary_name = QString::fromStdString(exec_path.filename().string());
 
@@ -969,6 +999,13 @@ void LaunchController::finish_launch(const std::filesystem::path &exec_path,
                       ? "Launched via OverlayFS / LD_PRELOAD overlay"
                       : "Launched via Native/Proton runtime");
 
+  if ((lresult.overlay_launched || lparams.is_windows_exe) && !lparams.cache_dir.empty()) {
+    const char *name = lresult.overlay_launched ? ".gmm_overlay_stderr.log"
+                                                : ".gmm_proton_stderr.log";
+    session_stderr_ = lparams.cache_dir / name;
+  }
+  if (w_->process_tree_)
+    w_->process_tree_->clear();
   w_->overlay_launched_         = lresult.overlay_launched;
   w_->running_process_pid_      = lresult.pid;
   w_->running_root_wait_status_ = -1;
@@ -982,7 +1019,7 @@ void LaunchController::finish_launch(const std::filesystem::path &exec_path,
   engine::EventBus::instance().dispatch(engine::events::kGameLaunched,
                                         engine::json_obj({
                                             {"exe", exec_path.string()},
-                                            {"args", ""},
+                                            {"args", event_arguments(lparams.args)},
                                         }));
 
   // Update overlay with actual PID now that we have it
@@ -1012,16 +1049,27 @@ void LaunchController::check_running_process() {
   }
 
 #ifdef _WIN32
-  HANDLE proc = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE,
-                            static_cast<DWORD>(w_->running_process_pid_));
-  bool alive  = false;
-  if (proc) {
-    DWORD exit_code;
-    if (GetExitCodeProcess(proc, &exit_code) && exit_code == STILL_ACTIVE)
-      alive = true;
-    CloseHandle(proc);
+  // The original handle pins process identity even for a child that exited
+  // before the first tick. STILL_ACTIVE (259) is also a valid exit code.
+  if (!game_process_) {
+    HANDLE proc = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                              static_cast<DWORD>(w_->running_process_pid_));
+    if (proc)
+      game_process_.reset(proc, CloseHandle);
+    else if (GetLastError() != ERROR_INVALID_PARAMETER)
+      return;
   }
-  if (!alive) {
+  std::int64_t code = -1;
+  if (game_process_) {
+    if (WaitForSingleObject(game_process_.get(), 0) != WAIT_OBJECT_0)
+      return;
+    DWORD result;
+    if (GetExitCodeProcess(game_process_.get(), &result))
+      code = result;
+    game_process_.reset();
+  }
+  {
+    log_game_session_end(code, session_stderr_);
     w_->running_process_pid_ = -1;
     if (w_->process_watch_timer_)
       w_->process_watch_timer_->stop();
@@ -1030,7 +1078,7 @@ void LaunchController::check_running_process() {
     trace.end_stage("launch", true, "Game exited");
     trace.end_flow("launch", true, "Game session finished");
     engine::EventBus::instance().dispatch(engine::events::kGameFinished,
-                                          engine::json_obj({{"exit_code", "0"}}));
+                                          engine::json_obj({{"exit_code", std::to_string(code)}}));
     // Workspace-k53a: refresh the Saves tab now that the game has written
     // a new save. Only fires if the lock overlay actually showed (the
     // had_lock_overlay_ latch is set in show_game_lock_overlay, cleared
@@ -1173,7 +1221,7 @@ void LaunchController::check_running_process() {
     w_->process_watch_timer_->stop();
   const int ws   = w_->running_root_wait_status_;
   const int code = ws < 0 ? -1 : exit_code_from_status(ws);
-  log_game_session_end(code, w_->cache_dir_path(), w_->launch_time_);
+  log_game_session_end(code, session_stderr_);
   // Publish the command status retained across descendant cleanup.
   engine::EventBus::instance().dispatch(
       engine::events::kGameFinished,
@@ -1214,9 +1262,18 @@ void LaunchController::copy_process_tree() {
 }
 
 void LaunchController::refresh_process_tree() {
-  if (!w_->process_tree_)
+  auto *tree = w_->process_tree_;
+  if (!tree || !w_->process_tree_checkbox_ || !w_->process_tree_checkbox_->isChecked())
     return;
-  w_->process_tree_->clear();
+
+  const int vertical = tree->verticalScrollBar()->value();
+  const int horizontal = tree->horizontalScrollBar()->value();
+  QSet<QString> collapsed;
+  for (QTreeWidgetItemIterator it(tree); *it; ++it) {
+    if ((*it)->childCount() && !(*it)->isExpanded())
+      collapsed.insert((*it)->text(1));
+  }
+  tree->clear();
 
   if (w_->running_process_pid_ <= 0)
     return;
@@ -1337,7 +1394,16 @@ void LaunchController::refresh_process_tree() {
     }
   }
 
-  w_->process_tree_->expandAll();
+  const bool animated = tree->isAnimated();
+  tree->setAnimated(false);
+  for (const auto &entry : items) {
+    auto *item = entry.second;
+    item->setExpanded(!collapsed.contains(item->text(1)));
+  }
+  tree->doItemsLayout();
+  tree->verticalScrollBar()->setValue(vertical);
+  tree->horizontalScrollBar()->setValue(horizontal);
+  tree->setAnimated(animated);
 }
 
 void LaunchController::do_capture_overwrite(

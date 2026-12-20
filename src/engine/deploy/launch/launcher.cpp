@@ -187,11 +187,10 @@ LaunchResult setup_game(const std::vector<uint8_t> &request, const Platform &pla
   const auto j = Json::from_cbor(request);
   const auto params = decode_launch(j, platform);
   joined = join_launch_group(j.at("group").get<std::string>());
-  auto result = do_launch(params);
-  // Overlay exec is reported before exit, including a Proton wrapper.
-  // Non-overlay Proton retains the existing handoff semantics.
-  wait_for_child = !params.is_windows_exe || result.overlay_launched;
-  return result;
+  // Report startup first, then collect the command's status, including
+  // non-overlay Proton. The helper excludes self-PID wrapper handoffs.
+  wait_for_child = true;
+  return do_launch(params);
 }
 }  // namespace
 

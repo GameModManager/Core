@@ -11,6 +11,7 @@
 #include <cstring>
 #include <cwchar>
 #include <string>
+#include <utility>
 #include <vector>
 
 // Windows headers
@@ -863,6 +864,23 @@ void terminate_process(std::int64_t pid) {
   (void)pid;
 }
 
+namespace {
+  thread_local std::shared_ptr<void> *game_process_slot = nullptr;
+}
+
+GameProcessCapture::GameProcessCapture()
+    : previous_(std::exchange(game_process_slot, &process_)) {}
+
+GameProcessCapture::~GameProcessCapture() {
+  game_process_slot = previous_;
+}
+
+std::shared_ptr<void> GameProcessCapture::take(std::int64_t pid) {
+  if (!process_ || GetProcessId(process_.get()) != pid)
+    return {};
+  return std::move(process_);
+}
+
 std::int64_t spawn_detached_process(const std::filesystem::path &executable,
                                     const std::vector<std::string> &argv,
                                     const std::filesystem::path &work_dir,
@@ -911,9 +929,10 @@ std::int64_t spawn_detached_process(const std::filesystem::path &executable,
 
   CloseHandle(pi.hThread);
   const auto pid = static_cast<std::int64_t>(pi.dwProcessId);
-  // Closed rather than kept: nothing here waits on the child, and holding it
-  // would leak one handle per launch.
-  CloseHandle(pi.hProcess);
+  if (game_process_slot)
+    game_process_slot->reset(pi.hProcess, CloseHandle);
+  else
+    CloseHandle(pi.hProcess);
   return pid;
 }
 
