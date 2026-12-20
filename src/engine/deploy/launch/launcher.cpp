@@ -442,8 +442,7 @@ static LaunchResult do_launch(const LaunchParams &params) {
 
   // "Output to mod" sessions capture into a per-launch scratch dir instead
   // of the instance Overwrite folder. The xattr capability probe stays on
-  // overwrite_dir (same filesystem as the scratch dir - both live under the
-  // instance root).
+  // overwrite_dir, which may be on a different filesystem.
   auto capture_dir = params.output_capture_dir.empty() ? params.overwrite_dir
                                                        : params.output_capture_dir;
 
