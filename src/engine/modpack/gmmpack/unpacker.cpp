@@ -6,6 +6,7 @@
 #include "engine/network/network_manager.h"
 #include "engine/source/update_policy.h"
 
+#include <QString>
 #include <archive.h>
 #include <archive_entry.h>
 #include <openssl/evp.h>
@@ -106,14 +107,31 @@ std::filesystem::path find_schema_dir(const std::filesystem::path &app_dir) {
 
 // Archive keys use forward slashes on every host. Reject aliases instead of
 // rewriting names that must match the manifest and embedded payload verbatim.
+std::string archive_path_key(std::string_view path) {
+  return QString::fromUtf8(path.data(), static_cast<qsizetype>(path.size()))
+      .normalized(QString::NormalizationForm_C).toCaseFolded().toStdString();
+}
+
 bool valid_archive_path(std::string_view path) {
+  if (QString::fromUtf8(path.data(), static_cast<qsizetype>(path.size())).toStdString() != path)
+    return false;
   if (path.find_first_of("\\:") != std::string_view::npos ||
       path.find('\0') != std::string_view::npos)
     return false;
   for (;;) {
     auto slash = path.find('/');
     auto part = path.substr(0, slash);
-    if (part.empty() || part == "." || part == "..")
+    if (part.empty() || part.back() == '.' || part.back() == ' ' ||
+        part.find_first_of("<>\"|?*") != std::string_view::npos ||
+        std::any_of(part.begin(), part.end(), [](unsigned char c) { return c < 32; }))
+      return false;
+    std::string stem(part.substr(0, part.find('.')));
+    for (char &c : stem)
+      if (c >= 'a' && c <= 'z')
+        c -= 'a' - 'A';
+    if (stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL" ||
+        (stem.size() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) &&
+         stem.back() >= '1' && stem.back() <= '9'))
       return false;
     if (slash == std::string_view::npos)
       return true;
@@ -137,10 +155,20 @@ ExtractResult extract_archive(const std::filesystem::path &archive_path) {
   archive_read_support_filter_all(a);
   archive_read_support_format_all(a);
 
-  if (archive_read_open_filename(a, archive_path.string().c_str(), 10240) !=
-      ARCHIVE_OK)
+  // Use libarchive's native-width overload without converting Unicode paths
+  // through the current Windows code page.
+  const auto open_path = [a](const auto *name) {
+    if constexpr (sizeof(*name) == sizeof(char))
+      return archive_read_open_filename(a, name, 10240);
+    else
+      return archive_read_open_filename_w(a, name, 10240);
+  };
+  const auto opened = open_path(archive_path.c_str());
+  if (opened != ARCHIVE_OK)
     return fail("", "cannot open archive: " + archive_error_msg(a));
 
+  std::unordered_set<std::string> names;
+  size_t entries = 0, total = 0;
   for (;;) {
     struct archive_entry *entry;
     int status = archive_read_next_header(a, &entry);
@@ -149,7 +177,11 @@ ExtractResult extract_archive(const std::filesystem::path &archive_path) {
     if (status != ARCHIVE_OK)
       return fail("", "cannot read archive header: " + archive_error_msg(a));
 
-    const char *name = archive_entry_pathname(entry);
+    if (++entries > kMaxArchiveEntries)
+      return fail("", "too many archive entries");
+    const char *name = archive_entry_pathname_utf8(entry);
+    if (!name)
+      name = archive_entry_pathname(entry);
     if (!name)
       return fail("", "missing archive path");
     std::string path(name);
@@ -168,7 +200,7 @@ ExtractResult extract_archive(const std::filesystem::path &archive_path) {
       return fail(path, "invalid archive path");
     if (archive_entry_filetype(entry) != AE_IFREG)
       return fail(path, "archive entry is not a regular file");
-    if (result.archive.path_index.count(path))
+    if (!names.insert(archive_path_key(path)).second)
       return fail(path, "duplicate archive entry");
 
     std::string content;
@@ -176,7 +208,11 @@ ExtractResult extract_archive(const std::filesystem::path &archive_path) {
     if (!archive_entry_size_is_set(entry) || size < 0 ||
         static_cast<std::uintmax_t>(size) > content.max_size())
       return fail(path, "invalid archive entry size");
+    if (static_cast<std::uintmax_t>(size) > kMaxArchiveFileBytes ||
+        static_cast<std::uintmax_t>(size) > kMaxArchiveTotalBytes - total)
+      return fail(path, "archive size limit exceeded");
     const auto expected = static_cast<size_t>(size);
+    total += expected;
 
     // Read through EOF even for empty entries to catch trailing data and errors.
     bool saw_empty_block = false;
@@ -903,8 +939,7 @@ bool extract_embedded_mod(const Gmmpack &pack, const std::string &mod_id,
   std::vector<std::pair<std::string, const ArchiveFile *>> resolved;
   for (const auto &f : src->files) {
     // Reject a payload path that would escape dest_dir.
-    if (f.path.empty() || f.path.front() == '/' ||
-        f.path.find("..") != std::string::npos) {
+    if (!valid_archive_path(f.path)) {
       error = "mod '" + mod_id + "' has an unsafe payload path: " + f.path;
       return false;
     }
@@ -929,7 +964,7 @@ bool extract_embedded_mod(const Gmmpack &pack, const std::string &mod_id,
 
   std::error_code ec;
   for (const auto &[rel, af] : resolved) {
-    const std::filesystem::path out = dest_dir / rel;
+    const auto out = dest_dir / std::u8string(rel.begin(), rel.end());
     std::filesystem::create_directories(out.parent_path(), ec);
     if (ec) {
       error = "cannot create " + out.parent_path().string() + ": " + ec.message();

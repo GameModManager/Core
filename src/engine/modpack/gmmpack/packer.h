@@ -108,11 +108,16 @@ struct PackOptions {
   // before that identity was recorded in their meta.ini.
   std::filesystem::path downloads_dir;
   // Schema directory for the validation create_gmmpack runs on its own output.
-  // Empty = referential integrity only (no schemas to validate against).
+  // All six schemas are required for export.
   std::filesystem::path schema_dir;
   // From game knowledge (conflict_order_reversed). The snapshot alone
   // cannot identify the winning owner, so omit patches when unknown.
   std::optional<bool> conflict_reversed = std::nullopt;
+  // Indices into the supplied snapshot, never inferred from executable names.
+  std::unordered_set<size_t> setup_executables;
+  std::shared_ptr<PackCancel> export_cancel;
+  // The wizard needs only the file list and hashes, never a copy of the bytes.
+  bool metadata_only = false;
 };
 
 struct PackResult {
@@ -143,6 +148,8 @@ std::optional<ModSource> resolve_embedded_source(const std::filesystem::path &mo
 // Can this folder be bundled at all? Cheap directory walk, no hashing - the
 // UI asks this once per row.
 bool can_embed_folder(const std::filesystem::path &mods_dir, const std::string &folder);
+bool can_embed_folder(const std::filesystem::path &mods_dir, const std::string &folder,
+                      std::string *error);
 
 // Resolve one folder in isolation, preferring its embedded payload when requested.
 // Snapshot builders use the collision-resolved mod id for the payload root.
@@ -170,9 +177,10 @@ DownloadIdentity resolve_download_identity(const ModMeta &meta,
                                            const std::filesystem::path &downloads_dir);
 
 // Folder name -> schema-valid mod id slug. Lowercase alnum runs joined by
-// single hyphens. Snapshot builders resolve collisions with -2/-3 suffixes
-// in sorted folder order.
+// single hyphens. Snapshot builders disambiguate collisions with a folder hash.
 std::string mod_slug(const std::string &folder_name);
+
+std::unordered_set<std::string> separator_folders(const InstanceSnapshot &snapshot);
 
 // Build the display tree from mod-state nesting. Separators are entries
 // whose folder name appears as another entry's parent_separator; children
@@ -215,9 +223,7 @@ std::vector<ModEntry> build_mod_entries(const InstanceSnapshot &snapshot,
 
 // Snapshot executables -> pack executables. Entries whose mod does not
 // resolve to an exported mod (game-root exes) are skipped: sourceModId must
-// pass referential integrity. role is "setup" for a recognized generator
-// (Nemesis/FNIS/BodySlide/xEdit/... - see is_setup_executable) and "launcher"
-// otherwise, with autoRun/rerunOnModsetChange set on the former.
+// pass referential integrity. Only explicit setup selections run automatically.
 std::vector<ExecutableEntry> build_executables(const InstanceSnapshot &snapshot,
                                                const std::filesystem::path &mods_dir,
                                                const PackCancel *cancel = nullptr);
@@ -277,14 +283,13 @@ Gmmpack build_gmmpack(const InstanceSnapshot &snapshot,
 // writing, so the archive passes verify_archive_integrity.
 //
 // Everything the packer just built is validated before the archive is
-// written: validate_schemas (when options.schema_dir is set) and
+// written: validate_schemas and
 // check_referential_integrity always. A failure sets result.error and writes
 // no file, so the exporter cannot report success on a pack its own importer
 // would refuse.
 //
 // Long-running for the same reason build_gmmpack is: call it on a worker
-// thread. Deliberately NOT cancellable - abandoning it mid-write would leave a
-// truncated archive at output_path, which is worse than letting it finish.
+// thread. Raise options.export_cancel to abandon the staged archive.
 PackResult create_gmmpack(const InstanceSnapshot &snapshot,
                           const std::filesystem::path &mods_dir,
                           const PackOptions &options,

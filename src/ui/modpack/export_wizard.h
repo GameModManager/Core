@@ -62,6 +62,7 @@ public:
                std::filesystem::path downloads_dir = {},
                std::filesystem::path schema_dir = {}, QWidget *parent = nullptr);
   ~ExportWizard() override;
+  void reject() override;
 
   void set_conflict_reversed(bool reversed) {
     conflict_reversed_ = reversed;
@@ -82,6 +83,7 @@ private:
   struct ModRow {
     std::string folder;
     QString source;
+    QString scan_error;
     bool disabled             = false;
     bool resolvable           = true;
     bool included             = true;
@@ -96,6 +98,7 @@ private:
     QString title;
     QString path;
     QString args;
+    bool setup = false;
     bool included = true;
   };
 
@@ -158,6 +161,9 @@ private slots:
 
 private:
   engine::InstanceSnapshot snapshot_;
+  QString lineage_key_;
+  QString scan_error_;
+  std::shared_ptr<engine::gmmpack::PackCancel> export_cancel_;
   std::filesystem::path mods_dir_;
   std::filesystem::path downloads_dir_;
   std::filesystem::path schema_dir_;

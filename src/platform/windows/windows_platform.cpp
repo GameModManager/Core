@@ -365,9 +365,7 @@ bool WindowsPlatform::register_nxm_handler(const std::filesystem::path &exe_path
 }
 
 bool WindowsPlatform::unregister_nxm_handler() {
-  // Recursively delete the nxm key
-  LONG r = RegDeleteTreeW(HKEY_CURRENT_USER, LR"(Software\Classes\nxm)");
-  return r == ERROR_SUCCESS;
+  return WindowsPlatform().unregister_protocol_handler(ProtocolHandler::Nxm);
 }
 
 // --- modl:// protocol handler registration ---
@@ -399,35 +397,11 @@ bool WindowsPlatform::register_modl_handler(const std::filesystem::path &exe_pat
 }
 
 bool WindowsPlatform::unregister_modl_handler() {
-  LONG r = RegDeleteTreeW(HKEY_CURRENT_USER, LR"(Software\Classes\modl)");
-  return r == ERROR_SUCCESS;
+  return WindowsPlatform().unregister_protocol_handler(ProtocolHandler::Modl);
 }
 
 bool WindowsPlatform::is_modl_handler_registered() {
-  // Check that the protocol key exists and points at a shell\open\command
-  // value. The Windows side does not know which executable we expect here
-  // (the linux implementation cross-checks the desktop file id) - it just
-  // reports whether a modl:// handler has been registered under HKCU at
-  // all. The UI treats this as "registered" and shows the right state.
-  HKEY hkey;
-  LONG r =
-      RegOpenKeyExW(HKEY_CURRENT_USER, LR"(Software\Classes\modl\shell\open\command)",
-                    0, KEY_READ, &hkey);
-  if (r != ERROR_SUCCESS)
-    return false;
-  wchar_t buf[1024] = {};
-  DWORD buf_size    = sizeof(buf);
-  DWORD type        = REG_SZ;
-  r = RegQueryValueExW(hkey, nullptr, nullptr, &type, reinterpret_cast<LPBYTE>(buf),
-                       &buf_size);
-  RegCloseKey(hkey);
-  if (r != ERROR_SUCCESS || type != REG_SZ || buf_size == 0)
-    return false;
-  // The command must reference our flag. The exact binary path is not
-  // portable across installations, so a substring check on "--handle-modl"
-  // is good enough.
-  std::wstring cmd(buf, (buf_size / sizeof(wchar_t)) - 1);
-  return cmd.find(L"--handle-modl") != std::wstring::npos;
+  return WindowsPlatform().is_protocol_handler_registered(ProtocolHandler::Modl);
 }
 
 // --- Platform protocol handler virtuals ---
@@ -466,6 +440,38 @@ namespace {
     if (tail)
       key += tail;
     return key;
+  }
+
+  std::wstring handler_command(const std::filesystem::path &exe, const SchemeSpec &spec) {
+    return L"\"" + exe.wstring() + L"\" " + spec.flag + L" \"%1\"";
+  }
+
+  bool owned_handler(ProtocolHandler protocol, bool remove) {
+    const auto spec = spec_for(protocol);
+    const auto exe = current_executable_path();
+    if (!spec.scheme || exe.empty())
+      return false;
+    const auto expected = handler_command(exe, spec);
+    std::vector<wchar_t> command(expected.size() + 1);
+    const auto path = class_key(protocol, LR"(\shell\open\command)");
+    HKEY key;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, path.c_str(), 0,
+                      KEY_QUERY_VALUE | (remove ? KEY_SET_VALUE : 0), &key) != ERROR_SUCCESS)
+      return false;
+
+    // Compare the entire REG_SZ, including its terminator. Leave shared scheme
+    // metadata, other verbs and named values alone even when we own the command.
+    DWORD type = 0;
+    const DWORD capacity = static_cast<DWORD>(command.size() * sizeof(wchar_t));
+    DWORD bytes = capacity;
+    const bool ours = RegQueryValueExW(key, nullptr, nullptr, &type,
+                                      reinterpret_cast<BYTE *>(command.data()),
+                                      &bytes) == ERROR_SUCCESS &&
+                      type == REG_SZ && bytes == capacity &&
+                      std::memcmp(command.data(), expected.c_str(), bytes) == 0;
+    const bool ok = ours && (!remove || RegDeleteValueW(key, nullptr) == ERROR_SUCCESS);
+    RegCloseKey(key);
+    return ok;
   }
 
   bool write_reg(const std::wstring &key_path, const wchar_t *name,
@@ -524,8 +530,7 @@ bool WindowsPlatform::register_protocol_handler(
 
   const std::wstring root    = class_key(protocol, nullptr);
   const std::wstring cmd_key = class_key(protocol, LR"(\shell\open\command)");
-  const std::wstring shell_cmd =
-      L"\"" + exe_path.wstring() + L"\" " + spec.flag + L" \"%1\"";
+  const auto shell_cmd = handler_command(exe_path, spec);
 
   bool ok = true;
   ok &= write_reg(root, nullptr, spec.desc);
@@ -535,20 +540,11 @@ bool WindowsPlatform::register_protocol_handler(
 }
 
 bool WindowsPlatform::unregister_protocol_handler(ProtocolHandler protocol) const {
-  const std::wstring root = class_key(protocol, nullptr);
-  if (root.empty())
-    return false;
-  return RegDeleteTreeW(HKEY_CURRENT_USER, root.c_str()) == ERROR_SUCCESS;
+  return owned_handler(protocol, true);
 }
 
 bool WindowsPlatform::is_protocol_handler_registered(ProtocolHandler protocol) const {
-  std::wstring cmd;
-  if (!read_reg_string(class_key(protocol, LR"(\shell\open\command)"), nullptr, cmd))
-    return false;
-  // The binary path differs per installation, so match the argv flag instead:
-  // it is what our own registration writes and nothing else does.
-  const SchemeSpec spec = spec_for(protocol);
-  return cmd.find(spec.flag) != std::wstring::npos;
+  return owned_handler(protocol, false);
 }
 
 std::string WindowsPlatform::current_protocol_handler(ProtocolHandler protocol) const {
@@ -663,7 +659,7 @@ void set_thread_low_priority() {
 }
 
 static ExclusiveWriteResult write_new_file(const std::filesystem::path &path,
-                                            const std::string &content,
+                                            const FileProducer &produce,
                                             SECURITY_ATTRIBUTES *security) {
   HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, security, CREATE_NEW,
                             FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -674,16 +670,24 @@ static ExclusiveWriteResult write_new_file(const std::filesystem::path &path,
                : ExclusiveWriteResult::Failed;
   }
 
-  std::size_t offset = 0;
-  while (offset < content.size()) {
-    const auto chunk = std::min<std::size_t>(content.size() - offset, 1 << 20);
-    DWORD written = 0;
-    if (!WriteFile(file, content.data() + offset, static_cast<DWORD>(chunk),
-                   &written, nullptr) || written == 0)
-      break;
-    offset += written;
+  bool complete = false;
+  try {
+    complete = produce([&](std::string_view content) {
+      std::size_t offset = 0;
+      while (offset < content.size()) {
+        const auto chunk = std::min<std::size_t>(content.size() - offset, 1 << 20);
+        DWORD written = 0;
+        if (!WriteFile(file, content.data() + offset, static_cast<DWORD>(chunk),
+                       &written, nullptr) || written == 0)
+          break;
+        offset += written;
+      }
+      return offset == content.size();
+    });
+  } catch (...) {
+    // Close and remove the incomplete file even if the producer throws.
   }
-  const bool synced = offset == content.size() && FlushFileBuffers(file);
+  const bool synced = complete && FlushFileBuffers(file);
   if (!CloseHandle(file) || !synced) {
     DeleteFileW(path.c_str());
     return ExclusiveWriteResult::Failed;
@@ -693,18 +697,26 @@ static ExclusiveWriteResult write_new_file(const std::filesystem::path &path,
 
 ExclusiveWriteResult write_exclusive_file(const std::filesystem::path &path,
                                           const std::string &content,
+                                          std::filesystem::perms access) {
+  return write_exclusive_stream(path, [&](const FileSink &sink) { return sink(content); },
+                                access);
+}
+
+ExclusiveWriteResult write_exclusive_stream(const std::filesystem::path &path,
+                                          const FileProducer &produce,
                                           std::filesystem::perms) {
-  return write_new_file(path, content, nullptr);
+  return write_new_file(path, produce, nullptr);
 }
 
 ExclusiveWriteResult write_private_file(const std::filesystem::path &path,
                                          const std::string &content) {
+  const FileProducer produce = [&](const FileSink &sink) { return sink(content); };
   PSECURITY_DESCRIPTOR descriptor = nullptr;
   if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
           L"D:P(A;;FA;;;OW)", SDDL_REVISION_1, &descriptor, nullptr))
     return ExclusiveWriteResult::Failed;
   SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), descriptor, FALSE};
-  const auto result = write_new_file(path, content, &security);
+  const auto result = write_new_file(path, produce, &security);
   LocalFree(descriptor);
   return result;
 }
@@ -1485,59 +1497,132 @@ std::shared_ptr<void> GameProcessCapture::take(std::int64_t pid) {
   return std::move(process_);
 }
 
+namespace {
+  // Declare first so cleanup of handles, attributes and buffers cannot mask
+  // the error reported to the caller.
+  struct LaunchError {
+    DWORD value = ERROR_SUCCESS;
+    ~LaunchError() {
+      if (value != ERROR_SUCCESS)
+        SetLastError(value);
+    }
+    std::int64_t fail(DWORD error = GetLastError()) {
+      value = error;
+      return -1;
+    }
+  };
+
+  struct ChildStreams {
+    HANDLE handles[2] = {INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE};
+    std::vector<BYTE> storage;
+    LPPROC_THREAD_ATTRIBUTE_LIST attributes = nullptr;
+
+    ~ChildStreams() {
+      if (attributes)
+        DeleteProcThreadAttributeList(attributes);
+      for (HANDLE handle : handles)
+        if (handle != INVALID_HANDLE_VALUE)
+          CloseHandle(handle);
+    }
+  };
+
+  std::int64_t launch_detached(const std::filesystem::path &executable,
+                               const std::vector<std::string> &argv,
+                               const std::filesystem::path &work_dir,
+                               const std::filesystem::path &log, wchar_t *environment,
+                               LaunchError &error) {
+    if (argv.empty() || executable.empty())
+      return error.fail(ERROR_INVALID_PARAMETER);
+
+    // argv[0] may differ from the executable.
+    std::wstring cmd = QuoteForWindows(utf8_to_wide(argv.front()));
+    for (std::size_t i = 1; i < argv.size(); ++i) {
+      cmd.push_back(L' ');
+      cmd += QuoteForWindows(utf8_to_wide(argv[i]));
+    }
+
+    DWORD flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+    if (environment)
+      flags |= CREATE_UNICODE_ENVIRONMENT;
+    STARTUPINFOEXW si{};
+    si.StartupInfo.cb = sizeof(STARTUPINFOW);
+    ChildStreams streams;
+    if (!log.empty()) {
+      std::error_code ec;
+      auto full = std::filesystem::absolute(log, ec);
+      full.make_preferred();
+      OutputDirectory parent;
+      bool created = false;
+      if (ec || full.filename().empty() ||
+          full.filename().native().find(L':') != std::wstring::npos ||
+          full.native().find(L'\0') != std::wstring::npos ||
+          !parent.open_tree(full.parent_path(), false, created))
+        return error.fail(ERROR_ACCESS_DENIED);
+
+      SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+      streams.handles[0] = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE,
+                                       FILE_SHARE_READ | FILE_SHARE_WRITE, &security,
+                                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+      if (streams.handles[0] == INVALID_HANDLE_VALUE)
+        return error.fail();
+      // Pin the parent and inspect the file before truncating an existing log.
+      const auto path = L"\\\\?\\" + full.native();
+      streams.handles[1] = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+                                       &security, OPEN_ALWAYS,
+                                       FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+      if (streams.handles[1] == INVALID_HANDLE_VALUE)
+        return error.fail();
+      BY_HANDLE_FILE_INFORMATION info{};
+      if (!GetFileInformationByHandle(streams.handles[1], &info))
+        return error.fail();
+      if (info.nNumberOfLinks != 1 ||
+          (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
+        return error.fail(ERROR_ACCESS_DENIED);
+
+      SIZE_T bytes = 0;
+      InitializeProcThreadAttributeList(nullptr, 1, 0, &bytes);
+      if (!bytes)
+        return error.fail();
+      streams.storage.resize(bytes);
+      auto list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(streams.storage.data());
+      if (!InitializeProcThreadAttributeList(list, 1, 0, &bytes))
+        return error.fail();
+      streams.attributes = list;
+      if (!UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                     streams.handles, sizeof(streams.handles), nullptr,
+                                     nullptr) ||
+          !SetEndOfFile(streams.handles[1]))
+        return error.fail();
+
+      flags |= EXTENDED_STARTUPINFO_PRESENT;
+      si.StartupInfo.cb = sizeof(si);
+      si.lpAttributeList = list;
+      si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+      si.StartupInfo.hStdInput = si.StartupInfo.hStdOutput = streams.handles[0];
+      si.StartupInfo.hStdError = streams.handles[1];
+    }
+
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(executable.c_str(), cmd.data(), nullptr, nullptr,
+                        streams.attributes != nullptr, flags, environment,
+                        work_dir.empty() ? nullptr : work_dir.c_str(), &si.StartupInfo, &pi))
+      return error.fail();
+    CloseHandle(pi.hThread);
+    if (game_process_slot)
+      game_process_slot->reset(pi.hProcess, CloseHandle);
+    else
+      CloseHandle(pi.hProcess);
+    return static_cast<std::int64_t>(pi.dwProcessId);
+  }
+}  // namespace
+
 std::int64_t spawn_detached_process(const std::filesystem::path &executable,
                                     const std::vector<std::string> &argv,
                                     const std::filesystem::path &work_dir,
                                     bool /*shell_fallback*/,
                                     const std::filesystem::path &stderr_log_path) {
-  if (argv.empty() || executable.empty())
-    return -1;
-
-  // argv[0] is passed through verbatim and is not necessarily the executable,
-  // so the command line starts from argv rather than from `executable`.
-  std::wstring cmd = QuoteForWindows(utf8_to_wide(argv[0]));
-  for (std::size_t i = 1; i < argv.size(); ++i) {
-    cmd.push_back(L' ');
-    cmd += QuoteForWindows(utf8_to_wide(argv[i]));
-  }
-  const std::wstring exe(executable.wstring());
-
-  // STARTUPINFO must be zeroed or CreateProcess reads whatever is on the stack.
-  STARTUPINFOW si{};
-  si.cb = sizeof(si);
-  PROCESS_INFORMATION pi{};
-
-  HANDLE stderr_handle = nullptr;
-  if (!stderr_log_path.empty()) {
-    stderr_handle = CreateFileW(stderr_log_path.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
-                                nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (stderr_handle != INVALID_HANDLE_VALUE) {
-      si.hStdError = stderr_handle;
-      si.dwFlags |= STARTF_USESTDHANDLES;
-    }
-  }
-
-  const std::wstring wdir(work_dir.wstring());
-  const wchar_t *cwd = wdir.empty() ? nullptr : wdir.c_str();
-
-  // DETACHED_PROCESS so the game outlives us and does not inherit our console;
-  // CREATE_NEW_PROCESS_GROUP so Ctrl-C in our terminal does not reach it. The
-  // command line is mutable, so cmd.data() is handed over as-is.
-  if (!CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, TRUE,
-                      DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP, nullptr, cwd, &si,
-                      &pi))
-    return -1;
-
-  if (stderr_handle && stderr_handle != INVALID_HANDLE_VALUE)
-    CloseHandle(stderr_handle);
-
-  CloseHandle(pi.hThread);
-  const auto pid = static_cast<std::int64_t>(pi.dwProcessId);
-  if (game_process_slot)
-    game_process_slot->reset(pi.hProcess, CloseHandle);
-  else
-    CloseHandle(pi.hProcess);
-  return pid;
+  LaunchError error;
+  return launch_detached(executable, argv, work_dir, stderr_log_path, nullptr, error);
 }
 
 std::int64_t spawn_detached_process_with_env(
@@ -1545,10 +1630,11 @@ std::int64_t spawn_detached_process_with_env(
     const std::filesystem::path &work_dir,
     const std::vector<std::pair<std::string, std::string>> &env_overrides,
     bool /*sanitize_appimage_env*/, bool /*double_fork*/) {
+  LaunchError error;
   if (argv.empty() || executable.empty())
-    return -1;
+    return error.fail(ERROR_INVALID_PARAMETER);
   if (env_overrides.empty() && process_environment_overrides().empty())
-    return spawn_detached_process(executable, argv, work_dir, false);
+    return launch_detached(executable, argv, work_dir, {}, nullptr, error);
 
   std::vector<std::pair<std::wstring, std::wstring>> env_map;
   auto set_env_kv = [&env_map](const std::wstring &k, const std::wstring &v) {
@@ -1568,8 +1654,12 @@ std::int64_t spawn_detached_process_with_env(
                   env_map.end());
   };
 
-  if (wchar_t *raw = GetEnvironmentStringsW()) {
-    for (const wchar_t *p = raw; *p != L'\0'; p += wcslen(p) + 1) {
+  {
+    std::unique_ptr<wchar_t, decltype(&FreeEnvironmentStringsW)> raw(
+        GetEnvironmentStringsW(), &FreeEnvironmentStringsW);
+    if (!raw)
+      return error.fail();
+    for (const wchar_t *p = raw.get(); *p != L'\0'; p += wcslen(p) + 1) {
       if (*p == L'=')
         continue;
       const wchar_t *eq = wcschr(p, L'=');
@@ -1577,7 +1667,6 @@ std::int64_t spawn_detached_process_with_env(
         continue;
       env_map.emplace_back(std::wstring(p, eq), std::wstring(eq + 1));
     }
-    FreeEnvironmentStringsW(raw);
   }
   for (const auto &[key, orig] : process_environment_overrides()) {
     if (orig)
@@ -1602,28 +1691,7 @@ std::int64_t spawn_detached_process_with_env(
   }
   env_block.push_back(L'\0');
 
-  std::wstring cmd = QuoteForWindows(utf8_to_wide(argv[0]));
-  for (std::size_t i = 1; i < argv.size(); ++i) {
-    cmd.push_back(L' ');
-    cmd += QuoteForWindows(utf8_to_wide(argv[i]));
-  }
-  const std::wstring exe(executable.wstring());
-  const std::wstring wdir(work_dir.wstring());
-  const wchar_t *cwd = wdir.empty() ? nullptr : wdir.c_str();
-
-  STARTUPINFOW si{};
-  si.cb = sizeof(si);
-  PROCESS_INFORMATION pi{};
-  if (!CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE,
-                      DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP |
-                          CREATE_UNICODE_ENVIRONMENT,
-                      env_block.data(), cwd, &si, &pi)) {
-    return -1;
-  }
-  CloseHandle(pi.hThread);
-  const auto pid = static_cast<std::int64_t>(pi.dwProcessId);
-  CloseHandle(pi.hProcess);
-  return pid;
+  return launch_detached(executable, argv, work_dir, {}, env_block.data(), error);
 }
 
 GuardedStack allocate_guarded_stack(std::size_t /*usable_bytes*/) {

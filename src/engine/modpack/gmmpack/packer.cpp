@@ -12,6 +12,8 @@
 #include <functional>
 #include <map>
 #include <sstream>
+#include <stdexcept>
+#include "engine/profile/safe_write_file.h"
 #include <type_traits>
 #include <unordered_set>
 
@@ -108,16 +110,23 @@ namespace {
 
     std::map<std::string, std::string> out;
     std::unordered_set<std::string> used;
+    std::unordered_map<std::string, size_t> counts;
     for (const auto &folder : folders)
-      out[folder] = unique_slug(folder, used);
+      ++counts[mod_slug(folder)];
+    for (const auto &folder : folders) {
+      auto id = mod_slug(folder);
+      // A third colliding name must not renumber the first two.
+      if (counts[id] > 1)
+        id += "-" + sha256_hex(folder).substr(0, 16);
+      out[folder] = unique_slug(id, used);
+    }
     return out;
   }
 
   std::string utc_now_iso8601() {
     auto now       = std::chrono::system_clock::now();
     std::time_t tt = std::chrono::system_clock::to_time_t(now);
-    std::tm tm{};
-    gmtime_r(&tt, &tm);
+    const auto tm = engine::utc_time(tt);
     char buf[32];
     std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tm);
     return buf;
@@ -161,18 +170,19 @@ namespace {
     return ModCategory::Required;
   }
 
-  // A path relative to a mod folder, always with forward slashes (the pack
-  // format's own separator, whatever the exporting platform uses).
-  std::string relative_path(const std::filesystem::path &base,
-                            const std::filesystem::path &file) {
-    std::error_code ec;
-    auto rel = std::filesystem::relative(file, base, ec);
-    if (ec)
-      return {};
-    std::string out = rel.generic_string();
-    if (out.empty() || out.front() == '.')
-      return {};
-    return out;
+  std::string lower(std::string s) {
+    for (char &c : s)
+      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+  }
+
+  std::string utf8_path(const std::filesystem::path &path) {
+    const auto bytes = path.generic_u8string();
+    return {bytes.begin(), bytes.end()};
+  }
+
+  std::filesystem::path native_path(const std::string &name) {
+    return std::filesystem::path(std::u8string(name.begin(), name.end()));
   }
 
   // Archive path of a payload file: files/<root>/<rel>.
@@ -184,19 +194,20 @@ namespace {
   // archive (and a deterministic hash list).
   std::vector<std::string> scan_files(const std::filesystem::path &root) {
     std::vector<std::string> out;
-    if (root.empty() || !std::filesystem::is_directory(root))
-      return out;
-    std::error_code ec;
-    for (auto it = std::filesystem::recursive_directory_iterator(
-             root, std::filesystem::directory_options::skip_permission_denied, ec);
-         it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
-      if (ec)
-        break;
-      if (!it->is_regular_file(ec))
+    namespace fs = std::filesystem;
+    if (!fs::is_directory(fs::symlink_status(root)))
+      throw std::runtime_error("Missing or linked mod folder: " + utf8_path(root));
+    std::unordered_set<std::string> names;
+    for (const auto &entry : fs::recursive_directory_iterator(root)) {
+      auto rel = utf8_path(entry.path().lexically_relative(root));
+      const auto status = entry.symlink_status();
+      if (!valid_archive_path(rel) || !names.insert(archive_path_key(rel)).second)
+        throw std::runtime_error("Invalid or case-conflicting path: " + rel);
+      if (fs::is_directory(status))
         continue;
-      auto rel = relative_path(root, it->path());
-      if (!rel.empty())
-        out.push_back(std::move(rel));
+      if (!fs::is_regular_file(status))
+        throw std::runtime_error("Cannot export link or special file: " + rel);
+      out.push_back(std::move(rel));
     }
     std::sort(out.begin(), out.end());
     return out;
@@ -206,8 +217,14 @@ namespace {
     std::ifstream f(path, std::ios::binary);
     if (!f.is_open())
       return false;
-    out.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
-    return true;
+    char buffer[65536];
+    while (f) {
+      f.read(buffer, sizeof(buffer));
+      if (static_cast<size_t>(f.gcount()) > kMaxArchiveFileBytes - out.size())
+        return false;
+      out.append(buffer, static_cast<size_t>(f.gcount()));
+    }
+    return f.eof() && !f.bad();
   }
 
   // True once the caller has raised the cancel flag. Every loop that walks a
@@ -290,12 +307,6 @@ namespace {
     return true;
   }
 
-  std::string lower(std::string s) {
-    for (char &c : s)
-      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return s;
-  }
-
   // One-shot setup generators: they read the deployed mod set and write
   // output, which is what role=setup exists for. Matched on the file name so
   // a mod folder can ship the tool under any path.
@@ -324,8 +335,8 @@ std::string mod_slug(const std::string &folder_name) {
   slug.reserve(folder_name.size());
   bool last_dash = true;  // trims leading dashes
   for (char c : folder_name) {
-    if (std::isalnum(static_cast<unsigned char>(c))) {
-      slug.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+      slug.push_back(c >= 'A' && c <= 'Z' ? static_cast<char>(c + 'a' - 'A') : c);
       last_dash = false;
     } else if (!last_dash) {
       slug.push_back('-');
@@ -365,7 +376,6 @@ std::optional<ModSource> resolve_mod_source(const ModMeta &meta,
     if (!ok)
       return std::nullopt;
     ModSourceNexus s;
-    s.resolution = meta.get("Nexusmods", "fileid").empty() ? "browser" : "api";
     s.game_domain =
         first_of(meta, {{"Nexusmods", "gameDomain"}, {"Nexusmods", "game_domain"}});
     if (s.game_domain.empty())
@@ -377,9 +387,10 @@ std::optional<ModSource> resolve_mod_source(const ModMeta &meta,
     if (!fileid.empty()) {
       bool fok    = false;
       int64_t fid = parse_int64(fileid, fok);
-      if (fok)
+      if (fok && fid > 0)
         s.file_id = fid;
     }
+    s.resolution = s.file_id ? "api" : "browser";
     if (!version.empty())
       s.version = version;
     std::string fn = first_of(
@@ -459,19 +470,30 @@ std::optional<ModSource> resolve_mod_source(const ModMeta &meta,
 // Embedded sources
 // ---------------------------------------------------------------------------
 
+bool can_embed_folder(const std::filesystem::path &mods_dir, const std::string &folder) {
+  return can_embed_folder(mods_dir, folder, nullptr);
+}
+
 bool can_embed_folder(const std::filesystem::path &mods_dir,
-                      const std::string &folder) {
+                      const std::string &folder, std::string *error) {
   if (mods_dir.empty() || folder.empty())
     return false;
   // Directory walk only: resolve_embedded_source hashes every file, which is
   // not something to do once per row while the Mods page is being built.
-  return !scan_files(mods_dir / folder).empty();
+  try {
+    return !scan_files(mods_dir / native_path(folder)).empty();
+  } catch (const std::exception &e) {
+    if (error)
+      *error = e.what();
+    return false;
+  }
 }
 
 // Retain the same bytes we hash only when assembling an in-memory pack.
 static bool hash_file(const std::filesystem::path &path, int64_t &size,
                       std::string &digest, std::string *content,
-                      const PackCancel *cancel) {
+                      const PackCancel *cancel, struct archive *writer = nullptr,
+                      int64_t limit = INT64_MAX) {
   std::ifstream input(path, std::ios::binary);
   if (!input)
     return false;
@@ -486,7 +508,10 @@ static bool hash_file(const std::filesystem::path &path, int64_t &size,
       return false;
     input.read(buffer, sizeof(buffer));
     const auto count = static_cast<size_t>(input.gcount());
-    if (EVP_DigestUpdate(hash.get(), buffer, count) != 1)
+    if (static_cast<int64_t>(count) > limit - total ||
+        (writer && count && archive_write_data(writer, buffer, count) !=
+                                static_cast<la_ssize_t>(count)) ||
+        EVP_DigestUpdate(hash.get(), buffer, count) != 1)
       return false;
     if (content)
       content->append(buffer, count);
@@ -508,14 +533,22 @@ static bool hash_file(const std::filesystem::path &path, int64_t &size,
   return true;
 }
 
+struct PayloadBudget {
+  size_t remaining_files = kMaxArchiveEntries - 2;  // manifest and tree
+  size_t remaining_bytes = kMaxArchiveTotalBytes;
+};
+
 static std::optional<ModSource>
 collect_embedded(const std::filesystem::path &mods_dir, const std::string &folder,
                  const std::string &mod_id, const PackCancel *cancel,
-                 std::vector<ArchiveFile> *payload) {
+                 std::vector<ArchiveFile> *payload, PayloadBudget &budget) {
   if (mods_dir.empty() || folder.empty())
     return std::nullopt;
-  const std::filesystem::path root = mods_dir / folder;
-  const auto files                 = scan_files(root);
+  const std::filesystem::path root = mods_dir / native_path(folder);
+  const auto files = scan_files(root);
+  if (files.size() > budget.remaining_files)
+    throw std::runtime_error("Too many embedded files in " + folder);
+  budget.remaining_files -= files.size();
   ModSourceEmbedded s;
   s.root = mod_id;
   report_detail(cancel, static_cast<int>(files.size()));
@@ -525,8 +558,13 @@ collect_embedded(const std::filesystem::path &mods_dir, const std::string &folde
     report_detail_step(cancel);
     ModSourceEmbedded::File f;
     std::string content;
-    if (!hash_file(root / rel, f.size, f.sha256, payload ? &content : nullptr, cancel))
-      continue;
+    if (!hash_file(root / native_path(rel), f.size, f.sha256, payload ? &content : nullptr,
+                   cancel, nullptr, std::min(kMaxArchiveFileBytes, budget.remaining_bytes))) {
+      if (pack_cancelled(cancel))
+        return std::nullopt;
+      throw std::runtime_error("Unreadable or oversized embedded file: " + rel);
+    }
+    budget.remaining_bytes -= static_cast<size_t>(f.size);
     if (payload)
       payload->push_back({root_prefix(s) + rel, std::move(content)});
     f.path = rel;
@@ -540,17 +578,27 @@ collect_embedded(const std::filesystem::path &mods_dir, const std::string &folde
 std::optional<ModSource> resolve_embedded_source(const std::filesystem::path &mods_dir,
                                                  const std::string &folder,
                                                  const PackCancel *cancel) {
-  return collect_embedded(mods_dir, folder, mod_slug(folder), cancel, nullptr);
+  try {
+    PayloadBudget budget;
+    return collect_embedded(mods_dir, folder, mod_slug(folder), cancel, nullptr, budget);
+  } catch (const std::exception &) {
+    return std::nullopt;
+  }
 }
 
 static std::optional<ModSource>
 collect_source(const ModMeta &meta, const std::filesystem::path &mods_dir,
                const std::string &folder, const std::string &mod_id,
                const std::string &game_id, uint32_t steam_appid, const PackOptions &options,
-               const PackCancel *cancel, std::vector<ArchiveFile> *payload) {
+               const PackCancel *cancel, std::vector<ArchiveFile> *payload,
+               PayloadBudget *shared_budget = nullptr) {
   if (options.embed_folders.count(folder)) {
-    if (auto embedded = collect_embedded(mods_dir, folder, mod_id, cancel, payload))
-      return embedded;
+    PayloadBudget local;
+    auto embedded = collect_embedded(mods_dir, folder, mod_id, cancel, payload,
+                                     shared_budget ? *shared_budget : local);
+    if (!embedded && !pack_cancelled(cancel))
+      throw std::runtime_error("Cannot bundle folder: " + folder);
+    return embedded;
   }
   return resolve_mod_source(meta, game_id, steam_appid);
 }
@@ -641,22 +689,45 @@ DownloadIdentity resolve_download_identity(const ModMeta &meta,
 
 using ExportedFolders = std::unordered_set<std::string>;
 
+std::unordered_set<std::string> separator_folders(const InstanceSnapshot &snapshot) {
+  std::unordered_set<std::string> separators;
+  for (const auto &[folder, entry] : snapshot.mod_entries) {
+    if (!entry.parent_separator.empty())
+      separators.insert(entry.parent_separator);
+    if (folder.ends_with("_separator") || !entry.separator_color.empty() || entry.collapsed)
+      separators.insert(folder);
+  }
+  return separators;
+}
+
+static void validate_layout(const InstanceSnapshot &snapshot) {
+  std::unordered_set<std::string> done;
+  for (const auto &[folder, entry] : snapshot.mod_entries) {
+    if (!valid_archive_path(folder) || folder.find('/') != std::string::npos)
+      throw std::runtime_error("Invalid mod folder: " + folder);
+    std::unordered_set<std::string> chain;
+    auto current = snapshot.mod_entries.find(folder);
+    while (current != snapshot.mod_entries.end() && !done.count(current->first)) {
+      if (!chain.insert(current->first).second)
+        throw std::runtime_error("Separator cycle at " + current->first);
+      current = snapshot.mod_entries.find(current->second.parent_separator);
+    }
+    done.insert(chain.begin(), chain.end());
+  }
+}
+
 // Standalone layout builders have no mod entries to reuse.
 static ExportedFolders resolve_folders(const InstanceSnapshot &snapshot,
                                        const std::filesystem::path &mods_dir,
                                        const PackOptions &options, PackStage stage,
                                        const PackCancel *cancel) {
-  // Separators: folder names referenced as someone's parent_separator.
-  std::unordered_set<std::string> separators;
-  for (const auto &[folder, entry] : snapshot.mod_entries) {
-    if (!entry.parent_separator.empty())
-      separators.insert(entry.parent_separator);
-  }
+  const auto separators = separator_folders(snapshot);
 
   // Which non-separator folders survive export (resolvable source)?
   std::unordered_set<std::string> exported;
-  const int resolvable =
-      static_cast<int>(snapshot.mod_entries.size() - separators.size());
+  const int resolvable = static_cast<int>(std::count_if(
+      snapshot.mod_entries.begin(), snapshot.mod_entries.end(),
+      [&](const auto &row) { return !separators.count(row.first); }));
   report_stage(cancel, stage, resolvable);
   if (mods_dir.empty()) {
     for (const auto &[folder, _] : snapshot.mod_entries) {
@@ -682,12 +753,7 @@ static ExportedFolders resolve_folders(const InstanceSnapshot &snapshot,
 
 static TreeRoot tree_from_folders(const InstanceSnapshot &snapshot,
                                   const ExportedFolders &exported) {
-  // Separators: folder names referenced as someone's parent_separator.
-  std::unordered_set<std::string> separators;
-  for (const auto &[folder, entry] : snapshot.mod_entries) {
-    if (!entry.parent_separator.empty())
-      separators.insert(entry.parent_separator);
-  }
+  const auto separators = separator_folders(snapshot);
 
   auto slugs = slug_all(snapshot.mod_entries);
 
@@ -815,6 +881,7 @@ TreeRoot build_tree(const InstanceSnapshot &snapshot,
 TreeRoot build_tree(const InstanceSnapshot &snapshot,
                     const std::filesystem::path &mods_dir, const PackOptions &options,
                     const PackCancel *cancel) {
+  validate_layout(snapshot);
   return tree_from_folders(snapshot, resolve_folders(snapshot, mods_dir, options,
                                                       PackStage::Tree, cancel));
 }
@@ -831,6 +898,8 @@ Manifest build_manifest(const InstanceSnapshot &snapshot, const PackOptions &opt
   // have never been assigned one. Revision bumps monotonically from the
   // instance's last exported revision.
   m.id = snapshot.modpack_id.empty() ? engine::generate_uuid_v4() : snapshot.modpack_id;
+  if (snapshot.modpack_revision < 0 || snapshot.modpack_revision >= INT32_MAX)
+    throw std::runtime_error("Invalid pack revision");
   m.revision = static_cast<int>(snapshot.modpack_revision + 1);
   m.info.name =
       snapshot.display_name.empty() ? "Exported Modpack" : snapshot.display_name;
@@ -866,9 +935,9 @@ Manifest build_manifest(const InstanceSnapshot &snapshot, const PackOptions &opt
   // instance actually knows. GMM tries the pin and falls back when that
   // build is not installed locally (the pin is advisory).
   if (!snapshot.proton_runner.empty()) {
-    PlatformOverride linux;
-    linux.proton_version_pin = snapshot.proton_runner;
-    m.platform.linux_plat    = std::move(linux);
+    PlatformOverride linux_override;
+    linux_override.proton_version_pin = snapshot.proton_runner;
+    m.platform.linux_plat    = std::move(linux_override);
   }
 
   m.choice_groups = options.choice_groups;
@@ -885,11 +954,7 @@ collect_mod_entries(const InstanceSnapshot &snapshot, const std::filesystem::pat
                     std::vector<ArchiveFile> *payload) {
   auto slugs = slug_all(snapshot.mod_entries);
 
-  std::unordered_set<std::string> separators;
-  for (const auto &[folder, entry] : snapshot.mod_entries) {
-    if (!entry.parent_separator.empty())
-      separators.insert(entry.parent_separator);
-  }
+  const auto separators = separator_folders(snapshot);
 
   struct Row {
     int32_t pos = 0;
@@ -926,6 +991,7 @@ collect_mod_entries(const InstanceSnapshot &snapshot, const std::filesystem::pat
   };
 
   std::vector<ModEntry> out;
+  PayloadBudget budget;
   report_stage(cancel, PackStage::Sources, static_cast<int>(rows.size()));
   for (const auto &row : rows) {
     if (pack_cancelled(cancel))
@@ -934,9 +1000,12 @@ collect_mod_entries(const InstanceSnapshot &snapshot, const std::filesystem::pat
     ModMeta meta = ModMeta::load(mods_dir, row.folder);
     const auto &mod_id = slugs.at(row.folder);
     auto source = collect_source(meta, mods_dir, row.folder, mod_id, snapshot.game_id,
-                                 snapshot.steam_appid, options, cancel, payload);
-    if (!source)
-      continue;  // nothing to point at: no source, and not bundled
+                                 snapshot.steam_appid, options, cancel, payload, &budget);
+    if (!source) {
+      if (!pack_cancelled(cancel) && options.categories.count(row.folder))
+        throw std::runtime_error("Selected mod has no exportable source: " + row.folder);
+      continue;
+    }
     const auto policy = options.update_policies.find(row.folder);
     if (policy != options.update_policies.end() && policy->second == "exact" &&
         !std::holds_alternative<ModSourceEmbedded>(*source) &&
@@ -1013,7 +1082,8 @@ bool is_setup_executable(const std::string &relative_path) {
 }
 
 static std::vector<ExecutableEntry>
-executables_from_folders(const InstanceSnapshot &snapshot, const ExportedFolders &exported) {
+executables_from_folders(const InstanceSnapshot &snapshot, const ExportedFolders &exported,
+                         const PackOptions &options) {
   auto slugs = slug_all(snapshot.mod_entries);
 
   std::vector<ExecutableEntry> out;
@@ -1022,7 +1092,8 @@ executables_from_folders(const InstanceSnapshot &snapshot, const ExportedFolders
   for (const auto &[folder, id] : slugs)
     if (exported.count(folder))
       used.insert(id);
-  for (const auto &exec : snapshot.executables) {
+  for (size_t index = 0; index < snapshot.executables.size(); ++index) {
+    const auto &exec = snapshot.executables[index];
     if (exec.path.empty())
       continue;
     if (exec.mod.empty())
@@ -1032,7 +1103,7 @@ executables_from_folders(const InstanceSnapshot &snapshot, const ExportedFolders
       continue;
 
     ExecutableEntry e;
-    std::string base = std::filesystem::path(exec.path).stem().string();
+    std::string base = utf8_path(native_path(exec.path).stem());
     e.id             = unique_slug(!exec.title.empty() ? exec.title : base, used);
     e.source_mod_id  = it->second;
     e.relative_path  = exec.path;
@@ -1049,10 +1120,7 @@ executables_from_folders(const InstanceSnapshot &snapshot, const ExportedFolders
       e.env_vars[kv.substr(0, eq)] = kv.substr(eq + 1);
     }
     e.working_dir = exec.cwd;
-    // A recognized generator (Nemesis, FNIS, BodySlide, xEdit, ...) runs
-    // during install and again whenever its inputs change; anything else is
-    // the pack's "Play" launcher and never auto-runs.
-    e.role                   = is_setup_executable(exec.path) ? "setup" : "launcher";
+    e.role = options.setup_executables.count(index) ? "setup" : "launcher";
     e.auto_run               = e.role == "setup";
     e.rerun_on_modset_change = e.role == "setup";
     out.push_back(std::move(e));
@@ -1072,7 +1140,8 @@ std::vector<ExecutableEntry> build_executables(const InstanceSnapshot &snapshot,
                                                const PackOptions &options,
                                                const PackCancel *cancel) {
   return executables_from_folders(
-      snapshot, resolve_folders(snapshot, mods_dir, options, PackStage::Executables, cancel));
+      snapshot, resolve_folders(snapshot, mods_dir, options, PackStage::Executables, cancel),
+      options);
 }
 
 // ---------------------------------------------------------------------------
@@ -1105,15 +1174,15 @@ std::vector<IniEntry> build_ini_entries(const std::filesystem::path &mods_dir,
     report_step(cancel, mod.name);
     // Only the exported mods have a folder on disk under a known name; the
     // mod entry's name is the folder name.
-    const std::filesystem::path mod_root = mods_dir / mod.name;
+    const std::filesystem::path mod_root = mods_dir / native_path(mod.name);
     for (const auto &rel : scan_files(mod_root)) {
       if (is_manager_metadata(rel))
         continue;
-      if (lower(std::filesystem::path(rel).extension().string()) != ".ini")
+      if (lower(utf8_path(native_path(rel).extension())) != ".ini")
         continue;
       std::string text;
-      if (!read_file(mod_root / rel, text))
-        continue;
+      if (!read_file(mod_root / native_path(rel), text))
+        throw std::runtime_error("Cannot read INI: " + rel);
       // Round-trip through the one INI grammar: the tweak content is re-emitted
       // canonical, so what import parses back is what export validated.
       std::string error;
@@ -1130,7 +1199,7 @@ std::vector<IniEntry> build_ini_entries(const std::filesystem::path &mods_dir,
         canonical += edit.key + "=" + edit.value + "\n";
       }
       std::string id =
-          mod.id + "-" + mod_slug(std::filesystem::path(rel).stem().string());
+          mod.id + "-" + mod_slug(utf8_path(native_path(rel).stem()));
       by_target[lower(rel)].push_back(Pending{std::move(id),
                                               mod.name + " settings (" + rel + ")",
                                               std::move(canonical), mod.id});
@@ -1204,7 +1273,7 @@ std::vector<PatchEntry> build_patches(const InstanceSnapshot &snapshot,
           by_path[file.path].push_back({&mod, &file, pos});
       }
     } else {
-      for (const auto &rel : scan_files(mods_dir / mod.name)) {
+      for (const auto &rel : scan_files(mods_dir / native_path(mod.name))) {
         if (!is_manager_metadata(rel))
           by_path[rel].push_back({&mod, nullptr, pos});
       }
@@ -1247,7 +1316,7 @@ std::vector<PatchEntry> build_patches(const InstanceSnapshot &snapshot,
     if (winner.pos == owners[1].pos)
       continue;
     std::string base;
-    if (!winner.pin || !read_candidate(mods_dir / winner.mod->name / rel, base) ||
+    if (!winner.pin || !read_candidate(mods_dir / native_path(winner.mod->name) / native_path(rel), base) ||
         winner.pin->size != static_cast<int64_t>(base.size()) ||
         winner.pin->sha256 != sha256_hex(base))
       continue;
@@ -1259,7 +1328,7 @@ std::vector<PatchEntry> build_patches(const InstanceSnapshot &snapshot,
       if (pack_cancelled(cancel))
         return {};
       std::string content;
-      if (!read_candidate(mods_dir / owners[i].mod->name / rel, content) ||
+      if (!read_candidate(mods_dir / native_path(owners[i].mod->name) / native_path(rel), content) ||
           (content != base && !replacement.empty() && content != replacement)) {
         replacement.clear();
         break;
@@ -1576,13 +1645,15 @@ nlohmann::json serialize_manifest(const Manifest &m) {
 // build_gmmpack
 // ---------------------------------------------------------------------------
 
-Gmmpack build_gmmpack(const InstanceSnapshot &snapshot,
+static Gmmpack assemble_pack(const InstanceSnapshot &snapshot,
                       const std::filesystem::path &mods_dir, const PackOptions &options,
-                      const PackCancel *cancel) {
+                      const PackCancel *cancel, bool retain_payload) {
+  validate_layout(snapshot);
   Gmmpack pack;
   pack.manifest = build_manifest(snapshot, options);
   std::vector<ArchiveFile> payload;
-  pack.mods = collect_mod_entries(snapshot, mods_dir, options, cancel, &payload);
+  pack.mods = collect_mod_entries(snapshot, mods_dir, options, cancel,
+                                  retain_payload ? &payload : nullptr);
   ExportedFolders exported;
   if (mods_dir.empty()) {
     // Layout-only snapshots include every non-separator even without metadata.
@@ -1592,7 +1663,7 @@ Gmmpack build_gmmpack(const InstanceSnapshot &snapshot,
       exported.insert(mod.name);
   }
   report_stage(cancel, PackStage::Executables, 0);
-  pack.executables = executables_from_folders(snapshot, exported);
+  pack.executables = executables_from_folders(snapshot, exported, options);
   pack.ini_edits   = build_ini_entries(mods_dir, pack.mods, cancel);
   pack.patches     = build_patches(snapshot, mods_dir, pack.mods, cancel,
                                    options.conflict_reversed);
@@ -1617,95 +1688,112 @@ Gmmpack build_gmmpack(const InstanceSnapshot &snapshot,
 }
 
 // ---------------------------------------------------------------------------
+// Keep filesystem and serialization exceptions inside the worker boundary.
+Gmmpack build_gmmpack(const InstanceSnapshot &snapshot,
+                      const std::filesystem::path &mods_dir, const PackOptions &options,
+                      const PackCancel *cancel) {
+  try {
+    return assemble_pack(snapshot, mods_dir, options, cancel, !options.metadata_only);
+  } catch (const std::exception &e) {
+    Gmmpack failed;
+    failed.build_error = e.what();
+    return failed;
+  }
+}
+
 // Archive writing
 // ---------------------------------------------------------------------------
 
-static bool write_zip_entry(struct archive *a, const std::string &path,
-                            const std::string &content, std::string &error) {
-  struct archive_entry *e = archive_entry_new();
-  archive_entry_set_pathname(e, path.c_str());
-  archive_entry_set_size(e, static_cast<la_int64_t>(content.size()));
-  archive_entry_set_filetype(e, AE_IFREG);
-  archive_entry_set_perm(e, 0644);
-  if (archive_write_header(a, e) != ARCHIVE_OK) {
-    error = archive_error_string(a) ? archive_error_string(a)
-                                    : "archive_write_header failed";
-    archive_entry_free(e);
+static bool start_entry(struct archive *writer, const std::string &path, int64_t size) {
+  std::unique_ptr<archive_entry, decltype(&archive_entry_free)> entry(
+      archive_entry_new(), archive_entry_free);
+  if (!entry)
     return false;
-  }
-  if (!content.empty() && archive_write_data(a, content.data(), content.size()) < 0) {
-    error =
-        archive_error_string(a) ? archive_error_string(a) : "archive_write_data failed";
-    archive_entry_free(e);
-    return false;
-  }
-  archive_entry_free(e);
-  return true;
+  archive_entry_set_pathname_utf8(entry.get(), path.c_str());
+  archive_entry_set_size(entry.get(), size);
+  archive_entry_set_filetype(entry.get(), AE_IFREG);
+  archive_entry_set_perm(entry.get(), 0644);
+  return archive_write_header(writer, entry.get()) == ARCHIVE_OK;
+}
+
+static la_ssize_t write_block(struct archive *, void *context, const void *data,
+                              size_t size) {
+  const auto &sink = *static_cast<const FileSink *>(context);
+  return sink({static_cast<const char *>(data), size}) ? static_cast<la_ssize_t>(size)
+                                                      : -1;
 }
 
 PackResult create_gmmpack(const InstanceSnapshot &snapshot,
                           const std::filesystem::path &mods_dir,
                           const PackOptions &options,
-                          const std::filesystem::path &output_path) {
+                          const std::filesystem::path &output_path) try {
   PackResult result;
   result.output_path = output_path;
 
-  Gmmpack pack = build_gmmpack(snapshot, mods_dir, options);
+  const auto *cancel = options.export_cancel.get();
+  if (options.schema_dir.empty())
+    throw std::runtime_error("Missing export schema directory");
+  const auto schemas = load_schema_set(options.schema_dir);
+  if (schemas.size() != 6)
+    throw std::runtime_error("Incomplete export schema set");
+  auto pack = assemble_pack(snapshot, mods_dir, options, cancel, false);
+  if (pack_cancelled(cancel))
+    throw std::runtime_error("Export cancelled");
 
-  // Serialize every payload first; hash them into the manifest.
-  std::vector<std::pair<std::string, std::string>> files;
+  ArchiveContents metadata;
+  struct Payload {
+    std::string path;
+    std::filesystem::path source;
+    const ModSourceEmbedded::File &pin;
+  };
+  std::vector<Payload> payload;
+  std::unordered_set<std::string> names;
+  size_t total = 0;
+  auto reserve_entry = [&](const std::string &path, size_t size) {
+    if (!valid_archive_path(path) || !names.insert(archive_path_key(path)).second)
+      throw std::runtime_error("Invalid or conflicting archive path: " + path);
+    if (names.size() > kMaxArchiveEntries || size > kMaxArchiveFileBytes ||
+        size > kMaxArchiveTotalBytes - total)
+      throw std::runtime_error("Archive resource limit exceeded at " + path);
+    total += size;
+  };
+  auto add = [&](const std::string &path, std::string content) {
+    reserve_entry(path, content.size());
+    if (path != "manifest.json")
+      pack.manifest.archive.file_hashes.emplace(path, "sha256:" + sha256_hex(content));
+    metadata.path_index.emplace(path, metadata.files.size());
+    metadata.files.push_back({path, std::move(content)});
+  };
   for (const auto &mod : pack.mods) {
-    if (std::holds_alternative<ModSourceEmbedded>(mod.source))
+    if (const auto *src = std::get_if<ModSourceEmbedded>(&mod.source)) {
       ++result.embedded_mod_count;
-    files.emplace_back("mods/" + mod.id + ".json", serialize_mod_entry(mod).dump(2));
+      for (const auto &file : src->files) {
+        const auto path = root_prefix(*src) + file.path;
+        reserve_entry(path, static_cast<size_t>(file.size));
+        pack.manifest.archive.file_hashes.emplace(path, "sha256:" + file.sha256);
+        payload.push_back({path, mods_dir / native_path(mod.name) / native_path(file.path),
+                           file});
+      }
+    }
+    add("mods/" + mod.id + ".json", serialize_mod_entry(mod).dump(2));
   }
   for (const auto &exec : pack.executables) {
-    files.emplace_back("executables/" + exec.id + ".json",
-                       serialize_executable_entry(exec).dump(2));
+    add("executables/" + exec.id + ".json", serialize_executable_entry(exec).dump(2));
   }
   for (const auto &entry : pack.ini_edits) {
-    files.emplace_back("ini/" + entry.target_file + ".json",
-                       serialize_ini_entry(entry).dump(2));
+    add("ini/" + entry.target_file + ".json", serialize_ini_entry(entry).dump(2));
   }
   for (const auto &patch : pack.patches) {
-    files.emplace_back(patch_archive_path(patch), serialize_patch_entry(patch).dump(2));
+    add(patch_archive_path(patch), serialize_patch_entry(patch).dump(2));
   }
-  for (const auto &af : pack.payload) {
-    result.embedded_file_count++;
-    files.emplace_back(af.path, af.content);
-  }
-  files.emplace_back("tree.json", serialize_tree(pack.tree).dump(2));
+  result.embedded_file_count = payload.size();
+  add("tree.json", serialize_tree(pack.tree).dump(2));
   if (pack.instructions)
-    files.emplace_back("instructions.md", *pack.instructions);
-
-  for (const auto &[path, content] : files) {
-    auto &hashes = pack.manifest.archive.file_hashes;
-    if (!valid_archive_path(path) || path == "manifest.json" ||
-        !hashes.emplace(path, "sha256:" + sha256_hex(content)).second) {
-      result.error = "Invalid or duplicate archive entry: " + path;
-      return result;
-    }
-  }
-  const std::string manifest_json = serialize_manifest(pack.manifest).dump(2);
-
-  // Validate what we just built, with the same two stages the importer runs.
-  // A pack that fails here is a pack GMM cannot reopen: refuse to write it
-  // instead of reporting a success the user's own import will reject.
+    add("instructions.md", *pack.instructions);
   {
-    ArchiveContents archive;
-    archive.path_index["manifest.json"] = 0;
-    archive.files.push_back({"manifest.json", manifest_json});
-    for (const auto &[path, content] : files) {
-      archive.path_index[path] = archive.files.size();
-      archive.files.push_back({path, content});
-    }
-    const nlohmann::json manifest_parsed = nlohmann::json::parse(manifest_json);
-
-    Diagnostics diagnostics;
-    if (!options.schema_dir.empty()) {
-      diagnostics = validate_schemas(archive, manifest_parsed,
-                                     load_schema_set(options.schema_dir));
-    }
+    const auto manifest = serialize_manifest(pack.manifest);
+    add("manifest.json", manifest.dump(2));
+    auto diagnostics = validate_schemas(metadata, manifest, schemas);
     const Diagnostics refs = check_referential_integrity(pack);
     diagnostics.insert(diagnostics.end(), refs.begin(), refs.end());
 
@@ -1722,35 +1810,51 @@ PackResult create_gmmpack(const InstanceSnapshot &snapshot,
     }
   }
 
-  struct archive *a = archive_write_new();
-  archive_write_set_format_zip(a);
-  archive_write_set_options(a, "zip:compression=deflate");
-  if (archive_write_open_filename(a, output_path.string().c_str()) != ARCHIVE_OK) {
-    result.error =
-        archive_error_string(a) ? archive_error_string(a) : "cannot open output file";
-    archive_write_free(a);
-    return result;
-  }
-  std::string error;
-  bool ok = write_zip_entry(a, "manifest.json", manifest_json, error);
-  for (const auto &[path, content] : files) {
-    if (ok)
-      ok = write_zip_entry(a, path, content, error);
-  }
-  if (ok) {
-    ok = archive_write_close(a) == ARCHIVE_OK;
-    if (!ok)
-      error = archive_error_string(a) ? archive_error_string(a)
-                                      : "archive_write_close failed";
-  }
-  archive_write_free(a);
-
-  if (!ok) {
-    result.error = error;
-    return result;
-  }
-  result.ok = true;
+  if (pack_cancelled(cancel))
+    throw std::runtime_error("Export cancelled");
+  const auto written = profile::safe_write_stream(output_path, [&](const FileSink &sink) {
+    auto output = sink;
+    std::unique_ptr<struct archive, decltype(&archive_write_free)> writer(
+        archive_write_new(), archive_write_free);
+    auto *a = writer.get();
+    if (!a || archive_write_set_format_zip(a) != ARCHIVE_OK ||
+        archive_write_set_options(a, "zip:compression=deflate") != ARCHIVE_OK ||
+        archive_write_set_bytes_in_last_block(a, 1) != ARCHIVE_OK ||
+        archive_write_open(a, &output, nullptr, write_block, nullptr) != ARCHIVE_OK)
+      return false;
+    for (const auto &[path, content] : metadata.files) {
+      if (pack_cancelled(cancel) || !start_entry(a, path, content.size()) ||
+          (!content.empty() && archive_write_data(a, content.data(), content.size()) !=
+                                   static_cast<la_ssize_t>(content.size())) ||
+          archive_write_finish_entry(a) != ARCHIVE_OK)
+        return false;
+    }
+    for (const auto &[path, source, pin] : payload) {
+      int64_t size = 0;
+      std::string digest;
+      if (pack_cancelled(cancel) ||
+          !std::filesystem::is_regular_file(std::filesystem::symlink_status(source)) ||
+          !start_entry(a, path, pin.size) ||
+          !hash_file(source, size, digest, nullptr, cancel, a, pin.size) ||
+          size != pin.size || digest != pin.sha256 ||
+          archive_write_finish_entry(a) != ARCHIVE_OK) {
+        result.error = "Source changed or write failed: " + path;
+        return false;
+      }
+    }
+    return archive_write_close(a) == ARCHIVE_OK && !pack_cancelled(cancel);
+  });
+  result.ok = written != profile::SafeWriteResult::NotReplaced;
+  if (!result.ok && (result.error.empty() || pack_cancelled(cancel)))
+    result.error = pack_cancelled(cancel) ? "Export cancelled" : "Cannot write archive";
+  if (written == profile::SafeWriteResult::ReplacedSyncFailed)
+    result.error = "Archive replaced, but directory sync failed";
   return result;
+} catch (const std::exception &error) {
+  PackResult failure;
+  failure.output_path = output_path;
+  failure.error = error.what();
+  return failure;
 }
 
 }  // namespace engine::gmmpack

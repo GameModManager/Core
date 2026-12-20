@@ -11,6 +11,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -313,6 +314,12 @@ struct DownloadHandlerPolicy {
 [[nodiscard]] long current_process_id();
 
 enum class ExclusiveWriteResult { Written, Exists, Failed };
+
+using FileSink = std::function<bool(std::string_view)>;
+using FileProducer = std::function<bool(const FileSink &)>;
+[[nodiscard]] ExclusiveWriteResult write_exclusive_stream(
+    const std::filesystem::path &path, const FileProducer &produce,
+    std::filesystem::perms access);
 
 // Create exclusively, write, sync and close. On failure only a file created
 // by this call may be removed. Access bits apply on POSIX only.

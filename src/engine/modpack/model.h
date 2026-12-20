@@ -371,6 +371,8 @@ struct Gmmpack {
   // files/** entries, kept so an embedded mod can be written out without
   // re-reading the archive (see extract_embedded_mod).
   std::vector<ArchiveFile> payload;
+  // Local build diagnostics only, never serialized into the pack.
+  std::string build_error;
 };
 
 // ---------------------------------------------------------------------------
