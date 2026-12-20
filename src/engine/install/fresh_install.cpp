@@ -56,8 +56,9 @@ FreshInstallPlan plan_fresh_install(const gmmpack::Gmmpack &pack,
 
   for (const auto &ini : pack.ini_edits)
     for (const auto &tweak : ini.tweaks)
-      plan.ini_keys.push_back(
-          modpack::ini_key(ini.target_file, tweak.id, tweak.content));
+      if (tweak.enabled)
+        plan.ini_keys.push_back(
+            modpack::ini_key(ini.target_file, tweak.id, tweak.content));
 
   plan.tree_mod_count   = count_tree_mods(pack.tree);
   plan.executable_count = pack.executables.size();

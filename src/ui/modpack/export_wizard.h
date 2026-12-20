@@ -99,7 +99,8 @@ private:
     QString path;
     QString args;
     bool setup = false;
-    bool included = true;
+    bool included = false;
+    std::unordered_set<size_t> selected_env;
   };
 
   void build_steps();
@@ -173,6 +174,9 @@ private:
   int current_ = 0;
   std::vector<ModRow> mods_;
   std::vector<ExeRow> exes_;
+  std::unordered_set<std::string> selected_ini_;
+  std::shared_ptr<engine::gmmpack::PackReport> pending_report_;
+  engine::gmmpack::PackReport report_;
 
   // Cached pack build, shared by the Tree and Review pages. pack_dirty_ means
   // the cache no longer matches the choices; pack_building_ means a run is in

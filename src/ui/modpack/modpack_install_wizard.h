@@ -23,7 +23,6 @@ class QLineEdit;
 class QProgressBar;
 class QTableWidget;
 class QLabel;
-class QTimer;
 class QThread;
 
 namespace ui {
@@ -33,7 +32,7 @@ namespace ui {
 //
 // Steps: Intro (pack info), Paths (new-instance dirs, skipped in append
 // mode), Choices (choice groups), INI Tweaks, Downloads, Run Tools,
-// Patches (binary-patch consent), Finishing (apply checklist), End
+// Patches (binary-patch consent), Finishing (preview), End
 // (author closing message).
 //
 // Choice selections, INI toggles and patch consent live in the wizard so
@@ -114,8 +113,6 @@ private:
   // Per-page refresh / enter hooks.
   void on_page_entered(int index);
   void refresh_downloads_ui();
-  void refresh_next_enabled();
-  void start_finishing_animation();
   [[nodiscard]] QString mod_display_name(const std::string &id) const;
   [[nodiscard]] bool downloads_complete() const;
   [[nodiscard]] bool choices_complete() const;
@@ -136,13 +133,9 @@ private slots:
                      const QString &display_name);
   void on_fetch_done(const QString &mod_id, bool ok, const QString &archive_path,
                      const QString &error);
-  void on_run_tool_one();
-  void on_run_tool_skip();
   void on_patch_allow_all();
   void on_patch_deny_all();
   void on_patch_cell_changed(int row, int column);
-  void on_tool_sim_tick();
-  void on_finishing_tick();
 
 private:
   engine::gmmpack::Gmmpack pack_;
@@ -163,7 +156,7 @@ private:
 
   // Steps 3/4/5/7: persisted user decisions.
   QMap<QString, QStringList> choice_selections_;  // group id -> mod ids
-  QMap<QString, bool> ini_enabled_;               // tweak id -> enabled
+  QMap<QString, bool> ini_enabled_;               // normalized target::tweak id -> enabled
   QMap<QString, QString>
       download_status_;  // mod id -> pending|downloading|downloaded|failed|skipped
   QMap<QString, bool> patch_allowed_;  // patch key -> allowed
@@ -195,32 +188,14 @@ private:
   void pump_download_queue();
   void start_fetch(const QString &mod_id);
 
-  // Step 6 widgets.
-  QTableWidget *tools_table_ = nullptr;
-  QLabel *tools_status_      = nullptr;
-  QMap<QString, QString> tool_status_;  // exe id -> pending|running|done|skipped
-  QString tool_running_id_;
-  int tool_sim_ticks_ = 0;
-
   // Step 7 widgets. patch_chains_ is the validated plan from
   // build_patch_chains() over pack_.patches (grouped by mod,
   // sequence-sorted, contiguity-checked); consent is per chain keyed by
-  // mod id. patch_plan_error_ carries validation errors - chains still
-  // display so consent stays usable.
+  // mod id. Validation errors suppress consent.
   QTableWidget *patches_table_ = nullptr;
   std::vector<engine::gmmpack::PatchChain> patch_chains_;
   QString patch_plan_error_;
   void rebuild_patch_plan();
-
-  // Step 8 widgets.
-  QTableWidget *finishing_table_ = nullptr;
-  QMap<int, bool> finishing_done_;
-  int finishing_tick_     = 0;
-  bool finishing_started_ = false;
-
-  // Simulated async progress for the run-tools/finishing animations
-  // (the downloads step uses the real fetch pipeline above).
-  QTimer *sim_timer_ = nullptr;
 };
 
 }  // namespace ui

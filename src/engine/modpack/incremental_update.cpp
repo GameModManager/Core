@@ -113,7 +113,7 @@ namespace {
       return std::nullopt;
     const size_t last = key.rfind("::");
     IniKeyParts parts;
-    parts.target = key.substr(0, first);
+    parts.target = normalize_ini_target(key.substr(0, first));
     if (last == first) {
       parts.tweak = key.substr(first + 2);
     } else {
@@ -164,9 +164,29 @@ std::string patch_key(const gmmpack::PatchEntry &patch) {
                patch.algorithm + "|" + patch.payload_base64);
 }
 
+std::unordered_map<std::string, bool>
+ini_choices(const gmmpack::Gmmpack &pack, const InstalledPackState &state) {
+  std::unordered_map<std::string, size_t> counts;
+  for (const auto &file : pack.ini_edits)
+    for (const auto &tweak : file.tweaks)
+      ++counts[tweak.id];
+
+  std::unordered_map<std::string, bool> choices;
+  for (const auto &file : pack.ini_edits) {
+    for (const auto &tweak : file.tweaks) {
+      const auto key = ini_tweak_key(file.target_file, tweak.id);
+      auto enabled = state.ini_tweak_enabled(key);
+      if (!enabled && counts.at(tweak.id) == 1)
+        enabled = state.ini_tweak_enabled(tweak.id);
+      choices.emplace(key, enabled.value_or(tweak.enabled));
+    }
+  }
+  return choices;
+}
+
 std::string ini_key(const std::string &target_file, const std::string &tweak_id,
                     const std::string &content) {
-  return ascii_lower(target_file) + "::" + tweak_id + "::" + hash8(content);
+  return ini_tweak_key(target_file, tweak_id) + "::" + hash8(content);
 }
 
 UpdatePlan
@@ -336,11 +356,10 @@ diff_update(const gmmpack::Gmmpack &new_pack, const InstalledPackState &state,
       std::string target_file;  // new pack casing
       gmmpack::IniTweak tweak;
     };
-    std::unordered_map<std::string, NewTweak> fresh;  // lower target + \x1f + id
+    std::unordered_map<std::string, NewTweak> fresh;
     for (const auto &file : new_pack.ini_edits) {
       for (const auto &tweak : file.tweaks) {
-        fresh[ascii_lower(file.target_file) + "\x1f" + tweak.id] = {file.target_file,
-                                                                    tweak};
+        fresh[ini_tweak_key(file.target_file, tweak.id)] = {file.target_file, tweak};
       }
     }
     struct AppliedTweak {
@@ -360,12 +379,10 @@ diff_update(const gmmpack::Gmmpack &new_pack, const InstalledPackState &state,
       const ResolvedModEntry *owner = state.resolved_mod(source_mod_id);
       return owner != nullptr && owner->presence == PackModPresence::Removed;
     };
-    const auto effective_enabled = [&](const gmmpack::IniTweak &tweak) {
-      return state.ini_tweak_enabled(tweak.id).value_or(tweak.enabled);
-    };
+    const auto choices = ini_choices(new_pack, state);
     std::unordered_set<std::string> matched;  // fresh keys consumed by applied
     for (const auto &old : applied) {
-      const std::string id = old.target + "\x1f" + old.tweak;
+      const std::string id = ini_tweak_key(old.target, old.tweak);
       const auto it        = fresh.find(id);
       if (it == fresh.end()) {
         IniChange change;
@@ -386,7 +403,7 @@ diff_update(const gmmpack::Gmmpack &new_pack, const InstalledPackState &state,
         plan.ini_changes.push_back(change);
         continue;
       }
-      if (!effective_enabled(tweak))
+      if (!choices.at(id))
         continue;  // user/author disabled: alone
       const std::string new_hash = hash8(tweak.content);
       if (!old.hash.empty() && old.hash != new_hash) {
@@ -411,7 +428,7 @@ diff_update(const gmmpack::Gmmpack &new_pack, const InstalledPackState &state,
       if (owner_removed(tweak.source_mod_id, tweak.has_source_mod_id)) {
         continue;  // owner gone: nothing to apply
       }
-      if (!effective_enabled(tweak)) {
+      if (!choices.at(id)) {
         plan.diagnostics.push_back(
             warn("ini/" + entry.target_file,
                  "tweak " + tweak.id + " disabled, not applied"));
@@ -428,7 +445,7 @@ diff_update(const gmmpack::Gmmpack &new_pack, const InstalledPackState &state,
     if (!current_ini_text.empty()) {
       std::unordered_map<std::string, std::string> disk;
       for (const auto &[target, text] : current_ini_text) {
-        disk[ascii_lower(target)] = text;
+        disk[normalize_ini_target(target)] = text;
       }
       std::unordered_map<std::string, std::unordered_map<std::string, std::string>>
           disk_cache;  // lower target -> lower "sec\x1fkey" -> value
@@ -450,12 +467,12 @@ diff_update(const gmmpack::Gmmpack &new_pack, const InstalledPackState &state,
         return disk_cache[target] = std::move(edits);
       };
       for (const auto &old : applied) {
-        const std::string id = old.target + "\x1f" + old.tweak;
+        const std::string id = ini_tweak_key(old.target, old.tweak);
         const auto it        = fresh.find(id);
         if (it == fresh.end())
           continue;  // retract path owns it
         const gmmpack::IniTweak &tweak = it->second.tweak;
-        if (!effective_enabled(tweak))
+        if (!choices.at(id))
           continue;
         if (!old.hash.empty() && old.hash != hash8(tweak.content)) {
           continue;  // reapply path owns it

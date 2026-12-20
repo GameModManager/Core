@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
+#include <limits>
 #include <fstream>
 #include <map>
 #include <nlohmann/json.hpp>
@@ -46,9 +48,9 @@ namespace {
     auto dash = stem.find_last_of('-');
     if (dash != std::string::npos) {
       std::string tail = stem.substr(dash + 1);
-      if (!tail.empty() && std::all_of(tail.begin(), tail.end(), ::isdigit)) {
-        seq = std::stoi(tail);
-        if (seq < 1)
+      if (!tail.empty() && tail.find_first_not_of("0123456789") == std::string::npos) {
+        const auto parsed = std::from_chars(tail.data(), tail.data() + tail.size(), seq);
+        if (parsed.ec != std::errc{} || seq < 1)
           return false;
         stem.erase(dash);
         if (stem.empty())
@@ -175,11 +177,11 @@ bool parse_patch_json(const std::string &json_text, const std::string &filename,
       error = filename + ": sequence must be an integer";
       return false;
     }
-    p.sequence = seq_it->get<int>();
-    if (*p.sequence < 1) {
-      error = filename + ": sequence must be >= 1";
+    if (*seq_it < 1 || *seq_it > std::numeric_limits<int>::max()) {
+      error = filename + ": sequence out of range";
       return false;
     }
+    p.sequence = seq_it->get<int>();
   }
   if (p.mod_id != file_mod) {
     error = filename + ": modId '" + p.mod_id + "' does not match filename";

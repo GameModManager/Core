@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "engine/install/instance_router.h"
+#include "engine/modpack/ini_edits.h"
 
 namespace engine::Install {
 
@@ -117,27 +118,24 @@ plan_append_install(const gmmpack::Gmmpack &pack, const std::string &instance_ga
 
   // Step 7: INI edits - retract stale applied keys, apply new ones unless
   // the instance toggle owns them off.
-  std::vector<std::pair<std::string, std::string>> new_tweaks;  // key, tweak id
-  for (const auto &ini : pack.ini_edits)
-    for (const auto &tweak : ini.tweaks)
-      new_tweaks.emplace_back(
-          modpack::ini_key(ini.target_file, tweak.id, tweak.content), tweak.id);
+  const auto enabled_tweaks = modpack::ini_choices(pack, state);
   std::unordered_set<std::string> new_keys;
-  for (const auto &[key, _] : new_tweaks)
-    new_keys.insert(key);
+  std::unordered_set<std::string> applied(state.applied_ini_edits().begin(),
+                                          state.applied_ini_edits().end());
+  for (const auto &ini : pack.ini_edits) {
+    for (const auto &tweak : ini.tweaks) {
+      const auto key = modpack::ini_key(ini.target_file, tweak.id, tweak.content);
+      new_keys.insert(key);
+      if (!applied.contains(key) &&
+          enabled_tweaks.at(modpack::ini_tweak_key(ini.target_file, tweak.id)))
+        plan.ini_apply_keys.push_back(key);
+    }
+  }
   std::set<std::string> retract;
   for (const auto &key : state.applied_ini_edits())
     if (!new_keys.contains(key))
       retract.insert(key);
   plan.ini_retract_keys.assign(retract.begin(), retract.end());
-  std::unordered_set<std::string> applied(state.applied_ini_edits().begin(),
-                                          state.applied_ini_edits().end());
-  for (const auto &[key, tweak_id] : new_tweaks) {
-    if (applied.contains(key))
-      continue;
-    if (state.ini_tweak_enabled(tweak_id).value_or(true))
-      plan.ini_apply_keys.push_back(key);
-  }
 
   // Step 8: patches - fresh consent scoped to mods whose patch content is new.
   std::unordered_set<std::string> applied_patches(state.applied_patches().begin(),

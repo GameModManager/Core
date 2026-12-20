@@ -23,7 +23,6 @@
 #include <QStackedWidget>
 #include <QTableWidget>
 #include <QThread>
-#include <QTimer>
 #include <QVBoxLayout>
 
 #include <filesystem>
@@ -455,8 +454,8 @@ ModpackInstallWizard::ModpackInstallWizard(engine::gmmpack::Gmmpack pack, Mode m
                                            QWidget *parent)
     : QDialog(parent), pack_(std::move(pack)), mode_(mode) {
   const QString pack_name = QString::fromStdString(pack_.manifest.info.name);
-  setWindowTitle(pack_name.isEmpty() ? tr("Install Modpack")
-                                     : tr("Install Modpack: %1").arg(pack_name));
+  setWindowTitle(pack_name.isEmpty() ? tr("Modpack Preview")
+                                     : tr("Modpack Preview: %1").arg(pack_name));
   resize(900, 600);
   setMinimumSize(720, 480);
 
@@ -474,18 +473,14 @@ ModpackInstallWizard::ModpackInstallWizard(engine::gmmpack::Gmmpack pack, Mode m
   }
   for (const auto &entry : pack_.ini_edits) {
     for (const auto &tweak : entry.tweaks) {
-      ini_enabled_[QString::fromStdString(tweak.id)] = tweak.enabled;
+      const auto key = engine::modpack::ini_tweak_key(entry.target_file, tweak.id);
+      ini_enabled_[QString::fromStdString(key)] = tweak.enabled;
     }
   }
   for (const auto &mod : pack_.mods) {
     download_status_[QString::fromStdString(mod.id)] = QStringLiteral("pending");
   }
   rebuild_patch_plan();
-  for (const auto &exe : pack_.executables) {
-    if (exe.role == "setup" && exe.auto_run) {
-      tool_status_[QString::fromStdString(exe.id)] = QStringLiteral("pending");
-    }
-  }
 
   auto *layout   = new QHBoxLayout(this);
   auto *splitter = new QSplitter(Qt::Horizontal, this);
@@ -508,6 +503,11 @@ ModpackInstallWizard::ModpackInstallWizard(engine::gmmpack::Gmmpack pack, Mode m
   auto *right        = new QWidget(splitter);
   auto *right_layout = new QVBoxLayout(right);
   right_layout->setContentsMargins(0, 0, 0, 0);
+  auto *preview = new QLabel(
+      tr("Preview only. Installation, patches and INI choices are not applied or "
+         "saved. Downloads and extraction write files immediately."), right);
+  preview->setWordWrap(true);
+  right_layout->addWidget(preview);
   stack_ = new QStackedWidget(right);
   build_pages();
   right_layout->addWidget(stack_, 1);
@@ -530,9 +530,6 @@ ModpackInstallWizard::ModpackInstallWizard(engine::gmmpack::Gmmpack pack, Mode m
   connect(next_button_, &QPushButton::clicked, this, &ModpackInstallWizard::on_next);
   connect(cancel_button, &QPushButton::clicked, this, &ModpackInstallWizard::on_cancel);
 
-  sim_timer_ = new QTimer(this);
-  sim_timer_->setSingleShot(false);
-
   go_to(0);
   refresh_chrome();
 }
@@ -549,10 +546,7 @@ ModpackInstallWizard::~ModpackInstallWizard() {
   }
 }
 
-// Validated patch plan: group the pack's raw patches into per-mod chains
-// (sequence-sorted, contiguity-checked). Chains still display when
-// validation reports errors so consent stays usable; the errors surface as
-// a warning above the table.
+// Consent is per mod and only available for a valid plan.
 void ModpackInstallWizard::rebuild_patch_plan() {
   auto [chains, diagnostics] = engine::gmmpack::build_patch_chains(pack_.patches);
   patch_chains_              = std::move(chains);
@@ -616,12 +610,16 @@ void ModpackInstallWizard::start_fetch(const QString &mod_id) {
   ensure_download_providers();
 
   QString dest_dir = downloads_dir();
-  if (dest_dir.isEmpty()) {
-    QString base = mods_dir();
-    if (base.isEmpty())
-      base = instance_root();
-    dest_dir =
-        base.isEmpty() ? QStringLiteral(".") : base + QStringLiteral("/../downloads");
+  if (dest_dir.isEmpty() && !instance_root().isEmpty())
+    dest_dir = instance_root() + QStringLiteral("/downloads");
+  if (dest_dir.isEmpty() && !mods_dir().isEmpty())
+    dest_dir = mods_dir() + QStringLiteral("/../downloads");
+  if (!std::filesystem::path(dest_dir.toStdString()).is_absolute()) {
+    download_queue_.clear();
+    download_error_[mod_id] = tr("Choose an absolute downloads folder first.");
+    download_status_[mod_id] = QStringLiteral("failed");
+    refresh_downloads_ui();
+    return;
   }
 
   download_status_[mod_id] = QStringLiteral("downloading");
@@ -689,11 +687,11 @@ QString ModpackInstallWizard::step_title(Step step) {
   case Step::Downloads:
     return tr("Downloads");
   case Step::RunTools:
-    return tr("Run Tools");
+    return tr("Setup Tools");
   case Step::Patches:
     return tr("Patches");
   case Step::Finishing:
-    return tr("Finishing");
+    return tr("Planned Actions");
   case Step::End:
     return tr("End");
   }
@@ -758,13 +756,6 @@ void ModpackInstallWizard::on_next() {
                              tr("Please pick one mod for each required choice group."));
     return;
   }
-  // Gate: required downloads must finish first.
-  if (steps_[current_].id == Step::Downloads && !downloads_complete()) {
-    QMessageBox::information(this, tr("Downloads"),
-                             tr("Required mods are still downloading. "
-                                "Wait for them to finish or fix failures first."));
-    return;
-  }
   int next = current_ + 1;
   while (next < static_cast<int>(steps_.size()) && steps_[next].skipped) {
     ++next;
@@ -787,8 +778,8 @@ void ModpackInstallWizard::on_back() {
 void ModpackInstallWizard::on_cancel() {
   if (current_ > 0) {
     const auto answer =
-        QMessageBox::question(this, tr("Install Modpack"),
-                              tr("Cancel the modpack install? Progress will be lost."));
+        QMessageBox::question(this, tr("Modpack Preview"),
+                              tr("Close the preview? Downloaded and extracted files will remain."));
     if (answer != QMessageBox::Yes)
       return;
   }
@@ -838,23 +829,14 @@ void ModpackInstallWizard::refresh_chrome() {
   }
   sidebar_->setCurrentRow(current_);
 
-  // Back hidden on the first visible step; Next becomes Finish on End.
+  // Back is hidden on the first visible step.
   int first = 0;
   while (first < static_cast<int>(steps_.size()) && steps_[first].skipped) {
     ++first;
   }
   back_button_->setVisible(current_ != first);
   const bool is_last = current_ == static_cast<int>(steps_.size()) - 1;
-  next_button_->setText(is_last ? tr("Finish") : tr("Next >"));
-  refresh_next_enabled();
-}
-
-void ModpackInstallWizard::refresh_next_enabled() {
-  if (steps_[current_].id == Step::Downloads) {
-    next_button_->setEnabled(downloads_complete());
-  } else {
-    next_button_->setEnabled(true);
-  }
+  next_button_->setText(is_last ? tr("Close") : tr("Next >"));
 }
 
 bool ModpackInstallWizard::choices_complete() const {
@@ -993,7 +975,7 @@ QWidget *ModpackInstallWizard::build_paths_page() {
   auto *page   = new QWidget();
   auto *layout = new QVBoxLayout(page);
   layout->addWidget(
-      new QLabel(tr("Choose where the new instance and its directories live."), page));
+      new QLabel(tr("Choose paths for downloads and extraction. No instance will be created."), page));
 
   auto *form          = new QFormLayout();
   instance_root_edit_ = new QLineEdit(page);
@@ -1084,7 +1066,8 @@ QWidget *ModpackInstallWizard::build_ini_page() {
     auto *box        = new QGroupBox(QString::fromStdString(file.target_file), page);
     auto *box_layout = new QVBoxLayout(box);
     for (const auto &tweak : file.tweaks) {
-      const QString tid   = QString::fromStdString(tweak.id);
+      const QString tid = QString::fromStdString(
+          engine::modpack::ini_tweak_key(file.target_file, tweak.id));
       const bool required = tweak.status == engine::modpack::TweakStatus::Required;
       QString label       = QString::fromStdString(tweak.name);
       label += required ? tr(" (required)") : tr(" (recommended)");
@@ -1094,9 +1077,8 @@ QWidget *ModpackInstallWizard::build_ini_page() {
       auto *check = new QCheckBox(label, box);
       check->setProperty("tweak_id", tid);
       if (required) {
-        check->setChecked(true);
+        check->setChecked(tweak.enabled);
         check->setEnabled(false);
-        ini_enabled_[tid] = true;
       } else {
         check->setChecked(ini_enabled_.value(tid, tweak.enabled));
         connect(check, &QCheckBox::toggled, this,
@@ -1120,7 +1102,7 @@ QWidget *ModpackInstallWizard::build_downloads_page() {
   layout->addWidget(downloads_bar_);
 
   auto *actions        = new QHBoxLayout();
-  downloads_start_all_ = new QPushButton(tr("Download All"), page);
+  downloads_start_all_ = new QPushButton(tr("Download and Extract All"), page);
   connect(downloads_start_all_, &QPushButton::clicked, this,
           &ModpackInstallWizard::on_download_start_all);
   actions->addWidget(downloads_start_all_);
@@ -1157,34 +1139,21 @@ QWidget *ModpackInstallWizard::build_run_tools_page() {
   auto *page   = new QWidget();
   auto *layout = new QVBoxLayout(page);
 
-  tools_status_ = new QLabel(page);
-  tools_status_->setWordWrap(true);
-  layout->addWidget(tools_status_);
-
-  tools_table_ = new QTableWidget(page);
-  tools_table_->setColumnCount(4);
-  tools_table_->setHorizontalHeaderLabels(
-      {tr("Tool"), tr("Source mod"), tr("Status"), tr("")});
-  tools_table_->horizontalHeader()->setStretchLastSection(true);
-  tools_table_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
-  tools_table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
-  tools_table_->setRowCount(static_cast<int>(setup.size()));
+  layout->addWidget(new QLabel(tr("Setup tools are listed for review only."), page));
+  auto *table = new QTableWidget(page);
+  table->setColumnCount(2);
+  table->setHorizontalHeaderLabels({tr("Tool"), tr("Source mod")});
+  table->horizontalHeader()->setStretchLastSection(true);
+  table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+  table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+  table->setRowCount(static_cast<int>(setup.size()));
   int row = 0;
   for (const auto *exe : setup) {
-    const QString eid = QString::fromStdString(exe->id);
-    tools_table_->setItem(row, 0,
-                          new QTableWidgetItem(QString::fromStdString(exe->id)));
-    tools_table_->setItem(row, 1,
-                          new QTableWidgetItem(mod_display_name(exe->source_mod_id)));
-    tools_table_->setItem(row, 2, new QTableWidgetItem(tool_status_.value(eid)));
-    tools_table_->item(row, 0)->setData(Qt::UserRole, eid);
-    auto *run = new QPushButton(tr("Run"), tools_table_);
-    run->setProperty("exe_id", eid);
-    connect(run, &QPushButton::clicked, this, &ModpackInstallWizard::on_run_tool_one);
-    tools_table_->setCellWidget(row, 3, run);
+    table->setItem(row, 0, new QTableWidgetItem(QString::fromStdString(exe->id)));
+    table->setItem(row, 1, new QTableWidgetItem(mod_display_name(exe->source_mod_id)));
     ++row;
   }
-  layout->addWidget(tools_table_, 1);
+  layout->addWidget(table, 1);
 
   // Surface output-capture and argument details below the table.
   QStringList notes;
@@ -1206,25 +1175,19 @@ QWidget *ModpackInstallWizard::build_run_tools_page() {
   auto *detail = new QLabel(notes.join(QStringLiteral("\n")), page);
   detail->setWordWrap(true);
   layout->addWidget(detail);
-  tools_status_->setText(tr("Setup tools are run in pack order."));
   return page;
 }
 
 QWidget *ModpackInstallWizard::build_patches_page() {
+  if (!patch_plan_error_.isEmpty())
+    return make_empty_note(tr("Invalid patch plan.\n%1").arg(patch_plan_error_));
   if (patch_chains_.empty()) {
     return make_empty_note(tr("No binary patches."));
   }
   auto *page   = new QWidget();
   auto *layout = new QVBoxLayout(page);
   layout->addWidget(new QLabel(
-      tr("These patches modify mod files. Allow only patches you trust."), page));
-  if (!patch_plan_error_.isEmpty()) {
-    auto *warning = new QLabel(
-        tr("Patch validation reported errors:\n%1").arg(patch_plan_error_), page);
-    warning->setWordWrap(true);
-    layout->addWidget(warning);
-  }
-
+      tr("Preview patch choices. No patches will be applied."), page));
   patches_table_ = new QTableWidget(page);
   patches_table_->setColumnCount(4);
   patches_table_->setHorizontalHeaderLabels(
@@ -1291,35 +1254,17 @@ QWidget *ModpackInstallWizard::build_patches_page() {
 QWidget *ModpackInstallWizard::build_finishing_page() {
   auto *page   = new QWidget();
   auto *layout = new QVBoxLayout(page);
-  layout->addWidget(new QLabel(tr("Applying the modpack..."), page));
-
-  finishing_table_ = new QTableWidget(page);
-  finishing_table_->setColumnCount(2);
-  finishing_table_->setHorizontalHeaderLabels({tr(""), tr("Action")});
-  finishing_table_->horizontalHeader()->setStretchLastSection(true);
-  finishing_table_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
-  finishing_table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
-
-  QStringList actions = {
-      tr("Creating separators from tree structure"),
-      tr("Parenting mods (nested separators)"),
-      tr("Applying load order from tree"),
-      tr("Platform setup (proton, Steam overlay, prefix files)"),
-  };
-  finishing_table_->setRowCount(actions.size());
-  for (int i = 0; i < actions.size(); ++i) {
-    finishing_table_->setItem(i, 0, new QTableWidgetItem(QStringLiteral("\u25CB")));
-    finishing_table_->setItem(i, 1, new QTableWidgetItem(actions[i]));
-    finishing_done_[i] = false;
-  }
-  layout->addWidget(finishing_table_, 1);
+  layout->addWidget(new QLabel(
+      tr("Preview only. Load order, mod groups and platform settings will remain "
+         "unchanged."), page));
+  layout->addStretch(1);
   return page;
 }
 
 QWidget *ModpackInstallWizard::build_end_page() {
   auto *page       = new QWidget();
   auto *layout     = new QVBoxLayout(page);
-  auto *ready      = new QLabel(tr("Your modpack is ready!"), page);
+  auto *ready      = new QLabel(tr("Preview complete"), page);
   QFont title_font = ready->font();
   title_font.setPointSize(title_font.pointSize() + 6);
   title_font.setBold(true);
@@ -1332,7 +1277,7 @@ QWidget *ModpackInstallWizard::build_end_page() {
     closing = QString::fromStdString(*pack_.instructions);
   }
   if (closing.isEmpty()) {
-    closing = tr("Thanks for installing %1.")
+    closing = tr("%1 has not been installed.")
                   .arg(QString::fromStdString(pack_.manifest.info.name.empty()
                                                   ? pack_.manifest.id
                                                   : pack_.manifest.info.name));
@@ -1352,8 +1297,6 @@ QWidget *ModpackInstallWizard::build_end_page() {
 void ModpackInstallWizard::on_page_entered(int index) {
   if (steps_[index].id == Step::Downloads) {
     refresh_downloads_ui();
-  } else if (steps_[index].id == Step::Finishing) {
-    start_finishing_animation();
   }
 }
 
@@ -1528,10 +1471,9 @@ void ModpackInstallWizard::refresh_downloads_ui() {
                              ? tr("Nexus API auto-download (premium)")
                              : tr("Nexus via browser (free/anonymous)");
     downloads_hint_->setText(tr("%1. Downloads run in phase order, one at a time. "
-                                "Next unlocks once all required mods finish.")
+                                "Downloads are optional for preview.")
                                  .arg(mode));
   }
-  refresh_next_enabled();
 }
 
 void ModpackInstallWizard::on_browse_path(QLineEdit *edit) {
@@ -1728,16 +1670,27 @@ void ModpackInstallWizard::extract_bundled_mod(const QString &mid) {
     if (!base.isEmpty())
       base += QStringLiteral("/mods");
   }
-  if (base.isEmpty()) {
-    download_error_[mid]  = tr("no mods folder chosen - set one on the Paths step");
+  if (!std::filesystem::path(base.toStdString()).is_absolute()) {
+    download_error_[mid]  = tr("Choose an absolute mods folder first.");
     download_status_[mid] = QStringLiteral("failed");
     refresh_downloads_ui();
     return;
   }
-  // The pack's own mod id is the folder name: the payload is the mod folder,
-  // exactly as it was at export time.
+  // Extraction is a real write, even in preview. Never merge into an
+  // existing mod directory or follow a destination link.
   const std::filesystem::path dest =
       std::filesystem::path(base.toStdString()) / mod->id;
+  std::error_code ec;
+  if (!engine::gmmpack::valid_archive_path(mod->id) ||
+      mod->id.find('/') != std::string::npos ||
+      std::filesystem::symlink_status(dest, ec).type() !=
+          std::filesystem::file_type::not_found) {
+    download_error_[mid] = tr("Cannot extract safely into %1. Choose a new folder.")
+                               .arg(QString::fromStdString(dest.string()));
+    download_status_[mid] = QStringLiteral("failed");
+    refresh_downloads_ui();
+    return;
+  }
   std::string error;
   download_status_[mid] = QStringLiteral("downloading");
   refresh_downloads_ui();
@@ -1753,62 +1706,6 @@ void ModpackInstallWizard::extract_bundled_mod(const QString &mid) {
                                     " failed: " + error);
   }
   refresh_downloads_ui();
-}
-
-void ModpackInstallWizard::on_run_tool_one() {
-  const auto *button = qobject_cast<const QPushButton *>(sender());
-  if (button == nullptr)
-    return;
-  tool_running_id_               = button->property("exe_id").toString();
-  tool_status_[tool_running_id_] = QStringLiteral("running");
-  tool_sim_ticks_                = 0;
-  if (tools_status_ != nullptr) {
-    tools_status_->setText(tr("Running %1...").arg(tool_running_id_));
-  }
-  disconnect(sim_timer_, nullptr, nullptr, nullptr);
-  connect(sim_timer_, &QTimer::timeout, this, &ModpackInstallWizard::on_tool_sim_tick);
-  sim_timer_->start(150);
-}
-
-void ModpackInstallWizard::on_tool_sim_tick() {
-  if (++tool_sim_ticks_ < 3)
-    return;
-  sim_timer_->stop();
-  tool_status_[tool_running_id_] = QStringLiteral("done");
-  if (tools_status_ != nullptr) {
-    tools_status_->setText(tr("%1 finished.").arg(tool_running_id_));
-  }
-  // Refresh the status column in place.
-  if (tools_table_ != nullptr) {
-    for (int row = 0; row < tools_table_->rowCount(); ++row) {
-      auto *id_item = tools_table_->item(row, 0);
-      if (id_item != nullptr &&
-          id_item->data(Qt::UserRole).toString() == tool_running_id_) {
-        tools_table_->setItem(row, 2, new QTableWidgetItem(QStringLiteral("done")));
-        auto *skip = new QPushButton(tr("Skip"), tools_table_);
-        skip->setProperty("exe_id", tool_running_id_);
-        connect(skip, &QPushButton::clicked, this,
-                &ModpackInstallWizard::on_run_tool_skip);
-        tools_table_->setCellWidget(row, 3, skip);
-      }
-    }
-  }
-}
-
-void ModpackInstallWizard::on_run_tool_skip() {
-  const auto *button = qobject_cast<const QPushButton *>(sender());
-  if (button == nullptr)
-    return;
-  const QString eid = button->property("exe_id").toString();
-  tool_status_[eid] = QStringLiteral("skipped");
-  if (tools_table_ != nullptr) {
-    for (int row = 0; row < tools_table_->rowCount(); ++row) {
-      auto *id_item = tools_table_->item(row, 0);
-      if (id_item != nullptr && id_item->data(Qt::UserRole).toString() == eid) {
-        tools_table_->setItem(row, 2, new QTableWidgetItem(QStringLiteral("skipped")));
-      }
-    }
-  }
 }
 
 void ModpackInstallWizard::on_patch_allow_all() {
@@ -1848,33 +1745,6 @@ void ModpackInstallWizard::on_patch_cell_changed(int row, int column) {
   const QString key   = item->data(Qt::UserRole).toString();
   const bool allowed  = item->text().compare(tr("Allow"), Qt::CaseInsensitive) == 0;
   patch_allowed_[key] = allowed;
-}
-
-void ModpackInstallWizard::start_finishing_animation() {
-  if (finishing_table_ == nullptr || finishing_started_)
-    return;
-  finishing_started_ = true;
-  finishing_tick_    = 0;
-  disconnect(sim_timer_, nullptr, nullptr, nullptr);
-  connect(sim_timer_, &QTimer::timeout, this, &ModpackInstallWizard::on_finishing_tick);
-  sim_timer_->start(250);
-}
-
-void ModpackInstallWizard::on_finishing_tick() {
-  if (finishing_table_ == nullptr) {
-    sim_timer_->stop();
-    return;
-  }
-  if (finishing_tick_ >= finishing_table_->rowCount()) {
-    sim_timer_->stop();
-    return;
-  }
-  finishing_table_->setItem(finishing_tick_, 0,
-                            new QTableWidgetItem(QStringLiteral("\u2713")));
-  finishing_done_[finishing_tick_] = true;
-  ++finishing_tick_;
-  if (finishing_tick_ >= finishing_table_->rowCount())
-    sim_timer_->stop();
 }
 
 }  // namespace ui

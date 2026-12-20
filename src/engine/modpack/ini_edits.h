@@ -24,6 +24,11 @@
 
 namespace engine::modpack {
 
+// Same target matching as merge/apply. Tweak IDs remain case-sensitive.
+[[nodiscard]] std::string normalize_ini_target(const std::string &target);
+[[nodiscard]] std::string ini_tweak_key(const std::string &target,
+                                        const std::string &id);
+
 enum class TweakStatus { Required, Recommended };
 
 // One named, toggleable unit from a tweak's content after parsing.

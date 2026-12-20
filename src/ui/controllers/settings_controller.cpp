@@ -1585,16 +1585,25 @@ void SettingsController::import_modpack(const QString &preset_file) {
 
   ModpackInstanceDialog select_dialog(game_id, game_display, std::move(choices),
                                       active_folder, w_);
+  select_dialog.setWindowTitle(tr("Modpack Preview"));
   if (select_dialog.exec() != QDialog::Accepted ||
       select_dialog.mode() == ModpackInstanceDialog::Mode::Cancelled)
     return;
-  // Target instance folder for Workspace-on1c (wizard step content).
-  (void)select_dialog.selected_folder();
-
-  const auto wizard_mode = select_dialog.mode() == ModpackInstanceDialog::Mode::Append
-                               ? ModpackInstallWizard::Mode::Append
-                               : ModpackInstallWizard::Mode::CreateNew;
-  ModpackInstallWizard wizard(std::move(pack), wizard_mode, w_);
+  if (select_dialog.mode() == ModpackInstanceDialog::Mode::Append) {
+    const auto folder = select_dialog.selected_folder();
+    if (folder.empty())
+      return;
+    auto target = engine::Instance::from_root(engine::resolve_instance_path(folder));
+    if (!target.read_toml() || target.info().game_id != game_id) {
+      QMessageBox::warning(w_, tr("Modpack Preview"),
+                           tr("The selected instance is unavailable or for another game."));
+      return;
+    }
+    install_pack_into(std::move(pack), target, /*create_new=*/false);
+    return;
+  }
+  ModpackInstallWizard wizard(std::move(pack), ModpackInstallWizard::Mode::CreateNew,
+                              w_);
   wizard.exec();
 }
 
@@ -1624,6 +1633,7 @@ void SettingsController::handle_collection_link(const engine::Uri::NxmLink &link
   // instance cannot be made from a mod list that does not exist yet anyway.
   ModpackInstanceDialog select_dialog(game_id, game_display,
                                       instances_for_game(game_id), active_folder, w_);
+  select_dialog.setWindowTitle(tr("Modpack Preview"));
   if (select_dialog.exec() != QDialog::Accepted)
     return;
 
@@ -1652,34 +1662,10 @@ void SettingsController::handle_collection_link(const engine::Uri::NxmLink &link
     return;
 
   if (action == ui::nxm::CollectionClickAction::CreateInstance) {
-    // The ordinary creation flow - game picker, instance name, create, switch -
-    // and only once the collection is in hand, so a collection we could not
-    // read never leaves an empty instance behind. It switches to the instance
-    // it made, so the install lands in the new one and not in the old.
-    if (!create_new_instance())
-      return;
-    auto created = engine::Instance::from_root(w_->current_instance_root_);
-    if (!created.read_toml()) {
-      QMessageBox::warning(w_, tr("Error"),
-                           tr("The new instance could not be read back."));
-      return;
-    }
-    // The creation flow asks which GAME the instance is for, because usually
-    // there is no answer to assume. A collection knows its own, so an instance
-    // that came out for a different game is not one we may fill.
-    if (created.info().game_id != game_id) {
-      const auto name_of = [this](const std::string &id) {
-        return QString::fromStdString(
-            w_->plugin_loader_ ? w_->plugin_loader_->display_name_for(id) : id);
-      };
-      QMessageBox::warning(
-          w_, tr("Nexus Collection"),
-          tr("The new instance is for %1, but this collection is for %2.\n\n"
-             "Nothing was installed.")
-              .arg(name_of(created.info().game_id), name_of(game_id)));
-      return;
-    }
-    install_pack_into(std::move(*pack), created, /*create_new=*/true);
+    // Previewing a collection must not create or switch instances.
+    ModpackInstallWizard wizard(std::move(*pack), ModpackInstallWizard::Mode::CreateNew,
+                                w_);
+    wizard.exec();
     return;
   }
 

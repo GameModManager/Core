@@ -66,6 +66,11 @@ namespace engine::modpack {
 // Full appliedPatches key: base + content hash (see header docs).
 [[nodiscard]] std::string patch_key(const gmmpack::PatchEntry &patch);
 
+// Resolve target-specific preferences, accepting legacy bare IDs only
+// when the pack identifies a single target for that ID.
+[[nodiscard]] std::unordered_map<std::string, bool>
+ini_choices(const gmmpack::Gmmpack &pack, const InstalledPackState &state);
+
 // Full appliedIniEdits key: lower(target) + tweak id + content hash.
 [[nodiscard]] std::string ini_key(const std::string &target_file,
                                   const std::string &tweak_id,

@@ -17,6 +17,7 @@
 #include <type_traits>
 #include <unordered_set>
 
+#include "engine/instance/instance_utils.h"
 #include "engine/modpack/gmmpack/bsdiff.h"
 #include "engine/modpack/gmmpack/codec.h"
 #include "engine/modpack/gmmpack/ini_edit_parser.h"
@@ -33,6 +34,11 @@ namespace {
   // ---------------------------------------------------------------------------
   // Small parsing helpers
   // ---------------------------------------------------------------------------
+
+  void warn(const PackOptions &options, const std::string &message) {
+    if (options.report)
+      options.report->warnings.push_back(message);
+  }
 
   int64_t parse_int64(const std::string &s, bool &ok) {
     try {
@@ -288,13 +294,14 @@ namespace {
   }
 
   // GMM's own bookkeeping at a mod's root (meta.ini, metadata.xml) is manager
-  // state, never mod content: it must not become a patch target or an INI
-  // tweak. The same file name deeper in the tree (data/foo/meta.ini) is real
+  // state, never mod content: exclude it from bundles, patches and INI
+  // tweaks. The same file name deeper in the tree (data/foo/meta.ini) is real
   // content and stays.
   bool is_manager_metadata(const std::string &relative) {
     if (relative.find('/') != std::string::npos)
       return false;
-    return relative == "meta.ini" || relative == "metadata.xml";
+    const auto name = archive_path_key(relative);
+    return name == "meta.ini" || name == "metadata.xml";
   }
 
   bool is_hex64(const std::string &s) {
@@ -305,6 +312,21 @@ namespace {
         return false;
     }
     return true;
+  }
+
+  // Never publish userinfo, query tokens or fragments. Stripping them could
+  // silently change the download target, so reject the entire source.
+  bool public_direct_url(const std::string &url) {
+    const auto start = url.find("://");
+    if (start == std::string::npos)
+      return false;
+    const auto scheme = lower(url.substr(0, start));
+    const auto host = start + 3;
+    return (scheme == "http" || scheme == "https") && host < url.size() &&
+           url[host] != '/' && url.find_first_of("@?#\\") == std::string::npos &&
+           std::none_of(url.begin(), url.end(), [](unsigned char c) {
+             return std::isspace(c) || std::iscntrl(c);
+           });
   }
 
   // One-shot setup generators: they read the deployed mod set and write
@@ -452,7 +474,7 @@ std::optional<ModSource> resolve_mod_source(const ModMeta &meta,
   }
 
   if (type == "direct") {
-    if (sid.empty())
+    if (!public_direct_url(sid))
       return std::nullopt;
     ModSourceDirect s;
     s.resolution = "browser";
@@ -481,7 +503,10 @@ bool can_embed_folder(const std::filesystem::path &mods_dir,
   // Directory walk only: resolve_embedded_source hashes every file, which is
   // not something to do once per row while the Mods page is being built.
   try {
-    return !scan_files(mods_dir / native_path(folder)).empty();
+    const auto files = scan_files(mods_dir / native_path(folder));
+    return std::any_of(files.begin(), files.end(), [](const auto &rel) {
+      return !is_manager_metadata(rel);
+    });
   } catch (const std::exception &e) {
     if (error)
       *error = e.what();
@@ -556,6 +581,8 @@ collect_embedded(const std::filesystem::path &mods_dir, const std::string &folde
     if (pack_cancelled(cancel))
       return std::nullopt;
     report_detail_step(cancel);
+    if (is_manager_metadata(rel))
+      continue;
     ModSourceEmbedded::File f;
     std::string content;
     if (!hash_file(root / native_path(rel), f.size, f.sha256, payload ? &content : nullptr,
@@ -1002,8 +1029,14 @@ collect_mod_entries(const InstanceSnapshot &snapshot, const std::filesystem::pat
     auto source = collect_source(meta, mods_dir, row.folder, mod_id, snapshot.game_id,
                                  snapshot.steam_appid, options, cancel, payload, &budget);
     if (!source) {
-      if (!pack_cancelled(cancel) && options.categories.count(row.folder))
-        throw std::runtime_error("Selected mod has no exportable source: " + row.folder);
+      if (pack_cancelled(cancel))
+        break;
+      const auto message = row.folder + (meta.source_type() == "direct"
+                                             ? ": unsafe or invalid direct URL"
+                                             : ": mod could not be resolved or bundled");
+      if (options.categories.count(row.folder))
+        throw std::runtime_error(message);
+      warn(options, "Omitted " + message);
       continue;
     }
     const auto policy = options.update_policies.find(row.folder);
@@ -1080,7 +1113,7 @@ bool is_setup_executable(const std::string &relative_path) {
 
 static std::vector<ExecutableEntry>
 executables_from_folders(const InstanceSnapshot &snapshot, const ExportedFolders &exported,
-                         const PackOptions &options) {
+                         const std::filesystem::path &mods_dir, const PackOptions &options) {
   auto slugs = slug_all(snapshot.mod_entries);
 
   std::vector<ExecutableEntry> out;
@@ -1096,27 +1129,46 @@ executables_from_folders(const InstanceSnapshot &snapshot, const ExportedFolders
     if (exec.mod.empty())
       continue;  // game-root exe: no source mod
     auto it = slugs.find(exec.mod);
-    if (it == slugs.end() || !exported.count(exec.mod))
+    if (it == slugs.end() || !exported.count(exec.mod)) {
+      warn(options, exec.mod + ": omitted executable because its mod is not exported");
       continue;
+    }
 
+    auto portable = [&](std::string value) {
+      std::replace(value.begin(), value.end(), '\\', '/');
+      auto path = native_path(value);
+      if (path.is_absolute() && !mods_dir.empty())
+        path = path.lexically_relative(mods_dir / native_path(exec.mod));
+      path = path.lexically_normal();
+      if (!path.empty() && !path.has_filename())
+        path = path.parent_path();
+      const auto rel = utf8_path(path);
+      return valid_archive_path(rel) ? rel : std::string{};
+    };
     ExecutableEntry e;
-    std::string base = utf8_path(native_path(exec.path).stem());
-    e.id             = unique_slug(!exec.title.empty() ? exec.title : base, used);
-    e.source_mod_id  = it->second;
-    e.relative_path  = exec.path;
-    {
-      std::istringstream ss(exec.args);
-      std::string tok;
-      while (ss >> tok)
-        e.arguments.push_back(tok);  // ponytail: no quote handling
+    e.relative_path = portable(exec.path);
+    if (e.relative_path.empty()) {
+      warn(options, exec.mod + ": omitted executable outside the mod folder");
+      continue;
     }
-    for (const auto &kv : exec.env) {
-      auto eq = kv.find('=');
-      if (eq == std::string::npos || eq == 0)
-        continue;
-      e.env_vars[kv.substr(0, eq)] = kv.substr(eq + 1);
+    const auto base = utf8_path(native_path(e.relative_path).stem());
+    e.id = unique_slug(!exec.title.empty() ? exec.title : base, used);
+    e.source_mod_id = it->second;
+    e.arguments = split_launch_arguments(exec.args);
+    if (auto selection = options.selected_env.find(index);
+        selection != options.selected_env.end()) {
+      for (size_t i = 0; i < exec.env.size(); ++i) {
+        if (!selection->second.count(i))
+          continue;
+        const auto &kv = exec.env[i];
+        const auto eq = kv.find('=');
+        if (eq != std::string::npos && eq != 0)
+          e.env_vars[kv.substr(0, eq)] = kv.substr(eq + 1);
+      }
     }
-    e.working_dir = exec.cwd;
+    e.working_dir = portable(exec.cwd);
+    if (!exec.cwd.empty() && e.working_dir.empty())
+      warn(options, exec.mod + ": omitted nonportable working directory");
     e.role = options.setup_executables.count(index) ? "setup" : "launcher";
     e.auto_run               = e.role == "setup";
     e.rerun_on_modset_change = e.role == "setup";
@@ -1138,16 +1190,18 @@ std::vector<ExecutableEntry> build_executables(const InstanceSnapshot &snapshot,
                                                const PackCancel *cancel) {
   return executables_from_folders(
       snapshot, resolve_folders(snapshot, mods_dir, options, PackStage::Executables, cancel),
-      options);
+      mods_dir, options);
 }
 
 // ---------------------------------------------------------------------------
 // build_ini_entries
 // ---------------------------------------------------------------------------
 
-std::vector<IniEntry> build_ini_entries(const std::filesystem::path &mods_dir,
-                                        const std::vector<ModEntry> &mods,
-                                        const PackCancel *cancel) {
+static std::vector<IniEntry> collect_ini_entries(const std::filesystem::path &mods_dir,
+                                                 const std::vector<ModEntry> &mods,
+                                                 const PackCancel *cancel,
+                                                 const PackOptions *options) {
+  std::unordered_set<std::string> used;
   if (mods_dir.empty())
     return {};
 
@@ -1175,17 +1229,30 @@ std::vector<IniEntry> build_ini_entries(const std::filesystem::path &mods_dir,
     for (const auto &rel : scan_files(mod_root)) {
       if (is_manager_metadata(rel))
         continue;
-      if (lower(utf8_path(native_path(rel).extension())) != ".ini")
+      if (!archive_path_key(rel).ends_with(".ini"))
         continue;
+      const auto key = mod.name + "/" + rel;
       std::string text;
-      if (!read_file(mod_root / native_path(rel), text))
-        throw std::runtime_error("Cannot read INI: " + rel);
+      if (!read_file(mod_root / native_path(rel), text)) {
+        if (options)
+          warn(*options, key + ": cannot read portable INI");
+        throw std::runtime_error("Cannot read INI: " + key);
+      }
       // Round-trip through the one INI grammar: the tweak content is re-emitted
       // canonical, so what import parses back is what export validated.
       std::string error;
       const auto edits = modpack::parse_ini_content(text, &error);
-      if (!edits || edits->empty())
+      if (!edits || edits->empty()) {
+        if (options)
+          warn(*options, key + ": " + (edits ? "no INI settings" : error));
         continue;
+      }
+      if (options) {
+        if (options->report)
+          options->report->ini_candidates.push_back(key);
+        if (!options->selected_ini.count(key))
+          continue;
+      }
       std::string canonical;
       std::string section;
       for (const auto &edit : *edits) {
@@ -1195,8 +1262,8 @@ std::vector<IniEntry> build_ini_entries(const std::filesystem::path &mods_dir,
         }
         canonical += edit.key + "=" + edit.value + "\n";
       }
-      std::string id =
-          mod.id + "-" + mod_slug(utf8_path(native_path(rel).stem()));
+      const auto stem = utf8_path(native_path(rel).replace_extension());
+      auto id = unique_slug(mod.id + "-" + stem, used);
       by_target[lower(rel)].push_back(Pending{std::move(id),
                                               mod.name + " settings (" + rel + ")",
                                               std::move(canonical), mod.id});
@@ -1213,7 +1280,7 @@ std::vector<IniEntry> build_ini_entries(const std::filesystem::path &mods_dir,
       t.id                = tweak.tweak_id;
       t.name              = tweak.name;
       t.status            = "recommended";  // the user's pick, not pack-critical
-      t.enabled           = true;
+      t.enabled           = false;
       t.content           = std::move(tweak.content);
       t.source_mod_id     = tweak.source_mod_id;
       t.has_source_mod_id = true;
@@ -1224,6 +1291,12 @@ std::vector<IniEntry> build_ini_entries(const std::filesystem::path &mods_dir,
   return out;
 }
 
+std::vector<IniEntry> build_ini_entries(const std::filesystem::path &mods_dir,
+                                        const std::vector<ModEntry> &mods,
+                                        const PackCancel *cancel) {
+  return collect_ini_entries(mods_dir, mods, cancel, nullptr);
+}
+
 // ---------------------------------------------------------------------------
 // build_patches
 // ---------------------------------------------------------------------------
@@ -1231,11 +1304,10 @@ std::vector<IniEntry> build_ini_entries(const std::filesystem::path &mods_dir,
 // A pack should not carry a base64 diff of a game-sized asset.
 static constexpr int64_t kMaxPatchFileBytes = 8 * 1024 * 1024;
 
-std::vector<PatchEntry> build_patches(const InstanceSnapshot &snapshot,
-                                      const std::filesystem::path &mods_dir,
-                                      const std::vector<ModEntry> &mods,
-                                      const PackCancel *cancel,
-                                      std::optional<bool> conflict_reversed) {
+static std::vector<PatchEntry> collect_patches(
+    const InstanceSnapshot &snapshot, const std::filesystem::path &mods_dir,
+    const std::vector<ModEntry> &mods, const PackCancel *cancel,
+    std::optional<bool> conflict_reversed, const PackOptions *options) {
   if (!conflict_reversed.has_value() || mods_dir.empty() || mods.size() < 2)
     return {};
 
@@ -1301,6 +1373,16 @@ std::vector<PatchEntry> build_patches(const InstanceSnapshot &snapshot,
     if (pack_cancelled(cancel))
       return {};
     report_step(cancel, rel);
+    // A reversible diff can disclose either input. Check every possible
+    // replacement before reading any bytes, including for a bundled winner.
+    if (archive_path_key(rel).ends_with(".ini") &&
+        std::any_of(owners.begin(), owners.end(), [&](const Owner &owner) {
+          return !options || !options->selected_ini.count(owner.mod->name + "/" + rel);
+        })) {
+      if (options)
+        warn(*options, rel + ": omitted INI patch because not all sources were selected");
+      continue;
+    }
     // An unset priority or tied winner cannot identify a reliable base.
     if (std::any_of(owners.begin(), owners.end(), [](const Owner &o) {
           return o.pos < 0;
@@ -1342,6 +1424,13 @@ std::vector<PatchEntry> build_patches(const InstanceSnapshot &snapshot,
                        reinterpret_cast<const uint8_t *>(replacement.data()),
                        replacement.size(), payload, error))
       continue;
+    std::vector<uint8_t> restored;
+    if (!bsdiff_apply(reinterpret_cast<const uint8_t *>(base.data()), base.size(),
+                      payload.data(), payload.size(), restored, error) ||
+        restored.size() != replacement.size() ||
+        !std::equal(restored.begin(), restored.end(),
+                    reinterpret_cast<const uint8_t *>(replacement.data())))
+      continue;
     PatchEntry p;
     p.mod_id           = winner.mod->id;
     p.target_path      = rel;
@@ -1366,6 +1455,14 @@ std::vector<PatchEntry> build_patches(const InstanceSnapshot &snapshot,
     }
   }
   return out;
+}
+
+std::vector<PatchEntry> build_patches(const InstanceSnapshot &snapshot,
+                                      const std::filesystem::path &mods_dir,
+                                      const std::vector<ModEntry> &mods,
+                                      const PackCancel *cancel,
+                                      std::optional<bool> conflict_reversed) {
+  return collect_patches(snapshot, mods_dir, mods, cancel, conflict_reversed, nullptr);
 }
 
 // ---------------------------------------------------------------------------
@@ -1429,7 +1526,8 @@ nlohmann::json serialize_mod_source(const ModSource &source) {
             j["version"] = *s.version;
           j["updatePolicy"] = s.update_policy;
         } else if constexpr (std::is_same_v<T, ModSourceDirect>) {
-          j["url"] = s.url;
+          if (public_direct_url(s.url))
+            j["url"] = s.url;
           if (s.version)
             j["version"] = *s.version;
           if (s.file_name)
@@ -1645,6 +1743,8 @@ nlohmann::json serialize_manifest(const Manifest &m) {
 static Gmmpack assemble_pack(const InstanceSnapshot &snapshot,
                       const std::filesystem::path &mods_dir, const PackOptions &options,
                       const PackCancel *cancel, bool retain_payload) {
+  if (options.report)
+    *options.report = {};
   validate_layout(snapshot);
   Gmmpack pack;
   pack.manifest = build_manifest(snapshot, options);
@@ -1660,10 +1760,10 @@ static Gmmpack assemble_pack(const InstanceSnapshot &snapshot,
       exported.insert(mod.name);
   }
   report_stage(cancel, PackStage::Executables, 0);
-  pack.executables = executables_from_folders(snapshot, exported, options);
-  pack.ini_edits   = build_ini_entries(mods_dir, pack.mods, cancel);
-  pack.patches     = build_patches(snapshot, mods_dir, pack.mods, cancel,
-                                   options.conflict_reversed);
+  pack.executables = executables_from_folders(snapshot, exported, mods_dir, options);
+  pack.ini_edits   = collect_ini_entries(mods_dir, pack.mods, cancel, &options);
+  pack.patches     = collect_patches(snapshot, mods_dir, pack.mods, cancel,
+                                     options.conflict_reversed, &options);
   report_stage(cancel, PackStage::Tree, 0);
   pack.tree = tree_from_folders(snapshot, exported);
   // Rules need both sides built: an executable needs its source mod on disk
@@ -1733,7 +1833,11 @@ PackResult create_gmmpack(const InstanceSnapshot &snapshot,
   const auto schemas = load_schema_set(options.schema_dir);
   if (schemas.size() != 6)
     throw std::runtime_error("Incomplete export schema set");
-  auto pack = assemble_pack(snapshot, mods_dir, options, cancel, false);
+  PackOptions build_options = options;
+  if (!build_options.report)
+    build_options.report = std::make_shared<PackReport>();
+  auto pack = assemble_pack(snapshot, mods_dir, build_options, cancel, false);
+  result.warnings = build_options.report->warnings;
   if (pack_cancelled(cancel))
     throw std::runtime_error("Export cancelled");
 

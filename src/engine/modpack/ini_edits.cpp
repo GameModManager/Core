@@ -80,9 +80,14 @@ namespace {
       line.kind = IniLine::Kind::Blank;
     } else if (t[0] == ';' || t[0] == '#') {
       line.kind = IniLine::Kind::Comment;
-    } else if (t.front() == '[' && t.back() == ']') {
-      line.kind         = IniLine::Kind::Section;
-      line.section_name = trim(t.substr(1, t.size() - 2));
+    } else if (const auto close = t.find(']');
+               t.front() == '[' && close != std::string::npos) {
+      const auto tail = trim(t.substr(close + 1));
+      if (!tail.empty() && tail.front() != ';' && tail.front() != '#')
+        return line;
+      line.section_name = trim(t.substr(1, close - 1));
+      if (!line.section_name.empty())
+        line.kind = IniLine::Kind::Section;
     } else if (const size_t eq = raw.find('='); eq != std::string::npos) {
       line.kind       = IniLine::Kind::Key;
       line.eq_pos     = eq;
@@ -180,12 +185,12 @@ namespace {
     return out;
   }
 
-  // First key line in section (both case-insensitive), or npos.
+  // Apply and retract use the same last-wins rule as the parser.
   size_t find_key(const IniDoc &doc, const std::string &section,
                   const std::string &key) {
     const std::string want_s = norm_token(section);
     const std::string want_k = norm_token(key);
-    for (size_t i = 0; i < doc.lines.size(); ++i) {
+    for (size_t i = doc.lines.size(); i-- > 0;) {
       const auto &line = doc.lines[i];
       if (line.kind != DocLine::Kind::Key)
         continue;
@@ -226,18 +231,15 @@ namespace {
     const std::string want = norm_token(section);
     size_t header          = std::string::npos;
     size_t insert_at       = doc.lines.size();
-    for (size_t i = 0; i < doc.lines.size(); ++i) {
+    for (size_t i = doc.lines.size(); i-- > 0;) {
       if (doc.lines[i].kind != DocLine::Kind::Section)
         continue;
-      const std::string t    = doc.lines[i].text;
-      const std::string name = trim(t.substr(1, t.size() - 2));
-      if (norm_token(name) == want) {
-        header    = i;
-        insert_at = i + 1;  // last matching section wins
-      } else if (header != std::string::npos) {
-        insert_at = i;  // next section after the last match
+      const auto parsed = classify_ini_line(doc.lines[i].text);
+      if (norm_token(parsed.section_name) == want) {
+        header = i;
         break;
       }
+      insert_at = i;
     }
     DocLine line;
     line.kind    = DocLine::Kind::Key;
@@ -294,6 +296,14 @@ namespace {
   }
 
 }  // namespace
+
+std::string normalize_ini_target(const std::string &target) {
+  return norm_path(target);
+}
+
+std::string ini_tweak_key(const std::string &target, const std::string &id) {
+  return norm_path(target) + "::" + id;
+}
 
 std::optional<std::vector<IniEdit>>
 parse_ini_content(const std::string &content, std::string *error,

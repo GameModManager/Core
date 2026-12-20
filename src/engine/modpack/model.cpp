@@ -1,6 +1,8 @@
 #include "engine/modpack/model.h"
 
 #include <algorithm>
+#include <charconv>
+#include <map>
 
 namespace engine::modpack {
 
@@ -30,94 +32,71 @@ parse_patch_filename(const std::string &path) {
   if (filename.empty())
     return std::nullopt;
 
-  // Check for trailing -<N> sequence suffix
-  auto dash_pos = filename.rfind('-');
-  if (dash_pos != std::string::npos && dash_pos > 0) {
-    std::string num_str = filename.substr(dash_pos + 1);
-    if (!num_str.empty()) {
-      // Verify all digits
-      bool all_digits = true;
-      for (char c : num_str) {
-        if (c < '0' || c > '9') {
-          all_digits = false;
-          break;
-        }
-      }
-      if (all_digits && !num_str.empty()) {
-        int seq = std::stoi(num_str);
-        if (seq >= 1) {
-          return std::make_pair(filename.substr(0, dash_pos), seq);
-        }
+  const auto dash = filename.rfind('-');
+  if (dash != std::string::npos && dash + 1 < filename.size() &&
+      filename.find_first_not_of("0123456789", dash + 1) == std::string::npos) {
+    int seq = 0;
+    const auto *end = filename.data() + filename.size();
+    const auto parsed = std::from_chars(filename.data() + dash + 1, end, seq);
+    if (dash == 0 || parsed.ec != std::errc{} || seq < 1)
+      return std::nullopt;
+    return std::make_pair(filename.substr(0, dash), seq);
+  }
+  return std::make_pair(filename, 0);
+}
+
+namespace {
+using PatchGroups = std::map<std::string, std::vector<const PatchEntry *>>;
+
+Diagnostics group_patch_steps(const std::vector<PatchEntry> &patches,
+                              PatchGroups &groups) {
+  Diagnostics diag;
+  for (const auto &patch : patches)
+    groups[patch.mod_id].push_back(&patch);
+
+  for (auto &[mod_id, steps] : groups) {
+    std::sort(steps.begin(), steps.end(), [](const auto *a, const auto *b) {
+      return a->sequence < b->sequence;
+    });
+    if (!steps.front()->sequence) {
+      if (steps.size() > 1)
+        diag.push_back({Diagnostic::Severity::Error, "patches/" + mod_id,
+                        "multiple patches require a sequence on every entry"});
+      continue;
+    }
+    for (size_t i = 0; i < steps.size(); ++i) {
+      if (*steps[i]->sequence != static_cast<int>(i + 1)) {
+        diag.push_back({Diagnostic::Severity::Error, "patches/" + mod_id,
+                        "non-contiguous sequence: expected " + std::to_string(i + 1) +
+                            ", got " + std::to_string(*steps[i]->sequence)});
+        break;
       }
     }
   }
+  return diag;
+}
+}  // namespace
 
-  // No valid sequence suffix - single patch
-  return std::make_pair(filename, 0);
+Diagnostics validate_patch_sequences(const std::vector<PatchEntry> &patches) {
+  PatchGroups groups;
+  return group_patch_steps(patches, groups);
 }
 
 std::pair<std::vector<PatchChain>, Diagnostics>
 build_patch_chains(const std::vector<PatchEntry> &patches) {
+  PatchGroups groups;
+  auto diag = group_patch_steps(patches, groups);
+  if (!diag.empty())
+    return {{}, std::move(diag)};
+
   std::vector<PatchChain> chains;
-  Diagnostics diag;
-
-  // Group by mod_id
-  std::unordered_map<std::string, std::vector<const PatchEntry *>> groups;
-  for (const auto &p : patches) {
-    groups[p.mod_id].push_back(&p);
-  }
-
-  for (auto &[mod_id, entries] : groups) {
-    // Separate sequenced from non-sequenced
-    std::vector<PatchEntry> chained;
-    std::vector<PatchEntry> unsequenced;
-    for (const auto *pe : entries) {
-      if (pe->sequence) {
-        chained.push_back(*pe);
-      } else {
-        unsequenced.push_back(*pe);
-      }
-    }
-
-    // Sort chained patches by sequence ascending
-    std::sort(chained.begin(), chained.end(),
-              [](const PatchEntry &a, const PatchEntry &b) {
-                return a.sequence.value_or(0) < b.sequence.value_or(0);
-              });
-
-    // A mod has either one single patch or a chain, never both
-    if (!chained.empty() && !unsequenced.empty()) {
-      diag.push_back({Diagnostic::Severity::Error, "patches/" + mod_id,
-                      "mod has both a single patch and chained patches"});
-    }
-
-    // Validate contiguity for chained patches
-    for (size_t i = 0; i < chained.size(); ++i) {
-      int expected = static_cast<int>(i + 1);
-      if (chained[i].sequence.value_or(0) != expected) {
-        diag.push_back({Diagnostic::Severity::Error, "patches/" + mod_id,
-                        "non-contiguous sequence: expected " +
-                            std::to_string(expected) + ", got " +
-                            std::to_string(chained[i].sequence.value_or(0))});
-      }
-    }
-
-    // Build chain: unsequenced first (single patches), then sorted chained
-    PatchChain chain;
+  for (const auto &[mod_id, steps] : groups) {
+    auto &chain = chains.emplace_back();
     chain.mod_id = mod_id;
-    for (auto &p : unsequenced)
-      chain.patches.push_back(std::move(p));
-    for (auto &p : chained)
-      chain.patches.push_back(std::move(p));
-
-    chains.push_back(std::move(chain));
+    chain.patches.reserve(steps.size());
+    for (const auto *step : steps)
+      chain.patches.push_back(*step);
   }
-
-  // Sort chains by mod_id for deterministic output
-  std::sort(chains.begin(), chains.end(), [](const PatchChain &a, const PatchChain &b) {
-    return a.mod_id < b.mod_id;
-  });
-
   return {std::move(chains), std::move(diag)};
 }
 
