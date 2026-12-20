@@ -370,6 +370,7 @@ Application::Application(int &argc, char **argv)
   // Ensure data directories exist
   std::error_code ec;
   fs::create_directories(fs::path(data_dir()), ec);
+  fs::create_directories(engine::application_data_dir(), ec);
   fs::create_directories(engine::default_instances_dir(), ec);
 
   // Load plugins - needed for both headless and GUI modes. The disabled
@@ -464,7 +465,7 @@ int Application::run() {
   registry.register_provider(std::make_unique<engine::Source::LoversLab::Provider>());
   registry.register_provider(std::make_unique<engine::Source::ModPub::Provider>());
   registry.register_provider(std::make_unique<engine::Source::Steam::Provider>(
-      data_dir() + "/workshop_cache.db",
+      (engine::application_data_dir() / "workshop_cache.db").string(),
       Settings::instance().workshop_rate_limit_per_hour()));
   engine::update::ModUpdateDbClient::instance().configure_games(
       plugin_loader_->knowledge());

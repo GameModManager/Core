@@ -6,105 +6,99 @@
 #include <cctype>
 #include <cstdlib>
 #include <fstream>
+#include <limits>
 
 namespace engine {
 
-namespace {
-
-  // All-occurrence literal replace; std::string has no replace_all.
-  void replace_all(std::string &s, const std::string &from, const std::string &to) {
-    if (from.empty())
-      return;
-    for (size_t pos = s.find(from); pos != std::string::npos;
-         pos        = s.find(from, pos + to.size()))
-      s.replace(pos, from.size(), to);
-  }
-
-  // Expands `$NAME` and `%NAME%` environment-variable tokens in one
-  // left-to-right pass. A name that is not set in the environment is copied
-  // through verbatim: substituting nothing for it would silently relocate
-  // the folder - a bare `$UNSET/mods` would collapse to `/mods`, and a
-  // relative leftover anchors at the instance root, so an unknown variable
-  // must stay visible rather than vanish.
-  std::string expand_env_tokens(const std::string &s) {
-    std::string out;
-    out.reserve(s.size());
-    for (size_t i = 0; i < s.size();) {
-      if (s[i] == '%') {
-        const size_t end = s.find('%', i + 1);
-        if (end != std::string::npos) {
-          const std::string name = s.substr(i + 1, end - i - 1);
-          if (const char *v = std::getenv(name.c_str())) {
-            out += v;
-          } else {
-            out += s.substr(i, end - i + 1);
-          }
-          i = end + 1;
-          continue;
-        }
-      } else if (s[i] == '$') {
-        // `$NAME` runs to the first character that cannot be part of a name;
-        // a bare `$` is an ordinary path character and is left alone.
-        size_t stop = i + 1;
-        while (
-            stop < s.size() &&
-            (std::isalnum(static_cast<unsigned char>(s[stop])) != 0 || s[stop] == '_'))
-          ++stop;
-        if (stop > i + 1) {
-          const std::string name = s.substr(i + 1, stop - i - 1);
-          if (const char *v = std::getenv(name.c_str())) {
-            out += v;
-          } else {
-            out.append(s, i, stop - i);
-          }
-          i = stop;
-          continue;
-        }
-      }
-      out += s[i];
-      ++i;
-    }
-    return out;
-  }
-
-}  // namespace
-
-std::filesystem::path expand_instance_path(const std::filesystem::path &path,
-                                           const std::filesystem::path &base) {
+static std::filesystem::path expand_path(const std::filesystem::path &path,
+                                         const std::filesystem::path &base,
+                                         bool strict) {
   if (path.empty())
     return {};
 
-  std::string s = path.string();
-
-  // The base directory, under both spellings: the one the Paths tab
-  // advertises and MO2's %BASE_DIR%. Substituted only when there is a base
-  // to substitute - with an empty base the token would otherwise expand to
-  // nothing and leave a root-level "/mods".
-  if (!base.empty()) {
-    replace_all(s, "$BASE_DIRECTORY", base.string());
-    replace_all(s, "%BASE_DIR%", base.string());
+  const std::string s = path.string();
+  if (strict && s.find('\0') != std::string::npos)
+    return {};
+  std::string out;
+  out.reserve(s.size());
+  size_t i = 0;
+  if (s.front() == '~' &&
+      (s.size() == 1 || s[1] == '/' || s[1] == std::filesystem::path::preferred_separator)) {
+    const auto home = home_dir_or_empty();
+    if (!home.is_absolute() && strict)
+      return {};
+    out = home.is_absolute() ? home.string() : "~";
+    ++i;
   }
 
-  // A leading ~ is the home directory, matching the spelling the game
-  // knowledge loader already accepts for a "game_mods_dir" declaration.
-  if (s.size() > 1 && s.front() == '~' && s[1] == '/')
-    s = safe_home_dir().string() + s.substr(1);
+  // Scan only the original spelling, even if a replacement contains tokens.
+  bool starts_with_base = false;
+  while (i < s.size()) {
+    const bool percent = s[i] == '%';
+    if (!percent && s[i] != '$') {
+      out += s[i++];
+      continue;
+    }
 
-  s = expand_env_tokens(s);
+    const bool braced = !percent && i + 1 < s.size() && s[i + 1] == '{';
+    const size_t start = i + (braced ? 2 : 1);
+    size_t end = start;
+    if (end < s.size() &&
+        (std::isalpha(static_cast<unsigned char>(s[end])) || s[end] == '_')) {
+      do {
+        ++end;
+      } while (end < s.size() &&
+               (std::isalnum(static_cast<unsigned char>(s[end])) || s[end] == '_'));
+    }
+    // A standalone dollar or a percentage such as "100% complete" is literal.
+    if (end == start || (percent && (end == s.size() || s[end] != '%')) ||
+        (braced && (end == s.size() || s[end] != '}'))) {
+      out += s[i++];
+      continue;
+    }
 
-  // A relative result is anchored at the instance root so it resolves to
-  // the same directory no matter what the process working directory is.
-  std::filesystem::path resolved(s);
-  if (resolved.is_relative())
+    const auto name    = s.substr(start, end - start);
+    const size_t stop  = end + (percent || braced ? 1 : 0);
+    const bool is_base = name == (percent ? "BASE_DIR" : "BASE_DIRECTORY");
+    const char *value  = is_base ? nullptr : std::getenv(name.c_str());
+    if (is_base && !base.empty()) {
+      starts_with_base = starts_with_base || i == 0;
+      out += base.string();
+    } else if (value && *value) {
+      out += value;
+    } else if (strict) {
+      return {};
+    } else {
+      out.append(s, i, stop - i);
+    }
+    i = stop;
+  }
+
+  std::filesystem::path resolved(out);
+  if (resolved.is_relative() && !starts_with_base)
     resolved = base / resolved;
-  const std::string normalized = resolved.lexically_normal().string();
-  // lexically_normal keeps a trailing separator; a directory must compare
-  // equal to the same directory spelled without one, or a plain string
-  // comparison against a resolved path (the self-referential deploy guard,
-  // for one) would miss.
-  if (normalized.size() > 1 && normalized.back() == '/')
-    return std::filesystem::path(normalized.substr(0, normalized.size() - 1));
-  return std::filesystem::path(normalized);
+
+  // Only fold dir/.. when dir is known to be a real directory. A symlink
+  // changes which parent the filesystem visits, and may not exist yet.
+  auto normalized = resolved.root_path();
+  for (const auto &part : resolved.relative_path()) {
+    if (part.empty() || part == ".")
+      continue;
+    if (part == ".." && normalized.has_filename() && normalized.filename() != "..") {
+      std::error_code ec;
+      if (std::filesystem::is_directory(std::filesystem::symlink_status(normalized, ec))) {
+        normalized = normalized.parent_path();
+        continue;
+      }
+    }
+    normalized /= part;
+  }
+  return normalized.empty() ? std::filesystem::path(".") : normalized;
+}
+
+std::filesystem::path expand_instance_path(const std::filesystem::path &path,
+                                           const std::filesystem::path &base) {
+  return expand_path(path, base, false);
 }
 
 Instance Instance::portable(const std::filesystem::path &root) {
@@ -117,8 +111,9 @@ Instance Instance::portable(const std::filesystem::path &root) {
 Instance Instance::installed(const std::string &name,
                              const std::filesystem::path &instances_root) {
   Instance inst;
-  inst.info_.root     = instances_root / name;
-  inst.info_.portable = false;
+  inst.info_.root        = instances_root / name;
+  inst.info_.portable_default = false;
+  inst.info_.portable    = false;
   return inst;
 }
 
@@ -129,6 +124,25 @@ Instance Instance::from_root(const std::filesystem::path &root) {
 }
 
 std::filesystem::path Instance::path_for(InstanceKind kind) const {
+  return resolve_path(kind, false);
+}
+
+std::optional<Instance::Paths> Instance::resolved_paths() const {
+  if (info_.root.empty() || info_.root.native().find(std::filesystem::path::value_type{}) !=
+                                std::filesystem::path::string_type::npos)
+    return std::nullopt;
+  Paths paths{resolve_path(InstanceKind::Mods, true),
+              resolve_path(InstanceKind::Downloads, true),
+              resolve_path(InstanceKind::Cache, true),
+              resolve_path(InstanceKind::Profiles, true),
+              resolve_path(InstanceKind::Overwrite, true)};
+  if (paths.mods.empty() || paths.downloads.empty() || paths.cache.empty() ||
+      paths.profiles.empty() || paths.overwrite.empty())
+    return std::nullopt;
+  return paths;
+}
+
+std::filesystem::path Instance::resolve_path(InstanceKind kind, bool strict) const {
   // A configured override may carry a path variable ($BASE_DIRECTORY,
   // %BASE_DIR%, $HOME, ...). Resolve it against the instance root here so
   // every consumer - and the plugin ABI - sees the same concrete directory
@@ -136,10 +150,10 @@ std::filesystem::path Instance::path_for(InstanceKind kind) const {
   // override keeps following a relocation. An empty override keeps the
   // default under the root. Overrides may point anywhere; a directory
   // outside the instance is a valid configuration.
-  const auto configured = [this](const std::filesystem::path &override_value,
-                                 const char *leaf) {
+  const auto configured = [this, strict](const std::filesystem::path &override_value,
+                                         const char *leaf) {
     return override_value.empty() ? info_.root / leaf
-                                  : expand_instance_path(override_value, info_.root);
+                                  : expand_path(override_value, info_.root, strict);
   };
 
   switch (kind) {
@@ -150,9 +164,12 @@ std::filesystem::path Instance::path_for(InstanceKind kind) const {
   case InstanceKind::Cache:
     return configured(info_.cache_dir, "cache");
   case InstanceKind::CacheArchives:
-    return configured(info_.cache_dir, "cache") / "archives";
-  case InstanceKind::CacheThumbnails:
-    return configured(info_.cache_dir, "cache") / "thumbnails";
+  case InstanceKind::CacheThumbnails: {
+    const auto cache = configured(info_.cache_dir, "cache");
+    if (cache.empty())
+      return {};
+    return cache / (kind == InstanceKind::CacheArchives ? "archives" : "thumbnails");
+  }
   case InstanceKind::Profiles:
     return configured(info_.profiles_dir, "profiles");
   case InstanceKind::Overwrite:
@@ -213,19 +230,17 @@ std::filesystem::path Instance::toml_path() const {
 }
 
 bool Instance::create_directories() const {
-  std::error_code ec;
-  std::filesystem::create_directories(info_.root, ec);
-  if (ec)
+  // Validate all overrides before creating even the instance root.
+  const auto paths = resolved_paths();
+  if (!paths)
     return false;
-
-  const InstanceKind dirs[] = {
-      InstanceKind::Mods,          InstanceKind::Overwrite,
-      InstanceKind::Profiles,      InstanceKind::Downloads,
-      InstanceKind::CacheArchives, InstanceKind::CacheThumbnails,
-      InstanceKind::Plugins,       InstanceKind::Config,
-  };
-  for (auto kind : dirs) {
-    std::filesystem::create_directories(path_for(kind), ec);
+  const std::filesystem::path dirs[] = {
+      info_.root, paths->mods, paths->overwrite, paths->profiles, paths->downloads,
+      paths->cache / "archives", paths->cache / "thumbnails",
+      path_for(InstanceKind::Plugins), path_for(InstanceKind::Config)};
+  std::error_code ec;
+  for (const auto &dir : dirs) {
+    std::filesystem::create_directories(dir, ec);
     if (ec)
       return false;
   }
@@ -374,6 +389,13 @@ bool Instance::read_toml() {
   if (!tbl)
     return false;
 
+  // Missing keys revert to the same defaults as a first load.
+  Info fresh;
+  fresh.root = info_.root;
+  fresh.portable_default = info_.portable_default;
+  fresh.portable = fresh.portable_default;
+  info_ = std::move(fresh);
+
   if (auto v = (*tbl)["game_id"].value<std::string>()) {
     info_.game_id = *v;
   }
@@ -408,7 +430,6 @@ bool Instance::read_toml() {
     info_.proton_runner = *v;
   }
   if (const toml::array *env = (*tbl)["environment"].as_array()) {
-    info_.environment.clear();
     for (const auto &node : *env) {
       if (auto v = node.value<std::string>())
         info_.environment.push_back(*v);
@@ -426,8 +447,10 @@ bool Instance::read_toml() {
   if (auto v = (*tbl)["modpack_id"].value<std::string>()) {
     info_.modpack_id = *v;
   }
-  if (auto v = (*tbl)["modpack_revision"].value<int64_t>()) {
-    info_.modpack_revision = *v;
+  // The next export increments the revision and stores it in an int.
+  if (auto v = (*tbl)["modpack_revision"].as_integer();
+      v && v->get() >= 0 && v->get() < std::numeric_limits<int>::max()) {
+    info_.modpack_revision = v->get();
   }
   if (auto v = (*tbl)["last_tab"].value<std::string>()) {
     info_.last_tab = *v;
@@ -472,8 +495,9 @@ bool Instance::read_toml() {
   if (auto v = (*tbl)["portable"].value<bool>()) {
     info_.portable = *v;
   }
-  if (auto v = (*tbl)["steam_appid"].value<int64_t>()) {
-    info_.steam_appid = static_cast<uint32_t>(*v);
+  if (auto v = (*tbl)["steam_appid"].as_integer();
+      v && v->get() >= 0 && v->get() <= std::numeric_limits<uint32_t>::max()) {
+    info_.steam_appid = static_cast<uint32_t>(v->get());
   }
   return true;
 }
@@ -518,27 +542,43 @@ std::string Instance::to_instance_name(const std::string &display_name) {
   // Trim dots and whitespace at both ends: leading dots would hide the
   // folder on Unix, trailing dots/spaces are illegal on Windows, and
   // trimming is what turns ".", ".." and "..." into "" (degenerate input).
-  const auto is_trim = [](unsigned char c) {
-    return c == '.' || c == ' ' || c == '\t';
-  };
-  while (!result.empty() && is_trim(result.front()))
-    result.erase(result.begin());
-  while (!result.empty() && is_trim(result.back()))
-    result.pop_back();
-  return result;
+  result.erase(0, result.find_first_not_of(". "));
+  if (result.empty())
+    return {};
+  result.erase(result.find_last_not_of(". ") + 1);
+  if (result.size() > 255)
+    return {};
+
+  // Windows reserves device names even with an extension or spaces
+  // immediately before the extension. Keep the display spelling intact.
+  auto stem = result.substr(0, result.find('.'));
+  while (!stem.empty() && stem.back() == ' ')
+    stem.pop_back();
+  for (auto &c : stem)
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  const auto digit = stem.substr(0, 3) == "com" || stem.substr(0, 3) == "lpt"
+                         ? stem.substr(3)
+                         : std::string{};
+  if (stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" ||
+      stem == "conin$" || stem == "conout$" ||
+      (digit.size() == 1 && digit[0] >= '1' && digit[0] <= '9') ||
+      digit == "¹" || digit == "²" || digit == "³")
+    result.insert(0, 1, '_');
+  return result.size() <= 255 ? result : std::string{};
 }
 
 std::filesystem::path
 Instance::resolve_portable_root(const std::filesystem::path &exe_dir) {
   auto toml = exe_dir / "instance.toml";
-  if (std::filesystem::exists(toml)) {
+  std::error_code ec;
+  if (std::filesystem::is_regular_file(toml, ec)) {
     return exe_dir;
   }
   return {};
 }
 
 bool Instance::is_portable(const std::filesystem::path &exe_dir) {
-  return std::filesystem::exists(exe_dir / "instance.toml");
+  return !resolve_portable_root(exe_dir).empty();
 }
 
 }  // namespace engine

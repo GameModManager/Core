@@ -43,6 +43,10 @@ extern char **environ;
 
 namespace engine {
 
+std::filesystem::path application_data_dir() {
+  return safe_home_dir() / ".local/share/GameModManager";
+}
+
 namespace {
 
   std::filesystem::path home_dir() {
@@ -450,6 +454,10 @@ bool atomic_replace(const std::filesystem::path &from,
   std::error_code ec;
   std::filesystem::rename(from, to, ec);
   return !ec;
+}
+
+bool create_private_directory(const std::filesystem::path &path) {
+  return ::mkdir(path.c_str(), 0700) == 0;
 }
 
 std::error_code rename_no_replace(const std::filesystem::path &from,

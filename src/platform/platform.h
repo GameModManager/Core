@@ -286,6 +286,9 @@ enum class ExclusiveWriteResult { Written, Exists, Failed };
 [[nodiscard]] bool atomic_replace(const std::filesystem::path &from,
                                   const std::filesystem::path &to);
 
+// Exclusively create a staging directory with owner-only access from creation.
+[[nodiscard]] bool create_private_directory(const std::filesystem::path &path);
+
 // Atomically rename a file or directory on the same filesystem. An existing
 // destination (even a dangling symlink) blocks the move. On failure, including
 // lack of native support, leave the source in place.
@@ -530,6 +533,10 @@ void unload_shared_library(void *handle) noexcept;
 // reports as "not installed by the installer", which is a visible report rather
 // than a silent wrong answer.
 [[nodiscard]] std::filesystem::path recorded_install_location();
+
+// Shared by instance storage and the Workshop cache, including headless startup.
+// Keeps existing installations in place without migrating files.
+[[nodiscard]] std::filesystem::path application_data_dir();
 
 // Centralized home dir lookup for code paths without a Platform pointer.
 inline std::filesystem::path safe_home_dir() {

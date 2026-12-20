@@ -48,13 +48,43 @@ LinuxPlatform::resolve_env_dir(const char *env_var,
   return fallback;
 }
 
+namespace {
+  std::filesystem::path xdg_application_data_dir() {
+    const char *xdg = std::getenv("XDG_DATA_HOME");
+    if (xdg && std::filesystem::path(xdg).is_absolute())
+      return std::filesystem::path(xdg) / "GameModManager";
+    return safe_home_dir() / ".local/share/GameModManager";
+  }
+}  // namespace
+
+std::filesystem::path application_data_dir() {
+  namespace fs = std::filesystem;
+  const auto preferred = xdg_application_data_dir();
+  const auto legacy    = safe_home_dir() / ".local/share/GameModManager";
+  if (preferred == legacy)
+    return preferred;
+
+  // LOOT or IPC may already have created either directory. Only fall back
+  // for existing application state, and never mix two installations.
+  auto has_state = [](const fs::path &dir, bool on_error) {
+    std::error_code ec;
+    for (const auto *name : {"instances", "instance_roots.txt", "last_instance",
+                             "workshop_cache.db"}) {
+      if (fs::exists(dir / name, ec))
+        return true;
+      if (ec)
+        return on_error;
+    }
+    return false;
+  };
+  // An inaccessible legacy path must not divert sandboxed installs from XDG.
+  if (!has_state(preferred, true) && has_state(legacy, false))
+    return legacy;
+  return preferred;
+}
+
 std::filesystem::path LinuxPlatform::data_dir() const {
-  auto home = std::getenv("HOME");
-  if (!home)
-    return "/tmp/GameModManager";
-  return resolve_env_dir("XDG_DATA_HOME",
-                         std::filesystem::path(home) / ".local" / "share") /
-         "GameModManager";
+  return xdg_application_data_dir();
 }
 
 std::filesystem::path LinuxPlatform::config_dir() const {
@@ -1478,6 +1508,10 @@ bool atomic_replace(const std::filesystem::path &from,
   std::error_code ec;
   std::filesystem::rename(from, to, ec);
   return !ec;
+}
+
+bool create_private_directory(const std::filesystem::path &path) {
+  return ::mkdir(path.c_str(), 0700) == 0;
 }
 
 std::error_code rename_no_replace(const std::filesystem::path &from,
