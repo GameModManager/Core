@@ -101,7 +101,7 @@ QString InstallStepModel::title(InstallStep step) {
   case InstallStep::Install:
     return QStringLiteral("Installing mods");
   case InstallStep::IniEdits:
-    return QStringLiteral("Applying INI edits");
+    return QStringLiteral("INI edits (preview only)");
   case InstallStep::BuildTree:
     return QStringLiteral("Building tree");
   case InstallStep::SetupExes:
@@ -200,6 +200,11 @@ InstallWidget::InstallWidget(QWidget *parent) : QWidget(parent) {
 
 void InstallWidget::build_ui() {
   auto *outer = new QVBoxLayout(this);
+  auto *preview = new QLabel(
+      tr("Install and update preview only. Changes and INI choices are not saved."),
+      this);
+  preview->setWordWrap(true);
+  outer->addWidget(preview);
 
   auto *splitter = new QSplitter(Qt::Horizontal, this);
   outer->addWidget(splitter, 1);
@@ -306,8 +311,15 @@ void InstallWidget::set_pack(const engine::gmmpack::Gmmpack &pack) {
   set_fresh_install();
   // Patch consent: sorted unique patched mod ids.
   std::set<std::string> mods;
-  for (const auto &p : pack.patches) {
-    mods.insert(p.mod_id);
+  const auto errors = engine::modpack::validate_patch_sequences(pack.patches);
+  if (errors.empty()) {
+    for (const auto &p : pack.patches)
+      mods.insert(p.mod_id);
+  } else {
+    set_step_status(InstallStep::PatchConsent, StepStatus::Error);
+    for (const auto &error : errors)
+      add_diagnostic(InstallStep::PatchConsent,
+                     QString::fromStdString(error.path + ": " + error.message));
   }
   patch_mods_.assign(mods.begin(), mods.end());
   rebuild_patch_page();
@@ -317,6 +329,9 @@ void InstallWidget::set_pack(const engine::gmmpack::Gmmpack &pack) {
   files.reserve(pack.ini_edits.size());
   for (const auto &entry : pack.ini_edits) {
     files.push_back(engine::gmmpack::to_edit_file(entry));
+    for (auto &tweak : files.back().tweaks)
+      if (tweak.status == engine::modpack::TweakStatus::Required)
+        tweak.enabled = true;
   }
   const auto merged = engine::modpack::merge_ini_edits(files);
   std::set<std::string> overridden;
@@ -324,13 +339,20 @@ void InstallWidget::set_pack(const engine::gmmpack::Gmmpack &pack) {
     for (const auto &conflict : target.conflicts) {
       for (const auto &id : conflict.overridden_tweak_id) {
         if (!id.empty()) {
-          overridden.insert(id);
+          overridden.insert(engine::modpack::ini_tweak_key(target.target_file, id));
         }
       }
     }
   }
   ini_order_.clear();
   ini_rows_.clear();
+  ini_aliases_.clear();
+  auto *body_layout = qobject_cast<QVBoxLayout *>(ini_body_->layout());
+  while (body_layout->count() > 1) {
+    auto *item = body_layout->takeAt(0);
+    delete item->widget();
+    delete item;
+  }
   // Rebuild grouped by the pack's own entries (first-seen file order).
   struct TweakView {
     std::string id;
@@ -341,20 +363,23 @@ void InstallWidget::set_pack(const engine::gmmpack::Gmmpack &pack) {
     bool conflict;
   };
   std::vector<std::pair<std::string, std::vector<TweakView>>> grouped;
-  for (const auto &entry : pack.ini_edits) {
-    const auto file = engine::gmmpack::to_edit_file(entry);
+  for (const auto &file : files) {
     std::vector<TweakView> views;
     for (const auto &tweak : file.tweaks) {
       const bool required      = tweak.status == engine::modpack::TweakStatus::Required;
       const std::string source = tweak.source_mod_id.value_or("pack author");
-      views.push_back({tweak.id, tweak.name, required, source, tweak.enabled,
-                       overridden.count(tweak.id) > 0});
-      ini_order_.push_back(tweak.id);
+      const auto key = engine::modpack::ini_tweak_key(file.target_file, tweak.id);
+      views.push_back({key, tweak.name, required, source, tweak.enabled,
+                       overridden.count(key) > 0});
+      ini_order_.push_back(key);
+      // A bare ID remains usable only while it names one row.
+      auto [alias, unique] = ini_aliases_.emplace(tweak.id, key);
+      if (!unique)
+        alias->second.clear();
     }
     grouped.emplace_back(file.target_file, std::move(views));
   }
   // Build widgets from the grouped views.
-  auto *body_layout = qobject_cast<QVBoxLayout *>(ini_body_->layout());
   for (const auto &[target_file, views] : grouped) {
     auto *group        = new QGroupBox(QString::fromStdString(target_file), ini_body_);
     auto *group_layout = new QVBoxLayout(group);
@@ -524,8 +549,8 @@ void InstallWidget::rebuild_patch_page() {
   for (const auto &mod : patch_mods_) {
     patch_list_->addItem(QString::fromStdString(mod));
   }
-  allow_button_->setEnabled(true);
-  deny_button_->setEnabled(true);
+  allow_button_->setEnabled(has_patches());
+  deny_button_->setEnabled(has_patches());
 }
 
 void InstallWidget::on_allow_patches() {
@@ -543,7 +568,9 @@ std::vector<std::string> InstallWidget::ini_tweak_ids() const {
 }
 
 bool InstallWidget::ini_tweak_enabled(const std::string &tweak_id) const {
-  const auto it = ini_rows_.find(tweak_id);
+  const auto alias = ini_aliases_.find(tweak_id);
+  const auto it = ini_rows_.find(ini_rows_.contains(tweak_id) || alias == ini_aliases_.end()
+                                     ? tweak_id : alias->second);
   if (it == ini_rows_.end()) {
     return false;
   }
@@ -551,7 +578,9 @@ bool InstallWidget::ini_tweak_enabled(const std::string &tweak_id) const {
 }
 
 void InstallWidget::set_ini_tweak_enabled(const std::string &tweak_id, bool enabled) {
-  const auto it = ini_rows_.find(tweak_id);
+  const auto alias = ini_aliases_.find(tweak_id);
+  const auto it = ini_rows_.find(ini_rows_.contains(tweak_id) || alias == ini_aliases_.end()
+                                     ? tweak_id : alias->second);
   if (it == ini_rows_.end()) {
     return;
   }
@@ -560,7 +589,7 @@ void InstallWidget::set_ini_tweak_enabled(const std::string &tweak_id, bool enab
   }
   const QSignalBlocker blocker(it->second.box);
   it->second.box->setChecked(enabled);
-  emit ini_tweak_toggled(QString::fromStdString(tweak_id), enabled);
+  emit ini_tweak_toggled(QString::fromStdString(it->first), enabled);
 }
 
 // -- choice groups -----------------------------------------------------------------

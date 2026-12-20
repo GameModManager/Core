@@ -23,24 +23,15 @@ set_target_properties(gamemodmanager PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
 )
 
-# 7-Zip is the only dependency built from source here, so it is the only one
-# needing a RUNPATH. Without an explicit value CMake bakes the build-tree
-# directory into the binary, which both leaks the builder's directory layout into
-# the artifact and breaks the binary the moment it leaves that tree. $ORIGIN/lib
-# matches the shipped layout - the binary sits next to the lib/ directory the
-# bundler in .github/workflows/build-linux.yml fills and
-# projects/Packaging/assemble_portable.sh preserves - and keeps the portable
-# distribution relocatable, which a configured install prefix would not.
-# BUILD_WITH_INSTALL_RPATH makes the build-tree binary use that same value, so
-# the build tree is a working copy of what ships and the RUNPATH cannot drift
-# between the two. DT_RUNPATH is searched after LD_LIBRARY_PATH, so the
-# gamemodmanager.sh launcher's LD_LIBRARY_PATH still takes precedence; the
-# RUNPATH is the fallback that makes the bare copied binary load.
-#
-# CMake rewrites $ORIGIN to @loader_path on macOS, where the same target builds
-# 7-Zip from the same shim. Windows resolves 7-Zip from a system install
-# (find_library above) and has no RUNPATH, so it is left alone.
-if(NOT WIN32)
+if(APPLE)
+    # Let CMake add build-tree search paths for Qt and 7-Zip. dyld needs
+    # native paths for installed libraries and app bundle frameworks.
+    set_target_properties(gamemodmanager PROPERTIES
+        INSTALL_RPATH "@loader_path/lib;@loader_path/../Frameworks"
+    )
+elseif(NOT WIN32)
+    # Linux packaging copies the build-tree executable directly. Keep its
+    # RUNPATH relative so it finds 7-Zip in the adjacent lib/ directory.
     set_target_properties(gamemodmanager PROPERTIES
         INSTALL_RPATH "$ORIGIN/lib"
         BUILD_WITH_INSTALL_RPATH ON
@@ -52,11 +43,40 @@ endif()
 # Without this a plugin calling gmm_mod_name()/gmm_instance_game_id() etc.
 # fails to load with "undefined symbol".
 #
-# abi_bridge.cpp is a static-archive member (gmm_engine STATIC) that nothing
-# references at link time, so the linker never pulls it in.  -u forces a
-# symbol out of the archive, which cascades to the whole object file.
+# Force extraction from gmm_engine even if accessors move to separate objects.
 if(APPLE)
     target_link_options(gamemodmanager PRIVATE -Wl,-export_dynamic -Wl,-u,_gmm_instance_game_id)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(gmm_v1_accessors
+        gmm_mod_id gmm_mod_name gmm_mod_version gmm_mod_state gmm_mod_set_state
+        gmm_mod_file_at gmm_mod_file_count
+        gmm_instance_game_id gmm_instance_root gmm_instance_path_for
+        gmm_conflict_add_file gmm_conflict_remove_mod gmm_conflict_winner
+        gmm_profile_add_mod gmm_profile_remove_mod gmm_profile_set_enabled
+        gmm_profile_move_mod gmm_profile_priority_of
+    )
+    target_link_options(gamemodmanager PRIVATE -rdynamic)
+    foreach(accessor IN LISTS gmm_v1_accessors)
+        target_link_options(gamemodmanager PRIVATE "-Wl,-u,${accessor}")
+    endforeach()
+
+    # Archive extraction alone does not guarantee dynamic visibility.
+    file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/check_abi_exports.cmake" CONTENT [=[
+cmake_minimum_required(VERSION 3.22)
+execute_process(COMMAND "@CMAKE_NM@" -D --defined-only -j "${executable}"
+            OUTPUT_VARIABLE exports COMMAND_ERROR_IS_FATAL ANY)
+string(REPLACE "\n" ";" exports "${exports}")
+set(accessors "@gmm_v1_accessors@")
+foreach(accessor IN LISTS accessors)
+    if(NOT accessor IN_LIST exports)
+        message(FATAL_ERROR "Missing dynamic ABI export ${accessor} in ${executable}")
+    endif()
+endforeach()
+]=] @ONLY)
+    add_custom_command(TARGET gamemodmanager POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" "-Dexecutable=$<TARGET_FILE:gamemodmanager>"
+                -P "${CMAKE_CURRENT_BINARY_DIR}/check_abi_exports.cmake"
+        VERBATIM)
 elseif(NOT WIN32)
     target_link_options(gamemodmanager PRIVATE -rdynamic -Wl,-u,gmm_instance_game_id)
 endif()
@@ -131,7 +151,7 @@ endif()
 # LD_PRELOAD intercept libraries - Linux-only, C, built as shared libs
 # ---------------------------------------------------------------------------
 if(UNIX AND NOT APPLE)
-    add_library(gmm_overlay_intercept SHARED engine/deploy/launch/overlay_intercept.c)
+    add_library(gmm_overlay_intercept SHARED platform/linux/overlay_intercept.c)
     target_include_directories(gmm_overlay_intercept PRIVATE ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(gmm_overlay_intercept PRIVATE dl)
     set_target_properties(gmm_overlay_intercept PROPERTIES

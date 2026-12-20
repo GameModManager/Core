@@ -4,6 +4,7 @@
 #include <QString>
 
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -61,6 +62,12 @@ public:
                std::filesystem::path downloads_dir = {},
                std::filesystem::path schema_dir = {}, QWidget *parent = nullptr);
   ~ExportWizard() override;
+  void reject() override;
+
+  void set_conflict_reversed(bool reversed) {
+    conflict_reversed_ = reversed;
+    mark_pack_dirty();
+  }
 
 protected:
   void closeEvent(QCloseEvent *event) override;
@@ -76,6 +83,7 @@ private:
   struct ModRow {
     std::string folder;
     QString source;
+    QString scan_error;
     bool disabled             = false;
     bool resolvable           = true;
     bool included             = true;
@@ -90,7 +98,9 @@ private:
     QString title;
     QString path;
     QString args;
-    bool included = true;
+    bool setup = false;
+    bool included = false;
+    std::unordered_set<size_t> selected_env;
   };
 
   void build_steps();
@@ -132,6 +142,7 @@ private:
   void build_pack();
   void set_pack_busy(bool busy);
   void mark_pack_dirty();
+  void set_mod_included(ModRow &mod, bool included);
   // Timer slot: read the worker's counters and put them on the bars. Polling
   // rather than signalling keeps the engine Qt-free and keeps a bar that is up
   // for half an hour from emitting thousands of queued events.
@@ -152,14 +163,21 @@ private slots:
 
 private:
   engine::InstanceSnapshot snapshot_;
+  QString lineage_key_;
+  QString scan_error_;
+  std::shared_ptr<engine::gmmpack::PackCancel> export_cancel_;
   std::filesystem::path mods_dir_;
   std::filesystem::path downloads_dir_;
   std::filesystem::path schema_dir_;
+  std::optional<bool> conflict_reversed_;
   std::unordered_set<std::string> foreign_mods_;  // unmanaged vanilla masters
   std::vector<StepState> steps_;
   int current_ = 0;
   std::vector<ModRow> mods_;
   std::vector<ExeRow> exes_;
+  std::unordered_set<std::string> selected_ini_;
+  std::shared_ptr<engine::gmmpack::PackReport> pending_report_;
+  engine::gmmpack::PackReport report_;
 
   // Cached pack build, shared by the Tree and Review pages. pack_dirty_ means
   // the cache no longer matches the choices; pack_building_ means a run is in

@@ -1,16 +1,28 @@
 #pragma once
 
+#include <chrono>
+#include <cstdio>
 #include <cstdint>
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
+#include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <vector>
 
 #ifdef _WIN32
 #include <windows.h>
+#elif defined(GMM_POSIX_OUTPUT_IMPLEMENTATION)
+#include <cerrno>
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace engine {
@@ -63,8 +75,8 @@ public:
   // On Linux this searches Steam tools for Proton installations.
   [[nodiscard]] virtual std::filesystem::path find_proton() const { return {}; }
 
-  // Per-game Proton runner selection, respecting Steam's per-game compat
-  // tool override. Falls back to the latest Proton when no override exists.
+  // Steam per-game mapping, then global mapping (ID zero), then automatic
+  // runner preference. Passing zero skips per-game lookup.
   [[nodiscard]] virtual std::filesystem::path
   find_proton_for_game([[maybe_unused]] uint32_t steam_appid) const {
     return find_proton();
@@ -90,6 +102,23 @@ public:
   // applicable (no Steam, or the platform has no Proton).
   [[nodiscard]] virtual std::filesystem::path
   resolve_proton_prefix([[maybe_unused]] uint32_t steam_appid) const {
+    return {};
+  }
+
+  // nullopt means native lookup. An engaged but empty path means Proton
+  // was selected without a usable prefix and must not fall back.
+  [[nodiscard]] virtual std::optional<std::filesystem::path>
+  launch_proton_prefix(uint32_t, const std::vector<std::string> &) const {
+    return std::nullopt;
+  }
+
+  [[nodiscard]] virtual std::filesystem::path
+  local_appdata_for_prefix(const std::filesystem::path &) const {
+    return {};
+  }
+
+  [[nodiscard]] virtual std::filesystem::path
+  documents_for_prefix(const std::filesystem::path &) const {
     return {};
   }
 
@@ -180,8 +209,8 @@ public:
   // HKCU\Software\Classes registry, LaunchServices), so the UI goes through
   // these and never through a concrete adaptor.
 
-  // Point `protocol` at the manager binary `exe_path`. False when the OS
-  // refused the registration.
+  // Point `protocol` at the manager binary `exe_path`. False on incomplete
+  // registration, even if another association path made it effective.
   [[nodiscard]] virtual bool
   register_protocol_handler(ProtocolHandler protocol,
                             const std::filesystem::path &exe_path) const = 0;
@@ -235,7 +264,13 @@ public:
 // "linux", "windows" or "macos".
 [[nodiscard]] std::string platform_id();
 
-// Steam install root, validated by steamapps/libraryfolders.vdf. Empty when
+[[nodiscard]] std::unique_ptr<Platform> make_platform();
+[[nodiscard]] std::filesystem::path epic_manifest_dir();
+[[nodiscard]] std::filesystem::path gog_install(const std::string &id);
+[[nodiscard]] std::vector<std::filesystem::path> executable_fallback_roots();
+[[nodiscard]] bool supports_fakeroot();
+
+// Steam install root with a library index or a verified steamapps/common. Empty when
 // Steam is not installed.
 [[nodiscard]] std::filesystem::path find_steam_root();
 
@@ -250,6 +285,15 @@ public:
 // pointer here, so these forward to the virtuals above exactly like
 // find_steam_root() does - same forwarding, same "one implementation per OS"
 // guarantee. They exist so the UI never names LinuxPlatform/WindowsPlatform.
+// Secondary schemes can accompany explicit association, be repaired only
+// when unclaimed or ours, or be left alone during a startup prompt.
+struct DownloadHandlerPolicy {
+  void (*refresh_owned)() = nullptr;
+  bool (*needs_secondary_repair)(ProtocolHandler) = nullptr;
+  bool include_secondary_at_startup = true;
+};
+[[nodiscard]] DownloadHandlerPolicy download_handler_policy();
+
 [[nodiscard]] bool register_protocol_handler(ProtocolHandler protocol,
                                              const std::filesystem::path &exe_path);
 [[nodiscard]] bool unregister_protocol_handler(ProtocolHandler protocol);
@@ -269,14 +313,111 @@ public:
 // cgroup names), not any signal or wait semantics.
 [[nodiscard]] long current_process_id();
 
-// Rename `from` over `to`, replacing an existing `to`, atomically with
-// respect to a reader of `to`: it sees either the whole old file or the whole
-// new one, never a mix. POSIX rename() is already that; Windows needs
-// MoveFileExW with MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH, which
-// additionally forces the rename out to disk before returning - so a power
-// loss right after this call cannot resurrect the old contents.
+enum class ExclusiveWriteResult { Written, Exists, Failed };
+
+using FileSink = std::function<bool(std::string_view)>;
+using FileProducer = std::function<bool(const FileSink &)>;
+[[nodiscard]] ExclusiveWriteResult write_exclusive_stream(
+    const std::filesystem::path &path, const FileProducer &produce,
+    std::filesystem::perms access);
+
+// Create exclusively, write, sync and close. On failure only a file created
+// by this call may be removed. Access bits apply on POSIX only.
+[[nodiscard]] ExclusiveWriteResult write_exclusive_file(
+    const std::filesystem::path &path, const std::string &content,
+    std::filesystem::perms access);
+
+// Same exclusive creation and completion guarantees, with owner-only access
+// from creation, including a protected DACL on Windows.
+[[nodiscard]] ExclusiveWriteResult write_private_file(
+    const std::filesystem::path &path, const std::string &content);
+
+struct IpcPaths {
+  std::filesystem::path directory;
+  std::filesystem::path url;
+  std::filesystem::path focus;
+};
+
+[[nodiscard]] IpcPaths resolve_ipc_paths(const std::filesystem::path &runtime,
+                                         const std::filesystem::path &home,
+                                         const std::filesystem::path &local_data,
+                                         const std::string &profile_id);
+
+enum class IpcListenAction { Listen, ProbeAndReclaim, ProbeAndRestrict, Reject };
+[[nodiscard]] IpcListenAction ipc_listen_action(const std::filesystem::path &path);
+
+// Sync the containing directory after atomic_replace. Windows requests
+// write-through during the move itself.
+[[nodiscard]] bool sync_replacement_directory(const std::filesystem::path &directory);
+
+// Atomically rename `from` over `to`. Readers see the whole old or new file.
 [[nodiscard]] bool atomic_replace(const std::filesystem::path &from,
                                   const std::filesystem::path &to);
+
+// Keep a real directory open so its identity cannot be recycled during a
+// confirmation dialog. An empty predicate means the directory was unsafe.
+using DirectoryMatch = std::function<bool(const std::filesystem::path &)>;
+[[nodiscard]] DirectoryMatch pin_directory(const std::filesystem::path &path);
+
+// Exclusively create a staging directory with owner-only access from creation.
+[[nodiscard]] bool create_private_directory(const std::filesystem::path &path);
+
+// Native paths and large-file offsets for archive readers and writers.
+// The caller owns the returned stream and closes it with std::fclose.
+[[nodiscard]] std::FILE *open_archive_input(const std::filesystem::path &path);
+[[nodiscard]] std::FILE *create_archive_output(const std::filesystem::path &path);
+[[nodiscard]] int64_t seek_archive_input(std::FILE *file, int64_t offset, int origin);
+
+// Keep libarchive out of the platform library. Its native narrow names
+// are filesystem bytes on Unix, but on Windows we need the UTF-8 accessor.
+template <typename Reader>
+constexpr Reader archive_name_reader([[maybe_unused]] Reader native,
+                                     [[maybe_unused]] Reader utf8) {
+#ifdef _WIN32
+  return utf8;
+#else
+  return native;
+#endif
+}
+
+inline void apply_archive_metadata(
+    const std::filesystem::path &path, bool executable,
+    std::optional<std::chrono::sys_time<std::chrono::nanoseconds>> mtime) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+#ifndef _WIN32
+  // Keep the process umask. Only restore owner execute, never special bits.
+  if (executable)
+    fs::permissions(path, fs::perms::owner_exec, fs::perm_options::add, ec);
+#else
+  (void)executable;
+#endif
+  if (mtime && *mtime >= std::chrono::sys_days{std::chrono::year{1902}/1/1}) {
+#ifdef _MSC_VER
+    const auto time = std::chrono::clock_cast<fs::file_time_type::clock>(
+        std::chrono::time_point_cast<fs::file_time_type::duration>(*mtime));
+#else
+    const auto time = fs::file_time_type::clock::from_sys(*mtime);
+#endif
+    fs::last_write_time(
+        path, std::chrono::time_point_cast<fs::file_time_type::duration>(time), ec);
+  }
+}
+
+// Maximum filename length in native path units, or zero when unknown.
+[[nodiscard]] std::size_t filename_limit(const std::filesystem::path &directory);
+
+#ifdef _WIN32
+[[nodiscard]] bool probe_file_symlink(const std::filesystem::path &directory);
+#else
+inline bool probe_file_symlink(const std::filesystem::path &) { return true; }
+#endif
+
+// Atomically rename a file or directory on the same filesystem. An existing
+// destination (even a dangling symlink) blocks the move. On failure, including
+// lack of native support, leave the source in place.
+[[nodiscard]] std::error_code rename_no_replace(const std::filesystem::path &from,
+                                                const std::filesystem::path &to);
 
 // Create `path` as an empty file, truncating an existing one. Reports why it
 // failed through `ec` (std::generic_category): std::filesystem has no
@@ -285,11 +426,21 @@ public:
 [[nodiscard]] bool create_truncated_file(const std::filesystem::path &path,
                                          std::error_code &ec);
 
-// Move `path` to the OS trash, so it stays recoverable: the Recycle Bin via
-// SHFileOperationW on Windows, the freedesktop.org Trash spec on Linux, and the
-// volume-local .Trashes/<uid> (falling back to ~/.Trash) on macOS. False when
-// the OS refused, in which case nothing was removed.
+// Move the entry to the OS trash. A failed cross-device cleanup may
+// leave an incomplete source alongside a complete, restorable trash entry.
 [[nodiscard]] bool move_to_recycle_bin(const std::filesystem::path &path);
+
+// On failure, report the parked original or published copy when available.
+#ifdef __linux__
+[[nodiscard]] bool recycle_with_recovery(const std::filesystem::path &path,
+                                         std::filesystem::path &recovery);
+#else
+[[nodiscard]] inline bool recycle_with_recovery(const std::filesystem::path &path,
+                                                std::filesystem::path &recovery) {
+  recovery.clear();
+  return move_to_recycle_bin(path);
+}
+#endif
 
 // Open `path` with the OS default handler for its file type: xdg-open on
 // Linux, `open` (LaunchServices) on macOS, ShellExecuteW "open" on Windows.
@@ -300,13 +451,18 @@ public:
 // the OS's to give, not ours to pre-empt.
 [[nodiscard]] bool open_with_default_handler(const std::filesystem::path &path);
 
+// Prefix helpers require host Wine support and an absolute executable from PATH.
+[[nodiscard]] bool supports_wine_tools();
+[[nodiscard]] std::filesystem::path find_wine_helper(const std::string &name);
+
 // True when `path` exists and the current user may execute it.
 [[nodiscard]] bool path_is_executable(const std::filesystem::path &path);
 
-// True when the OS filesystem this process runs on resolves paths without
-// regard to case (NTFS and APFS do; ext4 and XFS do not). Callers building a
-// path index have to know, because the index they build is only correct for
-// one of the two behaviours.
+// Whether callers can rely on native case-insensitive lookup. macOS queries
+// the volume containing root or its nearest existing parent, returning false
+// if unknown. Windows assumes true and Linux assumes false.
+[[nodiscard]] bool filesystem_is_case_insensitive(const std::filesystem::path &root);
+// Without a root, use the temporary directory's volume on macOS.
 [[nodiscard]] bool filesystem_is_case_insensitive();
 
 // Stable per-machine identifier, used to bind locally-stored key material to
@@ -358,6 +514,284 @@ void set_thread_low_priority();
 // write files somewhere the user never chose.
 [[nodiscard]] std::filesystem::path home_dir_or_empty();
 
+// A single-use directory walk for mod output. Never reopen the checked
+// destination by its original path. Callers validate mod and mapped names.
+class OutputDirectory {
+public:
+  [[nodiscard]] static bool remove_empty(const std::filesystem::path &path);
+  OutputDirectory() = default;
+  OutputDirectory(const OutputDirectory &) = delete;
+  OutputDirectory &operator=(const OutputDirectory &) = delete;
+  ~OutputDirectory();
+  [[nodiscard]] bool open_tree(const std::filesystem::path &path, bool create,
+                               bool &created);
+  [[nodiscard]] bool matches(const std::filesystem::path &path) const;
+  // Publish a fully initialized child without replacing an existing folder.
+  [[nodiscard]] bool create_mod(const std::filesystem::path &name,
+                                const std::filesystem::path &temp,
+                                const std::filesystem::path &metadata,
+                                const std::string &contents);
+  // Enumerate only ordinary directories and single-link regular files.
+  struct Child {
+    std::filesystem::path name;
+    bool directory;
+  };
+  [[nodiscard]] bool list_children(std::vector<Child> &children) const;
+  [[nodiscard]] bool move_child_exclusive(const OutputDirectory &from,
+                                          const Child &child) const;
+  [[nodiscard]] bool move_in(const std::filesystem::path &source,
+                             const std::filesystem::path &name);
+
+private:
+#ifdef _WIN32
+  std::vector<HANDLE> parents_;
+  std::filesystem::path path_;
+#else
+  int fd_ = -1;
+  static bool write_all(int fd, const char *data, size_t size);
+#endif
+};
+
+// Compiled once, in the selected Linux or macOS platform adapter.
+#ifdef GMM_POSIX_OUTPUT_IMPLEMENTATION
+bool OutputDirectory::write_all(int fd, const char *data, size_t size) {
+  while (size) {
+    const auto n = ::write(fd, data, size);
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n <= 0)
+      return false;
+    data += n;
+    size -= static_cast<size_t>(n);
+  }
+  return true;
+}
+
+bool OutputDirectory::remove_empty(const std::filesystem::path &path) {
+  OutputDirectory parent;
+  bool created = false;
+  return parent.open_tree(path.parent_path(), false, created) &&
+         ::unlinkat(parent.fd_, path.filename().c_str(), AT_REMOVEDIR) == 0;
+}
+
+OutputDirectory::~OutputDirectory() {
+  if (fd_ >= 0)
+    ::close(fd_);
+}
+
+bool OutputDirectory::open_tree(const std::filesystem::path &path, bool create,
+                                bool &created) {
+  constexpr int flags = O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_RDONLY;
+  if (fd_ >= 0 || path.empty() || path.native().find('\0') != std::string::npos)
+    return false;
+  fd_ = ::open(path.is_absolute() ? "/" : ".", flags);
+  if (fd_ < 0)
+    return false;
+  created = false;
+  auto relative = path.relative_path();
+#ifdef __APPLE__
+  // macOS exposes /var (including the session temp directory) and /tmp
+  // as system aliases. Walk their fixed targets without following a link.
+  if (path.is_absolute() && !relative.empty()) {
+    const auto first = *relative.begin();
+    if (first == "var" || first == "tmp" || first == "etc") {
+      char link[32];
+      const auto n = ::readlinkat(fd_, first.c_str(), link, sizeof(link));
+      if (n > 0 && std::string(link, static_cast<size_t>(n)) ==
+                       "private/" + first.string())
+        relative = "private" / relative;
+    }
+  }
+#endif
+  for (const auto &part : relative) {
+    if (part.empty() || part == ".")
+      continue;
+    if (part == "..")
+      return false;
+    created = false;
+    int next = ::openat(fd_, part.c_str(), flags);
+    if (next < 0 && create && errno == ENOENT) {
+      if (::mkdirat(fd_, part.c_str(), 0777) != 0)
+        return false;
+      created = true;
+      next = ::openat(fd_, part.c_str(), flags);
+    }
+    if (next < 0)
+      return false;
+    ::close(fd_);
+    fd_ = next;
+  }
+  return true;
+}
+
+bool OutputDirectory::matches(const std::filesystem::path &path) const {
+  OutputDirectory current;
+  bool created = false;
+  struct stat before{}, after{};
+  return current.open_tree(path, false, created) &&
+         ::fstat(fd_, &before) == 0 && ::fstat(current.fd_, &after) == 0 &&
+         before.st_dev == after.st_dev && before.st_ino == after.st_ino;
+}
+
+bool OutputDirectory::list_children(std::vector<Child> &children) const {
+  const int fd = ::openat(fd_, ".", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+  if (fd < 0)
+    return false;
+  DIR *dir = ::fdopendir(fd);
+  if (!dir) {
+    ::close(fd);
+    return false;
+  }
+  bool ok = false;
+  for (;;) {
+    errno = 0;
+    const auto *entry = ::readdir(dir);
+    if (!entry) {
+      ok = errno == 0;
+      break;
+    }
+    const std::filesystem::path name(entry->d_name);
+    if (name == "." || name == "..")
+      continue;
+    struct stat st{};
+    if (::fstatat(fd_, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0 ||
+        !(S_ISDIR(st.st_mode) || (S_ISREG(st.st_mode) && st.st_nlink == 1)))
+      break;
+    children.push_back({name, S_ISDIR(st.st_mode)});
+  }
+  return ::closedir(dir) == 0 && ok;
+}
+
+bool OutputDirectory::move_child_exclusive(const OutputDirectory &from,
+                                            const Child &child) const {
+  const auto &name = child.name;
+  struct stat st{};
+  if (name.has_parent_path() || name == "." || name == ".." ||
+      ::fstatat(from.fd_, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0 ||
+      !(child.directory ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode) && st.st_nlink == 1))
+    return false;
+#ifdef __APPLE__
+  return ::renameatx_np(from.fd_, name.c_str(), fd_, name.c_str(), RENAME_EXCL) == 0;
+#else
+  return ::renameat2(from.fd_, name.c_str(), fd_, name.c_str(), RENAME_NOREPLACE) == 0;
+#endif
+}
+
+bool OutputDirectory::create_mod(const std::filesystem::path &name,
+                                 const std::filesystem::path &temp,
+                                 const std::filesystem::path &metadata,
+                                 const std::string &contents) {
+  if (name.has_parent_path() || temp.has_parent_path() || metadata.has_parent_path() ||
+      name == temp || ::mkdirat(fd_, temp.c_str(), 0777) != 0)
+    return false;
+
+  OutputDirectory child;
+  child.fd_ = ::openat(fd_, temp.c_str(), O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_RDONLY);
+  struct stat dir{}, current{};
+  if (child.fd_ < 0 || ::fstat(child.fd_, &dir) != 0)
+    return false;
+  const auto owns_dir = [&] {
+    return ::fstatat(fd_, temp.c_str(), &current, AT_SYMLINK_NOFOLLOW) == 0 &&
+           current.st_dev == dir.st_dev && current.st_ino == dir.st_ino;
+  };
+  const int file = ::openat(child.fd_, metadata.c_str(),
+                            O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0666);
+  struct stat original{};
+  const bool identified = file >= 0 && ::fstat(file, &original) == 0;
+  bool ok = identified && write_all(file, contents.data(), contents.size());
+  if (file >= 0)
+    ok = ::close(file) == 0 && ok;
+  const auto owns_file = [&] {
+    return identified &&
+           ::fstatat(child.fd_, metadata.c_str(), &current, AT_SYMLINK_NOFOLLOW) == 0 &&
+           current.st_dev == original.st_dev && current.st_ino == original.st_ino;
+  };
+  if (ok && owns_file() && owns_dir()) {
+#ifdef __APPLE__
+    if (::renameatx_np(fd_, temp.c_str(), fd_, name.c_str(), RENAME_EXCL) == 0)
+#else
+    if (::renameat2(fd_, temp.c_str(), fd_, name.c_str(), RENAME_NOREPLACE) == 0)
+#endif
+      return true;
+  }
+  if (owns_file())
+    ::unlinkat(child.fd_, metadata.c_str(), 0);
+  if (owns_dir())
+    ::unlinkat(fd_, temp.c_str(), AT_REMOVEDIR);
+  return false;
+}
+
+bool OutputDirectory::move_in(const std::filesystem::path &source,
+                              const std::filesystem::path &name) {
+  OutputDirectory from;
+  bool created = false;
+  if (name.has_parent_path() || !from.open_tree(source.parent_path(), false, created))
+    return false;
+  const auto leaf = source.filename();
+  struct stat src{}, dest{};
+  if (::fstatat(from.fd_, leaf.c_str(), &src, AT_SYMLINK_NOFOLLOW) != 0 ||
+      !S_ISREG(src.st_mode) || src.st_nlink != 1)
+    return false;
+  if (::fstatat(fd_, name.c_str(), &dest, AT_SYMLINK_NOFOLLOW) == 0) {
+    if (!S_ISREG(dest.st_mode) ||
+        (src.st_dev == dest.st_dev && src.st_ino == dest.st_ino))
+      return false;
+  } else if (errno != ENOENT) {
+    return false;
+  }
+  if (::renameat(from.fd_, leaf.c_str(), fd_, name.c_str()) == 0)
+    return true;
+  if (errno != EXDEV)
+    return false;
+
+  // Stage cross-device copies exclusively. Never truncate a destination
+  // inode (it may also be linked outside the mod).
+  const auto temp = ".gmm-output-" + std::to_string(::getpid()) + "-" +
+                    std::to_string(src.st_ino);
+  if (name == temp)
+    return false;
+  const int in = ::openat(from.fd_, leaf.c_str(),
+                          O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+  if (in < 0)
+    return false;
+  struct stat opened{};
+  bool ok = ::fstat(in, &opened) == 0 && opened.st_dev == src.st_dev &&
+            opened.st_ino == src.st_ino && opened.st_nlink == 1;
+  const int out = ok ? ::openat(fd_, temp.c_str(),
+                                O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                                src.st_mode & 0777)
+                     : -1;
+  ok = out >= 0;
+  char buffer[65536];
+  while (ok) {
+    const auto n = ::read(in, buffer, sizeof(buffer));
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n == 0)
+      break;
+    ok = n > 0 && write_all(out, buffer, static_cast<size_t>(n));
+  }
+  ::close(in);
+  if (out < 0)
+    return false;
+  struct stat staged{}, current{};
+  const bool identified = ::fstat(out, &staged) == 0;
+  ok = ::close(out) == 0 && ok;
+  if (!identified || ::fstatat(fd_, temp.c_str(), &current, AT_SYMLINK_NOFOLLOW) != 0 ||
+      current.st_dev != staged.st_dev || current.st_ino != staged.st_ino)
+    return false;
+  if (!ok || ::renameat(fd_, temp.c_str(), fd_, name.c_str()) != 0) {
+    ::unlinkat(fd_, temp.c_str(), 0);
+    return false;
+  }
+  return ::fstatat(fd_, name.c_str(), &current, AT_SYMLINK_NOFOLLOW) == 0 &&
+         current.st_dev == staged.st_dev && current.st_ino == staged.st_ino &&
+         ::fstatat(from.fd_, leaf.c_str(), &current, AT_SYMLINK_NOFOLLOW) == 0 &&
+         current.st_dev == src.st_dev && current.st_ino == src.st_ino &&
+         ::unlinkat(from.fd_, leaf.c_str(), 0) == 0;
+}
+#endif
+
 // True when the current user may create files in `dir`. Asked as a permission
 // question rather than answered by attempting a write, so a probe never leaves
 // a byte behind. Windows: GetFileAttributesW, because POSIX access() semantics
@@ -394,11 +828,61 @@ spawn_detached_process(const std::filesystem::path &executable,
                        const std::filesystem::path &work_dir, bool shell_fallback,
                        const std::filesystem::path &stderr_log_path = {});
 
+// Scope handle retention to a synchronous game launch on the calling thread.
+// Ordinary detached launches still release their handles immediately.
+class GameProcessCapture {
+public:
+#ifdef _WIN32
+  GameProcessCapture();
+  ~GameProcessCapture();
+  GameProcessCapture(const GameProcessCapture &) = delete;
+  GameProcessCapture &operator=(const GameProcessCapture &) = delete;
+  std::shared_ptr<void> take(std::int64_t pid);
+
+private:
+  std::shared_ptr<void> process_;
+  std::shared_ptr<void> *previous_;
+#else
+  // POSIX waitpid retains the result until the parent collects it.
+  std::shared_ptr<void> take(std::int64_t) const { return {}; }
+#endif
+};
+
 // Non-blocking reap check for a detached child: true once it has exited and
-// been reaped, with its wait status in `status`. Terminate asks a child to
-// stop. Both live here so callers outside src/platform/ carry no OS headers.
+// been reaped, with its wait status in `status`. On POSIX an invalid PID or
+// ECHILD ends polling with status -1. Terminate asks a child to stop.
+// Both live here so callers outside src/platform/ carry no OS headers.
 [[nodiscard]] bool poll_process_exit(std::int64_t pid, int &status);
 void terminate_process(std::int64_t pid);
+[[nodiscard]] int wait_process_exit(std::int64_t pid);
+// Decode a native wait status. The session log includes signal exits as
+// 128 + signal, while the CLI treats abnormal termination as a launch error.
+[[nodiscard]] int process_exit_code(int status, bool include_signal = true);
+[[nodiscard]] bool process_alive(std::int64_t pid);
+[[nodiscard]] std::error_code terminate_process_group(std::int64_t pgid, bool force);
+
+struct ProcessInfo {
+  std::int64_t pid;
+  std::int64_t ppid;
+  std::string name;
+  char state;
+};
+
+// An engaged filter restricts the snapshot to the supplied process IDs.
+[[nodiscard]] std::vector<ProcessInfo>
+process_snapshot(const std::optional<std::vector<std::int64_t>> &members);
+
+struct GameProcessInfo {
+  std::int64_t pid, ppid;
+  std::string name;
+  char state;
+};
+[[nodiscard]] std::vector<GameProcessInfo>
+game_process_info(const std::vector<std::int64_t> &pids);
+
+// False while running. On completion, code is the exit code or -1 if unavailable.
+[[nodiscard]] bool poll_game_exit(std::int64_t pid, int &code);
+[[nodiscard]] bool terminate_game_group(std::int64_t pid);
 
 // Variant of spawn_detached_process that builds an explicit child environment
 // in the parent before fork() (no setenv in the child) and optionally uses a
@@ -477,11 +961,19 @@ inline bool has_appimage_environment() {
   return (appimage && appimage[0] != '\0') || (appdir && appdir[0] != '\0');
 }
 
-inline void sanitize_appimage_environment() {
+// A Qt or library path alone is also a valid host setting. Only strip
+// bundle variables for an AppImage, before applying explicit child overrides.
+template <typename Unset>
+inline void sanitize_child_appimage_environment(Unset unset) {
   if (!has_appimage_environment())
     return;
   for (const auto &key : appimage_environment_keys())
-    (void)unset_process_env_var(key);
+    unset(key);
+}
+
+inline void sanitize_appimage_environment() {
+  sanitize_child_appimage_environment(
+      [](const std::string &key) { (void)unset_process_env_var(key); });
 }
 
 // --- Shared libraries --------------------------------------------------------
@@ -516,6 +1008,18 @@ void unload_shared_library(void *handle) noexcept;
 // than a silent wrong answer.
 [[nodiscard]] std::filesystem::path recorded_install_location();
 
+// Shared by instance storage and the Workshop cache, including headless startup.
+// Keeps existing installations in place without migrating files.
+[[nodiscard]] std::filesystem::path application_data_dir();
+
+// Available during GUI construction, before MainWindow receives its Platform.
+[[nodiscard]] std::filesystem::path configured_data_dir();
+
+inline std::string workshop_cache_path() {
+  const auto path = (configured_data_dir() / "workshop_cache.db").u8string();
+  return {path.begin(), path.end()};
+}
+
 // Centralized home dir lookup for code paths without a Platform pointer.
 inline std::filesystem::path safe_home_dir() {
 #ifdef _WIN32
@@ -528,5 +1032,57 @@ inline std::filesystem::path safe_home_dir() {
 #endif
   return std::filesystem::temp_directory_path();
 }
+
+// The platform owns the private self-exec channel, child identity and signals.
+// The engine supplies setup callbacks so the platform library stays standalone.
+struct LaunchResult;
+struct CgroupHandle;
+using LaunchSetup = LaunchResult (*)(const std::vector<uint8_t> &, const Platform &,
+                                     bool &joined, bool &wait_for_child);
+using LaunchLog = void (*)(int);
+using LaunchTrace = void (*)(const std::string &);
+using LaunchDescendants = std::vector<int64_t> (*)(int64_t);
+using SaveRedirectMatch = std::function<bool(const std::filesystem::path &)>;
+#ifdef GMM_PLATFORM_LINUX
+inline constexpr bool uses_launch_supervisor = true;
+// Keep the newly written INI pinned until the OverlayFS setup reply.
+[[nodiscard]] SaveRedirectMatch pin_save_redirect(const std::filesystem::path &path);
+struct OverlayLaunchArgs {
+  const char *game_dir;
+  const char *mount_point;
+  const char *orig_dir;
+  const char *overlay_data;
+  const char *bind_mount_source;
+  const char *bind_mount_target;
+  const char *cwd;
+  const char *uid_map;
+  size_t uid_map_len;
+  const char *gid_map;
+  size_t gid_map_len;
+  char *const *exec_argv;
+  char *const *sh_argv;
+  bool has_extra_lowerdirs;
+  bool is_wrapper;
+  int stderr_fd = -1;
+  int setup_fd = -1;
+};
+
+// Returns the child PID, or -1 with a setup code. Zero means exec closed
+// the status pipe. A negative setup code with a PID is an uncertain handoff.
+int64_t spawn_overlay(OverlayLaunchArgs args, const std::filesystem::path &log_path,
+                      int &setup_code, bool &capturing);
+
+#else
+inline constexpr bool uses_launch_supervisor = false;
+// No launch-time local save bind mounts on these platforms.
+inline SaveRedirectMatch pin_save_redirect(const std::filesystem::path &) { return {}; }
+#endif
+int duplicate_launch_descriptor(int fd);
+void dispatch_launch_helper(const char *name, LaunchSetup setup, LaunchLog adopt,
+                            LaunchTrace trace, LaunchDescendants descendants);
+LaunchResult spawn_launch_supervisor(const std::vector<uint8_t> &request,
+                                     CgroupHandle group, int log);
+bool join_launch_group(const std::string &path);
+std::filesystem::path launch_executable_path(const std::filesystem::path &path);
 
 }  // namespace engine

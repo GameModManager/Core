@@ -10,8 +10,34 @@ on:
         required: true
 
 jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      core_sha: ${{ steps.commit.outputs.sha }}
+    steps:
+      - name: Validate release tag
+        env:
+          TAG: ${{ inputs.tag }}
+        run: git check-ref-format "refs/tags/$TAG"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+
+      - name: Resolve tagged Core commit
+        id: commit
+        run: |
+          sha=$(git rev-parse HEAD)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
   linux:
+    needs: resolve
     uses: ./.github/workflows/build-linux.yml
+    with:
+      core_sha: ${{ needs.resolve.outputs.core_sha }}
 
   release:
     needs: [linux]

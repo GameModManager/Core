@@ -1,15 +1,20 @@
 #pragma once
 
+#include <QHash>
 #include <QList>
 #include <QObject>
 #include <QPointer>
 #include <QString>
 #include <QTimer>
 #include <QStringList>
+#include <atomic>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
+#include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "engine/source/nexus/update_check.h"
@@ -62,6 +67,7 @@ public slots:
   void setup_mod_list_context_menu();
   void load_mods_from_game();
   void add_installed_mod(const std::string &folder_name);
+  bool sync_installed_mod(const std::string &folder_name);
   // Scroll the just-installed mod into view and select it, opening the
   // separator band it sits in first if that band is folded. Navigation only -
   // it never moves the mod. MO2 ModListView::onModInstalled
@@ -163,12 +169,10 @@ public slots:
   // after a scan. The scan result reflects the global on-disk disable.it
   // marker; the profile's modlist.txt is the per-profile source of truth.
   void apply_profile_mod_states();
-  // Write the active profile's enabled state through to the on-disk disable
-  // sentinel, which is the deploy's only input (deploy_utils.cpp:389). Runs on
-  // a profile switch for every game that does not defer the write. A mod the
-  // profile does not list is disabled, per MO2; the sentinel is read first and
-  // only a mod whose state actually moved is written. See the definition.
+  // Reconcile game-visible markers only after the scan resolved external rows.
+  void publish_profile_order();
   void apply_profile_deploy_state();
+  [[nodiscard]] bool reconcile_profile_for_launch();
   // Plugin-DB preload (THREADING.md §3.5, P8.5/T6).
   void launch_plugin_db_preload();
   void on_plugin_db_preloaded(engine::PluginDb::Database db, quint64 generation);
@@ -185,6 +189,8 @@ public slots:
   // be applied" is exactly the state the restore left behind, and writing would
   // silently undo the "not written" the report just promised about it.
   void refresh_plugins_tab(bool write_back = true);
+  bool retry_plugin_save();
+  quint64 plugin_generation() const { return plugin_generation_; }
   // Repopulate the right panel's Archives tab from the enabled plugin files.
   void refresh_archives_tab();
   // Push the current mod selection's conflicts to the ConflictsTab.
@@ -254,6 +260,19 @@ public slots:
   void switch_profile(const QString &profile);
 
 private:
+  struct MetadataBatch;
+  void restore_order(ModList &model, const MetadataBatch *batch);
+  void populate_profile_states(ModList &model);
+  void queue_metadata(ui::ModScanResult result, quint64 generation, bool scan);
+  void apply_scan(ui::ModScanResult result, const MetadataBatch &batch);
+  std::shared_ptr<int> scan_ticket_;
+  std::shared_ptr<int> refresh_ticket_;
+
+  void sync_mod_enable_batch(const QStringList &ids, bool enabled);
+
+  void load_mod_metadata(QVector<ModEntry> mods);
+  std::unordered_map<std::string, std::vector<std::string>> conflict_paths_by_owner_;
+
   // Recomputes the enabled-mod count and updates the mod-list QLCDNumber
   // (w_->mod_count_enabled_). Called on dataChanged (toggles) and
   // mod_list_changed (add/remove/move/load).
@@ -265,9 +284,41 @@ private:
   QString conflict_file_abs_path(const QString &mod_id,
                                  const QString &relative_path) const;
 
+  void populate_archives_tab(bool invalidation);
+  void apply_mod_enable_state(const QString &mod_id, bool enabled,
+                              QString row_content_dir, bool previous_enabled);
+  QString installing_mod_id_;
+  bool install_previous_enabled_ = false;
+  bool updating_checkbox_ = false;
+
   MainWindow *w_ = nullptr;
+  std::filesystem::path failed_order_load_;
+
+  // Replacing a token cancels only that mod's previous hidden-file scan.
+  struct HiddenScan {
+    quint64 generation;
+  };
+  QHash<QString, std::shared_ptr<HiddenScan>> hidden_scans_;
+  void update_hidden_flag(const QString &id, const std::filesystem::path &folder,
+                          bool hid_regular_file);
+
+  struct ScanTarget {
+    std::filesystem::path instance;
+    std::string game;
+    std::filesystem::path mods;
+    bool operator==(const ScanTarget &) const = default;
+  };
+  ScanTarget scan_target() const;
+  ScanTarget displayed_target_;
+  ScanTarget sweep_target_;
+  bool sweep_refresh_pending_ = false;
 
   // Extracted sub-controllers for mod actions and context menu.
+  std::filesystem::path ui_state_dir_;
+  QHash<QString, std::pair<bool, QString>> saved_ui_state_;
+  bool ui_migration_complete_ = false;
+  bool legacy_order_pending_ = false;
+
   struct PriorityJob;
   void start_priority_flush();
   void finish_priority_flush(std::shared_ptr<PriorityJob> job);
@@ -286,6 +337,25 @@ private:
   // deleted by the user closing it - QPointer so a closed popup goes null
   // instead of dangling.
   QPointer<LootReportDialog> loot_dialog_;
+
+  // The worker returns no request ID. Keep one outstanding sort even when
+  // GUI locking is disabled. The preload generation alone misses live edits.
+  struct LootContext {
+    std::filesystem::path instance_root, game_dir, profiles_dir;
+    std::string game_id, profile;
+    quint64 preload_generation, plugin_generation;
+  };
+  std::optional<LootContext> pending_loot_;
+  quint64 plugin_generation_ = 0;
+  void save_plugin_edit(bool rebuild_rows = true);
+  bool persist_plugins(const engine::PluginDb::Database &db);
+  void display_plugins();
+  std::map<std::filesystem::path, engine::PluginDb::Database> pending_plugin_saves_;
+
+  void queue_diagnostics();
+  bool diagnostics_running_ = false;
+  std::shared_ptr<std::atomic_bool> diagnostics_cancelled_;
+  std::function<void()> pending_diagnostics_;
 
   // True only while the gated LockUI lock taken by run_loot_sort() is actually
   // engaged, i.e. while Settings::lock_gui() is on. Guards the matching

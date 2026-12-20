@@ -1,10 +1,15 @@
 #include "engine/modpack/collection/nexus/parser.h"
 
+#include "engine/modpack/gmmpack/sha256.h"
+
 #include <algorithm>
 #include <cctype>
 #include <fstream>
+#include <limits>
 #include <optional>
 #include <sstream>
+#include <unordered_map>
+#include <unordered_set>
 
 #include <nlohmann/json.hpp>
 
@@ -18,25 +23,11 @@ namespace {
   // Helpers
   // ---------------------------------------------------------------------------
 
-  // Slugify a mod name into a filesystem-safe identifier.
-  // "Skyrim 2020 Textures" -> "skyrim-2020-textures"
-  std::string slugify(const std::string &name) {
-    std::string out;
-    out.reserve(name.size());
-    bool prev_was_sep = false;
-    for (unsigned char c : name) {
-      if (std::isalnum(c)) {
-        out += static_cast<char>(std::tolower(c));
-        prev_was_sep = false;
-      } else if (!prev_was_sep && !out.empty()) {
-        out += '-';
-        prev_was_sep = true;
-      }
-    }
-    // trim trailing separator
-    while (!out.empty() && out.back() == '-')
-      out.pop_back();
-    return out;
+  std::string normalized_domain(std::string domain) {
+    for (auto &c : domain)
+      if (c >= 'A' && c <= 'Z')
+        c = static_cast<char>(c - 'A' + 'a');
+    return domain;
   }
 
   // Extract a required string field from a JSON object, or throw.
@@ -46,25 +37,31 @@ namespace {
     return j[key].get<std::string>();
   }
 
-  // Extract an optional string field, defaulting to empty.
+  // Defaults apply only to absent fields. Never narrow a JSON integer before
+  // checking its range (positive literals may be stored as uint64_t).
   std::string opt_string(const json &j, const char *key) {
-    if (j.contains(key) && j[key].is_string())
-      return j[key].get<std::string>();
-    return {};
+    return j.contains(key) ? j.at(key).get<std::string>() : std::string{};
   }
 
-  // Extract an optional int64 field, defaulting to def.
-  int64_t opt_int64(const json &j, const char *key, int64_t def = 0) {
-    if (j.contains(key) && j[key].is_number_integer())
-      return j[key].get<int64_t>();
-    return def;
+  int64_t opt_int64(const json &j, const char *key) {
+    if (!j.contains(key))
+      return 0;
+    const auto &v = j.at(key);
+    if (!v.is_number_integer() ||
+        (v.is_number_unsigned() &&
+         v.get<uint64_t>() > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) ||
+        v.get<int64_t>() < 0)
+      throw ParseError(std::string("invalid non-negative integer '") + key + "'");
+    return v.get<int64_t>();
   }
 
-  // Extract an optional int field, defaulting to def.
-  int opt_int(const json &j, const char *key, int def = 0) {
-    if (j.contains(key) && j[key].is_number_integer())
-      return j[key].get<int>();
-    return def;
+  const json &opt_array(const json &j, const char *key) {
+    static const json empty = json::array();
+    if (!j.contains(key))
+      return empty;
+    if (!j.at(key).is_array())
+      throw ParseError(std::string("expected array for '") + key + "'");
+    return j.at(key);
   }
 
   // Map a mod's `choices` block onto the flat step/group -> option-ids map the
@@ -78,27 +75,30 @@ namespace {
   // names. `idx` is the option's ordinal in that array, so the name carries
   // the same information and stays readable in a re-exported pack.
   //
-  // A `choices` object with no string `type` is not a block we understand, and
-  // an unrecognised block must not leave `type` set with nothing selected -
-  // that is a replay that silently selects nothing while claiming to be a
-  // FOMOD. So type is only adopted when the block declares one.
+  // Replay splits at the first slash. A slash in a group is unambiguous,
+  // but a slash in a step cannot round-trip through the manifest.
   void parse_choices(const json &cj, InstallerChoices &out) {
+    if (!cj.is_object())
+      throw ParseError("choices must be an object");
     out.type = opt_string(cj, "type");
     if (out.type.empty())
       return;
-    for (const auto &option : cj.value("options", json::array())) {
-      if (!option.is_object())
-        continue;
-      const std::string step = opt_string(option, "name");
-      for (const auto &group : option.value("groups", json::array())) {
-        if (!group.is_object())
-          continue;
-        const std::string key = step + "/" + opt_string(group, "name");
-        for (const auto &choice : group.value("choices", json::array())) {
-          if (choice.is_object())
-            out.selections[key].push_back(opt_string(choice, "name"));
-          else if (choice.is_string())
-            out.selections[key].push_back(choice.get<std::string>());
+    std::unordered_set<std::string> seen;
+    for (const auto &option : opt_array(cj, "options")) {
+      const auto step = require_string(option, "name", "choice step");
+      if (step.empty() || step.find('/') != std::string::npos)
+        throw ParseError("invalid choice step name: " + step);
+      for (const auto &group : opt_array(option, "groups")) {
+        const auto name = require_string(group, "name", "choice group");
+        const auto key = step + "/" + name;
+        if (name.empty() || !seen.insert(key).second)
+          throw ParseError("empty or duplicate choice group: " + key);
+        for (const auto &choice : opt_array(group, "choices")) {
+          auto selected = choice.is_string() ? choice.get<std::string>()
+                                             : require_string(choice, "name", key);
+          if (selected.empty())
+            throw ParseError("empty choice name in " + key);
+          out.selections[key].push_back(std::move(selected));
         }
       }
     }
@@ -109,9 +109,9 @@ namespace {
     return optional ? ModCategory::Optional : ModCategory::Required;
   }
 
-  // Map a modRules type string to RuleType. All six values the format emits
-  // are recognised; anything else falls back to Before.
   RuleType parse_rule_type(const std::string &s) {
+    if (s == "before")
+      return RuleType::Before;
     if (s == "after")
       return RuleType::After;
     if (s == "requires")
@@ -122,7 +122,7 @@ namespace {
       return RuleType::Recommends;
     if (s == "provides")
       return RuleType::Provides;
-    return RuleType::Before;  // default
+    throw ParseError("unsupported modRules type: " + s);
   }
 
   // ---------------------------------------------------------------------------
@@ -130,8 +130,7 @@ namespace {
   // ---------------------------------------------------------------------------
 
   // The keys a reference can be resolved by, in the order the format declares
-  // them. A reference binds to the first key that matches a mod in the
-  // collection; later keys are not consulted once an earlier one has matched.
+  // them. Later keys only disambiguate ties on stronger keys.
   struct VortexModReference {
     std::string file_md5;
     // Nexus's own opaque handle for the mod, published on both
@@ -151,7 +150,7 @@ namespace {
   VortexModReference parse_reference(const json &j) {
     VortexModReference ref;
     if (!j.is_object())
-      return ref;
+      throw ParseError("modRules endpoint must be an object");
     ref.file_md5 = opt_string(j, "fileMD5");
     // The mod entry spells it lowercase; a rule end may spell it either way.
     ref.tag = opt_string(j, "tag");
@@ -213,7 +212,10 @@ namespace {
         return false;
       int val = 0;
       while (pos < v.size() && std::isdigit(static_cast<unsigned char>(v[pos]))) {
-        val = val * 10 + (v[pos] - '0');
+        const int digit = v[pos] - '0';
+        if (val > (std::numeric_limits<int>::max() - digit) / 10)
+          throw ParseError("version component exceeds integer range");
+        val = val * 10 + digit;
         ++pos;
       }
       out[part] = val;
@@ -240,21 +242,13 @@ namespace {
     int lo[3];
     if (!parse_triple(match.substr(1), lo))
       return false;
-    int hi[3] = {lo[0], lo[1], lo[2]};
-    if (hi[0] != 0) {
-      hi[0] += 1;
-      hi[1] = 0;
-      hi[2] = 0;
-    } else if (hi[1] != 0) {
-      hi[1] += 1;
-      hi[2] = 0;
-    } else {
-      hi[2] += 1;
-    }
     int got[3];
     if (!parse_triple(candidate, got))
       return false;
-    return compare_triple(got, lo) >= 0 && compare_triple(got, hi) < 0;
+    // Keep the prefix through the first nonzero component fixed. This avoids
+    // constructing an exclusive upper bound one past INT_MAX.
+    const int fixed = lo[0] != 0 ? 1 : (lo[1] != 0 ? 2 : 3);
+    return std::equal(lo, lo + fixed, got) && compare_triple(got, lo) >= 0;
   }
 
   // The mod's version, whichever source variant carries it.
@@ -287,106 +281,60 @@ namespace {
     return std::string(name.substr(0, dot));
   }
 
-  // First mod matching `pred`, by declaration order.
-  // ponytail: no ambiguity reporting - a key that matches two mods (equal file
-  // sizes, two mods on one version) binds to the earlier one. Surface the tie
-  // if a real collection ever hits it.
-  template <typename Pred>
-  std::optional<std::string> first_match(const std::vector<ModEntry> &mods, Pred pred) {
-    for (const auto &m : mods) {
-      if (pred(m))
-        return m.id;
-    }
-    return std::nullopt;
-  }
-
-  std::optional<std::string> match_md5(const VortexModReference &ref,
-                                       const std::vector<ModEntry> &mods) {
-    if (ref.file_md5.empty())
-      return std::nullopt;
-    return first_match(mods, [&](const ModEntry &m) {
-      const auto *nx = std::get_if<SourceNexus>(&m.source);
-      return nx && !nx->md5.empty() && iequals(nx->md5, ref.file_md5);
-    });
-  }
-
-  std::optional<std::string> match_tag(const VortexModReference &ref,
-                                       const std::vector<ModEntry> &mods) {
-    if (ref.tag.empty())
-      return std::nullopt;
-    return first_match(mods, [&](const ModEntry &m) {
-      const auto *nx = std::get_if<SourceNexus>(&m.source);
-      return nx && !nx->tag.empty() && iequals(nx->tag, ref.tag);
-    });
-  }
-
-  std::optional<std::string> match_file_size(const VortexModReference &ref,
-                                             const std::vector<ModEntry> &mods) {
-    if (ref.file_size <= 0)
-      return std::nullopt;
-    return first_match(mods, [&](const ModEntry &m) {
-      const auto *nx = std::get_if<SourceNexus>(&m.source);
-      return nx && nx->file_size == ref.file_size;
-    });
-  }
-
-  std::optional<std::string> match_version(const VortexModReference &ref,
-                                           const std::vector<ModEntry> &mods) {
-    if (ref.version_match.empty())
-      return std::nullopt;
-    return first_match(mods, [&](const ModEntry &m) {
-      return version_matches(mod_version(m), ref.version_match);
-    });
-  }
-
-  std::optional<std::string>
-  match_logical_file_name(const VortexModReference &ref,
-                          const std::vector<ModEntry> &mods) {
-    if (ref.logical_file_name.empty())
-      return std::nullopt;
-    return first_match(mods, [&](const ModEntry &m) {
-      const auto &name = mod_file_name(m);
-      return !name.empty() && iequals(name, ref.logical_file_name);
-    });
-  }
-
-  // Either an exact hit on the mod's name, or a wildcard against the archive
-  // name without its extension.
-  std::optional<std::string> match_file_expression(const VortexModReference &ref,
-                                                   const std::vector<ModEntry> &mods) {
-    if (ref.file_expression.empty())
-      return std::nullopt;
-    return first_match(mods, [&](const ModEntry &m) {
-      if (iequals(m.name, ref.file_expression))
-        return true;
-      const auto &name = mod_file_name(m);
-      return !name.empty() && wildcard_match(ref.file_expression, file_stem(name));
-    });
-  }
-
-  // Resolve a reference to the id of the mod it names, trying the keys in the
-  // order the format defines and stopping at the first that matches.
-  //
-  // fileMD5 then tag is the order the official app uses (its
-  // VortexModReferenceToCollectionDownload chain is FileMD5 -> Tag ->
-  // FileExpression), and it is the right order here too: the tag is assigned
-  // per mod per collection, so a tag hit is an exact identification, whereas
-  // fileSize - which sits where the app has no equivalent - is a coincidence
-  // waiting to happen (two mods of byte-identical length). The three weaker
-  // keys keep their relative order behind both.
+  // Compare keys in Vortex priority order. Lower-priority keys may break a
+  // tie, but can never move the match outside the strongest candidate set.
+  // Read tags from the original rows because SourceDirect has no tag field.
   std::optional<std::string> resolve_reference(const VortexModReference &ref,
-                                               const std::vector<ModEntry> &mods) {
-    if (auto hit = match_md5(ref, mods); hit)
-      return hit;
-    if (auto hit = match_tag(ref, mods); hit)
-      return hit;
-    if (auto hit = match_file_size(ref, mods); hit)
-      return hit;
-    if (auto hit = match_version(ref, mods); hit)
-      return hit;
-    if (auto hit = match_logical_file_name(ref, mods); hit)
-      return hit;
-    return match_file_expression(ref, mods);
+                                               const std::vector<ModEntry> &mods,
+                                               const std::vector<std::string> &tags) {
+    unsigned best = 0;
+    std::optional<std::string> hit;
+    for (size_t i = 0; i < mods.size(); ++i) {
+      const auto &m = mods[i];
+      const auto *nx = std::get_if<SourceNexus>(&m.source);
+      const auto *direct = std::get_if<SourceDirect>(&m.source);
+      unsigned score = 0;
+      if (!ref.file_md5.empty() && ((nx && iequals(nx->md5, ref.file_md5)) ||
+                                    (direct && iequals(direct->md5, ref.file_md5))))
+        score |= 32;
+      if (!ref.tag.empty() && iequals(tags[i], ref.tag))
+        score |= 16;
+      if (ref.file_size > 0 && nx && nx->file_size == ref.file_size)
+        score |= 8;
+      if (!ref.version_match.empty() && version_matches(mod_version(m), ref.version_match))
+        score |= 4;
+      if (!ref.logical_file_name.empty() || !ref.file_expression.empty()) {
+        const auto name = mod_file_name(m);
+        if (!ref.logical_file_name.empty() && iequals(name, ref.logical_file_name))
+          score |= 2;
+        if (!ref.file_expression.empty() &&
+            (iequals(m.name, ref.file_expression) ||
+             (!name.empty() && wildcard_match(ref.file_expression, file_stem(name)))))
+          score |= 1;
+      }
+      if (score > best) {
+        best = score;
+        // Unavailable bundles still participate so a weaker match cannot
+        // redirect their rules to another mod.
+        if (direct && direct->url.empty())
+          hit.reset();
+        else
+          hit = m.id;
+      } else if (score == best) {
+        hit.reset();
+      }
+    }
+    return hit;
+  }
+
+  bool valid_endpoints(const std::vector<ModEntry> &mods, const std::string &from,
+                       const std::string &to) {
+    const auto unique_id = [&mods](const std::string &id) {
+      return std::count_if(mods.begin(), mods.end(), [&](const ModEntry &mod) {
+        return mod.id == id;
+      }) == 1;
+    };
+    return !from.empty() && !to.empty() && from != to && unique_id(from) && unique_id(to);
   }
 
   // What the reference asked for, for the unresolved report.
@@ -415,22 +363,24 @@ namespace {
   // ---------------------------------------------------------------------------
 
   ModEntry parse_mod(const json &mod_json, const std::string &domain_override,
-                     int index) {
+                     std::size_t index) {
     const std::string ctx = "mods[" + std::to_string(index) + "]";
 
     ModEntry entry;
     entry.name = require_string(mod_json, "name", ctx);
 
-    // Generate a filesystem-safe id from the mod name.
-    entry.id = slugify(entry.name);
-
     // Version (stored in source, not on ModEntry itself).
     std::string version = opt_string(mod_json, "version");
 
     // Phase
-    entry.phase = opt_int(mod_json, "phase", 0);
+    const auto phase = opt_int64(mod_json, "phase");
+    if (phase > std::numeric_limits<int>::max())
+      throw ParseError(ctx + ": phase exceeds integer range");
+    entry.phase = static_cast<int>(phase);
 
     // Category
+    if (mod_json.contains("optional") && !mod_json["optional"].is_boolean())
+      throw ParseError(ctx + ": 'optional' must be a boolean");
     bool optional  = mod_json.value("optional", false);
     entry.category = parse_category(optional);
 
@@ -445,7 +395,7 @@ namespace {
       SourceNexus nx;
       nx.resolution  = SourceResolution::Api;
       nx.game_domain = domain_override;
-      if (src.contains("gameDomain") && src["gameDomain"].is_string())
+      if (src.contains("gameDomain"))
         nx.game_domain = src["gameDomain"].get<std::string>();
       nx.mod_id    = opt_int64(src, "modId");
       nx.file_id   = opt_int64(src, "fileId");
@@ -465,57 +415,39 @@ namespace {
       std::string policy_str = opt_string(src, "updatePolicy");
       nx.update_policy       = map_update_policy(policy_str);
       entry.source           = nx;
-    } else if (src_type == "browse" || src_type == "manual") {
+    } else {
       SourceDirect d;
       d.resolution = SourceResolution::Browser;
       d.url        = opt_string(src, "url");
       d.version    = version;
+      d.md5        = opt_string(src, "md5");
       d.file_name  = opt_string(src, "logicalFilename");
       if (d.file_name.empty())
         d.file_name = opt_string(src, "fileExpression");
       std::string policy_str = opt_string(src, "updatePolicy");
       d.update_policy        = map_update_policy(policy_str);
       entry.source           = d;
-    } else if (src_type == "bundle") {
-      // Bundled mods ship inside the collection archive; treat as direct
-      // with no URL (download is not needed).
-      SourceDirect d;
-      d.resolution = SourceResolution::Browser;
-      d.url        = opt_string(src, "url");
-      d.version    = version;
-      d.file_name  = opt_string(src, "logicalFilename");
-      if (d.file_name.empty())
-        d.file_name = opt_string(src, "fileExpression");
-      entry.source = d;
-    } else {
-      // Unknown source type - default to Direct so we don't lose the entry.
-      SourceDirect d;
-      d.resolution = SourceResolution::Browser;
-      d.version    = version;
-      entry.source = d;
     }
 
     // Installer choices (FOMOD replay)
-    if (mod_json.contains("choices") && mod_json["choices"].is_object())
+    if (mod_json.contains("choices"))
       parse_choices(mod_json["choices"], entry.installer_choices);
 
     // Per-file identity for files this mod installs inside the game folder, as
     // {path, md5}. Nexus publishes no other per-file identity for a collection
     // mod, so this is what a replicate install has to check the installed tree
     // against.
-    if (mod_json.contains("hashes") && mod_json["hashes"].is_array()) {
-      for (const auto &h : mod_json["hashes"]) {
-        if (!h.is_object())
-          continue;
-        FileHash fh;
-        fh.path = opt_string(h, "path");
-        fh.md5  = opt_string(h, "md5");
-        // A half-declared entry identifies nothing; keeping it would only make
-        // "is this file verified?" answerable with a blank.
-        if (fh.path.empty() || fh.md5.empty())
-          continue;
-        entry.hashes.push_back(std::move(fh));
-      }
+    for (const auto &h : opt_array(mod_json, "hashes")) {
+      if (!h.is_object())
+        throw ParseError(ctx + ": hash must be an object");
+      FileHash fh;
+      fh.path = opt_string(h, "path");
+      fh.md5  = opt_string(h, "md5");
+      // A half-declared entry identifies nothing; keeping it would only make
+      // "is this file verified?" answerable with a blank.
+      if (fh.path.empty() || fh.md5.empty())
+        continue;
+      entry.hashes.push_back(std::move(fh));
     }
 
     // The collection author's per-mod note.
@@ -530,6 +462,32 @@ namespace {
 // Public API
 // ---------------------------------------------------------------------------
 
+std::string allocate_id(const ModEntry &entry, std::unordered_set<std::string> &used) {
+  std::string base;
+  if (const auto *nx = std::get_if<SourceNexus>(&entry.source)) {
+    base = "nexus-" + gmmpack::sha256_hex(normalized_domain(nx->game_domain)).substr(0, 16);
+    if (nx->mod_id > 0)
+      base += "-" + std::to_string(nx->mod_id);
+    if (nx->file_id > 0) {
+      base += "-file-" + std::to_string(nx->file_id);
+    } else {
+      const auto key = !nx->tag.empty() ? "tag-" + nx->tag
+                       : !nx->md5.empty() ? "md5-" + nx->md5
+                       : !nx->file_name.empty() ? "file-" + nx->file_name
+                                                : "name-" + entry.name;
+      base += "-ref-" + gmmpack::sha256_hex(key).substr(0, 32);
+    }
+  } else if (const auto *direct = std::get_if<SourceDirect>(&entry.source)) {
+    base = "external-" + gmmpack::sha256_hex(direct->url).substr(0, 32);
+  } else {
+    base = "mod-" + gmmpack::sha256_hex(entry.name).substr(0, 32);
+  }
+  auto id = base;
+  for (size_t n = 2; !used.insert(id).second; ++n)
+    id = base + "-" + std::to_string(n);
+  return id;
+}
+
 UpdatePolicy map_update_policy(std::string_view nexus_policy) {
   if (nexus_policy == "latest")
     return UpdatePolicy::Latest;
@@ -538,21 +496,17 @@ UpdatePolicy map_update_policy(std::string_view nexus_policy) {
   return UpdatePolicy::Prefer;
 }
 
-Manifest parse(std::string_view json_str) {
-  json root;
-  try {
-    root = json::parse(json_str);
-  } catch (const json::parse_error &e) {
-    throw ParseError(std::string("JSON parse error: ") + e.what());
-  }
-
+Manifest parse(std::string_view json_str) try {
+  const json root = json::parse(json_str);
   if (!root.is_object())
     throw ParseError("root is not a JSON object");
 
   Manifest m;
 
   // info
-  if (root.contains("info") && root["info"].is_object()) {
+  if (root.contains("info")) {
+    if (!root["info"].is_object())
+      throw ParseError("info must be an object");
     const auto &info            = root["info"];
     m.info.name                 = opt_string(info, "name");
     m.info.author               = opt_string(info, "author");
@@ -560,12 +514,8 @@ Manifest parse(std::string_view json_str) {
     m.info.game_id              = opt_string(info, "domainName");
     m.info.homepage             = opt_string(info, "authorUrl");
     m.info.install_instructions = opt_string(info, "installInstructions");
-    if (info.contains("gameVersions") && info["gameVersions"].is_array()) {
-      for (const auto &v : info["gameVersions"]) {
-        if (v.is_string())
-          m.info.game_versions.push_back(v.get<std::string>());
-      }
-    }
+    for (const auto &v : opt_array(info, "gameVersions"))
+      m.info.game_versions.push_back(v.get<std::string>());
   }
 
   // Schema version from top-level "version" or "schemaVersion" fields.
@@ -576,13 +526,32 @@ Manifest parse(std::string_view json_str) {
     m.schema_version = "nexus/1";
 
   // Mods
-  if (root.contains("mods") && root["mods"].is_array()) {
-    const auto &mods_arr = root["mods"];
+  std::vector<std::string> tags;
+  {
+    const auto &mods_arr = opt_array(root, "mods");
+    std::unordered_set<std::string> used;
+    tags.reserve(mods_arr.size());
     m.mods.reserve(mods_arr.size());
     for (std::size_t i = 0; i < mods_arr.size(); ++i) {
       if (!mods_arr[i].is_object())
-        continue;
-      m.mods.push_back(parse_mod(mods_arr[i], m.info.game_id, static_cast<int>(i)));
+        throw ParseError("mods entry must be an object");
+      auto entry = parse_mod(mods_arr[i], m.info.game_id, i);
+      if (const auto *direct = std::get_if<SourceDirect>(&entry.source)) {
+        const auto type = opt_string(mods_arr[i]["source"], "type");
+        const auto label = "mods[" + std::to_string(i) + "] " + entry.name;
+        if (direct->url.empty()) {
+          const auto reason = type == "bundle"
+              ? "bundled payload unavailable after extraction and no URL supplied"
+              : "source '" + type + "' has no download URL";
+          m.unresolved.push_back({label, reason});
+        } else if (type != "bundle" && type != "browse" && type != "manual") {
+          m.unresolved.push_back(
+              {label, "unknown source '" + type + "', using supplied URL"});
+        }
+      }
+      tags.push_back(opt_string(mods_arr[i]["source"], "tag"));
+      entry.id = allocate_id(entry, used);
+      m.mods.push_back(std::move(entry));
     }
   }
 
@@ -590,24 +559,26 @@ Manifest parse(std::string_view json_str) {
   // names: each is resolved to a mod id here, because rules reference stable
   // ids and never file names. A rule whose ends cannot be resolved is reported
   // rather than dropped.
-  if (root.contains("modRules") && root["modRules"].is_array()) {
-    const auto &rules_arr = root["modRules"];
+  {
+    const auto &rules_arr = opt_array(root, "modRules");
     for (std::size_t i = 0; i < rules_arr.size(); ++i) {
       const auto &rj = rules_arr[i];
-      if (!rj.is_object())
-        continue;
+      const auto ctx = "modRules[" + std::to_string(i) + "]";
+      const auto type = parse_rule_type(require_string(rj, "type", ctx));
+      if (!rj.contains("source") || !rj.contains("reference"))
+        throw ParseError(ctx + ": missing rule endpoint");
 
-      const VortexModReference src_ref =
-          parse_reference(rj.value("source", json::object()));
-      const VortexModReference oth_ref =
-          parse_reference(rj.value("reference", json::object()));
+      const auto src_ref = parse_reference(rj.at("source"));
+      const auto oth_ref = parse_reference(rj.at("reference"));
 
-      const auto from = resolve_reference(src_ref, m.mods);
-      const auto to   = resolve_reference(oth_ref, m.mods);
+      const auto from = resolve_reference(src_ref, m.mods, tags);
+      const auto to   = resolve_reference(oth_ref, m.mods, tags);
 
       if (from && to) {
+        if (!valid_endpoints(m.mods, *from, *to))
+          throw ParseError(ctx + ": ambiguous, empty or self-referencing endpoint");
         Rule rule;
-        rule.type = parse_rule_type(opt_string(rj, "type"));
+        rule.type = type;
         rule.from = *from;
         rule.to   = *to;
         m.rules.push_back(std::move(rule));
@@ -617,7 +588,7 @@ Manifest parse(std::string_view json_str) {
       const auto report = [&m, i](const char *end, const VortexModReference &ref) {
         Unresolved u;
         u.what   = "modRules[" + std::to_string(i) + "]." + end;
-        u.reason = "no mod in this collection matches " + describe_reference(ref);
+        u.reason = "no unique available mod matches " + describe_reference(ref);
         m.unresolved.push_back(std::move(u));
       };
       if (!from)
@@ -627,17 +598,20 @@ Manifest parse(std::string_view json_str) {
     }
   }
 
+  std::erase_if(m.mods, [](const ModEntry &entry) {
+    const auto *direct = std::get_if<SourceDirect>(&entry.source);
+    return direct && direct->url.empty();
+  });
+
   // Plugin load order hints. The field is "loadOrder" at the root - the name
   // "pluginLoadOrder" is one we invented and Nexus never emits, so a read of
   // it could only ever have produced an empty hint list.
-  if (root.contains("loadOrder") && root["loadOrder"].is_array()) {
-    for (const auto &v : root["loadOrder"]) {
-      if (v.is_string())
-        m.load_order.plugin_hint.push_back(v.get<std::string>());
-    }
-  }
+  for (const auto &v : opt_array(root, "loadOrder"))
+    m.load_order.plugin_hint.push_back(v.get<std::string>());
 
   return m;
+} catch (const json::exception &e) {
+  throw ParseError(std::string("JSON parse error: ") + e.what());
 }
 
 // ---------------------------------------------------------------------------
@@ -646,23 +620,58 @@ Manifest parse(std::string_view json_str) {
 
 namespace {
 
-  // The zip's mods are identified by slugified name, the manifest's by
-  // "nexus-<modId>". Both carry the Nexus mod id, so that is the join key.
-  // Returns the index into `mods`, or npos.
-  std::size_t find_by_mod_id(const std::vector<ModEntry> &mods, int64_t mod_id) {
-    if (mod_id <= 0)
-      return static_cast<std::size_t>(-1);
-    for (std::size_t i = 0; i < mods.size(); ++i) {
-      const auto *nx = std::get_if<SourceNexus>(&mods[i].source);
-      if (nx && nx->mod_id == mod_id)
-        return i;
+  // Index both views before merging. A fallback must be one-to-one in both
+  // directions, and appending archive-only rows must never change a later join.
+  struct SourceIndex {
+    struct Matches {
+      size_t count = 0;
+      size_t index = 0;
+      void add(size_t i) {
+        ++count;
+        index = i;
+      }
+    };
+    std::unordered_map<std::string, Matches> files;
+    std::unordered_map<std::string, Matches> mods;
+    std::unordered_set<std::string> missing_file;
+
+    static std::string mod_key(const SourceNexus &nx) {
+      return normalized_domain(nx.game_domain) + "/" + std::to_string(nx.mod_id);
     }
-    return static_cast<std::size_t>(-1);
-  }
+
+    static std::string file_key(const ModEntry &entry) {
+      if (const auto *nx = std::get_if<SourceNexus>(&entry.source)) {
+        if (nx->mod_id > 0 && nx->file_id > 0)
+          return "nexus/" + mod_key(*nx) + "/" + std::to_string(nx->file_id);
+      } else if (const auto *d = std::get_if<SourceDirect>(&entry.source)) {
+        if (!d->url.empty())
+          return "url/" + d->url;
+      }
+      return {};
+    }
+
+    explicit SourceIndex(const std::vector<ModEntry> &entries) {
+      for (size_t i = 0; i < entries.size(); ++i) {
+        if (auto key = file_key(entries[i]); !key.empty())
+          files[key].add(i);
+        const auto *nx = std::get_if<SourceNexus>(&entries[i].source);
+        if (nx && nx->mod_id > 0) {
+          mods[mod_key(*nx)].add(i);
+          if (nx->file_id <= 0)
+            missing_file.insert(mod_key(*nx));
+        }
+      }
+    }
+  };
 
 }  // anonymous namespace
 
 void merge_collection_json(Manifest &manifest, std::string_view json_str) {
+  merge_collection_json(manifest, json_str, manifest.info.game_id);
+}
+
+void merge_collection_json(Manifest &manifest, std::string_view json_str,
+                           std::string_view nexus_domain) {
   // Parse the archive's own view. Its mod ids are its own, so its rules come
   // back bound to those; the id rewrite below re-points them at the merged
   // list. Anything parse() could not bind is already in `zipped.unresolved`
@@ -684,15 +693,40 @@ void merge_collection_json(Manifest &manifest, std::string_view json_str) {
   // one it did not list is appended, since the curator's list is the fuller of
   // the two whenever they disagree.
   std::unordered_map<std::string, std::string> id_rewrite;
+  std::unordered_set<std::string> used;
+  for (const auto &mod : manifest.mods)
+    used.insert(mod.id);
+  for (auto &mod : zipped.mods) {
+    if (auto *nx = std::get_if<SourceNexus>(&mod.source); nx && nx->game_domain.empty())
+      nx->game_domain = nexus_domain;
+  }
+  SourceIndex metadata(manifest.mods);
+  SourceIndex archive(zipped.mods);
   for (const auto &zmod : zipped.mods) {
-    const auto *zsrc     = std::get_if<SourceNexus>(&zmod.source);
-    const std::size_t at = find_by_mod_id(manifest.mods, zsrc ? zsrc->mod_id : 0);
-    if (at == static_cast<std::size_t>(-1)) {
-      id_rewrite[zmod.id] = zmod.id;
-      manifest.mods.push_back(zmod);
+    const auto *zsrc = std::get_if<SourceNexus>(&zmod.source);
+    const auto key = SourceIndex::file_key(zmod);
+    auto match = metadata.files[key];
+    bool ambiguous = match.count && archive.files[key].count > 1;
+    if (!match.count && zsrc && zsrc->mod_id > 0) {
+      const auto mod = SourceIndex::mod_key(*zsrc);
+      // Different known file ids are distinct files, even for a single mod.
+      if (zsrc->file_id <= 0 || metadata.missing_file.contains(mod)) {
+        match = metadata.mods[mod];
+        ambiguous = match.count && archive.mods[mod].count > 1;
+      }
+    }
+    if (ambiguous || match.count > 1) {
+      manifest.unresolved.push_back({zmod.name + " (" + zmod.id + ")",
+                                     "ambiguous archive match, metadata left unchanged"});
       continue;
     }
-    ModEntry &target    = manifest.mods[at];
+    if (!match.count) {
+      auto &added = manifest.mods.emplace_back(zmod);
+      added.id = allocate_id(added, used);
+      id_rewrite[zmod.id] = added.id;
+      continue;
+    }
+    ModEntry &target = manifest.mods[match.index];
     id_rewrite[zmod.id] = target.id;
     if (!zmod.hashes.empty())
       target.hashes = zmod.hashes;
@@ -700,10 +734,25 @@ void merge_collection_json(Manifest &manifest, std::string_view json_str) {
       target.instructions = zmod.instructions;
     if (!zmod.installer_choices.type.empty())
       target.installer_choices = zmod.installer_choices;
+    if (const auto *direct = std::get_if<SourceDirect>(&zmod.source)) {
+      auto &destination = std::get<SourceDirect>(target.source);
+      if (!direct->md5.empty())
+        destination.md5 = direct->md5;
+      if (destination.version.empty())
+        destination.version = direct->version;
+      if (destination.file_name.empty())
+        destination.file_name = direct->file_name;
+    }
     auto *nx = std::get_if<SourceNexus>(&target.source);
     if (nx && zsrc) {
       // The archive's digest, tag and file size are the curator's record of
       // the archive this entry names; the metadata query returns none of them.
+      if (nx->file_id <= 0 && zsrc->file_id > 0)
+        nx->file_id = zsrc->file_id;
+      if (nx->file_name.empty())
+        nx->file_name = zsrc->file_name;
+      if (nx->version.empty())
+        nx->version = zsrc->version;
       if (!zsrc->md5.empty())
         nx->md5 = zsrc->md5;
       if (!zsrc->tag.empty())
@@ -722,8 +771,13 @@ void merge_collection_json(Manifest &manifest, std::string_view json_str) {
     if (from == id_rewrite.end() || to == id_rewrite.end()) {
       Unresolved u;
       u.what   = "modRules -> " + rule.from + " -> " + rule.to;
-      u.reason = "names a mod that is not in this collection";
+      u.reason = "could not bind both ends to unique collection entries";
       manifest.unresolved.push_back(std::move(u));
+      continue;
+    }
+    if (!valid_endpoints(manifest.mods, from->second, to->second)) {
+      manifest.unresolved.push_back({"modRules -> " + rule.from + " -> " + rule.to,
+                                     "invalid or ambiguous endpoint after merge"});
       continue;
     }
     rule.from = from->second;

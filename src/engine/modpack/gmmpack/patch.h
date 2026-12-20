@@ -27,9 +27,7 @@ struct PatchChain {
   std::vector<BinaryPatch> steps;
 };
 
-// What the Allow/Do Not Allow consent dialog lists. The engine never shows
-// UI: the installer builds a plan, shows it, and calls apply_plan() only on
-// Allow. Denied (or empty) plans mean mods install unpatched.
+// Standalone application plan. The installer only previews patches.
 struct PatchPlan {
   std::vector<PatchChain> chains;
   std::vector<std::string> affected_mods;  // sorted unique mod ids
@@ -41,9 +39,8 @@ struct PatchPlan {
 bool parse_patch_json(const std::string &json_text, const std::string &filename,
                       BinaryPatch &out, std::string &error);
 
-// Group entries into chains (one per mod+target) in ascending sequence
-// order. Rejects gaps (sequences must run 1..N), duplicates, and mixing
-// sequenced with unsequenced entries for the same target.
+// Each mod has one unsequenced patch or a contiguous sequence 1..N
+// across all targets. Group validated steps by file in sequence order.
 bool group_patches(std::vector<BinaryPatch> entries,
                    std::vector<PatchChain> &out_chains, std::string &error);
 
@@ -57,8 +54,9 @@ bool apply_chain(const PatchChain &chain, const std::filesystem::path &mod_dir,
                  std::string &error);
 
 // Apply every chain in the plan. `mod_dirs` maps mod id to its installed
-// directory. Stops at the first failure; earlier chains stay applied (the
-// installer applies onto a staging dir, so retry is cheap).
+// directory. Stage every result before publication and roll back on failure.
+// Keep verified .gmm-patch-base-* siblings to recognize completed chains on
+// retry. The caller must exclusively own the staging tree during application.
 bool apply_plan(const PatchPlan &plan,
                 const std::unordered_map<std::string, std::filesystem::path> &mod_dirs,
                 std::string &error);

@@ -3,87 +3,71 @@
 #include "platform/platform.h"
 
 #include <atomic>
-#include <cstdio>
-#include <fstream>
+#include <cstdint>
 #include <system_error>
-#include <unistd.h>
-#include <fcntl.h>
 
 namespace engine::profile {
 
-namespace {
+SafeWriteResult safe_write_file_result(const std::filesystem::path &target,
+                                       const std::string &content) {
+  return safe_write_stream(target, [&](const FileSink &sink) { return sink(content); });
+}
 
-  // Unique temp-file suffix: pid + monotonic counter. Two writers on the same
-  // target never collide on the temp name, and a stale temp from a crashed
-  // process is simply truncated by the next write.
-  std::string unique_suffix() {
-    static std::atomic<uint64_t> counter{0};
-    return std::to_string(current_process_id()) + "_" +
-           std::to_string(counter.fetch_add(1));
-  }
+SafeWriteResult safe_write_stream(const std::filesystem::path &target,
+                                  const FileProducer &produce) {
+  namespace fs = std::filesystem;
+  // Native path APIs stop at NUL, which would discard the temporary suffix.
+  if (target.filename().empty() ||
+      target.native().find(fs::path::value_type{}) != fs::path::string_type::npos)
+    return SafeWriteResult::NotReplaced;
 
-}  // namespace
-
-bool safe_write_file(const std::filesystem::path &target, const std::string &content) {
   std::error_code ec;
   const auto parent = target.parent_path();
   if (!parent.empty()) {
-    std::filesystem::create_directories(parent, ec);
-    if (ec) {
-      return false;
-    }
+    fs::create_directories(parent, ec);
+    if (ec)
+      return SafeWriteResult::NotReplaced;
   }
 
-  // Temp file lives in the same directory as the target so the final rename
-  // stays on one filesystem (rename across devices fails with EXDEV).
-  std::filesystem::path temp = target;
-  temp += ".tmp" + unique_suffix();
+  const auto status = fs::symlink_status(target, ec);
+  if ((ec && ec != std::errc::no_such_file_or_directory) ||
+      (status.type() != fs::file_type::not_found && !fs::is_regular_file(status)) ||
+      (fs::is_regular_file(status) && status.permissions() == fs::perms::unknown))
+    return SafeWriteResult::NotReplaced;
 
-  {
-    std::ofstream out(temp, std::ios::binary | std::ios::trunc);
-    if (!out) {
-      return false;
-    }
-    out.write(content.data(), static_cast<std::streamsize>(content.size()));
-    out.flush();
-    if (!out) {
-      out.close();
-      std::filesystem::remove(temp, ec);
-      return false;
-    }
-    out.close();
-  }
+  const auto access = fs::is_regular_file(status)
+                          ? status.permissions() & fs::perms::all
+                          : fs::perms::owner_read | fs::perms::owner_write;
 
-#ifdef __linux__
-  const int file_fd = ::open(temp.c_str(), O_RDONLY);
-  if (file_fd >= 0) {
-    if (::fsync(file_fd) != 0) {
-      ::close(file_fd);
-      std::filesystem::remove(temp, ec);
-      return false;
-    }
-    ::close(file_fd);
-  } else {
-    std::filesystem::remove(temp, ec);
-    return false;
-  }
-#endif
+  // Keep the backup service's suffix convention. Skip stale names without
+  // touching them, even if a PID has been reused after a crash.
+  static std::atomic<std::uint64_t> counter{0};
+  for (int attempt = 0; attempt < 64; ++attempt) {
+    auto temp = target;
+    temp += ".tmp" + std::to_string(current_process_id()) + "_" +
+            std::to_string(counter.fetch_add(1));
+    const auto staged = write_exclusive_stream(temp, produce, access);
+    if (staged == ExclusiveWriteResult::Exists)
+      continue;
+    if (staged == ExclusiveWriteResult::Failed)
+      return SafeWriteResult::NotReplaced;
 
-  if (!atomic_replace(temp, target)) {
-    std::filesystem::remove(temp, ec);
-    return false;
+    const auto current = fs::symlink_status(target, ec);
+    if ((ec && ec != std::errc::no_such_file_or_directory) ||
+        current.type() != status.type() || current.permissions() != status.permissions() ||
+        !atomic_replace(temp, target)) {
+      fs::remove(temp, ec);
+      return SafeWriteResult::NotReplaced;
+    }
+    return sync_replacement_directory(parent.empty() ? fs::path(".") : parent)
+               ? SafeWriteResult::Replaced
+               : SafeWriteResult::ReplacedSyncFailed;
   }
-#ifdef __linux__
-  const int dir_fd =
-      ::open(parent.empty() ? "." : parent.c_str(), O_RDONLY | O_DIRECTORY);
-  if (dir_fd >= 0) {
-    const bool synced = (::fsync(dir_fd) == 0);
-    ::close(dir_fd);
-    if (!synced)
-      return false;
-  }
-#endif
-  return true;
+  return SafeWriteResult::NotReplaced;
+}
+
+bool safe_write_file(const std::filesystem::path &target, const std::string &content) {
+  return safe_write_file_result(target, content) == SafeWriteResult::Replaced;
 }
 
 }  // namespace engine::profile

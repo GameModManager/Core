@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <fstream>
 #include <sstream>
+#include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -21,6 +22,10 @@
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSplitter>
+#include <QSettings>
+#include "engine/modpack/gmmpack/uuid.h"
+#include "engine/modpack/gmmpack/unpacker.h"
+#include "engine/modpack/gmmpack/sha256.h"
 #include <QStackedWidget>
 #include <QStandardPaths>
 #include <QStyle>
@@ -45,8 +50,9 @@ namespace {
     return scroll;
   }
 
-  bool is_separator_name(const std::string &name) {
-    return name.find("_separator") != std::string::npos;
+  std::string path_key(const std::filesystem::path &path) {
+    const auto bytes = path.lexically_normal().generic_u8string();
+    return {bytes.begin(), bytes.end()};
   }
 
 }  // namespace
@@ -57,6 +63,23 @@ ExportWizard::ExportWizard(const engine::InstanceSnapshot &snapshot,
                            std::filesystem::path schema_dir, QWidget *parent)
     : QDialog(parent), snapshot_(snapshot), mods_dir_(std::move(mods_dir)),
       downloads_dir_(std::move(downloads_dir)), schema_dir_(std::move(schema_dir)) {
+  // Snapshot paths may be redirected independently. Never infer an instance.toml
+  // location from either folder. Keep the export counter local to this installation.
+  const auto identity = snapshot_.game_id + '\0' + path_key(mods_dir_) + '\0' +
+                        path_key(downloads_dir_);
+  lineage_key_ = QStringLiteral("modpackExports/") +
+                 QString::fromStdString(engine::gmmpack::sha256_hex(identity));
+  QSettings settings(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation)
+                         + QStringLiteral("/pack-exports.ini"), QSettings::IniFormat);
+  const auto previous = settings.value(lineage_key_).toStringList();
+  if (previous.size() == 2 &&
+      (snapshot_.modpack_id.empty() || snapshot_.modpack_id == previous[0].toStdString())) {
+    snapshot_.modpack_id = previous[0].toStdString();
+    snapshot_.modpack_revision =
+        std::max<int64_t>(snapshot_.modpack_revision, previous[1].toLongLong());
+  }
+  if (snapshot_.modpack_id.empty())
+    snapshot_.modpack_id = engine::generate_uuid_v4();
   const QString pack_name = QString::fromStdString(snapshot_.display_name);
   setWindowTitle(pack_name.isEmpty() ? tr("Export Modpack")
                                      : tr("Export Modpack: %1").arg(pack_name));
@@ -65,7 +88,11 @@ ExportWizard::ExportWizard(const engine::InstanceSnapshot &snapshot,
 
   build_steps();
   load_foreign_mods();
-  build_mod_rows();
+  try {
+    build_mod_rows();
+  } catch (const std::exception &e) {
+    scan_error_ = QString::fromUtf8(e.what());
+  }
   build_exe_rows();
 
   auto *layout   = new QHBoxLayout(this);
@@ -132,6 +159,8 @@ ExportWizard::~ExportWizard() {
   // pack_thread_ is a QObject child, so ~QObject would join it after this
   // dialog's own members are gone. Join it here instead, so nothing is still
   // walking the instance's mods folder once the wizard is a corpse.
+  if (export_cancel_)
+    export_cancel_->raise();
   if (pack_thread_ != nullptr) {
     pack_thread_->cancel();
     delete pack_thread_;
@@ -168,18 +197,6 @@ void ExportWizard::build_steps() {
   steps_.front().visited = true;
 }
 
-// Snapshot folders referenced as someone's parent_separator are separators,
-// not mods. Shared with the engine's own separator detection.
-static std::unordered_set<std::string>
-separator_folders(const engine::InstanceSnapshot &snapshot) {
-  std::unordered_set<std::string> separators;
-  for (const auto &[folder, entry] : snapshot.mod_entries) {
-    if (!entry.parent_separator.empty())
-      separators.insert(entry.parent_separator);
-  }
-  return separators;
-}
-
 void ExportWizard::load_foreign_mods() {
   foreign_mods_.clear();
   if (snapshot_.profiles.empty())
@@ -201,25 +218,29 @@ void ExportWizard::build_mod_rows() {
   std::vector<Row> rows;
 
   if (!snapshot_.mod_entries.empty()) {
-    const auto separators = separator_folders(snapshot_);
+    const auto separators = engine::gmmpack::separator_folders(snapshot_);
     for (const auto &[folder, entry] : snapshot_.mod_entries) {
-      if (separators.count(folder) || is_separator_name(folder))
+      if (separators.count(folder))
         continue;
       const int32_t pos = entry.list_position < 0 ? INT32_MAX : entry.list_position;
       rows.push_back({pos, folder});
     }
-  } else if (!mods_dir_.empty() && std::filesystem::exists(mods_dir_)) {
+  } else if (!mods_dir_.empty()) {
     // Fallback: scan mods/ directory for folders that contain a meta.ini
     // or at minimum look like mod folders (skip hidden/system dirs and
     // separators, which are never exported as mods).
     for (const auto &entry : std::filesystem::directory_iterator(mods_dir_)) {
+      if (entry.is_symlink())
+        throw std::runtime_error("Linked mod folder: " + path_key(entry.path()));
       if (!entry.is_directory())
         continue;
-      const std::string name = entry.path().filename().string();
+      const std::string name = path_key(entry.path().filename());
       if (name.empty() || name[0] == '.')
         continue;
-      if (is_separator_name(name))
+      if (name.ends_with("_separator")) {
+        snapshot_.mod_entries.try_emplace(name);
         continue;
+      }
       rows.push_back({INT32_MAX, name});
       // Seed a synthetic tracking entry so filtered_snapshot() hands
       // the packer entries it can work with (old instances have an
@@ -240,6 +261,9 @@ void ExportWizard::build_mod_rows() {
     const auto it  = snapshot_.mod_entries.find(row.folder);
     out.disabled   = it != snapshot_.mod_entries.end() && it->second.disabled;
     out.is_vanilla = foreign_mods_.count(row.folder) > 0;
+    if (!engine::gmmpack::valid_archive_path(row.folder) ||
+        row.folder.find('/') != std::string::npos)
+      throw std::runtime_error("Invalid mod folder: " + row.folder);
     engine::ModMeta meta;
     if (!mods_dir_.empty())
       meta = engine::ModMeta::load(mods_dir_, row.folder);
@@ -249,9 +273,21 @@ void ExportWizard::build_mod_rows() {
                     !engine::gmmpack::resolve_mod_source(meta, snapshot_.game_id,
                                                          snapshot_.steam_appid)
                          .has_value();
+    if (out.is_manual && meta.source_type() == "direct") {
+      // A rejected URL must never turn into an offer to bundle local files.
+      out.source = tr("Blocked direct URL (check credentials, query or fragment)");
+      out.is_manual = false;
+      out.resolvable = false;
+      out.included = false;
+      mods_.push_back(std::move(out));
+      continue;
+    }
     // A manual/unknown mod has no download identity, so exporting it means
     // bundling its folder: that is only possible when the folder has files.
-    const bool bundleable = engine::gmmpack::can_embed_folder(mods_dir_, row.folder);
+    std::string error;
+    const bool bundleable = out.is_manual &&
+        engine::gmmpack::can_embed_folder(mods_dir_, row.folder, &error);
+    out.scan_error = QString::fromStdString(error);
     out.resolvable        = !out.is_manual || bundleable;
     // Vanilla masters can never be exported; manual/unknown sources are
     // opt-in (unchecked but selectable - they bundle as-is); disabled mods are
@@ -337,10 +373,17 @@ void ExportWizard::on_back() {
     go_to(prev);
 }
 
+void ExportWizard::reject() {
+  if (exporting_) {
+    on_cancel();
+    return;
+  }
+  QDialog::reject();
+}
+
 void ExportWizard::closeEvent(QCloseEvent *event) {
   if (exporting_) {
-    // create_gmmpack is not cancellable: closing now would leave a truncated
-    // archive at the chosen path. Let it finish.
+    export_cancel_->raise();
     event->ignore();
     return;
   }
@@ -351,10 +394,8 @@ void ExportWizard::closeEvent(QCloseEvent *event) {
 
 void ExportWizard::on_cancel() {
   if (exporting_) {
-    QMessageBox::information(
-        this, tr("Export Modpack"),
-        tr("The archive is still being written. Wait for it to finish - cancelling "
-           "now would leave a half-written .gmmpack behind."));
+    export_cancel_->raise();
+    status_label_->setText(tr("Cancelling export..."));
     return;
   }
   if (pack_building_ && pack_thread_ != nullptr)
@@ -462,6 +503,12 @@ QWidget *ExportWizard::build_mods_page() {
   mods_count_ = new QLabel(page);
   layout->addWidget(mods_count_);
 
+  auto *notice = new QLabel(tr("Selecting a manual or unknown mod shares its files, "
+                               "including INIs and executables. Check for private settings "
+                               "before bundling. Root manager metadata is excluded."), page);
+  notice->setWordWrap(true);
+  layout->addWidget(notice);
+
   auto *actions = new QHBoxLayout();
   actions->addStretch(1);
   auto *exclude = new QPushButton(tr("Exclude All Disabled"), page);
@@ -493,6 +540,7 @@ QWidget *ExportWizard::build_mods_page() {
     const ModRow &mod = mods_[row];
     auto *check       = new QCheckBox(mods_table_);
     check->setChecked(mod.included);
+    check->setEnabled(mod.resolvable);
     check->setProperty("row", row);
     if (mod.is_vanilla) {
       check->setChecked(false);
@@ -503,10 +551,10 @@ QWidget *ExportWizard::build_mods_page() {
       check->setEnabled(mod.resolvable);
       if (mod.resolvable) {
         check->setToolTip(tr("Manual/unknown source. Checking this will bundle the "
-                             "mod folder into the archive as-is."));
+                             "mod files except root manager metadata."));
       } else {
-        check->setToolTip(tr("Manual/unknown source and its folder is missing or "
-                             "empty - there is nothing to bundle."));
+        check->setToolTip(mod.scan_error.isEmpty() ? tr("Nothing to bundle.")
+                                                   : mod.scan_error);
       }
     } else if (mod.disabled) {
       check->setToolTip(tr("This mod is disabled in the instance."));
@@ -527,9 +575,13 @@ QWidget *ExportWizard::build_mods_page() {
       name_item->setToolTip(tr("Vanilla game master - cannot be exported."));
     } else if (mod.is_manual) {
       name_item->setToolTip(tr("Manual/unknown source. Checking this will bundle the "
-                               "mod folder into the archive as-is."));
+                               "mod files except root manager metadata."));
     } else if (mod.disabled) {
       name_item->setToolTip(tr("This mod is disabled in the instance."));
+    }
+    if (!mod.scan_error.isEmpty()) {
+      name_item->setToolTip(mod.scan_error);
+      name_item->setText(name_item->text() + tr(" (scan failed)"));
     }
     mods_table_->setItem(row, 1, name_item);
     auto *source_item = new QTableWidgetItem(mod.source);
@@ -547,7 +599,7 @@ QWidget *ExportWizard::build_mods_page() {
     category->addItem(tr("Recommended"));
     category->addItem(tr("Optional"));
     category->setProperty("row", row);
-    if (mod.is_vanilla) {
+    if (mod.is_vanilla || !mod.resolvable) {
       category->setEnabled(false);
     }
     connect(category, &QComboBox::currentIndexChanged, this,
@@ -563,7 +615,7 @@ QWidget *ExportWizard::build_mods_page() {
     policy->setProperty("row", row);
     const bool steam = mod.source == QStringLiteral("steam") ||
                        mod.source == QStringLiteral("steam_workshop");
-    if (mod.is_vanilla || mod.is_manual || steam) {
+    if (mod.is_vanilla || !mod.resolvable || mod.is_manual || steam) {
       policy->setEnabled(false);
       policy->setToolTip(mod.is_manual
                              ? tr("A bundled mod carries its own files - there is "
@@ -594,9 +646,15 @@ QWidget *ExportWizard::build_executables_page() {
   }
 
   exes_table_ = new QTableWidget(page);
-  exes_table_->setColumnCount(4);
+  auto *notice = new QLabel(tr("Only select tools and environment values you want to "
+                               "share. Arguments and selected values are public."), page);
+  notice->setWordWrap(true);
+  layout->addWidget(notice);
+  exes_table_->setColumnCount(6);
   exes_table_->setHorizontalHeaderLabels(
-      {tr("Include"), tr("Name"), tr("Path"), tr("Args")});
+      {tr("Include"), tr("Name"), tr("Path"), tr("Args"), tr("Auto-run setup"),
+       tr("Share environment")});
+  exes_table_->horizontalHeader()->setSectionResizeMode(4, QHeaderView::ResizeToContents);
   exes_table_->horizontalHeader()->setStretchLastSection(true);
   exes_table_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
   exes_table_->setSelectionBehavior(QAbstractItemView::SelectRows);
@@ -616,7 +674,39 @@ QWidget *ExportWizard::build_executables_page() {
     exes_table_->setItem(row, 1, new QTableWidgetItem(exes_[row].title));
     exes_table_->setItem(row, 2, new QTableWidgetItem(exes_[row].path));
     exes_table_->setItem(row, 3, new QTableWidgetItem(exes_[row].args));
+    auto *setup = new QCheckBox(tr("Run automatically"), exes_table_);
+    setup->setEnabled(check->isChecked());
+    connect(check, &QCheckBox::toggled, setup, &QCheckBox::setEnabled);
+    setup->setToolTip(tr("Run on installation and again when the mod set changes."));
+    connect(setup, &QCheckBox::toggled, this, [this, row](bool enabled) {
+      exes_[row].setup = enabled;
+      mark_pack_dirty();
+    });
+    exes_table_->setCellWidget(row, 4, setup);
+    const auto &exe = snapshot_.executables[exes_[row].index];
+    check->setEnabled(!exe.mod.empty() && !exe.path.empty());
+    auto *values = new QWidget(exes_table_);
+    auto *choices = new QVBoxLayout(values);
+    choices->setContentsMargins(0, 0, 0, 0);
+    for (size_t i = 0; i < exe.env.size(); ++i) {
+      const auto eq = exe.env[i].find('=');
+      if (eq == std::string::npos || eq == 0)
+        continue;
+      auto *share = new QCheckBox(QString::fromStdString(exe.env[i].substr(0, eq)), values);
+      share->setEnabled(check->isChecked());
+      connect(check, &QCheckBox::toggled, share, &QCheckBox::setEnabled);
+      connect(share, &QCheckBox::toggled, this, [this, row, i](bool selected) {
+        if (selected)
+          exes_[row].selected_env.insert(i);
+        else
+          exes_[row].selected_env.erase(i);
+        mark_pack_dirty();
+      });
+      choices->addWidget(share);
+    }
+    exes_table_->setCellWidget(row, 5, values);
   }
+  exes_table_->resizeRowsToContents();
   layout->addWidget(exes_table_, 1);
   return page;
 }
@@ -628,6 +718,16 @@ QWidget *ExportWizard::build_tree_page() {
       new QLabel(tr("Preview of the separator/mod layout written to the pack."), page));
   tree_ = new QTreeWidget(page);
   tree_->setHeaderLabel(tr("Archive contents"));
+  connect(tree_, &QTreeWidget::itemChanged, this, [this](QTreeWidgetItem *item, int) {
+    const auto key = item->data(0, Qt::UserRole).toString().toStdString();
+    if (key.empty())
+      return;
+    if (item->checkState(0) == Qt::Checked)
+      selected_ini_.insert(key);
+    else
+      selected_ini_.erase(key);
+    mark_pack_dirty();
+  });
   tree_->setEditTriggers(QAbstractItemView::NoEditTriggers);
   layout->addWidget(tree_, 1);
   tree_summary_ = new QLabel(page);
@@ -726,6 +826,8 @@ void ExportWizard::build_pack() {
   request.snapshot = filtered_snapshot();
   request.mods_dir = mods_dir_;
   request.options  = pack_options();
+  pending_report_ = std::make_shared<engine::gmmpack::PackReport>();
+  request.options.report = pending_report_;
   pack_dirty_      = false;
   // Thread first: set_pack_busy starts the progress timer, which lives on the
   // thread that was just created.
@@ -845,11 +947,23 @@ void ExportWizard::on_pack_built(PackBuildResult result) {
       return;
     }
     QString summary = tr("Exported to %1").arg(output_edit_->text().trimmed());
+    ++snapshot_.modpack_revision;
+    QSettings settings(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation)
+                           + QStringLiteral("/pack-exports.ini"), QSettings::IniFormat);
+    settings.setValue(lineage_key_, QStringList{QString::fromStdString(snapshot_.modpack_id),
+                                                QString::number(snapshot_.modpack_revision)});
+    settings.sync();
+    if (settings.status() != QSettings::NoError)
+      summary += tr("\nCould not save export identity and revision.");
+    if (!result.error.empty())
+      summary += QStringLiteral("\n") + QString::fromStdString(result.error);
     if (result.export_result.embedded_mod_count > 0) {
       summary += tr("\n%1 mods bundled into the archive (%2 files)")
                      .arg(static_cast<int>(result.export_result.embedded_mod_count))
                      .arg(static_cast<int>(result.export_result.embedded_file_count));
     }
+    for (const auto &warning : result.export_result.warnings)
+      summary += "\n" + QString::fromStdString(warning);
     status_label_->setText(summary);
     if (progress_ != nullptr) {
       progress_->setRange(0, 1);
@@ -870,7 +984,11 @@ void ExportWizard::on_pack_built(PackBuildResult result) {
     refresh_review();
     return;
   }
-  if (!result.ok) {
+  if (!result.ok || !result.pack.build_error.empty() || !scan_error_.isEmpty()) {
+    if (!result.pack.build_error.empty())
+      result.error = result.pack.build_error;
+    if (!scan_error_.isEmpty())
+      result.error = scan_error_.toStdString();
     pack_ready_ = false;
     pack_error_ = QString::fromStdString(result.error);
     set_pack_busy(false);
@@ -878,6 +996,11 @@ void ExportWizard::on_pack_built(PackBuildResult result) {
     refresh_review();
     return;
   }
+  report_ = std::move(*pending_report_);
+  pending_report_.reset();
+  const std::unordered_set<std::string> candidates(report_.ini_candidates.begin(),
+                                                   report_.ini_candidates.end());
+  std::erase_if(selected_ini_, [&](const auto &key) { return !candidates.count(key); });
   pack_       = std::move(result.pack);
   pack_ready_ = true;
   pack_error_.clear();
@@ -1059,18 +1182,16 @@ void ExportWizard::refresh_tree() {
     mods_folder->addChild(mod_files);
   }
 
-  if (!pack.ini_edits.empty()) {
-    auto *ini_folder = new QTreeWidgetItem({QStringLiteral("ini/")});
-    ini_folder->setIcon(0, folder_icon);
-    for (const auto &entry : pack.ini_edits) {
-      auto *item =
-          new QTreeWidgetItem({QStringLiteral("ini/%1.json - %2 tweaks")
-                                   .arg(QString::fromStdString(entry.target_file))
-                                   .arg(static_cast<int>(entry.tweaks.size()))});
-      item->setIcon(0, file_icon);
-      ini_folder->addChild(item);
+  if (!report_.ini_candidates.empty()) {
+    auto *folder = new QTreeWidgetItem({tr("Select INI files to share as optional tweaks and binary patches")});
+    for (const auto &key : report_.ini_candidates) {
+      const auto name = QString::fromStdString(key);
+      auto *item = new QTreeWidgetItem({name});
+      item->setData(0, Qt::UserRole, name);
+      item->setCheckState(0, selected_ini_.count(key) ? Qt::Checked : Qt::Unchecked);
+      folder->addChild(item);
     }
-    root->addChild(ini_folder);
+    root->addChild(folder);
   }
 
   if (!pack.patches.empty()) {
@@ -1109,9 +1230,6 @@ void ExportWizard::refresh_tree() {
                      .arg(static_cast<int>(embedded_mods))
                      .arg(static_cast<int>(embedded_files));
     }
-    if (!pack.ini_edits.empty()) {
-      summary += tr(", %1 INI files").arg(static_cast<int>(pack.ini_edits.size()));
-    }
     if (!pack.patches.empty()) {
       summary += tr(", %1 patches").arg(static_cast<int>(pack.patches.size()));
     }
@@ -1140,15 +1258,6 @@ void ExportWizard::refresh_review() {
     if (std::holds_alternative<engine::gmmpack::ModSourceEmbedded>(mod.source))
       ++embedded;
   }
-  int dropped = 0;
-  for (const auto &mod : mods_) {
-    if (mod.included && !mod.is_vanilla)
-      ++dropped;
-  }
-  dropped -= static_cast<int>(pack.mods.size());
-  if (dropped < 0)
-    dropped = 0;
-
   const QString name = name_edit_ ? name_edit_->text().trimmed()
                                   : QString::fromStdString(snapshot_.display_name);
   QString author     = author_edit_ ? author_edit_->text().trimmed() : QString();
@@ -1164,21 +1273,31 @@ void ExportWizard::refresh_review() {
   if (embedded > 0) {
     summary += tr("\n%1 of them bundled into the archive").arg(embedded);
   }
-  if (!pack.ini_edits.empty()) {
-    summary += tr("\n%1 INI files, %2 patches")
-                   .arg(static_cast<int>(pack.ini_edits.size()))
-                   .arg(static_cast<int>(pack.patches.size()));
-  }
-  if (dropped > 0) {
-    summary += tr("\n%1 selected mods cannot be exported (missing folder or "
-                  "vanilla game master) and will be left out")
-                   .arg(dropped);
-  }
+  const auto selected = std::count_if(
+      report_.ini_candidates.begin(), report_.ini_candidates.end(),
+      [this](const auto &key) { return selected_ini_.count(key); });
+  summary += tr("\n%1 optional INI tweaks, %2 patches")
+                 .arg(static_cast<int>(selected))
+                 .arg(static_cast<int>(pack.patches.size()));
+  for (const auto &warning : report_.warnings)
+    summary += "\n" + QString::fromStdString(warning);
+  review_summary_->setTextFormat(Qt::PlainText);
   review_summary_->setText(summary);
 }
 
 engine::gmmpack::PackOptions ExportWizard::pack_options() const {
   engine::gmmpack::PackOptions options;
+  options.metadata_only = true;
+  size_t index = 0;
+  for (const auto &row : exes_) {
+    if (!row.included)
+      continue;
+    if (row.setup)
+      options.setup_executables.insert(index);
+    options.selected_env[index] = row.selected_env;
+    ++index;
+  }
+  options.conflict_reversed = conflict_reversed_;
   options.schema_dir    = schema_dir_;
   options.downloads_dir = downloads_dir_;
   if (author_edit_ != nullptr)
@@ -1199,6 +1318,7 @@ engine::gmmpack::PackOptions ExportWizard::pack_options() const {
     if (mod.is_manual && mod.resolvable)
       options.embed_folders.insert(mod.folder);
   }
+  options.selected_ini = selected_ini_;
   return options;
 }
 
@@ -1223,13 +1343,21 @@ engine::InstanceSnapshot ExportWizard::filtered_snapshot() const {
 }
 
 int ExportWizard::separator_count() const {
-  return static_cast<int>(separator_folders(filtered_snapshot()).size());
+  return static_cast<int>(engine::gmmpack::separator_folders(filtered_snapshot()).size());
+}
+
+void ExportWizard::set_mod_included(ModRow &mod, bool included) {
+  mod.included = included;
+  if (!included) {
+    const auto prefix = mod.folder + "/";
+    std::erase_if(selected_ini_, [&](const auto &key) { return key.starts_with(prefix); });
+  }
 }
 
 void ExportWizard::on_exclude_disabled() {
   for (size_t i = 0; i < mods_.size(); ++i) {
     if (mods_[i].disabled && mods_[i].included) {
-      mods_[i].included = false;
+      set_mod_included(mods_[i], false);
       if (mods_table_ != nullptr) {
         if (auto *cell = mods_table_->cellWidget(static_cast<int>(i), 0)) {
           if (auto *check = cell->findChild<QCheckBox *>()) {
@@ -1252,7 +1380,7 @@ void ExportWizard::on_mod_include_toggled() {
   const int row = check->property("row").toInt();
   if (row < 0 || row >= static_cast<int>(mods_.size()))
     return;
-  mods_[static_cast<size_t>(row)].included = check->isChecked();
+  set_mod_included(mods_[static_cast<size_t>(row)], check->isChecked());
   refresh_mods_count();
   mark_pack_dirty();
 }
@@ -1302,6 +1430,10 @@ void ExportWizard::on_browse_output() {
 }
 
 void ExportWizard::on_export() {
+  if (!scan_error_.isEmpty()) {
+    QMessageBox::warning(this, tr("Incomplete mod scan"), scan_error_);
+    return;
+  }
   const QString output =
       output_edit_ != nullptr ? output_edit_->text().trimmed() : QString();
   if (output.isEmpty()) {
@@ -1315,8 +1447,10 @@ void ExportWizard::on_export() {
   request.snapshot    = filtered_snapshot();
   request.mods_dir    = mods_dir_;
   request.options     = pack_options();
+  export_cancel_ = std::make_shared<engine::gmmpack::PackCancel>();
+  request.options.export_cancel = export_cancel_;
   request.export_pack = true;
-  request.output_path = std::filesystem::path(output.toStdString());
+  request.output_path = std::filesystem::path(output.toStdU16String());
 
   exporting_               = true;
   ExportPackThread *thread = ensure_pack_thread();

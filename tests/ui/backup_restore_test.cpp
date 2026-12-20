@@ -667,11 +667,11 @@ TEST_CASE("a failed safety copy never reports that nothing was overwritten",
   }));
   const std::string stamp = backup_stamps_of(profile_dir, "plugins.txt").front();
 
-  // The live lockedorder.txt goes away, so the safety copy has nothing to
-  // capture for it. Its backup still exists, so nothing else is wrong.
-  std::error_code ec;
-  REQUIRE(fs::remove(profile_dir / "lockedorder.txt", ec));
-  REQUIRE(!ec);
+  // A directory cannot be backed up as a file, even with a valid stamped source.
+  const auto locked = profile_dir / "lockedorder.txt";
+  REQUIRE(fs::is_regular_file(profile_dir / ("lockedorder.txt." + stamp)));
+  REQUIRE(fs::remove(locked));
+  REQUIRE(fs::create_directory(locked));
 
   const std::string clobbered = "clobbered\n";
   write_file(profile_dir / "plugins.txt", clobbered);
@@ -701,13 +701,7 @@ TEST_CASE("a failed safety copy never reports that nothing was overwritten",
   // The two files whose safety copy landed were restored...
   CHECK(read_file(profile_dir / "plugins.txt") != clobbered);
   CHECK(read_file(profile_dir / "loadorder.txt") != clobbered);
-  // The one whose copy failed was SPARED, not created and not written BY THE
-  // RESTORE. The post-restore reload does not put it back either: it reloads
-  // with write_back off, precisely so the promise it just made survives. What
-  // the app does afterwards is not the restore's business - a background mod
-  // scan finishing persists the whole profile (mod_list_controller.cpp:1710) and
-  // re-derives the file whatever the restore did - so "still absent a moment
-  // later" belongs to the engine test, not to a window-level assertion.
+  CHECK(fs::is_directory(locked));
 
   INFO("report: " << report_main.toStdString() << report_details.toStdString());
   // NOT the false claim. Two of three files really were replaced, so any
@@ -717,6 +711,7 @@ TEST_CASE("a failed safety copy never reports that nothing was overwritten",
   // What DID happen, and which file is stale.
   CHECK(report_main.toLower().contains("partly restored"));
   CHECK(report_details.contains("lockedorder.txt"));
+  CHECK(report_details.contains("could not be backed up before restoring"));
 
   // A restore that partly fails still leaves the state it replaced recoverable:
   // the safety copy holds the pre-restore bytes of both files that changed.

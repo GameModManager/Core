@@ -113,7 +113,10 @@ public:
   std::string source_type() const override { return "nexus_collection"; }
   std::string display_name() const override { return "Nexus Collections"; }
 
-  // File ids go through Nexus::parse_file; slugs/URLs through the v2
+  // Metadata previews skip the archive. Full imports retain its presets.
+  FetchOutcome fetch_metadata(const std::string &source_id);
+
+  // Local exports go through Nexus::parse; slugs/URLs through the v2
   // client + revision_to_manifest, then the revision's own .zip is read and
   // merged over that. Per-mod skips land in last_skipped().
   FetchOutcome fetch(const std::string &source_id) override;
@@ -135,6 +138,7 @@ public:
   const std::vector<Unresolved> &last_unresolved() const { return last_unresolved_; }
 
 private:
+  FetchOutcome fetch_impl(const std::string &source_id, bool enrich);
   RevisionFetcher fetcher_;
   JsonFetcher json_fetcher_;
   std::vector<SkipDiagnostic> last_skipped_;

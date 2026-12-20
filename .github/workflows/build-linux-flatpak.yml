@@ -44,14 +44,16 @@ jobs:
             - --filesystem=home
           modules:
             - name: gamemodmanager
-              buildsystem: cmake-ninja
-              config-opts:
-                - -DCMAKE_BUILD_TYPE=Release
-                - -DGMM_WITH_LOOT=OFF
+              buildsystem: simple
               build-commands:
-                - install -Dm755 gamemodmanager /app/bin/gamemodmanager
-                - mkdir -p /app/lib/gmm-plugins
-                - cp plugins/*.so /app/lib/gmm-plugins/ || true
+                - cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/app -DGMM_WITH_LOOT=OFF
+                - cmake --build build --target gamemodmanager SkyrimSpecialEdition Fallout4 TheBindingOfIsaacRebirth FomodInstaller ANM2 IsaacModSorter EventBusViewer
+                - cmake --install build
+                - install -Dm755 build/gamemodmanager /app/bin/gamemodmanager
+                - |
+                  for plugin in SkyrimSpecialEdition Fallout4 TheBindingOfIsaacRebirth FomodInstaller ANM2 IsaacModSorter EventBusViewer; do
+                    install -Dm755 "build/plugins/$plugin.so" "/app/bin/plugins/$plugin.so" || exit 1
+                  done
               sources:
                 - type: dir
                   path: .

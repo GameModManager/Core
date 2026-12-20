@@ -118,7 +118,10 @@ namespace Executables {
     e.output_mod   = obj["mod"].toString();
     e.icon_path    = obj["icon"].toString();
     e.elevation    = obj["elev"].toString();
-    e.steam_app_id = obj["steam"].toString();
+    const auto steam = obj["steam"];
+    e.steam_app_id = steam.toString();
+    if (steam.isDouble() && steam.toInteger(-1) >= 0)
+      e.steam_app_id = QString::number(steam.toInteger());
     e.environment.clear();
     const auto env_arr = obj["env"].toArray();
     e.environment.reserve(env_arr.size());
@@ -148,7 +151,7 @@ namespace Executables {
   }
 
   // Shared MO2 getByBinary matcher: returns the first entry whose game-relative
-  // path equals the launched binary's (case-insensitive, symlink-canonicalized)
+  // path equals the launched binary's (exact before case-folded fallback)
   // AND satisfies `pick`. Returns nullptr when nothing matches / inputs are
   // empty. `pick` keeps each consumer's skip-empty semantics (an entry without
   // an output mod, or without env vars, does not shadow a later configured one).
@@ -178,6 +181,17 @@ namespace Executables {
       return nullptr;
     const QString rel_q = QString::fromStdString(rel.generic_string());
     if (rel_q.isEmpty())
+      return nullptr;
+    // A case-distinct sibling must never supply missing settings.
+    bool exact = false;
+    for (const auto &e : entries) {
+      if (e.path == rel_q) {
+        exact = true;
+        if (pick(e))
+          return &e;
+      }
+    }
+    if (exact)
       return nullptr;
     const QString rel_lower = rel_q.toLower();
 
@@ -372,26 +386,25 @@ namespace Executables {
     // so the label names the effect and never the mechanism behind it.
     elevation_combo_->addItem(tr("Run with elevated privileges"), QVariant("root"));
 
-#ifdef GMM_PLATFORM_LINUX
-    // fakeroot fakes a Unix uid by interposing libc, which is only meaningful
-    // where libc loads the process, so it is not offered elsewhere.
-    elevation_combo_->addItem(tr("fakeroot (no password)"), QVariant("fakeroot"));
+    QString missing_note;
+    if (engine::supports_fakeroot()) {
+      // fakeroot fakes a Unix uid by interposing libc, which is only meaningful
+      // where libc loads the process, so it is not offered elsewhere.
+      elevation_combo_->addItem(tr("fakeroot (no password)"), QVariant("fakeroot"));
 
-    // A greyed-out option with no explanation is a support ticket waiting to
-    // happen, so the reason is part of the control's tooltip.
-    const bool fakeroot_ok = engine::fakeroot_available();
-    if (!fakeroot_ok) {
-      if (auto *model = qobject_cast<QStandardItemModel *>(elevation_combo_->model())) {
-        if (auto *item = model->item(elevation_combo_->findData(QVariant("fakeroot"))))
-          item->setEnabled(false);
+      // A greyed-out option with no explanation is a support ticket waiting to
+      // happen, so the reason is part of the control's tooltip.
+      const bool fakeroot_ok = engine::fakeroot_available();
+      if (!fakeroot_ok) {
+        if (auto *model = qobject_cast<QStandardItemModel *>(elevation_combo_->model())) {
+          if (auto *item = model->item(elevation_combo_->findData(QVariant("fakeroot"))))
+            item->setEnabled(false);
+        }
       }
+      missing_note =
+          fakeroot_ok ? QString()
+                      : QString::fromUtf8(engine::fakeroot_unavailable_tooltip());
     }
-    const QString missing_note =
-        fakeroot_ok ? QString()
-                    : QString::fromUtf8(engine::fakeroot_unavailable_tooltip());
-#else
-    const QString missing_note;
-#endif
 
     elevation_combo_->setToolTip(
         tr("Elevated launch: your desktop environment asks you to authorise the "

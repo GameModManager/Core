@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstddef>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -17,13 +19,15 @@ namespace engine {
 // registered for that game and returns the aggregated {source, target} pairs
 // that the deploy pipeline can turn into virtual file overlays.
 //
-// Lifetime contract: a mapper returns a heap array of GmmFileMapping that it
-// owns; the engine copies each struct (shallow) into the returned vector and
-// does NOT free the plugin's array. The const char* fields therefore point
-// into plugin-owned memory and remain valid only while the plugin is loaded.
-// Callers must consume the result before the plugin is unloaded.
+// Providers own their ABI arrays. Each result owns its strings, including
+// the distinction between null and empty, across subsequent calls and unload.
 class FileMapperRegistry {
 public:
+  struct Mapping {
+    std::optional<std::string> source;
+    std::optional<std::string> target;
+  };
+
   static FileMapperRegistry &instance();
 
   // Register a file mapper. game_id scopes the mapper to one game
@@ -32,10 +36,11 @@ public:
   void register_mapper(const std::string &game_id, GmmFileMapperFn fn, void *user_data,
                        const std::string &plugin_path);
 
+  // Log and skip throwing providers.
   // Invoke every mapper matching game_id and return the aggregated
   // {source, target} pairs. Mappers whose game_id is non-empty and != game_id
   // are skipped. Returns an empty vector when nothing matches.
-  std::vector<GmmFileMapping> get_mappings(const std::string &game_id) const;
+  std::vector<Mapping> get_mappings(const std::string &game_id) const;
 
   // Drop every mapper registered by the given plugin path (called from
   // PluginLoader::unload_all before dlclose so no dangling fn pointer
@@ -55,6 +60,7 @@ private:
     std::string plugin_path;
   };
 
+  mutable std::mutex mutex_;
   std::vector<Entry> entries_;
 };
 

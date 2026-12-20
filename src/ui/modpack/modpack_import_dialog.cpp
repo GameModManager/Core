@@ -18,7 +18,9 @@
 #include <QUrl>
 #include <QVBoxLayout>
 
+#include <exception>
 #include <filesystem>
+#include <utility>
 #include <variant>
 
 #include "engine/modpack/collection/nexus/adapter.h"
@@ -40,7 +42,7 @@ ModpackImportDialog::ModpackImportDialog(QWidget *parent) : QDialog(parent) {
 
   auto *file_card   = new QGroupBox(tr("From file"), this);
   auto *file_layout = new QVBoxLayout(file_card);
-  pick_button_      = new QPushButton(tr("Pick a .gmmpack archive..."), file_card);
+  pick_button_ = new QPushButton(tr("Pick a pack or collection JSON..."), file_card);
   file_layout->addWidget(pick_button_);
   picked_file_label_ = new QLabel(tr("No file selected"), file_card);
   picked_file_label_->setWordWrap(true);
@@ -60,10 +62,10 @@ ModpackImportDialog::ModpackImportDialog(QWidget *parent) : QDialog(parent) {
   or_label->setAlignment(Qt::AlignCenter);
   layout->addWidget(or_label);
 
-  auto *url_card   = new QGroupBox(tr("From collection URL"), this);
+  auto *url_card   = new QGroupBox(tr("From collection URL or slug"), this);
   auto *url_layout = new QVBoxLayout(url_card);
   url_edit_        = new LineEditClear(url_card);
-  url_edit_->setPlaceholderText(tr("Paste a collection URL..."));
+  url_edit_->setPlaceholderText(tr("Collection URL or slug@revision"));
   url_layout->addWidget(url_edit_);
   connect(url_edit_, &QLineEdit::textChanged, this,
           &ModpackImportDialog::on_url_edited);
@@ -78,9 +80,9 @@ ModpackImportDialog::ModpackImportDialog(QWidget *parent) : QDialog(parent) {
 }
 
 void ModpackImportDialog::on_pick_file() {
-  const QString path =
-      QFileDialog::getOpenFileName(this, tr("Import Modpack"), QString(),
-                                   tr("Modpacks (*.gmmpack *.zip);;All files (*)"));
+  const QString path = QFileDialog::getOpenFileName(
+      this, tr("Import Modpack"), QString(),
+      tr("Modpacks (*.gmmpack *.zip *.json);;All files (*)"));
   if (path.isEmpty())
     return;
   set_picked_file(path);
@@ -112,31 +114,16 @@ void ModpackImportDialog::on_url_edited(const QString &text) {
   }
 }
 
-fs::path ModpackImportDialog::resolve_schema_dir() {
-  return engine::gmmpack::find_schema_dir(
-      QCoreApplication::applicationDirPath().toStdString());
-}
-
 void ModpackImportDialog::on_import() {
   const QString url_text = url_edit_->text().trimmed();
   if (url_text.isEmpty() && picked_file_.isEmpty()) {
     QMessageBox::information(this, tr("Import Modpack"),
-                             tr("Pick a .gmmpack file or paste a "
-                                "collection URL to continue."));
+                             tr("Pick a pack or collection JSON, or enter a "
+                                "collection URL or slug to continue."));
     return;
   }
 
-  if (!url_text.isEmpty()) {
-    const QUrl url(url_text);
-    if (!url.isValid() ||
-        (url.scheme() != "http" && url.scheme() != "https" && url.scheme() != "nxm")) {
-      QMessageBox::warning(this, tr("Import Modpack"),
-                           tr("That doesn't look like a collection URL.\n"
-                              "Expected an https:// or nxm:// link, got: %1")
-                               .arg(url_text));
-      return;
-    }
-  } else {
+  if (url_text.isEmpty()) {
     const QFileInfo info(picked_file_);
     if (!info.exists()) {
       QMessageBox::warning(this, tr("Import Modpack"),
@@ -184,16 +171,26 @@ void ModpackImportDialog::on_import() {
   }
 
   // .gmmpack path: unpack + validate.
-  const fs::path schema_dir = resolve_schema_dir();
-  if (schema_dir.empty()) {
+  engine::gmmpack::UnpackResult result;
+  QApplication::setOverrideCursor(Qt::WaitCursor);
+  try {
+    std::string missing;
+    const auto schema_dir = engine::gmmpack::find_schema_dir(
+        QCoreApplication::applicationDirPath().toStdString(), missing);
+    if (schema_dir.empty()) {
+      QApplication::restoreOverrideCursor();
+      QMessageBox::warning(this, tr("Import Modpack"),
+                           tr("Missing gmmpack schemas: %1")
+                               .arg(QString::fromStdString(missing)));
+      return;
+    }
+    result = engine::gmmpack::unpack_gmmpack(fs::path(ref), schema_dir);
+  } catch (const std::exception &e) {
+    QApplication::restoreOverrideCursor();
     QMessageBox::warning(this, tr("Import Modpack"),
-                         tr("Could not locate the gmmpack schemas "
-                            "(manifest.schema.json)."));
+                         tr("Could not import modpack: %1").arg(QString::fromUtf8(e.what())));
     return;
   }
-  QApplication::setOverrideCursor(Qt::WaitCursor);
-  const engine::gmmpack::UnpackResult result =
-      engine::gmmpack::unpack_gmmpack(fs::path(ref), schema_dir);
   QApplication::restoreOverrideCursor();
   if (!result.ok) {
     QString errors;
@@ -208,7 +205,14 @@ void ModpackImportDialog::on_import() {
                          tr("Invalid modpack:\n%1").arg(errors));
     return;
   }
-  pack_ = result.pack;
+  QStringList warnings;
+  for (const auto &d : result.diagnostics) {
+    if (d.severity == engine::gmmpack::Diagnostic::Severity::Warning)
+      warnings << QString::fromStdString(d.path + ": " + d.message);
+  }
+  if (!warnings.isEmpty())
+    QMessageBox::warning(this, tr("Import Modpack"), warnings.join('\n'));
+  pack_ = std::move(result.pack);
   accept();
 }
 
@@ -255,7 +259,7 @@ void ModpackImportDialog::dragEnterEvent(QDragEnterEvent *event) {
     return;
   for (const QUrl &url : event->mimeData()->urls()) {
     const QString suffix = QFileInfo(url.toLocalFile()).suffix().toLower();
-    if (suffix == "gmmpack" || suffix == "zip") {
+    if (suffix == "gmmpack" || suffix == "zip" || suffix == "json") {
       event->acceptProposedAction();
       return;
     }
@@ -266,7 +270,8 @@ void ModpackImportDialog::dropEvent(QDropEvent *event) {
   for (const QUrl &url : event->mimeData()->urls()) {
     const QString local  = url.toLocalFile();
     const QString suffix = QFileInfo(local).suffix().toLower();
-    if (!local.isEmpty() && (suffix == "gmmpack" || suffix == "zip")) {
+    if (!local.isEmpty() &&
+        (suffix == "gmmpack" || suffix == "zip" || suffix == "json")) {
       if (!QFileInfo::exists(local)) {
         QMessageBox::warning(this, tr("Import Modpack"),
                              tr("The dropped file no longer exists:\n%1").arg(local));

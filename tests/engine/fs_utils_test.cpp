@@ -1,12 +1,13 @@
 #include "engine/util/fs_utils.h"
 #include "engine/vfs/path_resolver.h"
+#include "test_trash.h"
 
 #include <catch2/catch_test_macros.hpp>
 #include <cstdio>
-#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <chrono>
 
 namespace fs = std::filesystem;
 
@@ -16,6 +17,22 @@ static void touch(const fs::path &p) {
 
 static bool path_is(const fs::path &got, const fs::path &want) {
   return got.lexically_normal() == want.lexically_normal();
+}
+
+TEST_CASE("directory names preserve distinct UTF-8 and reject malformed bytes", "[engine]") {
+  using engine::sanitize_directory_name;
+
+  REQUIRE(sanitize_directory_name("Mod雪") == "Mod雪");
+  REQUIRE(sanitize_directory_name("Mod海") == "Mod海");
+  REQUIRE(sanitize_directory_name("Café🌙") == "Café🌙");
+  REQUIRE(sanitize_directory_name("Mod\xe2\x82").empty());
+  REQUIRE(sanitize_directory_name("Mod\xc3(").empty());
+  REQUIRE(sanitize_directory_name("Mod\xed\xa0\x80").empty());
+  REQUIRE(sanitize_directory_name("cOn") == "_cOn");
+  REQUIRE(sanitize_directory_name("LPT9") == "_LPT9");
+  REQUIRE(sanitize_directory_name("COM².txt") == "_COM².txt");
+  REQUIRE(sanitize_directory_name("..Mod/:*Name. ") == "Mod_Name");
+  REQUIRE(sanitize_directory_name("Mod 1.2") == "Mod 1.2");
 }
 
 TEST_CASE("fs utils", "[engine]") {
@@ -141,14 +158,8 @@ TEST_CASE("fs utils", "[engine]") {
   }
 
   // --- remove_path: user data goes to trash, never permanent -------------
-  // Workspace-f4f7: mod deletions must be recoverable. Redirect the
-  // freedesktop trash root into the throwaway tree via XDG_DATA_HOME so the
-  // test never touches the real trash.
   {
-    const char *old_xdg       = ::getenv("XDG_DATA_HOME");
-    const std::string old_val = old_xdg ? old_xdg : "";
-    const fs::path fake_home  = base / "fakehome";
-    ::setenv("XDG_DATA_HOME", fake_home.string().c_str(), 1);
+    gmm_test::TrashRedirect trash(base / "fakehome");
 
     const fs::path victim = base / "VictimMod";
     fs::create_directories(victim / "meshes");
@@ -158,22 +169,53 @@ TEST_CASE("fs utils", "[engine]") {
     REQUIRE(remove_path(victim));
     REQUIRE(!fs::exists(victim));  // gone from the mods dir
 #ifndef _WIN32
-    const fs::path trashed = fake_home / "Trash" / "files" / "VictimMod";
+    const fs::path trashed = trash.files / "VictimMod";
     REQUIRE(fs::exists(trashed / "meshes" / "a.nif"));  // recoverable
     REQUIRE(fs::exists(trashed / "mod.esp"));
-    REQUIRE(fs::exists(fake_home / "Trash" / "info" / "VictimMod.trashinfo"));
+#ifndef __APPLE__
+    REQUIRE(fs::exists(trash.files.parent_path() / "info" / "VictimMod.trashinfo"));
+#endif
 #endif
 
     // A missing path is a no-op success.
     REQUIRE(remove_path(base / "does-not-exist"));
 
-    if (old_val.empty())
-      ::unsetenv("XDG_DATA_HOME");
-    else
-      ::setenv("XDG_DATA_HOME", old_val.c_str(), 1);
     std::printf("  remove_path (trash, recoverable): OK\n");
   }
 
   std::printf("fs_utils_test: all checks passed\n");
   fs::remove_all(base);
+}
+
+TEST_CASE("permanent removal distinguishes missing entries, errors and links", "[engine]") {
+  const auto root = fs::temp_directory_path() /
+      ("gmm-remove-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  REQUIRE(fs::create_directory(root));
+  struct Cleanup {
+    fs::path path;
+    ~Cleanup() {
+      std::error_code ec;
+      fs::remove_all(path, ec);
+    }
+  } cleanup{root};
+
+  const auto file = root / "file";
+  touch(file);
+  REQUIRE(fs::is_regular_file(file));
+  REQUIRE(engine::remove_path(root / "missing", true));
+  REQUIRE_FALSE(engine::remove_path(file / "child", true));
+
+  const auto link = root / "link";
+  std::error_code ec;
+  fs::create_symlink(file, link, ec);
+  if (!ec) {
+    REQUIRE(engine::remove_path(link, true));
+    REQUIRE(fs::symlink_status(link).type() == fs::file_type::not_found);
+    REQUIRE(fs::is_regular_file(file));
+
+    fs::create_symlink(root / "missing", link);
+    REQUIRE(fs::is_symlink(link));
+    REQUIRE(engine::remove_path(link, true));
+    REQUIRE(fs::symlink_status(link).type() == fs::file_type::not_found);
+  }
 }
