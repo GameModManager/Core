@@ -4,6 +4,7 @@
 #include "engine/log/logger.h"
 #include "engine/util/fs_utils.h"
 #include "engine/deploy/core.h"
+#include "engine/deploy/deploy_ledger.h"
 #include "engine/deploy/deploy_utils.h"
 #include "engine/deploy/direct.h"
 #include "engine/deploy/launch/launcher.h"
@@ -544,6 +545,88 @@ DeployConfig deploy_config_for(const fs::path &instance_root, const fs::path &ga
   return cfg;
 }
 
+bool retarget_deployed_mod(const DeployConfig &config, const fs::path &old_path,
+                           const fs::path &new_path) {
+  std::error_code ec;
+  const auto status = fs::symlink_status(config.ledger_file, ec);
+  if (status.type() == fs::file_type::not_found)
+    return true;
+  if (ec || !fs::is_regular_file(status))
+    return false;
+  auto ledger = DeployLedger::load(config.ledger_file);
+  // The ledger reader tolerates partial input. Never save a truncated map
+  // over records skipped because of an I/O error or an invalid line.
+  std::ifstream input(config.ledger_file);
+  std::string line;
+  std::size_t records = 0;
+  bool first = true;
+  while (std::getline(input, line)) {
+    if (!line.empty() && !(first && line == "#gmm-ledger\t2"))
+      ++records;
+    first = false;
+  }
+  if (input.bad() || !input.eof() || records != ledger.entries.size())
+    return false;
+  input.close();
+
+  bool changed = false, complete = true;
+  for (auto &[target, entry] : ledger.entries) {
+    const auto relative = entry.source.lexically_normal().lexically_relative(old_path);
+    if (relative.empty() || *relative.begin() == "..")
+      continue;
+    // Targets containing the old mod id are moved by the next full deploy.
+    // Keep existing links usable in the meantime, without touching winners
+    // belonging to other mods or replacing files changed outside the manager.
+    if (config.deploy_include_mod_id)
+      complete = false;
+    const auto source = new_path / relative;
+    if (config.deploy_target().empty() || !fs::is_regular_file(source, ec) ||
+        DeployLedger::state_of(target, entry) != TargetState::Ours) {
+      complete = false;
+      continue;
+    }
+    const auto root = fs::canonical(config.deploy_target(), ec);
+    if (ec) {
+      complete = false;
+      continue;
+    }
+    const auto parent = fs::canonical(target.parent_path(), ec);
+    const auto within = parent.lexically_relative(root);
+    if (ec || within.empty() || *within.begin() == "..") {
+      complete = false;
+      continue;
+    }
+    const auto type = fs::symlink_status(target, ec);
+    if (ec || (!fs::is_symlink(type) && entry.kind != LedgerEntry::Kind::Copy)) {
+      complete = false;
+      continue;
+    }
+    if (fs::is_symlink(type)) {
+      const auto parked = target.parent_path() / (target.filename().string() + ".gmm-rename");
+      if (rename_no_replace(target, parked)) {
+        complete = false;
+        continue;
+      }
+      if (DeployLedger::state_of(parked, entry) == TargetState::Ours)
+        fs::create_symlink(source, target, ec);
+      else
+        ec = std::make_error_code(std::errc::state_not_recoverable);
+      if (ec) {
+        if (rename_no_replace(parked, target))
+          Logger::instance().error("Recover deployed link from " + parked.string());
+        complete = false;
+        continue;
+      }
+      if (DeployLedger::state_of(parked, entry) != TargetState::Ours ||
+          !fs::remove(parked, ec))
+        complete = false;
+    }
+    entry.source = source;
+    changed = true;
+  }
+  return (!changed || ledger.save(config.ledger_file)) && complete;
+}
+
 std::string effective_deploy_strategy(const fs::path &instance_root,
                                       const GameKnowledge &knowledge,
                                       const std::string &game_id) {
@@ -795,7 +878,6 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
   LaunchParams params;
   params.executable     = req.executable;
   params.game_dir       = req.game_dir;
-  params.overwrite_dir  = req.instance_root / "overwrite";
   params.steam_appid    = req.steam_appid;
   params.is_windows_exe = req.is_windows_exe;
   params.environment    = req.environment;
@@ -856,9 +938,8 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
     return params;
   }
 
-  // Ensure overwrite dir exists (belt-and-suspenders - instance setup should
-  // have created it)
   std::error_code ec;
+  params.overwrite_dir = inst.path_for(InstanceKind::Overwrite);
   fs::create_directories(params.overwrite_dir, ec);
 
   // Per-game deploy strategy: symlink (default) deploys mods straight into
