@@ -68,8 +68,8 @@ public:
   // On Linux this searches Steam tools for Proton installations.
   [[nodiscard]] virtual std::filesystem::path find_proton() const { return {}; }
 
-  // Per-game Proton runner selection, respecting Steam's per-game compat
-  // tool override. Falls back to the latest Proton when no override exists.
+  // Steam per-game mapping, then global mapping (ID zero), then automatic
+  // runner preference. Passing zero skips per-game lookup.
   [[nodiscard]] virtual std::filesystem::path
   find_proton_for_game([[maybe_unused]] uint32_t steam_appid) const {
     return find_proton();
@@ -392,6 +392,10 @@ inline bool probe_file_symlink(const std::filesystem::path &) { return true; }
 // could not be started); the handler's own report (no association, ...) is
 // the OS's to give, not ours to pre-empt.
 [[nodiscard]] bool open_with_default_handler(const std::filesystem::path &path);
+
+// Prefix helpers require host Wine support and an absolute executable from PATH.
+[[nodiscard]] bool supports_wine_tools();
+[[nodiscard]] std::filesystem::path find_wine_helper(const std::string &name);
 
 // True when `path` exists and the current user may execute it.
 [[nodiscard]] bool path_is_executable(const std::filesystem::path &path);

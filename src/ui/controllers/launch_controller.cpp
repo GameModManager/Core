@@ -39,6 +39,7 @@
 #include <QWidget>
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
@@ -79,6 +80,23 @@
 namespace ui {
 
 namespace {
+
+  uint32_t launch_steam_appid(const engine::Instance::Info &info,
+                              const engine::GameKnowledge *knowledge) {
+    // Respect the instance edition, including stale Steam IDs on Epic/GOG.
+    // Only Steam and legacy instances may inherit a catalog ID.
+    if (info.steam_appid || !knowledge ||
+        (!info.game_variant.empty() &&
+         QString::fromStdString(info.game_variant).compare(
+             QStringLiteral("steam"), Qt::CaseInsensitive) != 0))
+      return engine::instance_steam_appid(info, nullptr);
+
+    const auto text = knowledge->get(info.game_id, "steam_appid", "");
+    uint32_t id = 0;
+    const auto *end = text.data() + text.size();
+    const auto result = std::from_chars(text.data(), end, id);
+    return result.ec == std::errc{} && result.ptr == end ? id : 0;
+  }
 
   // Reap the subreaper supervisor forked by engine::launcher_game(). It never
   // execs (stays "[gamemodmanager]"), so if the watchdog stops without
@@ -716,7 +734,7 @@ void LaunchController::launch_with_executable(
   auto launch_instance = engine::Instance::from_root(w_->current_instance_root_);
   launch_instance.read_toml();
   const auto game_steam_appid =
-      engine::instance_steam_appid(launch_instance.info(), w_->knowledge_);
+      launch_steam_appid(launch_instance.info(), w_->knowledge_);
   const uint32_t steam_appid = Executables::steam_app_id_for_path(
       w_->right_panel_->exec_controls()->executable_entries(), w_->current_game_dir_,
       full_path, game_steam_appid);
@@ -1857,14 +1875,10 @@ InstanceOptionsParams LaunchController::instance_options_params() const {
   p.instance_root  = w_->current_instance_root_;
   p.current_runner = inst.info().proton_runner;
 
-  p.steam_appid = engine::instance_steam_appid(inst.info(), w_->knowledge_);
+  p.steam_appid = launch_steam_appid(inst.info(), w_->knowledge_);
 
-  // Snapshot the game knowledge (read-only after plugin registration) so the
-  // panel's deploy management section uses the exact same effective strategy
-  // and DeployConfig as the launch path (instance_utils: single source of
-  // truth for direct-symlink deploys).
-  engine::GameKnowledge knowledge =
-      w_->knowledge_ ? *w_->knowledge_ : engine::GameKnowledge();
+  const engine::GameKnowledge empty_knowledge;
+  const auto &knowledge = w_->knowledge_ ? *w_->knowledge_ : empty_knowledge;
   p.deploy_strategy = engine::effective_deploy_strategy(
       w_->current_instance_root_, knowledge, w_->current_game_id_);
   p.deploy_config =
@@ -1927,27 +1941,47 @@ void LaunchController::show_instance_options() {
   }
 }
 
-engine::ProtonToolRequest LaunchController::current_proton_request() const {
-  engine::ProtonToolRequest request;
-  if (w_->current_instance_root_.empty())
+static engine::ProtonLaunchRequest proton_launch_request(
+    const std::filesystem::path &root, const std::filesystem::path &game_dir,
+    const engine::Platform *platform, const engine::GameKnowledge *knowledge) {
+  engine::ProtonLaunchRequest request;
+  if (root.empty())
     return request;
-  request.platform = w_->platform_;
-  request.game_dir = w_->current_game_dir_;
+  request.platform = platform;
+  request.game_dir = game_dir;
 
-  engine::Instance inst = engine::Instance::from_root(w_->current_instance_root_);
+  engine::Instance inst = engine::Instance::from_root(root);
   if (inst.read_toml()) {
     request.runner_override = inst.info().proton_runner;
-    request.steam_appid     = engine::instance_steam_appid(inst.info(), w_->knowledge_);
+    request.steam_appid     = launch_steam_appid(inst.info(), knowledge);
+    // Use only instance settings, never the manager's inherited prefix.
+    std::filesystem::path compat;
+    for (const auto &entry : inst.info().environment) {
+      if (entry.starts_with("WINEPREFIX="))
+        request.prefix = entry.substr(sizeof("WINEPREFIX=") - 1);
+      if (entry.starts_with("STEAM_COMPAT_DATA_PATH="))
+        compat = entry.substr(sizeof("STEAM_COMPAT_DATA_PATH=") - 1);
+    }
+    if (request.prefix.empty() && !compat.empty())
+      request.prefix = compat / "pfx";
   }
   return request;
 }
 
+engine::ProtonToolRequest LaunchController::current_proton_request() const {
+  return proton_launch_request(
+      w_->current_instance_root_, w_->current_game_dir_, w_->platform_,
+      w_->knowledge_);
+}
+
 void LaunchController::run_prefix_tool(const QStringList &args) {
-  auto request = current_proton_request();
-  if (request.platform == nullptr || request.steam_appid == 0) {
+  auto request = proton_launch_request(
+      w_->current_instance_root_, w_->current_game_dir_, w_->platform_,
+      w_->knowledge_);
+  if (!engine::has_initialized_prefix(request)) {
     QMessageBox::information(
         w_, tr("Proton Tools"),
-        tr("No Steam game is loaded - a Proton prefix is required."));
+        tr("Select an initialized Wine prefix or run the game once through Proton."));
     return;
   }
 
@@ -1955,35 +1989,33 @@ void LaunchController::run_prefix_tool(const QStringList &args) {
   for (const auto &a : args)
     argv.push_back(a.toStdString());
 
-  int64_t pid = engine::run_proton_tool(request, argv);
-  if (pid < 0) {
-    QMessageBox::warning(
-        w_, tr("Proton Tools"),
-        tr("No protontricks / winetricks / Wine available to run this tool."));
-  }
+  const auto result = engine::launch_proton_tool(request, argv);
+  if (result.pid < 0)
+    QMessageBox::warning(w_, tr("Proton Tools"), QString::fromStdString(result.error));
 }
 
 void LaunchController::run_exe_in_prefix() {
-  auto request = current_proton_request();
-  if (request.platform == nullptr || request.steam_appid == 0) {
+  auto request = proton_launch_request(
+      w_->current_instance_root_, w_->current_game_dir_, w_->platform_,
+      w_->knowledge_);
+  if (!engine::has_initialized_prefix(request)) {
     QMessageBox::information(
         w_, tr("Proton Tools"),
-        tr("No Steam game is loaded - a Proton prefix is required."));
+        tr("Select an initialized Wine prefix or run the game once through Proton."));
     return;
   }
 
   const QString file = FileDialogMemory::get_open_file_name(
       "proton-run-exe", w_, tr("Run an .exe in this prefix"),
       QString::fromStdString(w_->current_game_dir_.string()),
-      tr("Windows executables (*.exe);;All files (*)"));
+      tr("Windows executables (*.exe *.EXE);;All files (*)"));
   if (file.isEmpty())
     return;
 
-  int64_t pid =
-      engine::run_proton_exe(request, std::filesystem::path(file.toStdString()));
-  if (pid < 0) {
-    ui::report_error(tr("Failed to run:\n%1").arg(file), w_);
-  }
+  const auto result = engine::launch_proton_exe(request, file.toStdString());
+  if (result.pid < 0)
+    ui::report_error(
+        tr("Failed to run %1\n%2").arg(file, QString::fromStdString(result.error)), w_);
 }
 
 }  // namespace ui

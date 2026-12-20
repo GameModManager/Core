@@ -139,37 +139,39 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
         engine::IconManager::instance().resolve_icon("proton", QStyle::SP_ComputerIcon);
     toolbar_->add_instance_options_button(instance_options_icon);
 
-    auto *instance_options_menu = new QMenu(this);
-    instance_options_menu->addAction(tr("Run winecfg"), this, [this]() {
-      launch_->run_prefix_tool({"winecfg"});
-    });
-    instance_options_menu->addAction(tr("Run winetricks"), this, [this]() {
-      launch_->run_prefix_tool({});
-    });
-    instance_options_menu->addAction(tr("Run an .exe in this prefix..."), this,
-                                     [this]() {
-                                       launch_->run_exe_in_prefix();
-                                     });
+    if (engine::proton_tools_supported()) {
+      auto *instance_options_menu = new QMenu(this);
+      instance_options_menu->addAction(tr("Run winecfg"), this, [this]() {
+        launch_->run_prefix_tool({"winecfg"});
+      });
+      instance_options_menu->addAction(tr("Run winetricks"), this, [this]() {
+        launch_->run_prefix_tool({});
+      });
+      instance_options_menu->addAction(tr("Run an .exe in this prefix..."), this,
+                                       [this]() {
+                                         launch_->run_exe_in_prefix();
+                                       });
 
-    instance_options_menu->addSeparator();
+      instance_options_menu->addSeparator();
 
-    instance_options_menu->addAction(tr("Open Wine Registry"), this, [this]() {
-      launch_->run_prefix_tool({"regedit"});
-    });
-    instance_options_menu->addAction(tr("Install a DLL..."), this, [this]() {
-      // winetricks `dlls` lands straight on the "Install a Windows DLL
-      // or component" picker.
-      launch_->run_prefix_tool({"dlls"});
-    });
+      instance_options_menu->addAction(tr("Open Wine Registry"), this, [this]() {
+        launch_->run_prefix_tool({"regedit"});
+      });
+      instance_options_menu->addAction(tr("Install a DLL..."), this, [this]() {
+        // winetricks `dlls` lands straight on the "Install a Windows DLL
+        // or component" picker.
+        launch_->run_prefix_tool({"dlls"});
+      });
 
-    instance_options_menu->addSeparator();
+      instance_options_menu->addSeparator();
 
-    instance_options_menu->addAction(tr("Install recommended packages"), this,
-                                     [this]() {
-                                       tab_mode_->route_instance_options();
-                                     });
+      instance_options_menu->addAction(tr("Install recommended packages"), this,
+                                       [this]() {
+                                         tab_mode_->route_instance_options();
+                                       });
 
-    toolbar_->set_instance_options_menu(instance_options_menu);
+      toolbar_->set_instance_options_menu(instance_options_menu);
+    }
     connect(toolbar_, &MainToolbar::instance_options_clicked, tab_mode_.get(),
             &TabModeController::route_instance_options);
   }

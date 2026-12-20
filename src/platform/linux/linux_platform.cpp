@@ -17,6 +17,10 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
+#include <limits>
+#include <map>
+#include <tuple>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -107,6 +111,36 @@ std::filesystem::path LinuxPlatform::cache_dir() const {
 
 // --- Steam discovery ---
 
+namespace {
+using Path = std::filesystem::path;
+
+void report_scan_error(const Path &path, std::error_code ec) {
+  if (ec && ec != std::errc::no_such_file_or_directory)
+    std::fprintf(stderr, "Steam discovery: %s: %s\n", path.c_str(), ec.message().c_str());
+}
+
+bool regular_file(const Path &path) {
+  std::error_code ec;
+  bool found = std::filesystem::is_regular_file(path, ec);
+  report_scan_error(path, ec);
+  return found;
+}
+
+std::vector<Path> steam_libraries(const Path &root) {
+  auto libraries = steam_metadata::libraries(root);
+  // Steam may list the physical target of the selected client symlink.
+  for (auto &library : libraries) {
+    std::error_code ec;
+    if (std::filesystem::equivalent(library, root, ec)) {
+      library = root;
+      break;
+    }
+    report_scan_error(library, ec);
+  }
+  return libraries;
+}
+}  // namespace
+
 std::filesystem::path LinuxPlatform::find_steam_root() const {
   auto home = std::getenv("HOME");
   if (!home)
@@ -129,9 +163,13 @@ std::filesystem::path LinuxPlatform::find_steam_root() const {
   for (const auto &root : candidates) {
     std::error_code ec;
     const auto apps = root / "steamapps";
-    if (!root.is_absolute() || !std::filesystem::is_directory(apps, ec))
+    if (!root.is_absolute())
       continue;
-    if (std::filesystem::is_regular_file(apps / "libraryfolders.vdf", ec))
+    if (!std::filesystem::is_directory(apps, ec)) {
+      report_scan_error(apps, ec);
+      continue;
+    }
+    if (regular_file(apps / "libraryfolders.vdf"))
       return root;
     if (fallback.empty() && std::filesystem::is_directory(apps / "common", ec))
       fallback = root;
@@ -141,349 +179,312 @@ std::filesystem::path LinuxPlatform::find_steam_root() const {
 
 // --- Proton discovery ---
 
-std::vector<Platform::ProtonVersionInfo> LinuxPlatform::scan_proton_runners() const {
-  std::vector<ProtonVersionInfo> result;
-  auto steam_root = find_steam_root();
-  if (steam_root.empty())
-    return result;
-
-  // 1. Dirs under steamapps/common with a `proton` script (official Proton
-  //    releases, Experimental, Hotfix, and GE-Proton when Steam-managed).
-  auto tools = steam_root / "steamapps" / "common";
+namespace {
+template <typename Visit>
+void visit_dirs(const Path &path, Visit visit) {
   std::error_code ec;
-  if (std::filesystem::exists(tools)) {
-    for (const auto &entry : std::filesystem::directory_iterator(tools, ec)) {
-      if (!entry.is_directory())
-        continue;
-      auto name = entry.path().filename().string();
-      if (name.find("Proton") == std::string::npos)
-        continue;
-      auto proton_bin = entry.path() / "proton";
-      if (std::filesystem::exists(proton_bin)) {
-        result.push_back({name, proton_bin});
-      }
-    }
-    ec.clear();
+  std::filesystem::directory_iterator it(path, ec), end;
+  for (; !ec && it != end; it.increment(ec)) {
+    std::error_code entry_error;
+    if (it->is_directory(entry_error))
+      visit(it->path());
+    report_scan_error(it->path(), entry_error);
+  }
+  report_scan_error(path, ec);
+}
+
+struct VdfEntry {
+  std::string key, value;
+  std::vector<VdfEntry> children;
+
+  const VdfEntry *child(const std::string &name) const {
+    for (const auto &entry : children)
+      if (entry.key == name)
+        return &entry;
+    return nullptr;
   }
 
-  // 2. Compatibility tools registered in compatibilitytool.vdf. These live
-  //    outside steamapps/common (e.g. ~/Games/proton-ge-custom).
-  auto vdf_path = steam_root / "steamapps" / "compatibilitytool.vdf";
-  if (std::filesystem::exists(vdf_path)) {
-    std::ifstream f(vdf_path);
-    std::string line;
-    std::string current_tool;
-    while (std::getline(f, line)) {
-      auto trimmed = line;
-      auto start   = trimmed.find_first_not_of(" \t");
-      if (start != std::string::npos)
-        trimmed = trimmed.substr(start);
+  std::string field(const std::string &name) const {
+    const auto *entry = child(name);
+    return entry ? entry->value : "";
+  }
+};
 
-      // A quoted token at the start of a line is a section header
-      // (the tool name). Remember it so a following install_path
-      // associates with the right tool.
-      if (!trimmed.empty() && trimmed[0] == '"' && trimmed.back() == '"' &&
-          trimmed.find('=') == std::string::npos &&
-          trimmed.find("install_path") == std::string::npos) {
-        auto close = trimmed.find('"', 1);
-        if (close != std::string::npos) {
-          current_tool = trimmed.substr(1, close - 1);
-        }
-        continue;
-      }
+// Steam KeyValues uses braces for scope. Line breaks are just whitespace.
+int next_char(std::istream &in) {
+  while (in >> std::ws && in.peek() == '/') {
+    in.get();
+    if (in.peek() != '/') {
+      in.unget();
+      break;
+    }
+    in.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+  }
+  return in.peek();
+}
 
-      auto install_path = vdf_value_for_key(trimmed, "install_path");
-      if (!install_path.empty() && !current_tool.empty()) {
-        auto proton_bin = std::filesystem::path(install_path) / "proton";
-        if (std::filesystem::exists(proton_bin)) {
-          result.push_back({current_tool, proton_bin});
-        }
-        current_tool.clear();
-      }
+bool read_token(std::istream &in, std::string &token) {
+  if (in.peek() == '"')
+    return bool(in >> std::quoted(token));
+  for (int c = in.peek(); c != EOF && !std::isspace(c) && c != '{' && c != '}';
+       c = in.peek())
+    token.push_back(static_cast<char>(in.get()));
+  return !token.empty();
+}
+
+bool read_entries(std::istream &in, VdfEntry &parent, int depth = 0) {
+  if (depth > 64)
+    return false;
+  while (true) {
+    int c = next_char(in);
+    if (c == EOF)
+      return depth == 0 && !in.bad();
+    if (c == '}') {
+      in.get();
+      return depth > 0;
+    }
+    auto &entry = parent.children.emplace_back();
+    if (!read_token(in, entry.key))
+      return false;
+    if (next_char(in) == '{') {
+      in.get();
+      if (!read_entries(in, entry, depth + 1))
+        return false;
+    } else if (!read_token(in, entry.value)) {
+      return false;
     }
   }
+}
 
-  // 3. Compatibility tools registered per user in compatibilitytools.d.
-  // Modern Steam/GE/UMU/CachyOS setups use this layout and do not place an
-  // entry in steamapps/compatibilitytool.vdf.
-  auto compat_dir = steam_root / "compatibilitytools.d";
-  std::error_code compat_ec;
-  if (std::filesystem::is_directory(compat_dir, compat_ec)) {
-    for (const auto &entry :
-         std::filesystem::directory_iterator(compat_dir, compat_ec)) {
-      if (!entry.is_directory())
-        continue;
-      const auto tool_vdf = entry.path() / "compatibilitytool.vdf";
-      if (!std::filesystem::exists(tool_vdf))
-        continue;
-      std::ifstream f(tool_vdf);
-      std::string display_name;
-      std::string line;
-      while (std::getline(f, line)) {
-        const auto start = line.find_first_not_of(" \t");
-        if (start == std::string::npos)
-          continue;
-        const auto trimmed = line.substr(start);
-        const auto key     = vdf_value_for_key(trimmed, "display_name");
-        if (!key.empty()) {
-          display_name = key;
-          break;
-        }
-      }
-      if (display_name.empty())
-        display_name = entry.path().filename().string();
-      const auto proton_bin = entry.path() / "proton";
-      if (std::filesystem::exists(proton_bin))
-        result.push_back({display_name, proton_bin});
-    }
+VdfEntry read_vdf(const Path &path) {
+  if (!regular_file(path))
+    return {};
+  std::ifstream in(path);
+  VdfEntry root;
+  if (!in || !read_entries(in, root)) {
+    std::fprintf(stderr, "Steam discovery: cannot read VDF %s\n", path.c_str());
+    return {};
   }
+  return root;
+}
 
+std::string normalized(const std::string &name) {
+  std::string result;
+  for (unsigned char c : name) {
+    if (std::isalnum(c))
+      result += static_cast<char>(std::tolower(c));
+    else if (!result.empty() && result.back() != '-')
+      result += '-';
+  }
+  if (!result.empty() && result.back() == '-')
+    result.pop_back();
   return result;
 }
 
-std::filesystem::path LinuxPlatform::find_proton() const {
-  auto runners = scan_proton_runners();
-  if (runners.empty())
-    return {};
+struct Runner {
+  Platform::ProtonVersionInfo info;
+  std::vector<std::string> ids, aliases;
+};
 
-  std::string best_name;
-  std::filesystem::path best;
+auto preference(const Runner &runner) {
+  const auto name = normalized(runner.info.name);
+  std::vector<unsigned> version;
+  for (size_t i = 0; i < name.size();) {
+    if (!std::isdigit(static_cast<unsigned char>(name[i]))) {
+      ++i;
+      continue;
+    }
+    unsigned part = 0;
+    do {
+      part = part * 10 + (name[i++] - '0');
+    } while (i < name.size() && std::isdigit(static_cast<unsigned char>(name[i])));
+    version.push_back(part);
+  }
+  // Prefer numbered official releases, GE, other custom builds, Experimental,
+  // then Hotfix. Compare version components numerically within each channel.
+  int channel = 2;
+  if (name.find("hotfix") != std::string::npos)
+    channel = 0;
+  else if (name.find("experimental") != std::string::npos)
+    channel = 1;
+  else if (name.starts_with("ge-proton") || name.starts_with("proton-ge"))
+    channel = 3;
+  else if (name.starts_with("proton-") && name.size() > 7 && std::isdigit(name[7]))
+    channel = 4;
+  return std::make_tuple(channel, version, name, runner.info.binary);
+}
+
+std::vector<Runner> scan_runners(const LinuxPlatform &platform) {
+  std::vector<Runner> runners;
+  const auto root = platform.find_steam_root();
+  if (root.empty())
+    return runners;
+
+  // Keep the original launch path, but merge all registrations of its target.
+  std::map<Path, size_t> targets;
+  auto add = [&](const Path &bin, const std::string &id, const std::string &display,
+                 const std::string &folder) {
+    if (!regular_file(bin) || ::access(bin.c_str(), X_OK) != 0)
+      return;
+    std::error_code ec;
+    auto target = std::filesystem::canonical(bin, ec);
+    if (ec) {
+      report_scan_error(bin, ec);
+      return;
+    }
+    auto [it, inserted] = targets.emplace(target, runners.size());
+    if (inserted)
+      runners.push_back({{display.empty() ? folder : display, bin}, {}, {}});
+    auto &runner = runners[it->second];
+    if (!display.empty() && runner.ids.empty())
+      runner.info.name = display;
+    if (!id.empty())
+      runner.ids.push_back(id);
+    if (!display.empty())
+      runner.aliases.push_back(display);
+    if (!folder.empty())
+      runner.aliases.push_back(folder);
+  };
+
+  auto registrations = [&](const Path &dir, bool local) {
+    auto doc = read_vdf(dir / "compatibilitytool.vdf");
+    const auto *tools = doc.child("compatibilitytools");
+    if (!tools)
+      tools = &doc;
+    if (auto *entries = tools->child("compat_tools"))
+      tools = entries;
+    for (const auto &tool : tools->children) {
+      auto install = tool.field("install_path");
+      if (tool.key.empty() || (install.empty() && (!local || tool.children.empty())))
+        continue;
+      auto base = install.empty() ? dir : (dir / install).lexically_normal();
+      auto display = tool.field("display_name");
+      auto folder = local ? dir.filename().string() : tool.key;
+      if (regular_file(base / "proton") && ::access((base / "proton").c_str(), X_OK) == 0) {
+        add(base / "proton", tool.key, display, folder);
+      } else if (!local) {
+        visit_dirs(base, [&](const Path &sub) {
+          add(sub / "proton", tool.key, display, folder);
+        });
+      }
+    }
+  };
+
+  auto libraries = platform.steam_library_paths();
+  for (const auto &library : libraries) {
+    const auto apps = library / "steamapps";
+    visit_dirs(apps / "common", [&](const Path &dir) {
+      auto folder = dir.filename().string();
+      if (normalized(folder).find("proton") != std::string::npos)
+        add(dir / "proton", {}, {}, folder);
+      registrations(dir, true);
+    });
+    registrations(apps, false);
+    visit_dirs(library / "compatibilitytools.d", [&](const Path &dir) {
+      registrations(dir, true);
+      add(dir / "proton", {}, {}, dir.filename().string());
+    });
+  }
+  std::sort(runners.begin(), runners.end(), [](const Runner &a, const Runner &b) {
+    return preference(a) > preference(b);
+  });
+  return runners;
+}
+
+Path resolve_runner(const std::vector<Runner> &runners, const std::string &name,
+                    bool steam_mapping = false) {
+  if (name.empty())
+    return {};
+  for (const auto &r : runners)
+    if (std::find(r.ids.begin(), r.ids.end(), name) != r.ids.end())
+      return r.info.binary;
+
+  auto wanted = normalized(name);
+  if (wanted.empty())
+    return {};
+  for (const auto &r : runners)
+    for (const auto &alias : r.aliases)
+      if (normalized(alias) == wanted)
+        return r.info.binary;
+
+  // Steam's major-version pins (proton_9) can refer to a Proton 9.0 folder.
   for (const auto &r : runners) {
-    if (best.empty() || r.name > best_name) {
-      best_name = r.name;
-      best      = r.binary;
+    for (const auto &alias : r.aliases) {
+      auto key = normalized(alias);
+      if (key == wanted + "-0" ||
+          (steam_mapping && wanted.find("cachyos") != std::string::npos &&
+           key.find("cachyos") != std::string::npos))
+        return r.info.binary;
     }
   }
-  return best;
+  return {};
+}
+
+const VdfEntry *find_mapping(const VdfEntry &root, const std::string &key) {
+  if (auto *mapping = root.child(key))
+    return mapping;
+  for (const auto &section : root.children)
+    if (auto *mapping = find_mapping(section, key))
+      return mapping;
+  return nullptr;
+}
+}  // namespace
+
+std::filesystem::path LinuxPlatform::find_proton() const {
+  auto runners = scan_runners(*this);
+  return runners.empty() ? Path{} : runners.front().info.binary;
 }
 
 std::vector<Platform::ProtonVersionInfo>
 LinuxPlatform::enumerate_proton_versions() const {
-  return scan_proton_runners();
+  std::vector<ProtonVersionInfo> result;
+  for (const auto &runner : scan_runners(*this))
+    result.push_back(runner.info);
+  return result;
 }
 
 std::filesystem::path LinuxPlatform::find_proton_named(const std::string &name) const {
   if (name.empty())
     return {};
-
-  // Absolute (or relative-with-slash) path: use it directly.
-  auto p = std::filesystem::path(name);
-  if (name.find('/') != std::string::npos) {
-    if (std::filesystem::exists(p))
-      return p;
-    return {};
-  }
-
-  // Otherwise match against the display names of installed runners.
-  for (const auto &r : scan_proton_runners()) {
-    if (r.name == name)
-      return r.binary;
-  }
-  return {};
-}
-
-std::string LinuxPlatform::vdf_value_for_key(const std::string &line,
-                                             const std::string &key) {
-  auto pos = line.find("\"" + key + "\"");
-  if (pos == std::string::npos)
-    return {};
-
-  // Skip past the key
-  pos += key.size() + 2;  // +2 for surrounding quotes
-
-  // Find the value (between next pair of quotes)
-  auto q1 = line.find('"', pos);
-  if (q1 == std::string::npos)
-    return {};
-  auto q2 = line.find('"', q1 + 1);
-  if (q2 == std::string::npos)
-    return {};
-
-  return line.substr(q1 + 1, q2 - q1 - 1);
-}
-
-std::string LinuxPlatform::read_steam_compat_tool(uint32_t appid) const {
-  auto steam_root = find_steam_root();
-  if (steam_root.empty())
-    return {};
-
-  // Try config/config.vdf first (newer Steam layouts)
-  auto config_path = steam_root / "config" / "config.vdf";
-  if (!std::filesystem::exists(config_path)) {
-    // Fallback: some distros put config.vdf at the root
-    config_path = steam_root / "config.vdf";
-  }
-  if (!std::filesystem::exists(config_path))
-    return {};
-
-  std::ifstream f(config_path);
-  if (!f)
-    return {};
-
-  std::string appid_str = std::to_string(appid);
-  std::string line;
-  bool in_compat_overrides = false;
-  bool in_app_section      = false;
-
-  while (std::getline(f, line)) {
-    // Trim leading whitespace for indent tracking
-    auto trimmed = line;
-    auto start   = trimmed.find_first_not_of(" \t");
-    if (start != std::string::npos)
-      trimmed = trimmed.substr(start);
-
-    // New Steam layouts use CompatToolMapping; older layouts use
-    // CompatToolOverrides. Accept both.
-    if (trimmed.find("CompatToolOverrides") != std::string::npos ||
-        trimmed.find("CompatToolMapping") != std::string::npos) {
-      in_compat_overrides = true;
-      continue;
-    }
-
-    if (in_compat_overrides) {
-      // Look for the app ID section
-      if (trimmed.find('"' + appid_str + '"') != std::string::npos) {
-        in_app_section = true;
-        continue;
-      }
-
-      if (in_app_section) {
-        // Look for "name" key - this is the tool name
-        auto tool_name = vdf_value_for_key(trimmed, "name");
-        if (!tool_name.empty()) {
-          return tool_name;
-        }
-        // If we hit a closing brace at the same indent level, we've left the section
-        if (trimmed == "}") {
-          break;
-        }
-      }
-    }
-  }
-
-  return {};
-}
-
-std::filesystem::path
-LinuxPlatform::resolve_tool_dir(const std::string &tool_name) const {
-  auto steam_root = find_steam_root();
-  if (steam_root.empty())
-    return {};
-
-  // compatibilitytools.d layout used by GE/CachyOS/UMU Proton installers.
-  auto compat_dir = steam_root / "compatibilitytools.d";
-  std::error_code ec;
-  if (std::filesystem::is_directory(compat_dir, ec)) {
-    auto norm = [](std::string value) {
-      std::string out;
-      for (char c : value) {
-        unsigned char uc = static_cast<unsigned char>(c);
-        if (std::isalnum(uc))
-          out.push_back(static_cast<char>(std::tolower(uc)));
-        else
-          out.push_back('-');
-      }
-      while (out.find("--") != std::string::npos) {
-        const auto pos = out.find("--");
-        out.replace(pos, 2, "-");
-      }
-      return out;
-    };
-    const std::string wanted = norm(tool_name);
-    for (const auto &entry : std::filesystem::directory_iterator(compat_dir, ec)) {
-      if (!entry.is_directory())
-        continue;
-      const std::string folder_name = entry.path().filename().string();
-      const std::string folder_norm = norm(folder_name);
-      std::string display_name;
-      std::ifstream f(entry.path() / "compatibilitytool.vdf");
-      std::string line;
-      while (std::getline(f, line)) {
-        const auto name = vdf_value_for_key(line, "display_name");
-        if (!name.empty()) {
-          display_name = name;
-          break;
-        }
-      }
-      const std::string display_norm = norm(display_name);
-      const bool cachyos_alias = (wanted.find("cachyos") != std::string::npos &&
-                                  (folder_norm.find("cachyos") != std::string::npos ||
-                                   display_norm.find("cachyos") != std::string::npos));
-      if (wanted == folder_norm || wanted == display_norm || cachyos_alias ||
-          (!wanted.empty() && folder_norm.find(wanted) != std::string::npos) ||
-          (!wanted.empty() && wanted.find(folder_norm) != std::string::npos) ||
-          (!wanted.empty() && display_norm.find(wanted) != std::string::npos) ||
-          (!wanted.empty() && wanted.find(display_norm) != std::string::npos)) {
-        if (std::filesystem::exists(entry.path() / "proton"))
-          return entry.path();
-      }
-    }
-  }
-
-  auto vdf_path = steam_root / "steamapps" / "compatibilitytool.vdf";
-  if (!std::filesystem::exists(vdf_path))
-    return {};
-
-  std::ifstream f(vdf_path);
-  if (!f)
-    return {};
-
-  std::string line;
-  bool in_tool_section = false;
-
-  while (std::getline(f, line)) {
-    auto trimmed = line;
-    auto start   = trimmed.find_first_not_of(" \t");
-    if (start != std::string::npos)
-      trimmed = trimmed.substr(start);
-
-    // Look for a section matching the tool name
-    if (trimmed.find('"' + tool_name + '"') != std::string::npos) {
-      in_tool_section = true;
-      continue;
-    }
-
-    if (in_tool_section) {
-      auto install_path = vdf_value_for_key(trimmed, "install_path");
-      if (!install_path.empty()) {
-        return std::filesystem::path(install_path);
-      }
-      if (trimmed == "}") {
-        break;
-      }
-    }
-  }
-
-  return {};
+  if (name.find('/') != std::string::npos)
+    return regular_file(name) ? Path(name) : Path{};
+  auto runners = scan_runners(*this);
+  // Persisted user choices are display names, even if another tool uses
+  // the same string as its Steam ID.
+  for (const auto &runner : runners)
+    if (runner.info.name == name)
+      return runner.info.binary;
+  return resolve_runner(runners, name);
 }
 
 std::filesystem::path LinuxPlatform::find_proton_for_game(uint32_t appid) const {
-  // 1. Check Steam's per-game compat tool override
-  auto tool_name = read_steam_compat_tool(appid);
-  if (!tool_name.empty()) {
-    auto tool_dir = resolve_tool_dir(tool_name);
-    if (!tool_dir.empty()) {
-      // The proton binary can be directly in the tool dir or in a subdirectory
-      auto proton_bin = tool_dir / "proton";
-      if (std::filesystem::exists(proton_bin)) {
-        return proton_bin;
-      }
-      // Some tools have the proton script in a versioned subdirectory
-      if (std::filesystem::exists(tool_dir)) {
-        for (const auto &entry : std::filesystem::directory_iterator(tool_dir)) {
-          if (entry.is_directory()) {
-            auto sub_proton = entry.path() / "proton";
-            if (std::filesystem::exists(sub_proton)) {
-              return sub_proton;
-            }
-          }
-        }
+  auto runners = scan_runners(*this);
+  if (runners.empty())
+    return {};
+  const auto root = find_steam_root();
+  auto config = root / "config" / "config.vdf";
+  auto doc = read_vdf(regular_file(config) ? config : root / "config.vdf");
+  auto *mapping = find_mapping(doc, "CompatToolMapping");
+  auto *legacy = find_mapping(doc, "CompatToolOverrides");
+  auto pinned = [&](uint32_t id) -> Path {
+    for (auto *section : {mapping, legacy}) {
+      if (!section)
+        continue;
+      if (auto *entry = section->child(std::to_string(id))) {
+        auto path = resolve_runner(runners, entry->field("name"), true);
+        if (!path.empty())
+          return path;
       }
     }
+    return {};
+  };
+  if (appid != 0) {
+    auto game = pinned(appid);
+    if (!game.empty())
+      return game;
   }
-
-  // 2. Fallback: find the latest Proton installation
-  return find_proton();
+  auto global = pinned(0);
+  return global.empty() ? runners.front().info.binary : global;
 }
 
 std::filesystem::path LinuxPlatform::resolve_proton_prefix(uint32_t steam_appid) const {
@@ -497,7 +498,7 @@ std::filesystem::path LinuxPlatform::resolve_proton_prefix(uint32_t steam_appid)
   // Steam libraries are not all under the default root: a game (and its
   // compatdata prefix) may live on a secondary library. Search every
   // library from libraryfolders.vdf instead of assuming the default root.
-  const auto libraries = steam_metadata::libraries(steam_root);
+  const auto libraries = steam_libraries(steam_root);
   // 1. Prefer a library whose compatdata/<appid> already exists.
   for (const auto &lib : libraries) {
     auto compat = lib / "steamapps" / "compatdata" / appid_str;
@@ -522,7 +523,7 @@ std::vector<std::filesystem::path> LinuxPlatform::steam_library_paths() const {
   if (steam_root.empty())
     return {};
 
-  return steam_metadata::libraries(steam_root);
+  return steam_libraries(steam_root);
 }
 
 std::filesystem::path
@@ -671,7 +672,7 @@ std::filesystem::path LinuxPlatform::steam_userdata_dir() const {
 
 // --- Wine discovery ---
 
-static std::filesystem::path find_in_path(const std::string &name);
+static std::filesystem::path find_in_path(const std::string &name, bool absolute_only = false);
 
 std::filesystem::path LinuxPlatform::find_wine() const {
   if (auto wine = find_in_path("wine"); !wine.empty())
@@ -1987,6 +1988,14 @@ bool recycle_with_recovery(const std::filesystem::path &path,
   }
 }
 
+bool supports_wine_tools() {
+  return true;
+}
+
+std::filesystem::path find_wine_helper(const std::string &name) {
+  return find_in_path(name, true);
+}
+
 bool path_is_executable(const std::filesystem::path &path) {
   return ::access(path.c_str(), X_OK) == 0;
 }
@@ -1994,14 +2003,14 @@ bool path_is_executable(const std::filesystem::path &path) {
 // xdg-open resolved through PATH, or empty. The detached spawn cannot report
 // an exec failure back to the parent, so a missing handler would report as
 // success - resolve it first instead.
-static std::filesystem::path find_in_path(const std::string &name) {
+static std::filesystem::path find_in_path(const std::string &name, bool absolute_only) {
   const char *path_env = std::getenv("PATH");
   if (!path_env)
     return {};
   std::istringstream ss(path_env);
   std::string dir;
   while (std::getline(ss, dir, ':')) {
-    if (dir.empty())
+    if (dir.empty() || (absolute_only && !std::filesystem::path(dir).is_absolute()))
       continue;
     const auto candidate = std::filesystem::path(dir) / name;
     std::error_code ec;
@@ -2332,16 +2341,31 @@ std::int64_t spawn_detached_process_with_env(
   const std::string exe(resolved.string());
   const std::string wdir(work_dir.string());
 
-  auto exec_child = [&]() {
+  // The grandchild writes its PID first, then a negative errno on failure.
+  // O_CLOEXEC closes the only remaining writer on successful execve. Keep
+  // stderr inherited for diagnostics emitted after the launch handshake.
+  auto send_status = [](int fd, pid_t value) {
+    ssize_t n;
+    do {
+      n = ::write(fd, &value, sizeof(value));
+    } while (n < 0 && errno == EINTR);
+    if (n != static_cast<ssize_t>(sizeof(value)))
+      ::_exit(127);
+  };
+  auto exec_child = [&](int status_fd) {
     ::setsid();
-    if (!wdir.empty())
-      (void)::chdir(wdir.c_str());
+    if (!wdir.empty() && ::chdir(wdir.c_str()) < 0 && status_fd >= 0) {
+      send_status(status_fd, -errno);
+      ::_exit(127);
+    }
     const int devnull = ::open("/dev/null", O_RDONLY);
-    if (devnull >= 0) {
+    if (devnull > STDIN_FILENO) {
       ::dup2(devnull, STDIN_FILENO);
       ::close(devnull);
     }
     ::execve(exe.c_str(), args.data(), envp.data());
+    if (status_fd >= 0)
+      send_status(status_fd, -errno);
     ::_exit(127);
   };
 
@@ -2350,18 +2374,20 @@ std::int64_t spawn_detached_process_with_env(
     if (pid < 0)
       return -1;
     if (pid == 0)
-      exec_child();
+      exec_child(-1);
     return static_cast<std::int64_t>(pid);
   }
 
-  int pid_pipe[2] = {-1, -1};
+  int pid_pipe[2];
   if (::pipe2(pid_pipe, O_CLOEXEC) != 0)
     return -1;
 
   const pid_t child1 = ::fork();
   if (child1 < 0) {
+    const int error = errno;
     ::close(pid_pipe[0]);
     ::close(pid_pipe[1]);
+    errno = error;
     return -1;
   }
   if (child1 == 0) {
@@ -2369,29 +2395,43 @@ std::int64_t spawn_detached_process_with_env(
     ::setsid();
     const pid_t child2 = ::fork();
     if (child2 < 0) {
-      ::close(pid_pipe[1]);
+      send_status(pid_pipe[1], -errno);
       ::_exit(1);
     }
     if (child2 == 0) {
-      ::close(pid_pipe[1]);
-      exec_child();
+      send_status(pid_pipe[1], ::getpid());
+      exec_child(pid_pipe[1]);
     }
-    (void)::write(pid_pipe[1], &child2, sizeof(child2));
-    ::close(pid_pipe[1]);
     ::_exit(0);
   }
 
   ::close(pid_pipe[1]);
   pid_t grandchild_pid = -1;
-  const ssize_t got    = ::read(pid_pipe[0], &grandchild_pid, sizeof(grandchild_pid));
-  ::close(pid_pipe[0]);
-
-  int status = 0;
-  while (::waitpid(child1, &status, 0) < 0 && errno == EINTR) {
+  int error = EIO;
+  for (;;) {
+    pid_t value;
+    const ssize_t n = ::read(pid_pipe[0], &value, sizeof(value));
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n == 0 && grandchild_pid > 0) {
+      error = 0;
+      break;
+    }
+    if (n != static_cast<ssize_t>(sizeof(value)))
+      break;
+    if (value < 0) {
+      error = -value;
+      break;
+    }
+    grandchild_pid = value;
   }
-
-  if (got != static_cast<ssize_t>(sizeof(grandchild_pid)) || grandchild_pid <= 0)
+  ::close(pid_pipe[0]);
+  while (::waitpid(child1, nullptr, 0) < 0 && errno == EINTR) {
+  }
+  if (error) {
+    errno = error;
     return -1;
+  }
   return static_cast<std::int64_t>(grandchild_pid);
 }
 

@@ -21,13 +21,28 @@ struct ProtonToolRequest {
   std::string runner_override;
 };
 
-// Run a winetricks-style command against the game's prefix, detached:
-//   - `proton runinprefix <args>` for wine builtins (winecfg, regedit),
-//   - system `winetricks <args>` with WINEPREFIX set (preferred - we resolve
-//     the prefix ourselves, avoiding protontricks' scan of ALL Steam
-//     appmanifest files which crashes on any corrupt one),
-//   - `protontricks <appid> <args...>` fallback when winetricks is missing
-//     or no prefix resolves.
+// Preserve the layout of the existing PID-only API's request.
+struct ProtonLaunchRequest : ProtonToolRequest {
+  // Explicit absolute Wine prefix, including for non-Steam instances.
+  std::filesystem::path prefix;
+};
+
+struct ProtonToolResult {
+  int64_t pid = -1;
+  std::string error;
+};
+
+bool proton_tools_supported();
+bool has_initialized_prefix(const ProtonLaunchRequest &request);
+
+ProtonToolResult launch_proton_tool(const ProtonLaunchRequest &request,
+                                    const std::vector<std::string> &args);
+ProtonToolResult launch_proton_exe(const ProtonLaunchRequest &request,
+                                   const std::filesystem::path &exe,
+                                   const std::vector<std::string> &args = {});
+
+// PID-only entry points retained for callers that do not need diagnostics.
+// Run a Wine builtin or winetricks command against an initialized prefix.
 // `args` may be a category verb (`dlls` - opens the "Install a Windows DLL or
 // component" picker), a wine builtin (`winecfg`, `regedit`), an install verb
 // (`vcrun2022`, ...), or empty (winetricks main GUI).
@@ -48,7 +63,7 @@ int64_t run_proton_exe(const ProtonToolRequest &request,
 bool proton_tooling_available(const ProtonToolRequest &request);
 
 // Resolve a per-instance runner override to an absolute `proton` script path.
-// Empty when the override is empty or unresolvable.
+// Automatic selection when the override is empty.
 std::filesystem::path resolve_proton_runner(const ProtonToolRequest &request);
 
 }  // namespace engine
