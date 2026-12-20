@@ -1,13 +1,23 @@
 # Updater design
 
-Status: design only. No production code has been written against this document.
+## Current behavior
+
+The Windows and AppImage updaters can check for a release. They report
+lookup errors and require a unique asset for the running architecture.
+Automatic installation and relaunch are disabled on both platforms. A
+matching filename alone cannot establish that an installer is authentic.
+Continue to update through your distribution channel.
+
+Before enabling automatic installation, verify the release artifact, stage
+it in a private location and provide recovery if replacement fails. The
+design below records the earlier behavior and proposed distribution policy.
 
 Scope: how GameModManager updates itself across every distribution we ship,
 and what the three orphaned updater settings are actually allowed to mean.
 
 ---
 
-## 1. What already exists
+## 1. Original implementation
 
 `projects/Core/src/engine/update/` is 1009 lines across 11 files. That number
 flatters it. 436 of those lines are `install_method.{h,cpp}`, a different feature
