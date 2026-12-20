@@ -32,7 +32,7 @@ namespace ui {
 //
 // Steps: Intro (pack info), Paths (new-instance dirs, skipped in append
 // mode), Choices (choice groups), INI Tweaks, Downloads, Run Tools,
-// Patches (binary-patch consent), Finishing (apply checklist), End
+// Patches (binary-patch consent), Finishing (preview), End
 // (author closing message).
 //
 // Choice selections, INI toggles and patch consent live in the wizard so
@@ -163,7 +163,7 @@ private:
 
   // Steps 3/4/5/7: persisted user decisions.
   QMap<QString, QStringList> choice_selections_;  // group id -> mod ids
-  QMap<QString, bool> ini_enabled_;               // tweak id -> enabled
+  QMap<QString, bool> ini_enabled_;               // normalized target::tweak id -> enabled
   QMap<QString, QString>
       download_status_;  // mod id -> pending|queued|downloading|downloaded|failed|skipped
   QMap<QString, bool> patch_allowed_;  // patch key -> allowed

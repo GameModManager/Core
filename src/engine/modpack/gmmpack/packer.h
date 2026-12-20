@@ -83,6 +83,12 @@ struct PackCancel {
   void clear() { flag.store(false, std::memory_order_relaxed); }
 };
 
+// Per-build output. Read only once the worker has finished.
+struct PackReport {
+  std::vector<std::string> warnings;
+  std::vector<std::string> ini_candidates;  // folder/relative path
+};
+
 struct PackOptions {
   std::string author;
   std::string description;
@@ -118,6 +124,10 @@ struct PackOptions {
   std::shared_ptr<PackCancel> export_cancel;
   // The wizard needs only the file list and hashes, never a copy of the bytes.
   bool metadata_only = false;
+  std::unordered_set<std::string> selected_ini;
+  // Snapshot executable index -> explicitly selected environment row indices.
+  std::unordered_map<size_t, std::unordered_set<size_t>> selected_env;
+  std::shared_ptr<PackReport> report;  // Use a separate sink for each concurrent build.
 };
 
 struct PackResult {
@@ -127,6 +137,7 @@ struct PackResult {
   // Files written under files/<mod-id>/, and the mods carrying them.
   size_t embedded_mod_count  = 0;
   size_t embedded_file_count = 0;
+  std::vector<std::string> warnings;
 };
 
 // Map a mod's meta.ini to its pack source. Nullopt for manual/unknown
@@ -138,7 +149,8 @@ std::optional<ModSource> resolve_mod_source(const ModMeta &meta,
                                             uint32_t steam_appid = 0);
 
 // Bundle a mod folder's own files: an embedded source listing every file
-// under mods_dir/folder with its size and sha256. Nullopt when the folder is
+// under mods_dir/folder except root manager metadata, with size and sha256.
+// Nullopt when the folder is
 // missing, holds no regular files (nothing to bundle), or `cancel` was raised
 // before the last file was hashed.
 std::optional<ModSource> resolve_embedded_source(const std::filesystem::path &mods_dir,
@@ -247,8 +259,10 @@ std::vector<IniEntry> build_ini_entries(const std::filesystem::path &mods_dir,
                                         const PackCancel *cancel = nullptr);
 
 // An opt-in patch belongs to the winning mod and requires its embedded
-// file hash to match. Skip ambiguous replacements, unreadable or empty
-// files, and files over 8 MiB. Sequence distinct targets per mod.
+// file hash to match. All sources must be bundled, except for INIs with
+// explicit selection of every source during export. Skip ambiguous
+// replacements and unreadable, empty or over-8-MiB files. Sequence
+// distinct targets per mod.
 std::vector<PatchEntry> build_patches(const InstanceSnapshot &snapshot,
                                       const std::filesystem::path &mods_dir,
                                       const std::vector<ModEntry> &mods,

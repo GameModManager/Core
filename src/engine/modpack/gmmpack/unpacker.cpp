@@ -2,6 +2,7 @@
 #include "engine/modpack/gmmpack/ini_edit_parser.h"
 #include "engine/modpack/gmmpack/schema_validator.h"
 #include "engine/modpack/gmmpack/tree_parser.h"
+#include "engine/modpack/ini_edits.h"
 
 #include "engine/network/network_manager.h"
 #include "engine/source/update_policy.h"
@@ -498,6 +499,12 @@ static Diagnostics validate_documents(const ArchiveContents &archive,
         continue;
       if (schema_name == "ini.schema.json") {
         auto ini = parse_ini_entry(doc);
+        if (!valid_archive_path(ini.target_file) ||
+            f.path != "ini/" + ini.target_file + ".json") {
+          diag.push_back({Diagnostic::Severity::Error, f.path,
+                          "invalid or mismatched INI target path"});
+          continue;
+        }
         if (pack)
           pack->ini_edits.push_back(std::move(ini));
       } else if (pack) {
@@ -630,7 +637,10 @@ Diagnostics check_referential_integrity(const Gmmpack &pack) {
     // Cross-check filename mod_id/sequence vs JSON modId/sequence fields
     if (!p.archive_path.empty()) {
       auto parsed_name = parse_patch_filename(p.archive_path);
-      if (parsed_name) {
+      if (!parsed_name) {
+        diag.push_back({Diagnostic::Severity::Error, p.archive_path,
+                        "invalid patch filename or sequence"});
+      } else {
         const auto &filename_mod_id = parsed_name->first;
         if (filename_mod_id != p.mod_id) {
           diag.push_back({Diagnostic::Severity::Error, p.archive_path,
@@ -655,46 +665,21 @@ Diagnostics check_referential_integrity(const Gmmpack &pack) {
     }
   }
 
-  // patches: a mod has either one single patch or a chain, never both;
-  // chain sequences must be contiguous starting at 1
-  std::unordered_map<std::string, std::vector<int>> patch_sequences;
-  std::unordered_map<std::string, int> patch_single_counts;
-  for (const auto &p : pack.patches) {
-    if (p.sequence) {
-      patch_sequences[p.mod_id].push_back(*p.sequence);
-    } else {
-      patch_single_counts[p.mod_id]++;
-    }
-  }
-  for (const auto &[mod_id, single_count] : patch_single_counts) {
-    if (patch_sequences.contains(mod_id)) {
-      diag.push_back({Diagnostic::Severity::Error, "patches/" + mod_id,
-                      "mod has both a single patch and chained patches"});
-    }
-  }
-  for (const auto &[mod_id, seqs] : patch_sequences) {
-    auto sorted = seqs;
-    std::sort(sorted.begin(), sorted.end());
-    for (size_t i = 0; i < sorted.size(); ++i) {
-      if (sorted[i] != static_cast<int>(i + 1)) {
-        diag.push_back({Diagnostic::Severity::Error, "patches/" + mod_id,
-                        "non-contiguous sequence: expected " + std::to_string(i + 1) +
-                            ", got " + std::to_string(sorted[i])});
-      }
-    }
-  }
+  const auto sequences = modpack::validate_patch_sequences(pack.patches);
+  diag.insert(diag.end(), sequences.begin(), sequences.end());
 
   // ini/*.json: tweak sourceModId (when non-null) must resolve to a real
   // mod id; tweak ids must be unique within the file (uniqueness is not
   // expressible in JSON Schema, so it is checked here).
+  std::unordered_set<std::string> seen_tweaks;
   for (size_t fi = 0; fi < pack.ini_edits.size(); ++fi) {
     const auto &ini = pack.ini_edits[fi];
-    std::unordered_set<std::string> seen_ids;
     for (size_t ti = 0; ti < ini.tweaks.size(); ++ti) {
       const auto &tweak = ini.tweaks[ti];
       const std::string where =
           "ini/" + ini.target_file + ".tweaks[" + std::to_string(ti) + "]";
-      if (!seen_ids.insert(tweak.id).second) {
+      const auto key = modpack::ini_tweak_key(ini.target_file, tweak.id);
+      if (!seen_tweaks.insert(key).second) {
         diag.push_back({Diagnostic::Severity::Error, where + ".id",
                         "duplicate tweak id: " + tweak.id});
       }
@@ -1061,8 +1046,13 @@ ExecutableEntry parse_executable_entry(const nlohmann::json &j) {
 PatchEntry parse_patch_entry(const nlohmann::json &j) {
   PatchEntry p;
   p.mod_id = j.value("modId", "");
-  if (j.contains("sequence") && !j["sequence"].is_null())
-    p.sequence = integer_field<int>(j, "sequence");
+  if (j.contains("sequence") && !j["sequence"].is_null()) {
+    const auto &seq = j["sequence"];
+    // Zero is invalid and reported by the chain validator.
+    const bool valid = seq.is_number_integer() && seq >= 1 &&
+                       seq <= std::numeric_limits<int>::max();
+    p.sequence = valid ? seq.get<int>() : 0;
+  }
   p.target_path      = j.value("targetPath", "");
   p.base_file_sha256 = j.value("baseFileSha256", "");
   p.algorithm        = j.value("algorithm", "");

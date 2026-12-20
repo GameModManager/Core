@@ -99,7 +99,8 @@ private:
     QString path;
     QString args;
     bool setup = false;
-    bool included = true;
+    bool included = false;
+    std::unordered_set<size_t> selected_env;
   };
 
   void build_steps();
@@ -141,6 +142,7 @@ private:
   void build_pack();
   void set_pack_busy(bool busy);
   void mark_pack_dirty();
+  void set_mod_included(ModRow &mod, bool included);
   // Timer slot: read the worker's counters and put them on the bars. Polling
   // rather than signalling keeps the engine Qt-free and keeps a bar that is up
   // for half an hour from emitting thousands of queued events.
@@ -173,6 +175,9 @@ private:
   int current_ = 0;
   std::vector<ModRow> mods_;
   std::vector<ExeRow> exes_;
+  std::unordered_set<std::string> selected_ini_;
+  std::shared_ptr<engine::gmmpack::PackReport> pending_report_;
+  engine::gmmpack::PackReport report_;
 
   // Cached pack build, shared by the Tree and Review pages. pack_dirty_ means
   // the cache no longer matches the choices; pack_building_ means a run is in
