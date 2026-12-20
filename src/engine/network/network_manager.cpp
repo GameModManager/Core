@@ -2,9 +2,8 @@
 // Network:: concrete implementation - the libcurl-backed gateway.
 //
 // Design:
-//   * One process-wide Manager owns a CURLSH* share handle (DNS cache,
-//     TLS session cache, connection pool). Created in ctor, destroyed in
-//     dtor.
+//   * Each easy handle owns its DNS cache, TLS sessions and connections
+//     so concurrent transfers never share connection state.
 //   * request() and download() are synchronous on the calling thread, like
 //     the pre-Network:: curl helpers they replace. The active map and log
 //     ring are mutex-guarded for cross-thread visibility (Debug panel reads
@@ -22,20 +21,44 @@
 // comment in network_manager.h), so the include order between these two
 // headers does not matter - identical typedef redefinition is legal C++.
 #include <curl/curl.h>
+#include <openssl/evp.h>
 
 #include "engine/network/network_manager.h"
+#include "engine/source/http_util.h"
 
 #include "engine/log/logger.h"
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <ctime>
 #include <fstream>
-#include <iomanip>
-#include <sstream>
 #include <thread>
 
 namespace engine::network {
+
+bool valid_download_url(const std::string &url) {
+  if (url.size() <= 8 || url[8] == '/' || url.find('\0') != std::string::npos ||
+      url.find_first_of("\\\r\n\t") != std::string::npos)
+    return false;
+  // Direct links may carry spaces in the path. Validate the same encoding
+  // used by the download adapter, without relaxing host or scheme parsing.
+  const auto encoded = Source::Http::encode_url_path(url);
+  CURLU *parsed = curl_url();
+  if (!parsed)
+    return false;
+  char *scheme = nullptr;
+  char *host = nullptr;
+  const bool valid =
+      curl_url_set(parsed, CURLUPART_URL, encoded.c_str(), CURLU_DISALLOW_USER) == CURLUE_OK &&
+      curl_url_get(parsed, CURLUPART_SCHEME, &scheme, 0) == CURLUE_OK &&
+      curl_strequal(scheme, "https") && url.compare(5, 3, "://") == 0 &&
+      curl_url_get(parsed, CURLUPART_HOST, &host, 0) == CURLUE_OK && *host;
+  curl_free(host);
+  curl_free(scheme);
+  curl_url_cleanup(parsed);
+  return valid;
+}
 
 // -----------------------------------------------------------------------------
 // redaction
@@ -70,8 +93,9 @@ namespace redaction {
          "x-csrf-token", "csrf-token", "proxy-authorization",
          // Generic secret keys (URL-encoded query params and JSON bodies).
          "key", "token", "password", "secret", "session", "csrfkey",
+         "api_key", "access_token", "refresh_token",
          // Signed-URL signatures (modl direct URLs carry ?signature=).
-         "signature"});
+         "signature", "sig"});
   }
 
   std::string redact_header_line(const std::string &line) {
@@ -344,14 +368,106 @@ namespace redaction {
 // -----------------------------------------------------------------------------
 namespace {
 
-  // Append received bytes to a std::string. Used for response bodies.
+  struct BodyCapture {
+    std::string &body;
+    std::int64_t max_bytes;
+    bool exceeded = false;
+  };
+
   size_t write_to_string(char *ptr, std::size_t size, std::size_t nmemb,
                          void *userdata) {
-    auto *s                 = static_cast<std::string *>(userdata);
+    auto &capture = *static_cast<BodyCapture *>(userdata);
+    // Older libcurl versions only check declared lengths. Check the
+    // remaining space before multiplying or appending the incoming chunk.
+    if (capture.max_bytes > 0 && size != 0) {
+      const auto limit = static_cast<std::uint64_t>(capture.max_bytes);
+      const auto used  = capture.body.size();
+      if (used > limit || nmemb > (limit - used) / size) {
+        capture.exceeded = true;
+        return 0;
+      }
+    }
     const std::size_t bytes = size * nmemb;
-    s->append(ptr, bytes);
+    capture.body.append(ptr, bytes);
     return bytes;
   }
+
+  std::string url_digest(const std::string &url) {
+    unsigned char digest[EVP_MAX_MD_SIZE];
+    unsigned int length = 0;
+    if (EVP_Digest(url.data(), url.size(), digest, &length, EVP_sha256(), nullptr) != 1)
+      return {};
+    return {reinterpret_cast<const char *>(digest), length};
+  }
+
+  // Only the last complete header block can describe the body. Ignore
+  // trailers and discard validators from CONNECT, 1xx and redirect hops.
+  struct DownloadHeaders {
+    std::string etag;
+    std::string range;
+    bool http = false;
+    bool complete = false;
+    bool invalid = false;
+
+    void accept(std::string_view line) {
+      if (line.starts_with("HTTP/")) {
+        *this = {};
+        http = true;
+        return;
+      }
+      if (complete)
+        return;
+      while (!line.empty() && (line.back() == '\r' || line.back() == '\n'))
+        line.remove_suffix(1);
+      if (line.empty()) {
+        complete = true;
+        return;
+      }
+      const auto colon = line.find(':');
+      if (colon == line.npos || line.front() == ' ' || line.front() == '\t') {
+        invalid = true;
+        return;
+      }
+      std::string name(line.substr(0, colon));
+      for (char &c : name)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      if (name != "etag" && name != "content-range")
+        return;
+      auto value = line.substr(colon + 1);
+      while (!value.empty() && (value.front() == ' ' || value.front() == '\t'))
+        value.remove_prefix(1);
+      while (!value.empty() && (value.back() == ' ' || value.back() == '\t'))
+        value.remove_suffix(1);
+      auto &field = name == "etag" ? etag : range;
+      if (!field.empty() || value.empty())
+        invalid = true;
+      field.assign(value);
+    }
+
+    bool strong() const {
+      return http && complete && !invalid && etag.size() >= 2 && etag.front() == '"' &&
+             etag.back() == '"' &&
+             std::all_of(etag.begin() + 1, etag.end() - 1, [](unsigned char c) {
+               return c >= 0x21 && c != '"' && c != 0x7f;
+             });
+    }
+
+    // An open-ended request must return the entire remaining suffix.
+    std::int64_t suffix_length(std::int64_t offset) const {
+      const auto prefix = "bytes " + std::to_string(offset) + "-";
+      if (!range.starts_with(prefix))
+        return 0;
+      const auto *end = range.data() + range.size();
+      std::int64_t last, total;
+      auto a = std::from_chars(range.data() + prefix.size(), end, last);
+      if (a.ec != std::errc{} || a.ptr == end || *a.ptr != '/' || last < offset)
+        return 0;
+      auto b = std::from_chars(a.ptr + 1, end, total);
+      if (b.ec != std::errc{} || b.ptr != end || total <= offset || last != total - 1)
+        return 0;
+      return total - offset;
+    }
+  };
 
   // Single header callback. libcurl only allows ONE CURLOPT_HEADERFUNCTION per
   // easy handle, so this struct + callback captures the raw "Name: value\r\n"
@@ -361,6 +477,7 @@ namespace {
   // was registered last; this consolidates them into one pass so both
   // response_headers and content_disposition always get populated.
   struct HeaderCapture {
+    DownloadHeaders *download       = nullptr;
     std::string *response_headers    = nullptr;  // raw CRLF-delimited text
     std::string *content_disposition = nullptr;  // final Content-Disposition value
   };
@@ -384,6 +501,8 @@ namespace {
                          void *userdata) {
     const std::size_t bytes = size * nmemb;
     auto *cap               = static_cast<HeaderCapture *>(userdata);
+    if (cap && cap->download)
+      cap->download->accept({ptr, bytes});
     if (cap && cap->response_headers) {
       cap->response_headers->append(ptr, bytes);
     }
@@ -424,7 +543,7 @@ namespace {
     return bytes;
   }
 
-  // Progress callback for downloads. Forwards to ProgressCb and respects
+  // Progress callback for requests and downloads. Forwards to ProgressCb and respects
   // should_abort (returns 1 to abort, partial file kept). Computes a real
   // bytes-per-second value from the wall-clock elapsed time + bytes received
   // since the transfer started (previous code passed a constant 0.0 - UI
@@ -458,25 +577,97 @@ namespace {
     return 0;
   }
 
+  // Check again when the first body arrives. A slow response must not
+  // authorize appending to a partial replaced while waiting for headers.
+  bool safe_destination(const std::filesystem::path &path, std::int64_t offset,
+                        std::filesystem::file_time_type modified) {
+    std::error_code ec;
+    const auto status = std::filesystem::symlink_status(path, ec);
+    if (status.type() == std::filesystem::file_type::not_found)
+      return offset == 0;
+    if (ec || !std::filesystem::is_regular_file(status) ||
+        std::filesystem::hard_link_count(path, ec) != 1 || ec)
+      return false;
+    return !offset ||
+           (std::filesystem::file_size(path, ec) == static_cast<std::uintmax_t>(offset) &&
+            !ec && std::filesystem::last_write_time(path, ec) == modified && !ec);
+  }
+
   // File write callback. Returns 0 to abort the transfer on file error.
   struct FileWriteState {
     std::ofstream *file         = nullptr;
+    const std::filesystem::path *dest = nullptr;
+    std::filesystem::file_time_type modified{};
     std::int64_t bytes_written  = 0;
-    ProgressForwarder *progress = nullptr;
-    std::chrono::steady_clock::time_point started{};
-    std::uint64_t last_speed_update_ms = 0;
+    CURL *curl = nullptr;
+    DownloadHeaders headers;
+    std::string if_range;
+    std::int64_t offset = 0;
+    std::int64_t remaining = 0;
+
+    bool accepts(long status) {
+      if (!offset)
+        return status == 200 && headers.http && headers.complete && headers.range.empty();
+      if (status != 206 || !headers.strong() || headers.etag != if_range)
+        return false;
+      remaining = headers.suffix_length(offset);
+      return remaining > 0;
+    }
   };
 
   size_t write_to_file(char *ptr, std::size_t size, std::size_t nmemb, void *userdata) {
     auto *st = static_cast<FileWriteState *>(userdata);
-    if (!st || !st->file || !st->file->is_open())
+    if (!st || !st->file || !st->dest)
       return 0;
     const std::size_t bytes = size * nmemb;
+    if (!bytes)
+      return 0;
+    if (!st->bytes_written) {
+      long status = 0;
+      curl_easy_getinfo(st->curl, CURLINFO_RESPONSE_CODE, &status);
+      if (!st->accepts(status) || !safe_destination(*st->dest, st->offset, st->modified))
+        return 0;
+      // Even a full restart must not truncate a partial on an HTTP error.
+      const auto mode = st->offset ? std::ios::app : std::ios::trunc;
+      st->file->open(*st->dest, std::ios::binary | mode);
+      if (!*st->file)
+        return 0;
+    }
+    if (st->offset && bytes > static_cast<std::size_t>(st->remaining - st->bytes_written))
+      return 0;
     st->file->write(ptr, static_cast<std::streamsize>(bytes));
     if (!st->file->good())
       return 0;
     st->bytes_written += static_cast<std::int64_t>(bytes);
     return bytes;
+  }
+
+  // Keep the transfer's raw headers for its caller. Diagnostic history must
+  // never retain cookies, signed redirect URLs or private extension headers.
+  std::string response_header_preview(std::string_view raw) {
+    constexpr std::size_t limit = 2048;
+    std::string out;
+    while (!raw.empty() && out.size() < limit) {
+      const auto end = raw.find('\n');
+      auto line = raw.substr(0, end);
+      raw.remove_prefix(end == std::string_view::npos ? raw.size() : end + 1);
+      if (!line.empty() && line.back() == '\r')
+        line.remove_suffix(1);
+      const auto colon = line.find(':');
+      if (colon == std::string_view::npos || colon == 0 || colon > 64)
+        continue;
+      auto name = std::string(line.substr(0, colon));
+      for (auto &ch : name)
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      if (name != "content-length" && name != "content-type" &&
+          name != "content-range" && name != "accept-ranges" &&
+          name != "retry-after" && name != "date" && name != "last-modified")
+        continue;
+      out.append(line.substr(0, limit - out.size()));
+      if (out.size() < limit)
+        out.push_back('\n');
+    }
+    return out;
   }
 
   std::string join_headers(const std::vector<std::string> &headers) {
@@ -489,43 +680,16 @@ namespace {
     return out;
   }
 
-  // CURLSH lock callbacks. libcurl invokes these whenever any thread that
-  // holds an easy handle attached to our share touches DNS / SSL-session /
-  // connection state. Without these set, libcurl docs are explicit that
-  // concurrent use of a share handle is undefined behaviour - in practice
-  // it manifests as spurious hangs under load.
-  void share_lock_cb(CURL * /*handle*/, curl_lock_data data,
-                     curl_lock_access /*access*/, void *userptr) {
-    if (!userptr)
-      return;
-    auto *locks = static_cast<std::unordered_map<int, std::mutex> *>(userptr);
-    auto it     = locks->find(static_cast<int>(data));
-    if (it != locks->end())
-      it->second.lock();
-  }
-
-  void share_unlock_cb(CURL * /*handle*/, curl_lock_data data, void *userptr) {
-    if (!userptr)
-      return;
-    auto *locks = static_cast<std::unordered_map<int, std::mutex> *>(userptr);
-    auto it     = locks->find(static_cast<int>(data));
-    if (it != locks->end())
-      it->second.unlock();
-  }
-
 }  // namespace
 
-// Public so the nexus_v2 GraphQL client honors Retry-After with the exact
-// same semantics as Manager::request (moved out of the anonymous namespace
-// above, behavior unchanged). Caps at 24h so a hostile or buggy server can't
-// park us indefinitely.
 int parse_retry_after_ms(const std::string &response_headers) {
   constexpr int kMaxRetryAfterMs = 24 * 60 * 60 * 1000;
-  // Find the "Retry-After:" header (case-insensitive).
-  std::size_t pos         = std::string::npos;
-  std::size_t value_start = std::string::npos;
-  for (std::size_t i = 0; i + 11 < response_headers.size(); ++i) {
-    if (response_headers[i] == '\n' || response_headers[i] == '\r')
+  // libcurl can append several response blocks (e.g. redirects).
+  const auto last_status = response_headers.rfind("\nHTTP/");
+  const auto start = last_status == std::string::npos ? 0 : last_status + 1;
+  std::size_t pos = std::string::npos;
+  for (std::size_t i = start; i + 11 < response_headers.size(); ++i) {
+    if (i != start && response_headers[i - 1] != '\n')
       continue;
     // Try matching "Retry-After:" at position i (case-insensitive)
     static const char needle[] = "retry-after:";
@@ -552,11 +716,10 @@ int parse_retry_after_ms(const std::string &response_headers) {
          (response_headers[pos] == ' ' || response_headers[pos] == '\t')) {
     ++pos;
   }
-  // Read up to the next CRLF or comma (commas separate multiple Retry-After
-  // values; we take the first).
-  value_start = pos;
+  // The weekday comma is part of an HTTP-date.
+  const auto value_start = pos;
   while (pos < response_headers.size() && response_headers[pos] != '\r' &&
-         response_headers[pos] != '\n' && response_headers[pos] != ',') {
+         response_headers[pos] != '\n') {
     ++pos;
   }
   if (pos == value_start)
@@ -573,42 +736,25 @@ int parse_retry_after_ms(const std::string &response_headers) {
     return c >= '0' && c <= '9';
   });
   if (all_digits) {
-    long secs = 0;
-    try {
-      secs = std::stol(value);
-    } catch (...) {
-      return 0;
+    int secs = 0;
+    for (char digit : value) {
+      secs = secs * 10 + (digit - '0');
+      if (secs >= kMaxRetryAfterMs / 1000)
+        return kMaxRetryAfterMs;
     }
-    if (secs <= 0)
-      return 0;
-    return static_cast<int>(std::min<long>(secs * 1000, kMaxRetryAfterMs));
+    return secs * 1000;
   }
-  // HTTP-date form: try to parse via get_time; if it fails, give up.
-  std::tm tm{};
-  std::istringstream iss(value);
-  iss >> std::get_time(&tm, "%a, %d %b %Y %H:%M:%S");
-  if (iss.fail()) {
-    iss.clear();
-    iss >> std::get_time(&tm, "%A, %d-%b-%y %H:%M:%S");
-  }
-  if (iss.fail()) {
-    iss.clear();
-    iss >> std::get_time(&tm, "%a %b %d %H:%M:%S %Y");
-  }
-  if (iss.fail())
-    return 0;
-  // tm is in local time; convert to time_t, then to delta from now.
-  std::time_t target = std::mktime(&tm);
+  // curl_getdate interprets HTTP dates in UTC. Compare in seconds before
+  // converting so even dates beyond the system_clock range stay safe.
+  const auto target = curl_getdate(value.c_str(), nullptr);
   if (target == -1)
     return 0;
-  const auto now   = std::chrono::system_clock::now();
-  const auto delta = std::chrono::system_clock::from_time_t(target) - now;
-  auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(delta).count();
-  if (ms <= 0)
+  const auto seconds = std::difftime(target, std::time(nullptr));
+  if (seconds <= 0)
     return 0;
-  if (ms > kMaxRetryAfterMs)
-    ms = kMaxRetryAfterMs;
-  return static_cast<int>(ms);
+  if (seconds >= kMaxRetryAfterMs / 1000)
+    return kMaxRetryAfterMs;
+  return static_cast<int>(seconds * 1000);
 }
 
 // -----------------------------------------------------------------------------
@@ -616,56 +762,50 @@ int parse_retry_after_ms(const std::string &response_headers) {
 // -----------------------------------------------------------------------------
 
 Manager::Manager() {
-  // One-shot global init. Safe to call multiple times (libcurl itself
-  // refcounts), but keep it here so libcurl's bookkeeping (DNS, etc.) is
-  // alive before the share handle hands it out.
   curl_global_init(CURL_GLOBAL_DEFAULT);
-
-  share_ = curl_share_init();
-  if (!share_)
-    return;
-  // Enable DNS + TLS session + connection caches. The defaults for an
-  // empty share are all disabled; turning them on is what actually gives
-  // us free keep-alive across hosts.
-  curl_share_setopt(share_, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
-  curl_share_setopt(share_, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION);
-  curl_share_setopt(share_, CURLSHOPT_SHARE, CURL_LOCK_DATA_CONNECT);
-  // libcurl documents that any share handle used across threads MUST
-  // have CURLSHOPT_LOCKFUNC/UNLOCKFUNC set; without them, accessing the
-  // DNS/SSL/connection caches from multiple threads is a data race
-  // (libcurl does not lock internally). One mutex per lock data kind.
-  curl_share_setopt(share_, CURLSHOPT_LOCKFUNC, share_lock_cb);
-  curl_share_setopt(share_, CURLSHOPT_UNLOCKFUNC, share_unlock_cb);
-  curl_share_setopt(share_, CURLSHOPT_USERDATA, &share_locks_);
 }
 
-Manager::~Manager() {
-  std::lock_guard<std::mutex> lock(mu_);
-  if (share_) {
-    curl_share_cleanup(share_);
-    share_ = nullptr;
+Manager::~Manager() = default;
+
+namespace {
+
+  std::string normalized_proxy_url(std::string url, int port) {
+    if (url.find("://") == std::string::npos)
+      url = "http://" + url;
+
+    const auto start = url.find("://") + 3;
+    const auto end = url.find_first_of("/?#", start);
+    const auto authority = url.substr(start, end - start);
+    const auto at = authority.rfind('@');
+    const auto offset = at == std::string::npos ? 0 : at + 1;
+    auto host = authority.substr(offset);
+    if (host.empty())
+      return url;
+
+    // Bare IPv6 literals use the fallback port. An inline IPv6 port
+    // requires brackets around the address.
+    if (host.front() == '[') {
+      if (host.back() != ']')
+        return url;
+    } else if (host.find(':') != std::string::npos) {
+      if (host.find(':') == host.rfind(':'))
+        return url;
+      host = "[" + host + "]";
+    }
+    url.replace(start + offset, authority.size() - offset,
+                host + ":" + std::to_string(port));
+    return url;
   }
-}
+
+}  // namespace
 
 void Manager::apply_options(CURL *curl) const {
+  curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
   if (opts_.use_proxy && !opts_.proxy_host.empty()) {
-    // libcurl expects a scheme ("http://", "socks5://") on CURLOPT_PROXY;
-    // a bare "host:port" string is mis-parsed by libcurl and silently
-    // ignored on most versions. Prepend http:// unless the host already
-    // carries a scheme (rare, but supported).
-    std::string proxy_url = opts_.proxy_host;
-    if (proxy_url.find("://") == std::string::npos) {
-      proxy_url = "http://" + proxy_url;
-    }
-    proxy_url += ":" + std::to_string(opts_.proxy_port);
+    const auto proxy_url = normalized_proxy_url(opts_.proxy_host, opts_.proxy_port);
     curl_easy_setopt(curl, CURLOPT_PROXY, proxy_url.c_str());
   }
   curl_easy_setopt(curl, CURLOPT_USERAGENT, "GameModManager/" VERSION);
-  // When a share handle is present, attach it for DNS / TLS / connection
-  // reuse.
-  if (share_) {
-    curl_easy_setopt(curl, CURLOPT_SHARE, share_);
-  }
   // Happy Eyeballs (RFC 8305): race IPv6 vs IPv4. 250ms is the standard
   // recommendation. Skip under proxy - QUIC/UDP cannot tunnel.
   if (!opts_.use_proxy && opts_.use_happy_eyeballs) {
@@ -697,8 +837,6 @@ CURL *Manager::prepare_request(const Request &req, Response &out_resp,
   if (!opts_.use_proxy && opts_.use_http3 && req.url.rfind("https://", 0) == 0) {
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_3);
   }
-  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_to_string);
-  curl_easy_setopt(curl, CURLOPT_WRITEDATA, &out_resp.body);
 
   // Default headers (curl_slist-style).
   curl_slist *slist = nullptr;
@@ -778,26 +916,33 @@ CURL *Manager::prepare_request(const Request &req, Response &out_resp,
 }
 
 CURL *Manager::prepare_download(DownloadRequest &req, DownloadResult &out_res,
-                                std::ofstream &out_file, std::string &out_err) {
+                                std::ofstream &out_file, std::string &out_err,
+                                const std::string &if_range,
+                                std::filesystem::file_time_type modified) {
   CURL *curl = curl_easy_init();
   if (!curl) {
     out_err = "curl_easy_init failed";
     return nullptr;
   }
 
-  if (req.resume_from > 0)
-    out_file.open(req.dest, std::ios::binary | std::ios::app);
-  else
-    out_file.open(req.dest, std::ios::binary);
-  if (!out_file) {
+  // Restrict both the first request and every Location before opening the file.
+#if LIBCURL_VERSION_NUM >= 0x075500
+  const bool https_only =
+      curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "https") == CURLE_OK &&
+      curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "https") == CURLE_OK;
+#else
+  const bool https_only =
+      curl_easy_setopt(curl, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS) == CURLE_OK &&
+      curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTPS) == CURLE_OK;
+#endif
+  if (!https_only || !valid_download_url(req.url)) {
     curl_easy_cleanup(curl);
-    out_err = "cannot open destination: " + req.dest.string();
+    out_err = "download requires HTTPS";
     return nullptr;
   }
 
   curl_easy_setopt(curl, CURLOPT_URL, req.url.c_str());
-  curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-  curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
+  curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, req.resume_from ? 0L : 1L);
   // HTTP/3 (QUIC) only works over HTTPS. Set per-request where URL is known.
   if (!opts_.use_proxy && opts_.use_http3 && req.url.rfind("https://", 0) == 0) {
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_3);
@@ -819,7 +964,11 @@ CURL *Manager::prepare_download(DownloadRequest &req, DownloadResult &out_res,
   // All three are owned by PrivateData and freed there after perform.
   auto *fws          = new FileWriteState;
   fws->file          = &out_file;
-  fws->bytes_written = 0;
+  fws->dest          = &req.dest;
+  fws->modified      = modified;
+  fws->curl          = curl;
+  fws->offset        = req.resume_from;
+  fws->if_range      = if_range;
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_to_file);
   curl_easy_setopt(curl, CURLOPT_WRITEDATA, fws);
 
@@ -836,6 +985,7 @@ CURL *Manager::prepare_download(DownloadRequest &req, DownloadResult &out_res,
   // LoversLab's curl_download passes opts.effective_url back to the
   // provider; this restores that contract (B-04).
   auto *cap                = new HeaderCapture;
+  cap->download            = &fws->headers;
   cap->response_headers    = &out_res.response_headers;
   cap->content_disposition = &out_res.content_disposition;
   curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, capture_headers);
@@ -844,6 +994,19 @@ CURL *Manager::prepare_download(DownloadRequest &req, DownloadResult &out_res,
   curl_slist *slist = nullptr;
   for (const auto &h : req.headers)
     slist = curl_slist_append(slist, h.c_str());
+  if (!if_range.empty()) {
+    auto *next = curl_slist_append(slist, ("If-Range: " + if_range).c_str());
+    if (!next) {
+      curl_slist_free_all(slist);
+      delete cap;
+      delete pf;
+      delete fws;
+      curl_easy_cleanup(curl);
+      out_err = "cannot set If-Range";
+      return nullptr;
+    }
+    slist = next;
+  }
   if (slist)
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, slist);
   // Heap-allocate the lifetime-managed bundle so we can carry the
@@ -863,7 +1026,7 @@ CURL *Manager::prepare_download(DownloadRequest &req, DownloadResult &out_res,
 
 Response Manager::request(const Request &req) {
   Response resp;
-  if (cancelled_) {
+  if (cancelled_ || (req.should_abort && req.should_abort())) {
     resp.error = "cancelled";
     return resp;
   }
@@ -922,14 +1085,29 @@ Response Manager::request(const Request &req) {
     return resp;
   }
 
+  BodyCapture capture{resp.body, req.max_bytes};
+  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_to_string);
+  curl_easy_setopt(curl, CURLOPT_WRITEDATA, &capture);
+
+  // Both objects outlive all attempts and curl_easy_cleanup.
+  ProgressCb progress;
+  ProgressForwarder forwarder;
+  if (req.should_abort) {
+    progress.should_abort = req.should_abort;
+    forwarder.cb          = &progress;
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, xfer_forwarder);
+    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &forwarder);
+  }
+
   // Retry loop with simple exponential backoff. Honours Retry-After
   // when present (M1), breaks on auth failure (401/403 - M2, no point
   // retrying a rejected credential), and clears the body/headers before
   // each retry so we don't append the second response onto the first
   // (B-03, would corrupt JSON and double the redaction cost).
   int attempts                = std::max(1, opts_.max_retries + 1);
-  int backoff_ms              = std::max(1, opts_.retry_backoff_ms);
   constexpr int kMaxBackoffMs = 8000;
+  int backoff_ms              = std::clamp(opts_.retry_backoff_ms, 1, kMaxBackoffMs);
   bool succeeded              = false;
   std::string last_curl_error;
   long last_http = 0;
@@ -938,12 +1116,15 @@ Response Manager::request(const Request &req) {
     if (i > 0) {
       // Reset body/headers/effective_url so the next attempt does not
       // append to / overwrite the previous attempt's data.
+      capture.exceeded = false;
       resp.body.clear();
       resp.response_headers.clear();
       resp.effective_url.clear();
       resp.content_disposition.clear();
     }
-    const CURLcode res = curl_easy_perform(curl);
+    CURLcode res = curl_easy_perform(curl);
+    if (capture.exceeded)
+      res = CURLE_FILESIZE_EXCEEDED;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &resp.http_code);
     char *eff = nullptr;
     curl_easy_getinfo(curl, CURLINFO_EFFECTIVE_URL, &eff);
@@ -967,6 +1148,11 @@ Response Manager::request(const Request &req) {
       total_tx_bytes_.fetch_add(static_cast<std::uint64_t>(ul_bytes),
                                 std::memory_order_relaxed);
 
+    if (req.should_abort && (res == CURLE_ABORTED_BY_CALLBACK || req.should_abort())) {
+      resp.error = "cancelled";
+      break;
+    }
+
     // Success: transport OK and the server didn't 5xx us.
     if (res == CURLE_OK && resp.http_code < 500) {
       succeeded = true;
@@ -986,18 +1172,31 @@ Response Manager::request(const Request &req) {
 
     if (i + 1 >= attempts)
       break;
-    // Prefer the server-provided Retry-After (seconds) when present,
-    // capped at kMaxBackoffMs so a hostile server can't park us for
-    // hours. Fall back to exponential backoff (capped) otherwise.
-    int sleep_ms     = backoff_ms;
+    // A longer server delay rules out an in-process retry.
     const auto ra_ms = parse_retry_after_ms(resp.response_headers);
-    if (ra_ms > 0)
-      sleep_ms = std::min(ra_ms, kMaxBackoffMs);
-    std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
+    if (ra_ms > kMaxBackoffMs)
+      break;
+    int sleep_ms = ra_ms > 0 ? ra_ms : backoff_ms;
+    while (sleep_ms > 0) {
+      const int slice_ms = req.should_abort ? std::min(sleep_ms, 50) : sleep_ms;
+      std::this_thread::sleep_for(std::chrono::milliseconds(slice_ms));
+      sleep_ms -= slice_ms;
+      if (req.should_abort && req.should_abort()) {
+        resp.error = "cancelled";
+        break;
+      }
+    }
+    if (resp.error == "cancelled")
+      break;
     backoff_ms = std::min(backoff_ms * 2, kMaxBackoffMs);
   }
 
   curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &resp.http_code);
+  if (!req.follow_redirect) {
+    char *location = nullptr;
+    if (curl_easy_getinfo(curl, CURLINFO_REDIRECT_URL, &location) == CURLE_OK && location)
+      resp.redirect_url = location;
+  }
   // Protocol version for the Network tab.
   long http_version_raw = 0;
   curl_easy_getinfo(curl, CURLINFO_HTTP_VERSION, &http_version_raw);
@@ -1065,20 +1264,7 @@ Response Manager::request(const Request &req) {
   entry.request_body_redacted    = redaction::redact_body(req.body);
   // response headers: take only what we actually captured; trim to a
   // reasonable preview size.
-  entry.response_headers_redacted = [&]() {
-    std::string s;
-    for (std::size_t i = 0; i < resp.response_headers.size() && s.size() < 2048; ++i) {
-      const char c = resp.response_headers[i];
-      const char next =
-          (i + 1 < resp.response_headers.size()) ? resp.response_headers[i + 1] : '\0';
-      if (c == '\r' && next == '\n')
-        continue;
-      if (c == '\n')
-        continue;
-      s.push_back(c);
-    }
-    return s;
-  }();
+  entry.response_headers_redacted = response_header_preview(resp.response_headers);
   entry.response_body_preview = redaction::redact_body(resp.body, 4096);
   // effective_url is CURLINFO_EFFECTIVE_URL - the final URL after redirects.
   // A redirect Location can carry a token (Nexus signed URLs do), so it gets
@@ -1090,6 +1276,7 @@ Response Manager::request(const Request &req) {
   entry.bytes_downloaded = dl_last;
   entry.bytes_total      = cl_last;
   entry.ok               = succeeded && resp.http_code < 400;
+  entry.aborted          = resp.error == "cancelled";
   entry.http_version     = resp.http_version;
   // Capture fields needed by the post-move debug log before moving entry.
   const std::string method_for_log = entry.method;
@@ -1106,7 +1293,15 @@ Response Manager::request(const Request &req) {
   return resp;
 }
 
-DownloadResult Manager::download(DownloadRequest &req) {
+DownloadResult Manager::download(DownloadRequest &request) {
+  // Only staged archives can safely retain bytes between attempts.
+  const int retries = request.dest.extension() == ".unfinished"
+                          ? std::clamp(options().max_retries, 1, 3)
+                          : 0;
+  return download_attempt(request, retries);
+}
+
+DownloadResult Manager::download_attempt(DownloadRequest req, int retries) {
   // redact_url, not req.url: a Nexus download_link reply hands the URL a
   // one-shot key sits in, and this is the line every download writes first, so
   // the raw form puts the key in the log before anything else has a chance to
@@ -1136,25 +1331,32 @@ DownloadResult Manager::download(DownloadRequest &req) {
   const std::uint64_t id = next_id_.fetch_add(1);
   const auto started     = std::chrono::system_clock::now();
 
+  // Consume the authorization before opening the file, including on fresh
+  // downloads. A crash or an unrecognized partial always starts at zero.
+  Partial paused{};
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto node = partials_.extract(req.dest);
+    if (node)
+      paused = std::move(node.mapped());
+  }
+  std::string if_range;
+  if (!safe_destination(req.dest, 0, {})) {
+    res.error = "Unsafe partial download destination";
+    return res;
+  }
+  if (req.resume_from > 0 && paused.size == req.resume_from &&
+      !paused.url_digest.empty() && paused.url_digest == url_digest(req.url) &&
+      safe_destination(req.dest, paused.size, paused.modified))
+    if_range = paused.etag;
+  if (if_range.empty())
+    req.resume_from = 0;
+  req.progress.resume_base = req.resume_from;
+
   std::ofstream file;
   std::string prep_err;
-  CURL *curl = prepare_download(req, res, file, prep_err);
+  CURL *curl = prepare_download(req, res, file, prep_err, if_range, paused.modified);
   if (!curl) {
-    // prepare_download may have allocated PrivateData + callback state
-    // before failing (e.g. file open failed after allocation). Retrieve
-    // and free it to avoid leaks.
-    PrivateData *priv = nullptr;
-    curl_easy_getinfo(curl, CURLINFO_PRIVATE, &priv);
-    if (priv) {
-      if (priv->slist)
-        curl_slist_free_all(priv->slist);
-      delete priv->fws;
-      delete priv->pf;
-      delete priv->cap;
-      delete priv;
-    }
-    curl_easy_cleanup(curl);
-
     res.error = prep_err;
     LogEntry entry;
     entry.id           = id;
@@ -1226,6 +1428,22 @@ DownloadResult Manager::download(DownloadRequest &req) {
   // is nothing to copy here.
   PrivateData *priv = nullptr;
   curl_easy_getinfo(curl, CURLINFO_PRIVATE, &priv);
+  long redirects = 0;
+  curl_easy_getinfo(curl, CURLINFO_REDIRECT_COUNT, &redirects);
+  auto *writer = priv ? priv->fws : nullptr;
+  const bool accepted = writer && writer->accepts(res.http_code);
+  const auto written = writer ? writer->bytes_written : 0;
+  // A range at EOF can follow a failed final rename. Only the same
+  // representation at the exact local length may proceed to pin checks.
+  const bool at_eof = req.resume_from && writer && !written && !redirects &&
+                      res.http_code == 416 && writer->headers.strong() &&
+                      writer->headers.etag == if_range &&
+                      safe_destination(req.dest, paused.size, paused.modified) &&
+                      writer->headers.range == "bytes */" + std::to_string(req.resume_from) &&
+                      (rc == CURLE_OK || rc == CURLE_RANGE_ERROR || rc == CURLE_WRITE_ERROR);
+  const bool complete = accepted && (!req.resume_from || written == writer->remaining);
+  const auto etag = accepted && !redirects && writer->headers.strong()
+                        ? writer->headers.etag : std::string{};
   if (priv) {
     if (priv->slist)
       curl_slist_free_all(priv->slist);
@@ -1236,18 +1454,55 @@ DownloadResult Manager::download(DownloadRequest &req) {
   }
   curl_easy_cleanup(curl);
 
-  file.close();
-
-  const bool aborted = (rc == CURLE_ABORTED_BY_CALLBACK);
-  res.aborted        = aborted;
-  res.error          = aborted ? std::string() : std::string(curl_easy_strerror(rc));
-  res.ok             = !aborted && rc == CURLE_OK && res.http_code < 400;
-
-  // Cleanup partial file on failure (mirror curl_download behaviour:
-  // aborted (pause) keeps the partial file).
+  // Buffered writes can fail after the last callback. close() preserves
+  // any flush error and sets failbit if closing itself fails.
+  if (file.is_open()) {
+    file.flush();
+    file.close();
+  }
+  const bool aborted = rc == CURLE_ABORTED_BY_CALLBACK;
+  const bool transport_error = rc == CURLE_PARTIAL_FILE || rc == CURLE_RECV_ERROR ||
+                               rc == CURLE_OPERATION_TIMEDOUT || rc == CURLE_COULDNT_CONNECT ||
+                               rc == CURLE_COULDNT_RESOLVE_HOST || rc == CURLE_HTTP2_STREAM;
+  const bool transient = (res.http_code >= 500 && res.http_code < 600) ||
+                         (transport_error && res.http_code < 400);
+  res.aborted = aborted;
+  res.ok = at_eof || (rc == CURLE_OK && complete && written > 0 && !file.fail());
   if (!res.ok && !aborted) {
+    if (file.fail())
+      res.error = "Failed to write or close the downloaded file";
+    else if (rc == CURLE_OK || (rc == CURLE_WRITE_ERROR && !accepted))
+      res.error = "Invalid or incomplete download response";
+    else
+      res.error = curl_easy_strerror(rc);
+  }
+
+  // Keep the validator through finalization so a failed rename can retry.
+  // Never authorize bytes after a write failure or a rejected response.
+  if (!written && !file.fail() && !paused.etag.empty() &&
+      safe_destination(req.dest, paused.size, paused.modified)) {
+    std::lock_guard<std::mutex> lock(mu_);
+    partials_[req.dest] = paused;
+  } else if (written && !file.fail() && !etag.empty() &&
+             (aborted || ((transient || res.ok) && req.dest.extension() == ".unfinished"))) {
     std::error_code ec;
-    std::filesystem::remove(req.dest, ec);
+    const auto size = req.resume_from + written;
+    const auto modified = std::filesystem::last_write_time(req.dest, ec);
+    if (!ec && std::filesystem::file_size(req.dest, ec) == static_cast<std::uintmax_t>(size) &&
+        !ec) {
+      Partial partial{url_digest(req.url), etag, size, modified};
+      std::lock_guard<std::mutex> lock(mu_);
+      // Successful renames leave stale entries. Eviction only forces a full GET.
+      if (partials_.size() >= 512)
+        partials_.erase(partials_.begin());
+      partials_[req.dest] = std::move(partial);
+    }
+  } else if (!res.ok && written && !aborted && safe_destination(req.dest, 0, {})) {
+    std::error_code ec;
+    if (req.resume_from)
+      std::filesystem::resize_file(req.dest, req.resume_from, ec);
+    else
+      std::filesystem::remove(req.dest, ec);
   }
 
   LogEntry entry;
@@ -1263,20 +1518,7 @@ DownloadResult Manager::download(DownloadRequest &req) {
       v.push_back(redaction::redact_header_line(h));
     return v;
   }());
-  entry.response_headers_redacted = [&]() {
-    std::string s;
-    for (std::size_t i = 0; i < res.response_headers.size() && s.size() < 2048; ++i) {
-      const char c = res.response_headers[i];
-      const char next =
-          (i + 1 < res.response_headers.size()) ? res.response_headers[i + 1] : '\0';
-      if (c == '\r' && next == '\n')
-        continue;
-      if (c == '\n')
-        continue;
-      s.push_back(c);
-    }
-    return s;
-  }();
+  entry.response_headers_redacted = response_header_preview(res.response_headers);
   // Same redirect rule as request(): the final URL after redirects is
   // redacted before it enters the log ring.
   entry.effective_url    = redaction::redact_url(res.effective_url);
@@ -1291,6 +1533,31 @@ DownloadResult Manager::download(DownloadRequest &req) {
   record_entry(std::move(entry));
 
   res.request_id = id;
+  if (!res.ok && !aborted && !file.fail()) {
+    // A rejected range gets one full GET. Never follow a redirect with If-Range.
+    if (req.resume_from && !written &&
+        (res.http_code == 416 || res.http_code == 412 ||
+         (res.http_code >= 200 && res.http_code < 400 && !accepted))) {
+      req.resume_from = 0;
+      return download_attempt(std::move(req), retries);
+    }
+    const int delay = parse_retry_after_ms(res.response_headers);
+    if (transient && retries > 0 && delay <= 8000) {
+      int wait = delay > 0 ? delay : std::clamp(options().retry_backoff_ms, 1, 8000);
+      while (wait > 0) {
+        if (cancelled_ || (req.progress.should_abort && req.progress.should_abort())) {
+          res.aborted = true;
+          return res;
+        }
+        const int slice = std::min(wait, 50);
+        std::this_thread::sleep_for(std::chrono::milliseconds(slice));
+        wait -= slice;
+      }
+      if (written && !etag.empty())
+        req.resume_from += written;
+      return download_attempt(std::move(req), retries - 1);
+    }
+  }
   return res;
 }
 

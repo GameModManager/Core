@@ -5,6 +5,8 @@
 #include <QDialog>
 #include <QString>
 
+#include <functional>
+
 class QPlainTextEdit;
 class QWidget;
 
@@ -17,6 +19,12 @@ using SourceProvider = Source::Interface;
 }
 
 namespace ui {
+
+// Submit from the GUI thread. The returned completion runs there too.
+using HandlerCompletion = std::function<void()>;
+void run_download_handler_task(std::function<HandlerCompletion()> task);
+void register_download_handlers(bool startup,
+                                std::function<void(const QString &)> finished);
 
 // Tier-derived default for the "Queue downloads (one at a time)" Nexus option.
 // Regular/Supporter accounts keep the free-account ~1.5MB/s throttle, so they

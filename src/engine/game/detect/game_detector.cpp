@@ -1,137 +1,64 @@
 #include "engine/game/detect/game_detector.h"
 #include "platform/platform.h"
 
-#include <algorithm>
-#include <fstream>
-#include <optional>
-#include <sstream>
+#include <charconv>
 
 namespace engine {
 
-namespace {
-
-  std::string trim(const std::string &s) {
-    auto start = s.find_first_not_of(" \t\r\n\"");
-    auto end   = s.find_last_not_of(" \t\r\n\"");
-    if (start == std::string::npos)
-      return {};
-    return s.substr(start, end - start + 1);
-  }
-
-}  // namespace
-
 std::optional<GameDetector::SteamPaths> GameDetector::find_steam() {
-  // Steam root discovery belongs to the platform layer: it owns the Windows
-  // registry read, the per-OS candidate paths, and the vdf existence check.
-  // Do not re-scan candidates here - one owner, one answer.
   const auto root = engine::find_steam_root();
   if (root.empty())
     return std::nullopt;
 
-  const auto vdf = root / "steamapps" / "libraryfolders.vdf";
-  if (!std::filesystem::exists(vdf))
-    return std::nullopt;
-
   SteamPaths paths;
-  paths.steam_root      = root;
-  paths.library_folders = parse_library_folders(vdf);
-  if (paths.library_folders.empty()) {
-    paths.library_folders.push_back(root / "steamapps");
-  }
+  paths.steam_root = root;
+  for (const auto &library : steam_metadata::libraries(root))
+    paths.library_folders.push_back(library / "steamapps");
   return paths;
-}
-
-std::vector<std::filesystem::path>
-GameDetector::parse_library_folders(const std::filesystem::path &libraryfolders_vdf) {
-  std::ifstream file(libraryfolders_vdf);
-  if (!file)
-    return {};
-
-  std::vector<std::filesystem::path> result;
-  std::string line;
-
-  while (std::getline(file, line)) {
-    auto pos = line.find("\"path\"");
-    if (pos == std::string::npos)
-      continue;
-
-    auto value_start = line.find('"', pos + 6);
-    if (value_start == std::string::npos)
-      continue;
-    value_start++;
-
-    auto value_end = line.find('"', value_start);
-    if (value_end == std::string::npos)
-      continue;
-
-    std::string path_str = line.substr(value_start, value_end - value_start);
-    auto lib_path        = std::filesystem::path(trim(path_str)) / "steamapps";
-    if (std::filesystem::exists(lib_path)) {
-      result.push_back(lib_path);
-    }
-  }
-
-  return result;
 }
 
 std::optional<std::filesystem::path>
 GameDetector::find_app_install(const std::filesystem::path &library_folder,
                                uint32_t appid) {
-  auto acf = library_folder / ("appmanifest_" + std::to_string(appid) + ".acf");
-  if (!std::filesystem::exists(acf))
+  const auto acf = library_folder / ("appmanifest_" + std::to_string(appid) + ".acf");
+  std::string dir, state;
+  if (!steam_metadata::read_pairs(acf, [&](const auto &sections, const auto &key,
+                                            const auto &value) {
+        if (sections.size() != 1 || sections.front() != "AppState")
+          return;
+        if (key == "installdir")
+          dir = value;
+        else if (key == "StateFlags")
+          state = value;
+      }))
     return std::nullopt;
 
-  std::ifstream file(acf);
-  if (!file)
+  if (dir.empty() || dir == "." || dir == ".." ||
+      dir.find_first_of("/\\") != std::string::npos)
     return std::nullopt;
 
-  std::string content((std::istreambuf_iterator<char>(file)),
-                      std::istreambuf_iterator<char>());
-
-  auto installdir = parse_acf_value(content, "installdir");
-  if (!installdir || installdir->empty())
+  // A required/in-progress update may clear FullyInstalled (e.g. 1026).
+  // Missing or malformed flags leave the directory as the source of truth.
+  uint32_t flags = 0;
+  const auto end = state.data() + state.size();
+  const auto parsed = std::from_chars(state.data(), end, flags);
+  constexpr uint32_t usable = 4u | 2u | 1024u;
+  if (parsed.ec == std::errc{} && parsed.ptr == end && !(flags & usable))
     return std::nullopt;
 
-  const auto install_path = library_folder / "common" / *installdir;
-  std::error_code ec;
-  if (!std::filesystem::is_directory(install_path, ec) || ec)
-    return std::nullopt;
-  if (auto state = parse_acf_value(content, "StateFlags"); state) {
-    try {
-      const unsigned long flags = std::stoul(*state);
-      if ((flags & 4u) == 0)
-        return std::nullopt;
-    } catch (...) {
+  try {
+    const auto name = std::filesystem::u8path(dir);
+    if (name.has_root_path())
       return std::nullopt;
-    }
-  }
-  return install_path;
-}
-
-std::optional<std::string> GameDetector::parse_acf_value(const std::string &acf_content,
-                                                         const std::string &key) {
-  std::istringstream stream(acf_content);
-  std::string line;
-
-  while (std::getline(stream, line)) {
-    auto key_pos = line.find('"' + key + '"');
-    if (key_pos == std::string::npos)
-      continue;
-
-    auto eq_pos = line.find('\t', key_pos);
-    if (eq_pos == std::string::npos)
-      continue;
-
-    auto val_start = line.find('"', eq_pos);
-    if (val_start == std::string::npos)
-      continue;
-    val_start++;
-
-    auto val_end = line.find('"', val_start);
-    if (val_end == std::string::npos)
-      continue;
-
-    return line.substr(val_start, val_end - val_start);
+    const auto install = library_folder / "common" / name;
+    std::error_code ec;
+    if (std::filesystem::is_directory(install, ec))
+      return install;
+    if (ec)
+      std::clog << "Unavailable Steam installation " << steam_metadata::display_path(install)
+                << ": " << ec.message() << '\n';
+  } catch (const std::filesystem::filesystem_error &) {
+    std::clog << "Invalid Steam installation path encoding\n";
   }
   return std::nullopt;
 }

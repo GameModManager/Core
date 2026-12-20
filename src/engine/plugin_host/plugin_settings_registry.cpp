@@ -4,6 +4,15 @@
 
 namespace engine {
 
+// Keep the UI's existing path for every ordinary basename and key. Never
+// let QSettings normalize a supplied component into another owner's path.
+bool PluginSettingsRegistry::valid_component(const std::string &value) {
+  return !value.empty() && value != "." && value != ".." &&
+         value.find_first_of("/\\") == std::string::npos &&
+         value.find('\0') == std::string::npos &&
+         QString::fromStdString(value).toStdString() == value;
+}
+
 PluginSettingsRegistry &PluginSettingsRegistry::instance() {
   static PluginSettingsRegistry inst;
   return inst;
@@ -13,15 +22,16 @@ void PluginSettingsRegistry::register_settings(const std::string &plugin_id,
                                                const char *const *keys,
                                                const char *const *values,
                                                size_t count) {
-  if (plugin_id.empty() || !keys || !values || count == 0)
+  if (!valid_component(plugin_id) || !keys || !values || count == 0)
     return;
 
-  const std::string basename = resolve(plugin_id);
   std::lock_guard<std::mutex> lock(mutex_);
-
-  Store &store = stores_[basename];
+  // Registration comes from the loader with the canonical filename, even
+  // when another plugin has previously claimed that name as an alias.
+  aliases_.erase(plugin_id);
+  Store &store = stores_[plugin_id];
   for (size_t i = 0; i < count; ++i) {
-    if (!keys[i] || !values[i])
+    if (!keys[i] || !valid_component(keys[i]) || !values[i])
       continue;
     PluginSettingDef def;
     def.key               = keys[i];
@@ -34,16 +44,17 @@ void PluginSettingsRegistry::register_settings_tab(
     const std::string &plugin_id, const char *title, const char *const *keys,
     const char *const *types, const char *const *defaults, const char *const *options,
     size_t count) {
-  if (plugin_id.empty() || !title || !keys || !types || count == 0)
+  if (!valid_component(plugin_id) || !title || !keys || !types || count == 0)
     return;
 
-  const std::string basename = resolve(plugin_id);
   std::lock_guard<std::mutex> lock(mutex_);
-
-  Store &store = stores_[basename];
+  // Registration comes from the loader with the canonical filename, even
+  // when another plugin has previously claimed that name as an alias.
+  aliases_.erase(plugin_id);
+  Store &store = stores_[plugin_id];
   store.title  = title;
   for (size_t i = 0; i < count; ++i) {
-    if (!keys[i] || !types[i])
+    if (!keys[i] || !valid_component(keys[i]) || !types[i])
       continue;
     PluginSettingDef def;
     def.key  = keys[i];
@@ -59,8 +70,7 @@ void PluginSettingsRegistry::register_settings_tab(
           def.choices.emplace_back(opts.substr(0, pos));
           opts.erase(0, pos + 1);
         }
-        if (!opts.empty())
-          def.choices.emplace_back(std::move(opts));
+        def.choices.emplace_back(std::move(opts));
       } else if (def.type == "int") {
         def.int_range = options[i];
       }
@@ -71,14 +81,18 @@ void PluginSettingsRegistry::register_settings_tab(
 
 void PluginSettingsRegistry::register_alias(const std::string &alias,
                                             const std::string &basename) {
-  if (alias.empty() || basename.empty() || alias == basename)
+  if (!valid_component(alias) || !valid_component(basename) || alias == basename)
     return;
   std::lock_guard<std::mutex> lock(mutex_);
-  aliases_[alias] = basename;
+  if (!stores_.count(alias) && !aliases_.count(basename))
+    aliases_.try_emplace(alias, basename);
 }
 
 std::string PluginSettingsRegistry::get_setting(const std::string &plugin_id,
                                                 const std::string &key) const {
+  if (!valid_component(plugin_id) || !valid_component(key))
+    return "";
+  std::lock_guard<std::mutex> lock(mutex_);
   const std::string basename = resolve(plugin_id);
   // Format is explicit, sourced from QSettings::defaultFormat(): NativeFormat
   // in production (identical store to the org/app ctor), the test sandbox
@@ -86,16 +100,12 @@ std::string PluginSettingsRegistry::get_setting(const std::string &plugin_id,
   // no idea tests exist and does not need to.
   QSettings settings(QSettings::defaultFormat(), QSettings::UserScope,
                      "GameModManager", "GameModManager");
-  const QString stored = settings
-                             .value(QString("plugins/settings/%1/%2")
-                                        .arg(QString::fromStdString(basename),
-                                             QString::fromStdString(key)))
-                             .toString();
-  if (!stored.isEmpty())
-    return stored.toStdString();
+  const auto stored = settings.value(QString("plugins/settings/%1/%2")
+                                         .arg(QString::fromStdString(basename),
+                                              QString::fromStdString(key)));
+  if (stored.isValid())
+    return stored.toString().toStdString();
 
-  // Fall back to the registered default when no value has been persisted.
-  std::lock_guard<std::mutex> lock(mutex_);
   auto sit = stores_.find(basename);
   if (sit != stores_.end()) {
     auto kit = sit->second.by_key.find(key);
@@ -108,6 +118,9 @@ std::string PluginSettingsRegistry::get_setting(const std::string &plugin_id,
 void PluginSettingsRegistry::set_setting(const std::string &plugin_id,
                                          const std::string &key,
                                          const std::string &value) {
+  if (!valid_component(plugin_id) || !valid_component(key))
+    return;
+  std::lock_guard<std::mutex> lock(mutex_);
   const std::string basename = resolve(plugin_id);
   QSettings settings(QSettings::defaultFormat(), QSettings::UserScope,
                      "GameModManager", "GameModManager");

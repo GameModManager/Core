@@ -69,6 +69,9 @@ public:
   forEachFuturePlugin(int fromStepIndex,
                       const std::function<void(GroupRef, PluginRef)> &callback) const;
 
+  // Visit explicit selections and deselections only after validating the whole save.
+  using ChoiceVisitor = std::function<void(GroupRef, PluginRef, bool selected)>;
+  void previewChoices(const nlohmann::json &json, const ChoiceVisitor &visitor) const;
   void selectFromJson(nlohmann::json json) const;
 
   void resetToDefaults();
@@ -76,7 +79,12 @@ public:
   [[nodiscard]] std::shared_ptr<PluginViewModel> getFirstPluginForActiveStep() const;
 
   // Steps
-  [[nodiscard]] shared_ptr_list<StepViewModel> getSteps() const { return mSteps; }
+  // The wizard uses the no-step layout when every condition failed.
+  [[nodiscard]] shared_ptr_list<StepViewModel> getSteps() const {
+    if (mVisibleStepIndices.empty())
+      return {};
+    return mSteps;
+  }
   [[nodiscard]] StepRef getActiveStep() const { return mActiveStep; }
   [[nodiscard]] int getCurrentStepIndex() const { return mCurrentStepIndex; }
 
@@ -122,6 +130,8 @@ private:
   std::shared_ptr<FlagMap> mFlags{nullptr};
   FomodConditionTester mConditionTester;
   std::shared_ptr<InfoViewModel> mInfoViewModel;
+  friend std::vector<File> collect_files_to_install(const FomodViewModel &);
+  friend std::string generate_fomod_json(const FomodViewModel &);
   std::vector<std::shared_ptr<StepViewModel>> mSteps;
   mutable std::shared_ptr<PluginViewModel> mActivePlugin{nullptr};
   mutable std::shared_ptr<StepViewModel> mActiveStep{nullptr};
@@ -149,7 +159,9 @@ private:
 
   void processPluginConditions(int fromStepIndex) const;
 
-  int mCurrentStepIndex = 0;
+  void processChoices(const nlohmann::json &json, const ChoiceVisitor *preview) const;
+
+  mutable int mCurrentStepIndex = 0;
 };
 
 }  // namespace engine

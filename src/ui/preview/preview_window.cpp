@@ -1,5 +1,6 @@
 #include "ui/preview/preview_window.h"
 #include "engine/log/logger.h"
+#include "engine/plugin_host/python_loader.h"
 #include "ui/preview/preview_registry.h"
 #include "ui/preview/preview_widget.h"
 #include "ui/settings/settings.h"
@@ -562,6 +563,8 @@ bool PreviewWindow::parse_anm2_data(const QString &path) {
           canvas.fill(Qt::transparent);
           QPainter painter(&canvas);
           for (const auto &layer : frame.layers) {
+            if (!valid_rgba_layer(layer.width, layer.height, layer.rgba_pixels.size()))
+              continue;
             QImage sprite(layer.rgba_pixels.data(), layer.width, layer.height,
                           QImage::Format_RGBA8888);
             painter.drawImage(
@@ -817,6 +820,7 @@ bool PreviewWindow::load_plugin_preview(const QString &path) {
   // claimed the extension returns a QWidget* (as opaque void*); we embed it.
   engine::Logger::instance().debug(
       "[PreviewWindow] load_plugin_preview: calling Registry::create_preview");
+  const auto existing = QApplication::allWidgets();
   void *w = ui::preview::Registry::instance().create_preview(path.toStdString());
   engine::Logger::instance().debug(
       "[PreviewWindow] load_plugin_preview: create_preview returned w=" +
@@ -827,7 +831,18 @@ bool PreviewWindow::load_plugin_preview(const QString &path) {
     return false;
   }
 
-  plugin_widget_ = reinterpret_cast<QWidget *>(w);
+  // Compare addresses before dereferencing plugin data. Only a fresh,
+  // unparented widget may transfer ownership to this preview page.
+  auto *widget = static_cast<QWidget *>(w);
+  if (!QApplication::allWidgets().contains(widget) || existing.contains(widget) ||
+      widget->parent() || widget->thread() != thread()) {
+    engine::Logger::instance().warn("Preview callback returned an invalid or "
+                                    "already owned QWidget");
+    engine::release_python_preview(w);
+    return false;
+  }
+  connect(widget, &QObject::destroyed, [w] { engine::release_python_preview(w); });
+  plugin_widget_ = widget;
   plugin_layout_->addWidget(plugin_widget_);
   anm2_ref_side_   = 0;
   image_has_alpha_ = false;

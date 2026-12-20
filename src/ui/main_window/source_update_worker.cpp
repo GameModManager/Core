@@ -1,6 +1,7 @@
 #include "ui/main_window/source_update_worker.h"
 
 #include "engine/log/logger.h"
+#include "engine/source/loverslab/provider.h"
 #include "engine/source/registry.h"
 
 #include <QMetaObject>
@@ -14,7 +15,10 @@ void SourceUpdateWorker::run(SourceUpdateRequest request, quint64 generation) {
   SourceUpdateResult result;
   result.skip_notes = std::move(request.skipped);
 
+  const auto cancelled = [] { return QThread::currentThread()->isInterruptionRequested(); };
   for (auto &entry : request.entries) {
+    if (cancelled())
+      return;
     const auto *provider =
         engine::Source::Registry::instance().provider_for(entry.source_type);
     if (!provider || !provider->can_check_updates())
@@ -27,7 +31,12 @@ void SourceUpdateWorker::run(SourceUpdateRequest request, quint64 generation) {
     ctx.now         = request.now;
     ctx.force       = request.force;
 
-    auto report = provider->check_updates(ctx);
+    const auto *loverslab =
+        dynamic_cast<const engine::Source::LoversLab::Provider *>(provider);
+    auto report = loverslab ? loverslab->check_updates(ctx, cancelled)
+                            : provider->check_updates(ctx);
+    if (cancelled())
+      return;
 
     // Counts only. Credentials are never logged here or anywhere else on this
     // path - they are bearer tokens for the user's accounts, and the requests
@@ -57,8 +66,13 @@ SourceUpdateThread::SourceUpdateThread(QObject *parent) : QObject(parent) {
 }
 
 SourceUpdateThread::~SourceUpdateThread() {
+  cancel();
   thread_->quit();
   thread_->wait();
+}
+
+void SourceUpdateThread::cancel() {
+  thread_->requestInterruption();
 }
 
 void SourceUpdateThread::start(SourceUpdateRequest request, quint64 generation) {
