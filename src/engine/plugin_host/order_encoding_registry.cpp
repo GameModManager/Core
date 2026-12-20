@@ -14,8 +14,17 @@ OrderEncodingRegistry &OrderEncodingRegistry::instance() {
 void OrderEncodingRegistry::register_provider(const std::string &game_id,
                                               GmmOrderEncodingFnV2 fn, void *user_data,
                                               const std::string &plugin_path) {
-  if (!fn)
+  if (game_id.empty() || !fn) {
+    Logger::instance().warn("OrderEncodingRegistry: empty game_id or null fn "
+                            "(plugin=" + plugin_path + ")");
     return;
+  }
+  if (const auto *owner = get_provider(game_id)) {
+    Logger::instance().warn("OrderEncodingRegistry: rejecting provider from " +
+                            plugin_path + " for game=" + game_id +
+                            " already owned by " + owner->plugin_path);
+    return;
+  }
   OrderEncodingProvider p;
   p.game_id     = game_id;
   p.fn          = fn;

@@ -352,34 +352,36 @@ void RegistrationSink::hook_register_v2(const char *tag, void *fn, int priority,
 }
 
 void RegistrationSink::order_encoding_register(void *fn, void *user_data) {
-  const std::string &game_id        = plugin_->game_id;
-  plugin_->order_encoding_fn        = reinterpret_cast<GmmOrderEncodingFnV2>(fn);
-  plugin_->order_encoding_user_data = user_data;
+  const std::string &game_id = plugin_->game_id;
+  auto &registry = OrderEncodingRegistry::instance();
+  const bool already_owned = registry.get_provider(game_id) != nullptr;
+  registry.register_provider(game_id, reinterpret_cast<GmmOrderEncodingFnV2>(fn),
+                             user_data, plugin_->path);
+  if (already_owned)
+    return;
 
-  // Store the callback in the order-encoding registry so the pipeline can
-  // retrieve and call it when writing load-order files (plugins.txt, ...).
-  OrderEncodingRegistry::instance().register_provider(
-      game_id, reinterpret_cast<GmmOrderEncodingFnV2>(fn), user_data, plugin_->path);
-
-  Logger::instance().debug("Plugin registered v2 order encoding hook (game=" + game_id +
-                           ")");
+  if (const auto *provider = registry.get_provider(game_id)) {
+    plugin_->order_encoding_fn        = provider->fn;
+    plugin_->order_encoding_user_data = provider->user_data;
+  }
 }
 
 void RegistrationSink::deploy_strategy_register(void *deploy_fn, void *remove_fn,
                                                 void *user_data) {
   const std::string &game_id = plugin_->game_id;
-  plugin_->deploy_fn         = reinterpret_cast<GmmDeployFnV2>(deploy_fn);
-  plugin_->remove_fn         = reinterpret_cast<GmmRemoveFnV2>(remove_fn);
-  plugin_->deploy_user_data  = user_data;
+  auto &registry = DeployStrategyRegistry::instance();
+  const bool already_owned = registry.get_provider(game_id) != nullptr;
+  registry.register_provider(game_id, reinterpret_cast<GmmDeployFnV2>(deploy_fn),
+                             reinterpret_cast<GmmRemoveFnV2>(remove_fn), user_data,
+                             plugin_->path);
+  if (already_owned)
+    return;
 
-  // Store the callbacks in the deploy-strategy registry so the pipeline can
-  // retrieve and call them instead of the built-in DeploymentStrategy.
-  DeployStrategyRegistry::instance().register_provider(
-      game_id, reinterpret_cast<GmmDeployFnV2>(deploy_fn),
-      reinterpret_cast<GmmRemoveFnV2>(remove_fn), user_data, plugin_->path);
-
-  Logger::instance().debug("Plugin registered v2 deploy strategy (game=" + game_id +
-                           ")");
+  if (const auto *provider = registry.get_provider(game_id)) {
+    plugin_->deploy_fn        = provider->deploy_fn;
+    plugin_->remove_fn        = provider->remove_fn;
+    plugin_->deploy_user_data = provider->user_data;
+  }
 }
 
 void RegistrationSink::file_mapper_register(const char *game_id, void *fn,
@@ -465,16 +467,10 @@ ExternalTool RegistrationSink::tool_register(const char *tool_id, const char *ki
     tool.game_id = "";
   }
 
-  loader_->tool_registry().register_tool(tool);
-
-  if (callback_registry) {
-    // Also register into the v2 IPluginTool registry - the canonical store of
-    // plugin-provided tool callbacks (raw fn + user_data + owning plugin path,
-    // used for unload cleanup). The platform/tools ToolRegistry above drives
-    // the Tools menu; this one is the v2 source of truth.
-    PluginToolRegistry::instance().register_tool(
-        tool.tool_id, kind_str, reinterpret_cast<ToolInvokeFn>(invoke_fn), user_data,
-        plugin_->path);
+  if (PluginToolRegistry::instance().try_register_tool(
+          tool.tool_id, kind_str, reinterpret_cast<ToolInvokeFn>(invoke_fn), user_data,
+          plugin_->path, callback_registry)) {
+    loader_->tool_registry().register_tool(tool);
   }
 
   return tool;

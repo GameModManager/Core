@@ -859,13 +859,25 @@ void LaunchController::on_launch_params_prepared(engine::LaunchParams lparams) {
   // the instance profile) right before launch. No-op for games without
   // plugin support (no localappdata_folder hook).
   trace.begin_stage("launch", "Sync plugin order");
-  engine::PluginDb::Database::write_plugins_txt_for_launch(
+  std::string plugin_error;
+  const bool synced = engine::PluginDb::Database::write_plugins_txt_for_launch(
       w_->current_game_dir_, w_->current_instance_root_, w_->current_game_id_,
       lparams.steam_appid, w_->knowledge_ ? *w_->knowledge_ : engine::GameKnowledge(),
       w_->platform_,
       w_->active_profile_ ? w_->active_profile_->name()
-                          : engine::PluginDb::Database::kDefaultProfile);
-  trace.end_stage("launch", true, "Plugin order synced");
+                          : engine::PluginDb::Database::kDefaultProfile,
+      &plugin_error);
+  if (!synced && !plugin_error.empty()) {
+    engine::Logger::instance().error("Launch blocked: " + plugin_error);
+    trace.end_flow("launch", false, plugin_error);
+    w_->output_mod_dir_.clear();
+    hide_game_lock_overlay();
+    w_->had_lock_overlay_ = false;
+    ui::report_error(tr("Launch blocked"), w_, QString::fromStdString(plugin_error));
+    return;
+  }
+  trace.end_stage("launch", true,
+                  synced ? "Plugin order synced" : "No plugin list required");
 
   // Output-to-mod: capture into a per-launch scratch dir, relay on exit.
   // Empty output_mod_dir_ = default Overwrite capture (toolbar shortcuts).

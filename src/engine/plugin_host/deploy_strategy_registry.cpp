@@ -15,6 +15,17 @@ void DeployStrategyRegistry::register_provider(const std::string &game_id,
                                                GmmDeployFnV2 deploy_fn,
                                                GmmRemoveFnV2 remove_fn, void *user_data,
                                                const std::string &plugin_path) {
+  if (game_id.empty() || !deploy_fn) {
+    Logger::instance().warn("DeployStrategyRegistry: empty game_id or null deploy_fn "
+                            "(plugin=" + plugin_path + ")");
+    return;
+  }
+  if (const auto *owner = get_provider(game_id)) {
+    Logger::instance().warn("DeployStrategyRegistry: rejecting provider from " +
+                            plugin_path + " for game=" + game_id +
+                            " already owned by " + owner->plugin_path);
+    return;
+  }
   DeployStrategyProvider p;
   p.game_id     = game_id;
   p.deploy_fn   = deploy_fn;
