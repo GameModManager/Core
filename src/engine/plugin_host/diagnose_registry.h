@@ -36,6 +36,12 @@ public:
 
   static DiagnoseRegistry &instance();
 
+  // The registry copies descriptions and keeps a provider's result batch
+  // alive with each guided fix, even when copied out of the collection.
+  using LeasedFn = GmmDiagnosticProblem *(*)(size_t *, void *, std::shared_ptr<void> &);
+  void register_leased(const std::string &game_id, LeasedFn fn, void *user_data,
+                       const std::string &plugin_path);
+
   // Register a diagnose provider. game_id scopes the provider to one game
   // ("" = all games); plugin_path is the .so path, used to drop the
   // provider on unload. fn must be non-null.
@@ -65,6 +71,7 @@ private:
     GmmDiagnoseFn fn = nullptr;
     void *user_data  = nullptr;
     std::string plugin_path;
+    LeasedFn leased = nullptr;
   };
 
   mutable std::mutex mutex_;

@@ -1,5 +1,9 @@
 #include "engine/plugin_host/python_loader.h"
 #include "engine/events/event_bus.h"
+#include "engine/index/conflict_index.h"
+#include "engine/instance/instance.h"
+#include "engine/mod/model/mod.h"
+#include "engine/mod/model/profile.h"
 #include "engine/log/logger.h"
 #include "engine/vfs/path_resolver.h"
 #include "engine/game/registry/game_features/game_feature_registry.h"
@@ -25,6 +29,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
@@ -55,8 +62,8 @@ namespace {
 std::unique_ptr<py::scoped_interpreter> s_interpreter;
 std::thread::id startup_thread;
 
-// Registries without path removal (v1 diagnostics, sort, stages, tools and
-// animation) must never retain a provider address. Their opaque handles
+// Registries without path removal (sort, stages, tools and animation)
+// must never retain a provider address. Their opaque handles
 // expire on unload and cannot alias a newly allocated provider on reload.
 struct Providers {
   engine::PluginLoader *loader = nullptr;
@@ -92,25 +99,112 @@ template <class T> std::shared_ptr<T> resolve_provider(void *handle) {
   return nullptr;
 }
 
+void write_diagnostics(const char *plugin_name, const std::vector<std::string> &messages,
+                       char *buffer, size_t capacity) {
+  size_t used = 0;
+  size_t dropped = 0;
+  for (const auto &msg : messages) {
+    // A final message can consume the last byte with its own NUL.
+    if (msg.empty() || msg.find('\0') != std::string::npos ||
+        msg.size() >= capacity - used) {
+      ++dropped;
+      continue;
+    }
+    std::memcpy(buffer + used, msg.c_str(), msg.size() + 1);
+    used += msg.size() + 1;
+  }
+  if (used < capacity)
+    buffer[used] = '\0';
+  if (dropped)
+    engine::Logger::instance().warn("Python diagnostics for " + std::string(plugin_name) +
+                                    ": dropped " + std::to_string(dropped) + " message(s)");
+}
+
 // -- Event bridge: a Python callable (event_id: str, payload: dict) -> None
 //    bridged to the bus. The host emits a JSON object string; the bridge
 //    json.loads()s it so the Python handler receives a plain dict. Handlers
 //    are owned here (they hold py::object) and cleared on interpreter
 //    shutdown, matching the diagnostics providers above.
 
+// Bus snapshots and guided fixes can outlive registration. Admit calls before
+// acquiring the GIL so shutdown can close admission and drain without it.
+struct CallbackSession {
+  std::mutex mutex;
+  std::condition_variable drained;
+  size_t active = 0;
+  bool closing = false;
+
+  void close() {
+    std::unique_lock lock(mutex);
+    closing = true;
+    drained.wait(lock, [this] { return active == 0; });
+  }
+};
+// Diagnostics jobs can arrive without the GIL, even after cancellation.
+std::mutex session_mutex;
+std::shared_ptr<CallbackSession> s_session;
+
+std::shared_ptr<CallbackSession> current_session() {
+  std::lock_guard lock(session_mutex);
+  return s_session;
+}
+
+void set_session(std::shared_ptr<CallbackSession> session) {
+  std::lock_guard lock(session_mutex);
+  s_session = std::move(session);
+}
+
+struct CallbackScope {
+  std::shared_ptr<CallbackSession> session;
+  bool admitted = false;
+  explicit CallbackScope(std::shared_ptr<CallbackSession> owner = current_session())
+      : session(std::move(owner)) {
+    if (!session)
+      return;
+    std::lock_guard lock(session->mutex);
+    admitted = !session->closing;
+    if (admitted)
+      ++session->active;
+  }
+  CallbackScope(const CallbackScope &) = delete;
+  ~CallbackScope() {
+    if (admitted) {
+      std::lock_guard lock(session->mutex);
+      if (--session->active == 0)
+        session->drained.notify_all();
+    }
+  }
+};
+
 struct PyEventHandler {
   py::object fn;
 };
 
-void py_event_bridge(const char *event_id, const char *json_payload, void *user_data) {
-  if (!Py_IsInitialized())
-    return;
+// The subscription owns the target token. Queued work holds only a weak
+// reference so removing a subscription also invalidates pending deliveries.
+struct EventTarget {
+  std::shared_ptr<CallbackSession> session;
+  void *handle;
+};
 
+void py_event_bridge(const std::string &event_id, const std::string &json_payload,
+                     const std::weak_ptr<EventTarget> &target) {
+  auto subscription = target.lock();
+  if (!subscription)
+    return;
+  CallbackScope call(subscription->session);
+  subscription.reset();
+  if (!call.admitted)
+    return;
+  engine::PluginCallbackScope active;
   py::gil_scoped_acquire acquire;
-  auto handler = resolve_provider<PyEventHandler>(user_data);
+  subscription = target.lock();
+  if (!subscription)
+    return;
+  auto handler = resolve_provider<PyEventHandler>(subscription->handle);
+  subscription.reset();
   if (!handler)
     return;
-
   try {
     py::object parsed =
         py::module_::import("json").attr("loads")(py::str(json_payload));
@@ -122,6 +216,72 @@ void py_event_bridge(const char *event_id, const char *json_payload, void *user_
   }
 }
 
+struct ObserverQueue {
+  struct Delivery {
+    std::weak_ptr<EventTarget> target;
+    std::string id;
+    std::string payload;
+  };
+  std::mutex mutex;
+  std::condition_variable ready;
+  std::deque<Delivery> pending;
+  bool stopping = false;
+
+  static constexpr size_t max_pending = 256;
+  bool overflow_reported = false;
+
+  void post(Delivery delivery) {
+    std::unique_lock lock(mutex);
+    if (stopping)
+      return;
+    if (pending.size() >= max_pending) {
+      if (!overflow_reported) {
+        overflow_reported = true;
+        lock.unlock();
+        engine::Logger::instance().warn(
+            "Python observer queue full, dropping new observations");
+      }
+      return;
+    }
+    overflow_reported = false;
+    pending.push_back(std::move(delivery));
+    lock.unlock();
+    ready.notify_one();
+  }
+
+  void run() {
+    for (;;) {
+      std::unique_lock lock(mutex);
+      ready.wait(lock, [this] { return stopping || !pending.empty(); });
+      if (stopping)
+        return;
+      auto delivery = std::move(pending.front());
+      pending.pop_front();
+      lock.unlock();
+      try {
+        py_event_bridge(delivery.id, delivery.payload, delivery.target);
+      } catch (const std::exception &e) {
+        engine::Logger::instance().warn(std::string("Python observer error: ") +
+                                        e.what());
+      }
+    }
+  }
+};
+
+struct ObserverWorker {
+  std::shared_ptr<ObserverQueue> queue = std::make_shared<ObserverQueue>();
+  std::thread thread{[q = queue] { q->run(); }};
+
+  ~ObserverWorker() {
+    {
+      std::lock_guard lock(queue->mutex);
+      queue->stopping = true;
+      queue->pending.clear();
+    }
+    queue->ready.notify_one();
+    thread.join();
+  }
+};
 
 // ---------------------------------------------------------------------------
 // v2 interface bridges. Each provider holds the Python callable plus any
@@ -205,13 +365,20 @@ GmmPluginRequirement *py_requirements_bridge(size_t *out_count, void *user_data)
 }
 
 // -- Diagnostics v2 (GmmDiagnoseFn) --
+struct PyDiagnoseProvider {
+  py::object fn;
+  std::shared_ptr<void> direct_result;
+};
+
 struct PyGuidedFixProvider {
   py::object fn;
 };
 
 void py_guided_fix_bridge(void *user_data) {
-  if (!Py_IsInitialized())
+  CallbackScope call;
+  if (!call.admitted)
     return;
+  engine::PluginCallbackScope active;
   py::gil_scoped_acquire acquire;
   auto fix = resolve_provider<PyGuidedFixProvider>(user_data);
   if (!fix)
@@ -225,11 +392,31 @@ void py_guided_fix_bridge(void *user_data) {
   }
 }
 
-struct PyDiagnoseProvider {
-  py::object fn;
+struct PyDiagnoseResult {
   std::vector<std::string> owned;
   std::vector<GmmDiagnosticProblem> array;
   std::vector<void *> fixes;
+  std::shared_ptr<CallbackSession> session = current_session();
+  std::string path;
+  void *provider = nullptr;
+
+  // A copied fix may be released off-thread or after plugin reload. Only the
+  // original plugin owns Python references. Never recycle its opaque handles.
+  ~PyDiagnoseResult() {
+    if (fixes.empty())
+      return;
+    CallbackScope call(session);
+    if (!call.admitted)
+      return;
+    py::gil_scoped_acquire acquire;
+    for (void *handle : fixes) {
+      auto owner = loaded_providers.find(path);
+      if (owner == loaded_providers.end() || !owner->second.handles.contains(provider))
+        break;
+      // Unlink before decref, which may reenter Python and mutate the map.
+      (void)owner->second.handles.extract(handle);
+    }
+  }
 };
 
 // Extract a short description string from a problem item returned by a Python
@@ -260,6 +447,11 @@ static std::string diag_short_desc(py::handle item) {
 // Plugins tab (PluginLoader::collect_diagnostics) can render them.
 void py_diag_v1_bridge(const char *plugin_name, char *out_buffer, size_t out_capacity,
                        void *user_data) {
+  // A deferred job can already be past its generation check on unload.
+  CallbackScope call;
+  if (!call.admitted)
+    return;
+  engine::PluginCallbackScope active;
   if (!Py_IsInitialized())
     return;
   py::gil_scoped_acquire acquire;
@@ -272,24 +464,12 @@ void py_diag_v1_bridge(const char *plugin_name, char *out_buffer, size_t out_cap
     if (py::isinstance<py::str>(result)) {
       messages.push_back(py::cast<std::string>(result));
     } else if (py::isinstance<py::list>(result)) {
-      for (auto item : py::cast<py::list>(result)) {
-        std::string msg = diag_short_desc(item);
-        if (!msg.empty())
-          messages.push_back(std::move(msg));
-      }
+      for (auto item : py::cast<py::list>(result))
+        messages.push_back(diag_short_desc(item));
     } else {
       throw std::invalid_argument("expected a string or list of problems");
     }
-    size_t off = 0;
-    for (const auto &msg : messages) {
-      if (off + msg.size() + 1 > out_capacity)
-        break;
-      std::memcpy(out_buffer + off, msg.data(), msg.size());
-      off += msg.size();
-      out_buffer[off++] = '\0';
-    }
-    if (off < out_capacity)
-      out_buffer[off] = '\0';
+    write_diagnostics(plugin_name, messages, out_buffer, out_capacity);
   } catch (const std::exception &e) {
     engine::Logger::instance().warn("Python diag v1 bridge error: " +
                                     std::string(e.what()));
@@ -298,22 +478,21 @@ void py_diag_v1_bridge(const char *plugin_name, char *out_buffer, size_t out_cap
 }
 
 // v2 DiagnoseRegistry bridge: return an array of GmmDiagnosticProblem.
-GmmDiagnosticProblem *py_diag_v2_bridge(size_t *out_count, void *user_data) {
+GmmDiagnosticProblem *py_diag_v2_leased(size_t *out_count, void *user_data,
+                                       std::shared_ptr<void> &lease) {
   if (!Py_IsInitialized()) {
     *out_count = 0;
     return nullptr;
   }
   py::gil_scoped_acquire acquire;
-  auto p = resolve_provider<PyDiagnoseProvider>(user_data);
-  if (!p) {
+  auto provider = resolve_provider<PyDiagnoseProvider>(user_data);
+  if (!provider) {
     *out_count = 0;
     return nullptr;
   }
   try {
-    py::object result = p->fn();
-    p->array.clear();
-    // A guided fix can be copied by the UI. Expire the previous batch
-    // without recycling its handles, even across unload and reload.
+    py::object result = provider->fn();
+    auto p = std::make_shared<PyDiagnoseResult>();
     auto owner = std::find_if(loaded_providers.begin(), loaded_providers.end(),
                               [user_data](const auto &entry) {
                                 return entry.second.handles.contains(user_data);
@@ -322,10 +501,8 @@ GmmDiagnosticProblem *py_diag_v2_bridge(size_t *out_count, void *user_data) {
       *out_count = 0;
       return nullptr;
     }
-    for (auto handle : p->fixes)
-      owner->second.handles.erase(handle);
-    p->fixes.clear();
-    p->owned.clear();
+    p->path = owner->first;
+    p->provider = user_data;
     if (py::isinstance<py::str>(result)) {
       py::list messages;
       messages.append(result);
@@ -376,8 +553,9 @@ GmmDiagnosticProblem *py_diag_v2_bridge(size_t *out_count, void *user_data) {
           auto fix              = std::make_unique<PyGuidedFixProvider>();
           fix->fn               = fix_fn;
           prob.start_guided_fix = py_guided_fix_bridge;
-          prob.user_data        = owner->second.retain(std::move(fix));
-          p->fixes.push_back(prob.user_data);
+          p->fixes.push_back(nullptr);
+          p->fixes.back() = loaded_providers.at(p->path).retain(std::move(fix));
+          prob.user_data = p->fixes.back();
         } else {
           prob.start_guided_fix = nullptr;
           prob.user_data        = nullptr;
@@ -385,6 +563,7 @@ GmmDiagnosticProblem *py_diag_v2_bridge(size_t *out_count, void *user_data) {
         p->array.push_back(prob);
       }
     }
+    lease = p;
     *out_count = p->array.size();
     return p->array.data();
   } catch (const std::exception &e) {
@@ -394,6 +573,21 @@ GmmDiagnosticProblem *py_diag_v2_bridge(size_t *out_count, void *user_data) {
     *out_count = 0;
     return nullptr;
   }
+}
+
+// PluginInfo retains the original two-argument ABI. Direct callers borrow
+// one batch until the next call. The registry uses independent leases.
+GmmDiagnosticProblem *py_diag_v2_bridge(size_t *out_count, void *user_data) {
+  *out_count = 0;
+  CallbackScope call;
+  if (!call.admitted)
+    return nullptr;
+  engine::PluginCallbackScope active;
+  py::gil_scoped_acquire acquire;
+  auto provider = resolve_provider<PyDiagnoseProvider>(user_data);
+  if (!provider)
+    return nullptr;
+  return py_diag_v2_leased(out_count, user_data, provider->direct_result);
 }
 
 // -- File mapper (GmmFileMapperFn) --
@@ -765,13 +959,13 @@ const char *const *py_sort_bridge(const char *const *mod_folders, size_t count,
 }
 
 // -- Stage claim (GmmStageFnV2) --
-// The ABI callback receives opaque pointers; we pass them through to Python as
-// int (pointer-sized) values.  The Python handler must return True/False.
+// Keep integer compatibility without exposing engine addresses. Only this
+// stack frame owns the snapshot, even if a traceback retains the arguments.
 struct PyStageClaimProvider {
   py::object fn;
 };
 
-int py_stage_claim_bridge(void *mod, void *instance, void *conflicts, void *profile,
+int py_stage_claim_bridge(const engine::Mod &mod, const engine::PipelineContext &ctx,
                           void *user_data) {
   if (!Py_IsInitialized())
     return 0;
@@ -780,9 +974,33 @@ int py_stage_claim_bridge(void *mod, void *instance, void *conflicts, void *prof
   if (!p)
     return 0;
   try {
-    py::object result = p->fn(
-        reinterpret_cast<uintptr_t>(mod), reinterpret_cast<uintptr_t>(instance),
-        reinterpret_cast<uintptr_t>(conflicts), reinterpret_cast<uintptr_t>(profile));
+    auto data = std::make_shared<py::dict>();
+    (*data)["id"] = mod.id;
+    (*data)["name"] = mod.name;
+    (*data)["version"] = mod.version;
+    if (ctx.instance) {
+      (*data)["game_id"] = ctx.instance->info().game_id;
+      (*data)["display_name"] = ctx.instance->info().display_name;
+    }
+    if (ctx.conflict_index)
+      (*data)["conflict_count"] = ctx.conflict_index->conflict_count();
+    if (ctx.profile)
+      (*data)["enabled_mods"] = py::tuple(py::cast(ctx.profile->enabled_in_order()));
+
+    py::cpp_function read([weak = std::weak_ptr<py::dict>(data)](const char *key) {
+      auto snapshot = weak.lock();
+      if (!snapshot)
+        throw py::value_error("stage view expired");
+      if (!snapshot->contains(key))
+        throw py::value_error("stage input unavailable");
+      return py::object((*snapshot)[key]);
+    });
+    auto gmm = py::module_::import("gmm");
+    auto result = p->fn(gmm.attr("StageMod")(read),
+                        gmm.attr("StageInstance")(read, ctx.instance != nullptr),
+                        gmm.attr("StageConflicts")(read, ctx.conflict_index != nullptr),
+                        gmm.attr("StageProfile")(read, ctx.profile != nullptr));
+    data.reset();
     return callback_status(result);
   } catch (const std::exception &e) {
     log_callback_error("stage claim", e);
@@ -910,7 +1128,23 @@ std::optional<Animation::AnimationData> py_animation_parser_bridge(
   }
 }
 
-std::optional<py::gil_scoped_release> s_startup_release;
+// Declared after all Python owners so fallback teardown also joins the
+// observer thread before restoring the GIL and destroying Python objects.
+struct PythonWorkers {
+  std::optional<py::gil_scoped_release> idle_gil;
+  std::unique_ptr<ObserverWorker> observers;
+
+  void stop() {
+    if (auto session = current_session())
+      session->close();
+    observers.reset();
+    idle_gil.reset();
+  }
+
+  ~PythonWorkers() { stop(); }
+};
+PythonWorkers s_workers;
+
 // Context copies made by pybind share this load-local transaction. Only
 // passive PluginInfo metadata is written while Python is still executing.
 struct PendingRegistration {
@@ -1182,18 +1416,21 @@ public:
 
     std::string gid = game_id.empty() ? plugin_->game_id : game_id;
     pending_.publish.emplace_back([gid, user_data, owner = plugin_->game_id,
-                                   loader = loader_, plugin = plugin_] {
+                                   plugin = plugin_] {
       engine::DiagnosticsRegistry::instance().register_provider(
-          owner, py_diag_v1_bridge, user_data);
-      // Publish v2 metadata and the live callback together before moving PluginInfo.
-      engine::RegistrationSink sink(*loader, *plugin);
-      sink.diagnostics_register(gid.c_str(), reinterpret_cast<void *>(py_diag_v2_bridge),
-                                user_data);
+          owner, py_diag_v1_bridge, user_data, plugin->path, true);
+      // Keep the ABI metadata for requirement checks, but register the
+      // lease-aware entry point for collections instead of registering twice.
+      plugin->diagnostics_v2.push_back(
+          {gid, reinterpret_cast<void *>(py_diag_v2_bridge), user_data});
+      engine::DiagnoseRegistry::instance().register_leased(
+          gid, py_diag_v2_leased, user_data, plugin->path);
     });
     return *this;
   }
 
-  PyRegistrationContext &subscribe_event(const std::string &event_id, py::object fn) {
+  PyRegistrationContext &subscribe_event(const std::string &event_id, py::object fn,
+                                         bool background) {
     require_active();
     if (event_id.empty()) {
       engine::Logger::instance().warn("subscribe_event: empty event_id - ignored");
@@ -1207,12 +1444,22 @@ public:
     auto handler    = std::make_unique<PyEventHandler>();
     handler->fn     = std::move(fn);
     void *user_data = pending_.providers.retain(std::move(handler));
-    pending_.publish.emplace_back([event_id, user_data,
+    pending_.publish.emplace_back([event_id, user_data, background,
                                    source = plugin_->path] {
+      auto target = std::make_shared<EventTarget>(EventTarget{current_session(), user_data});
+      std::shared_ptr<ObserverQueue> queue;
+      if (background) {
+        if (!s_workers.observers)
+          s_workers.observers = std::make_unique<ObserverWorker>();
+        queue = s_workers.observers->queue;
+      }
       engine::EventBus::instance().subscribe(
           event_id,
-          [user_data](const std::string &eid, const std::string &payload) {
-            py_event_bridge(eid.c_str(), payload.c_str(), user_data);
+          [target, queue](const std::string &eid, const std::string &payload) {
+            if (queue)
+              queue->post({target, eid, payload});
+            else
+              py_event_bridge(eid, payload, target);
           },
           source);
     });
@@ -1606,11 +1853,7 @@ public:
       loader->stage_registry().register_claim(
           game_id, stage_name,
           [user_data](engine::Mod &mod, engine::PipelineContext &ctx) -> bool {
-            return py_stage_claim_bridge(reinterpret_cast<void *>(&mod),
-                                         reinterpret_cast<void *>(ctx.instance),
-                                         reinterpret_cast<void *>(ctx.conflict_index),
-                                         reinterpret_cast<void *>(ctx.profile),
-                                         user_data) != 0;
+            return py_stage_claim_bridge(mod, ctx, user_data) != 0;
           },
           priority, source);
     });
@@ -1645,11 +1888,7 @@ public:
       loader->stage_registry().register_claim(
           gid, stage_name,
           [user_data](engine::Mod &mod, engine::PipelineContext &ctx) -> bool {
-            return py_stage_claim_bridge(reinterpret_cast<void *>(&mod),
-                                         reinterpret_cast<void *>(ctx.instance),
-                                         reinterpret_cast<void *>(ctx.conflict_index),
-                                         reinterpret_cast<void *>(ctx.profile),
-                                         user_data) != 0;
+            return py_stage_claim_bridge(mod, ctx, user_data) != 0;
           },
           priority, source);
     });
@@ -1907,7 +2146,8 @@ PYBIND11_EMBEDDED_MODULE(gmm, m) {
       .def("register_sort_provider", &PyRegistrationContext::register_sort_provider,
            py::arg("fn"), py::return_value_policy::reference)
       .def("subscribe_event", &PyRegistrationContext::subscribe_event,
-           py::arg("event_id"), py::arg("fn"), py::return_value_policy::reference)
+           py::arg("event_id"), py::arg("fn"), py::kw_only(),
+           py::arg("background") = false, py::return_value_policy::reference)
       .def("register_game_feature", &PyRegistrationContext::register_game_feature,
            py::arg("game_id") = "", py::arg("feature_type"), py::arg("priority") = 0,
            py::arg("folder_names")    = std::vector<std::string>{},
@@ -1963,6 +2203,31 @@ PYBIND11_EMBEDDED_MODULE(gmm, m) {
   //   gmm.register(MyPlugin)
   //
   py::exec(R"(
+from itertools import count as _count
+
+class _StageView(int):
+    _tokens = _count(1)
+
+    def __new__(cls, read, present=True):
+        view = int.__new__(cls, next(cls._tokens) if present else 0)
+        view._read = read
+        return view
+
+class StageMod(_StageView):
+    id = property(lambda self: self._read("id"))
+    name = property(lambda self: self._read("name"))
+    version = property(lambda self: self._read("version"))
+
+class StageInstance(_StageView):
+    game_id = property(lambda self: self._read("game_id"))
+    display_name = property(lambda self: self._read("display_name"))
+
+class StageConflicts(_StageView):
+    conflict_count = property(lambda self: self._read("conflict_count"))
+
+class StageProfile(_StageView):
+    enabled_mods = property(lambda self: self._read("enabled_mods"))
+
 class _PluginBase:
     """Base class for declarative GMM plugins.
 
@@ -2029,11 +2294,13 @@ bool engine::python_init() {
 
   try {
     s_interpreter = std::make_unique<py::scoped_interpreter>();
+    set_session(std::make_shared<CallbackSession>());
     Logger::instance().debug("Python interpreter initialized");
     startup_thread = std::this_thread::get_id();
-    s_startup_release.emplace();
+    s_workers.idle_gil.emplace();
     return true;
   } catch (const std::exception &e) {
+    set_session(nullptr);
     s_interpreter.reset();
     Logger::instance().error("Failed to initialize Python: " + std::string(e.what()));
     return false;
@@ -2356,6 +2623,7 @@ namespace engine {
 static void clear_python_callbacks(const std::string &p) {
   EventBus::instance().clear_source(p);
   ui::preview::Registry::instance().clear_plugin(p);
+  DiagnosticsRegistry::instance().clear_plugin(p);
   DiagnoseRegistry::instance().clear_plugin(p);
   FileMapperRegistry::instance().clear_plugin(p);
   RequirementsRegistry::instance().clear_plugin(p);
@@ -2420,13 +2688,15 @@ bool python_release_plugin(PluginLoader &loader, const std::string &path) {
 }  // namespace engine
 
 void engine::python_shutdown() {
-  if (!s_interpreter || !s_startup_release)
+  if (!s_interpreter || !s_workers.idle_gil)
     return;
   if (std::this_thread::get_id() != startup_thread) {
     Logger::instance().error("Python shutdown requires the initializing thread");
     return;
   }
-  s_startup_release.reset();
+  // Close admission and drain deferred diagnostics and event callbacks
+  // before restoring the startup GIL. Pending jobs then see a closed session.
+  s_workers.stop();
   {
     while (!loaded_providers.empty()) {
       auto *loader = loaded_providers.begin()->second.loader;
@@ -2441,5 +2711,6 @@ void engine::python_shutdown() {
     owners.swap(g_preview_owners);
     owners.clear();
   }
+  set_session(nullptr);
   s_interpreter.reset();
 }

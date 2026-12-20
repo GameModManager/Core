@@ -6,6 +6,7 @@
 #include <QString>
 #include <QTimer>
 #include <QStringList>
+#include <atomic>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -298,6 +299,11 @@ private:
   };
   std::optional<LootContext> pending_loot_;
   quint64 plugin_generation_ = 0;
+
+  void queue_diagnostics();
+  bool diagnostics_running_ = false;
+  std::shared_ptr<std::atomic_bool> diagnostics_cancelled_;
+  std::function<void()> pending_diagnostics_;
 
   // True only while the gated LockUI lock taken by run_loot_sort() is actually
   // engaged, i.e. while Settings::lock_gui() is on. Guards the matching
