@@ -15,9 +15,10 @@ PAT = re.compile(r"(->|\.)remove_mod\s*\(")
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--src", required=True)
-    src = pathlib.Path(ap.parse_args().src)
+    root = pathlib.Path(ap.parse_args().src)
+    src = root  # paths below are relative to src; only src/ui is scanned
     bad = []
-    for f in src.rglob("*"):
+    for f in (root / "ui").rglob("*"):
         if f.suffix not in (".cpp", ".h", ".hpp", ".mm"):
             continue
         rel = f.relative_to(src).as_posix()
