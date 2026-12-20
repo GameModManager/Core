@@ -21,6 +21,28 @@ namespace engine {
 
 namespace {
   constexpr int kRegistryVersion = 1;
+
+  // A missing file is a successful read with no previous bytes.
+  bool read_registry(const fs::path &path, std::optional<std::string> &bytes) {
+    std::error_code ec;
+    const auto status = fs::symlink_status(path, ec);
+    if (status.type() == fs::file_type::not_found &&
+        (!ec || ec == std::errc::no_such_file_or_directory)) {
+      bytes.reset();
+      return true;
+    }
+    if (ec || !fs::is_regular_file(status))
+      return false;
+    std::ifstream in(path, std::ios::binary);
+    auto &content = bytes.emplace();
+    char buffer[8192];
+    while (in.read(buffer, sizeof buffer))
+      content.append(buffer, sizeof buffer);
+    if (in.bad() || !in.eof())
+      return false;
+    content.append(buffer, in.gcount());
+    return true;
+  }
 }  // namespace
 
 // --- Entry ---
@@ -51,35 +73,26 @@ fs::path InstanceRegistry::registry_path() {
 }
 
 bool InstanceRegistry::load() {
-  std::error_code ec;
-  if (!fs::exists(path_, ec)) {
-    load_failed_ = false;
-    return true;  // empty registry is fine
-  }
-
-  std::ifstream in(path_);
-  if (!in) {
-    Logger::instance().warn("InstanceRegistry: cannot open " + path_.string());
-    load_failed_ = true;
+  load_failed_ = true;
+  std::optional<std::string> content;
+  if (!read_registry(path_, content)) {
+    Logger::instance().warn("InstanceRegistry: cannot read " + path_.string());
     return false;
   }
-
-  std::string content((std::istreambuf_iterator<char>(in)),
-                      std::istreambuf_iterator<char>());
+  if (!content) {
+    entries_.clear();
+    load_failed_ = false;
+    return true;
+  }
 
   toml::table tbl;
   try {
-    tbl = toml::parse(content);
+    tbl = toml::parse(*content);
   } catch (const toml::parse_error &err) {
     Logger::instance().error("InstanceRegistry: parse error: " +
                              std::string(err.what()));
-    std::error_code rename_ec;
-    fs::rename(
-        path_,
-        path_.string() + ".corrupt-" +
-            std::to_string(std::chrono::system_clock::now().time_since_epoch().count()),
-        rename_ec);
-    load_failed_ = true;
+    // Leave the original in place. A later automatic reload must not
+    // mistake a quarantined registry for a clean first launch.
     return false;
   }
 
@@ -87,26 +100,28 @@ bool InstanceRegistry::load() {
   auto version = tbl["version"].value<int>();
   if (!version) {
     Logger::instance().warn("InstanceRegistry: missing version field");
-    load_failed_ = true;
     return false;
   }
   if (*version > kRegistryVersion) {
     Logger::instance().warn("InstanceRegistry: unsupported version " +
                             std::to_string(*version));
-    load_failed_ = true;
     return false;
   }
 
-  load_failed_ = false;
-  entries_.clear();
+  std::vector<Entry> loaded;
   auto instances = tbl["instances"].as_array();
-  if (!instances)
-    return true;  // no instances yet
+  if (!instances && tbl.contains("instances"))
+    return false;
+  if (!instances) {
+    entries_.clear();
+    load_failed_ = false;
+    return true;
+  }
 
   for (const auto &item : *instances) {
     auto *tbl_item = item.as_table();
     if (!tbl_item)
-      continue;
+      return false;
 
     Entry entry;
     if (auto v = (*tbl_item)["name"].value<std::string>())
@@ -126,9 +141,12 @@ bool InstanceRegistry::load() {
     if (auto v = (*tbl_item)["is_active"].value<bool>())
       entry.is_active = *v;
 
-    if (!entry.name.empty())
-      entries_.push_back(std::move(entry));
+    if (entry.name.empty())
+      return false;
+    loaded.push_back(std::move(entry));
   }
+  entries_.swap(loaded);
+  load_failed_ = false;
 
   Logger::instance().debug("InstanceRegistry: loaded " +
                            std::to_string(entries_.size()) + " entries");
@@ -159,7 +177,20 @@ bool InstanceRegistry::save() const {
   }
   tbl.emplace("instances", std::move(instances_arr));
 
-  if (!profile::safe_write_file(path_, serialize_instance_toml(tbl))) {
+  const auto content = serialize_instance_toml(tbl);
+  std::optional<std::string> previous;
+  if (content.empty() || !read_registry(path_, previous))
+    return false;
+  const auto result = profile::safe_write_file_result(path_, content);
+  if (result == profile::SafeWriteResult::ReplacedSyncFailed) {
+    // Replacement was visible. Only undo it if our bytes are still there.
+    std::optional<std::string> current;
+    std::error_code ec;
+    if (!read_registry(path_, current) || current != content ||
+        !(previous ? profile::safe_write_file(path_, *previous) : fs::remove(path_, ec)))
+      Logger::instance().error("InstanceRegistry: rollback failed for " + path_.string());
+  }
+  if (result != profile::SafeWriteResult::Replaced) {
     Logger::instance().error("InstanceRegistry: atomic save failed for " +
                              path_.string());
     return false;
@@ -218,11 +249,20 @@ std::string InstanceRegistry::active_name() const {
 
 // --- Mutations ---
 
-void InstanceRegistry::register_instance(const std::string &name, const fs::path &root,
+bool InstanceRegistry::commit(std::vector<Entry> previous) {
+  if (save())
+    return true;
+  entries_.swap(previous);
+  return false;
+}
+
+bool InstanceRegistry::register_instance(const std::string &name, const fs::path &root,
                                          const std::string &type,
                                          const std::string &game_id,
                                          const std::string &display_name) {
-  (void)load();
+  auto previous = entries_;
+  if (!load())
+    return false;
   // Check if already registered - update if so
   for (auto &e : entries_) {
     if (e.name == name) {
@@ -231,8 +271,7 @@ void InstanceRegistry::register_instance(const std::string &name, const fs::path
       e.game_id      = game_id;
       e.display_name = display_name.empty() ? name : display_name;
       e.last_used_at = now_iso8601();
-      (void)save();
-      return;
+      return commit(std::move(previous));
     }
   }
 
@@ -248,48 +287,57 @@ void InstanceRegistry::register_instance(const std::string &name, const fs::path
   entry.is_active    = false;
 
   entries_.push_back(std::move(entry));
-  (void)save();
+  return commit(std::move(previous));
 }
 
-void InstanceRegistry::unregister_instance(const std::string &name) {
-  (void)load();
+bool InstanceRegistry::unregister_instance(const std::string &name) {
+  auto previous = entries_;
+  if (!load())
+    return false;
   auto it = std::remove_if(entries_.begin(), entries_.end(), [&name](const Entry &e) {
     return e.name == name;
   });
   if (it != entries_.end()) {
     entries_.erase(it, entries_.end());
-    (void)save();
+    return commit(std::move(previous));
   }
+  return true;
 }
 
-void InstanceRegistry::set_active(const std::string &name) {
-  (void)load();
+bool InstanceRegistry::set_active(const std::string &name) {
+  auto previous = entries_;
+  if (!load())
+    return false;
   for (auto &e : entries_) {
     e.is_active = (e.name == name);
   }
-  (void)save();
+  return commit(std::move(previous));
 }
 
-void InstanceRegistry::update_last_used(const std::string &name) {
-  (void)load();
+bool InstanceRegistry::update_last_used(const std::string &name) {
+  auto previous = entries_;
+  if (!load())
+    return false;
   for (auto &e : entries_) {
     if (e.name == name) {
       e.last_used_at = now_iso8601();
-      (void)save();
-      return;
+      return commit(std::move(previous));
     }
   }
+  return true;
 }
 
-void InstanceRegistry::update_root(const std::string &name, const fs::path &new_root) {
-  (void)load();
+bool InstanceRegistry::update_root(const std::string &name, const fs::path &new_root) {
+  auto previous = entries_;
+  if (!load())
+    return false;
   for (auto &e : entries_) {
     if (e.name == name) {
       e.root = new_root.string();
-      (void)save();
-      return;
+      return commit(std::move(previous));
     }
   }
+  return true;
 }
 
 // --- Validation ---
