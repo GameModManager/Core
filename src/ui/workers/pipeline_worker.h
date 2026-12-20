@@ -59,6 +59,7 @@ signals:
                          int64_t bytes_total, double speed_bytes_per_sec);
   void download_meta(const std::string &mod_id, const std::string &archive_name,
                      const std::string &display_name);
+  void download_auth_rejected(const std::string &id, const std::string &reason);
   void download_complete(const std::string &mod_id, bool success,
                          const std::string &archive_path, const std::string &name);
   void paused(const std::string &mod_id);
@@ -163,6 +164,7 @@ signals:
   // short human line ("Extracting SkyUI.zip…", "Installing to SkyUI…").
   void install_progress(const std::string &mod_id, int percent,
                         const std::string &status);
+  void download_auth_rejected(const std::string &id, const std::string &reason);
   // name is the real display name resolved by the provider (e.g. "SkyUI"),
   // or empty when no provider info was available.
   void download_complete(const std::string &mod_id, bool success,

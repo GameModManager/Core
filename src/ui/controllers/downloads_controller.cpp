@@ -96,6 +96,12 @@ void DownloadsController::setup_pipeline() {
   // (masterlists, update check, icon cache) sees the current Settings.
   engine::network::push_settings_to_network();
 
+  connect(w_->pipeline_thread_->worker(), &PipelineWorker::download_auth_rejected, this,
+          [this](const std::string &id, const std::string &reason) {
+            ui::report_error(tr("Nexus download failed (%1)").arg(QString::fromStdString(id)),
+                             w_, QString::fromStdString(reason));
+          });
+
   // Download finished (download-only, MO2 model): the row becomes Complete
   // with a real file path; installation is a separate user-triggered step.
   connect(
@@ -1038,7 +1044,7 @@ void DownloadsController::handle_nxm_download(const engine::Uri::NxmLink &link) 
   // has already told the two apart (is_collection), and a collection is a list
   // of mods for one game rather than a download at all. It is routed to the
   // collection flow once the domain below resolves to a game.
-  if (link.file_id <= 0 && !link.is_collection) {
+  if ((link.mod_id <= 0 || link.file_id <= 0) && !link.is_collection) {
     engine::Logger::instance().warn(
         "[NXM-Download] Rejected a link with no file id for domain '" +
         link.nexus_domain + "': " + log_url);
@@ -1176,31 +1182,8 @@ void DownloadsController::handle_nxm_download(const engine::Uri::NxmLink &link) 
                                      (added_row ? "Added" : "Reused") +
                                      " download entry in DownloadsTab: " + key);
 
-    // A queued download has no archive on disk yet, so Query Info (which
-    // hashes the bytes) cannot answer. Resolve the human-readable file name
-    // from the mod/file ids the NXM link already carries and replace the
-    // placeholder while the row waits. Cached per session in the lookup.
-    const std::string api_key = engine::Source::Nexus::Auth::instance().get_api_key();
-    if (!api_key.empty()) {
-      QThread::create([this, key, domain = link.nexus_domain, mod_id,
-                       file_id = link.file_id, api_key] {
-        const std::string name = engine::Source::Nexus::UpdateCheck::lookup_file_name(
-            domain, mod_id, api_key, file_id);
-        if (name.empty())
-          return;
-        QMetaObject::invokeMethod(
-            w_,
-            [this, key, name] {
-              auto *tab =
-                  w_->right_panel_ ? w_->right_panel_->downloads_tab() : nullptr;
-              if (!tab)
-                return;
-              tab->rename_download(key, name);
-              save_download_manifest();
-            },
-            Qt::QueuedConnection);
-      })->start();
-    }
+    // FetchStage resolves both names in one authenticated file request
+    // and emits download_meta before transferring the archive.
   } else {
     engine::Logger::instance().warn(
         "[NXM-Download] DownloadsTab not available, cannot add entry");

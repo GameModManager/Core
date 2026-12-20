@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cstddef>
 #include <cstring>
 #include <string>
@@ -14,11 +15,11 @@ namespace engine::Uri {
 
 namespace {
 
-  // Path segment content up to the first '?' or '&' - nxm links carry the query
-  // string on whatever segment the site appended it to.
-  std::string segment_value(const std::string &segment) {
-    const auto cut = segment.find_first_of("?&");
-    return cut == std::string::npos ? segment : segment.substr(0, cut);
+  int64_t positive_id(const std::string &text) {
+    int64_t value = 0;
+    const auto *end = text.data() + text.size();
+    const auto parsed = std::from_chars(text.data(), end, value);
+    return parsed.ec == std::errc{} && parsed.ptr == end && value > 0 ? value : 0;
   }
 
 }  // namespace
@@ -73,6 +74,12 @@ NxmLink Router::parse(const std::string &url) {
     }
   }
 
+  const auto query_start = path.find_first_of("?&");
+  const auto query = query_start == std::string::npos ? std::string{}
+                                                      : path.substr(query_start + 1);
+  if (query_start != std::string::npos)
+    path.resize(query_start);
+
   // Parse path segments: mods/<mod_id>/files/<file_id>
   // Split on '/' and walk pairs
   std::vector<std::string> segments;
@@ -90,10 +97,7 @@ NxmLink Router::parse(const std::string &url) {
   // Look for "mods" keyword and extract mod_id after it
   for (size_t i = 0; i + 1 < segments.size(); ++i) {
     if (segments[i] == "mods") {
-      try {
-        link.mod_id = std::stoll(segments[i + 1]);
-      } catch (...) {
-      }
+      link.mod_id = positive_id(segments[i + 1]);
       break;
     }
   }
@@ -101,10 +105,7 @@ NxmLink Router::parse(const std::string &url) {
   // Look for "files" keyword and extract file_id after it
   for (size_t i = 0; i + 1 < segments.size(); ++i) {
     if (segments[i] == "files") {
-      try {
-        link.file_id = std::stoll(segment_value(segments[i + 1]));
-      } catch (...) {
-      }
+      link.file_id = positive_id(segments[i + 1]);
       break;
     }
   }
@@ -119,99 +120,31 @@ NxmLink Router::parse(const std::string &url) {
       continue;
     link.is_collection = true;
     if (i + 1 < segments.size())
-      link.collection_id = segment_value(segments[i + 1]);
+      link.collection_id = segments[i + 1];
     if (i + 3 < segments.size() && segments[i + 2] == "revisions") {
-      try {
-        const long long rev = std::stoll(segment_value(segments[i + 3]));
-        if (rev > 0)
-          link.collection_revision = rev;
-      } catch (...) {
-      }
+      link.collection_revision = positive_id(segments[i + 3]);
     }
     break;
   }
 
-  // Parse query parameters: key=..., expire=..., user_id=...
-  auto qpos = path.find('?');
-  if (qpos == std::string::npos) {
-    // Also check for '&' in the file_id segment (nxm uses both ? and &)
-    for (const auto &seg : segments) {
-      auto amp = seg.find('&');
-      if (amp != std::string::npos) {
-        // Parse from here
-        auto query = seg.substr(amp + 1);
-        // Also check previous segments for '?'
-        // Actually, let's just find the query string in the full path
-        break;
-      }
+  // Split before decoding so escaped delimiters stay inside the signed key.
+  for (size_t pos = 0; pos < query.size();) {
+    const auto amp = query.find('&', pos);
+    const auto pair = query.substr(pos, amp - pos);
+    const auto eq = pair.find('=');
+    if (eq != std::string::npos) {
+      const auto key = pair.substr(0, eq);
+      const auto value = engine::download::percent_decode(pair.substr(eq + 1));
+      if (key == "key")
+        link.key = value;
+      else if (key == "expire" || key == "expires")
+        link.expire = positive_id(value);
+      else if (key == "user_id")
+        link.user_id = positive_id(value);
     }
-  }
-
-  // Find query string - could start with '?' or be embedded with '&'
-  {
-    std::string query;
-    auto q1 = url.find('?');
-    if (q1 != std::string::npos) {
-      query = url.substr(q1 + 1);
-    } else {
-      // nxm links sometimes use & without ? - find "key=" anywhere
-      auto key_pos = url.find("key=");
-      if (key_pos != std::string::npos) {
-        // Walk backwards to find the delimiter before "key="
-        while (key_pos > 0 && url[key_pos - 1] != '?' && url[key_pos - 1] != '&') {
-          --key_pos;
-        }
-        if (key_pos > 0)
-          query = url.substr(key_pos);
-      }
-    }
-
-    // Parse key=value pairs separated by '&' or '&amp;'
-    auto parse_kv = [&](const std::string &qs) {
-      size_t p = 0;
-      while (p < qs.size()) {
-        auto eq = qs.find('=', p);
-        if (eq == std::string::npos)
-          break;
-        auto amp = qs.find_first_of("&", eq + 1);
-        auto val = (amp != std::string::npos) ? qs.substr(eq + 1, amp - eq - 1)
-                                              : qs.substr(eq + 1);
-
-        auto key = qs.substr(p, eq - p);
-        // Strip HTML entities
-        auto strip = [](std::string s) {
-          auto pos = s.find("&amp;");
-          while (pos != std::string::npos) {
-            s.replace(pos, 5, "&");
-            pos = s.find("&amp;", pos + 1);
-          }
-          return s;
-        };
-        key = strip(key);
-        val = strip(val);
-
-        if (key == "key")
-          link.key = val;
-        else if (key == "expire" || key == "expires") {
-          try {
-            link.expire = std::stoll(val);
-          } catch (...) {
-          }
-        } else if (key == "user_id") {
-          try {
-            link.user_id = std::stoll(val);
-          } catch (...) {
-          }
-        }
-
-        if (amp != std::string::npos)
-          p = amp + 1;
-        else
-          break;
-      }
-    };
-    if (!query.empty())
-      parse_kv(query);
+    if (amp == std::string::npos)
+      break;
+    pos = amp + (query.compare(amp, 5, "&amp;") == 0 ? 5 : 1);
   }
 
   return link;

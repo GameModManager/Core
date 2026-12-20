@@ -42,16 +42,29 @@ Source::VerifyResult verify_downloaded_archive(const Mod &mod,
   pin.version   = mod.version;
 
   Source::ResolvedIdentity got;
-  got.sha256 = Source::compute_file_sha256(archive.string());
+  if (!pin.sha256.empty()) {
+    got.sha256 = Source::compute_file_sha256(archive.string());
+    if (got.sha256.empty())
+      return {Source::PinVerdict::Incomplete, "could not read the pinned archive"};
+  }
   std::error_code ec;
   const auto size = std::filesystem::file_size(archive, ec);
   if (!ec)
     got.file_size = static_cast<int64_t>(size);
 
+  if (pin.file_size > 0) {
+    if (ec)
+      return {Source::PinVerdict::Incomplete, "could not read the archive size"};
+    if (got.file_size != pin.file_size)
+      return {Source::PinVerdict::Mismatch, "archive size differs from the pin"};
+  }
   return Source::verify_resolved(pin, got);
 }
 
 bool FetchStage::execute(Mod &mod, PipelineContext &ctx) {
+  ctx.error_message.clear();
+  ctx.metadata_only = false;
+  ctx.download_auth_rejected = false;
   Logger::instance().debug("[FetchStage] execute: id=" + mod.id +
                            " source_type=" + mod.download_source_type +
                            " source_id=" + mod.download_source_id);
@@ -175,22 +188,27 @@ bool FetchStage::execute(Mod &mod, PipelineContext &ctx) {
   if (!provider->fetch(mod, ctx, partial_path)) {
     Logger::instance().error("[FetchStage] Provider fetch returned false for " +
                              mod.id);
-    // The provider reports its own cause to the log; the stage can only name
-    // what it knows - which provider refused, what it was fetching, and where
-    // the file would have landed.
+    if (!ctx.error_message.empty())
+      return false;
     ctx.error_message = "the download from " + provider->display_name() + " failed (" +
                         mod.download_source_type + " mod " + mod.download_source_id +
                         " -> " + partial_path.string() +
-                        ") - nothing was written there; see the log for the cause";
+                        ") - see the log for the cause";
     return false;
   }
 
   // Some providers (e.g. SteamWorkshop) are metadata-only - no file produced
-  if (!std::filesystem::exists(partial_path)) {
+  if (ctx.metadata_only) {
     mod.archive_filename.clear();
     mod.state = ModState::Downloaded;
     Logger::instance().debug("[FetchStage] Metadata updated, no archive file");
     return true;
+  }
+
+  if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(partial_path, ec)) ||
+      std::filesystem::file_size(partial_path, ec) == 0 || ec) {
+    ctx.error_message = "the provider did not produce a readable archive";
+    return false;
   }
 
   // The bytes are on disk; check them against the digest the pack declared for
@@ -199,6 +217,11 @@ bool FetchStage::execute(Mod &mod, PipelineContext &ctx) {
   // stops the install: the file left behind is not the file the pack named,
   // and installing it would put unverified content in the instance.
   const Source::VerifyResult verified = verify_downloaded_archive(mod, partial_path);
+  if (verified.verdict == Source::PinVerdict::Incomplete &&
+      (!mod.expected_sha256.empty() || mod.expected_file_size > 0)) {
+    ctx.error_message = verified.message;
+    return false;
+  }
   if (verified.verdict == Source::PinVerdict::Mismatch) {
     Logger::instance().error("[FetchStage] Digest mismatch for " + mod.id + ": " +
                              verified.message);
