@@ -56,6 +56,8 @@
 
 namespace engine {
 
+using Outcome = DiscoveryResult::Kind;
+
 // Bridging context passed as user_data to plugin registration callbacks
 struct RegistrationBridge {
   PluginLoader *loader       = nullptr;
@@ -1557,13 +1559,12 @@ static bool load_v3(void *handle, const std::string &path, PluginLoader &loader,
     return false;
   }
 
-  // Version gate: the desc version and the abi version symbol must both be 3.
-  auto version_fn = reinterpret_cast<uint32_t (*)()>(
-      engine::shared_library_symbol(handle, "gmm_abi_version"));
-  uint32_t plugin_abi = version_fn ? version_fn() : 0;
-  if (plugin_abi != GMM_API_VERSION || desc->version != GMM_API_VERSION) {
-    Logger::instance().error("ABI version mismatch: plugin=" +
-                             std::to_string(plugin_abi) + " host supports 1, 2 and 3");
+  // The dispatcher already checked the exported ABI. Check the descriptor too.
+  if (desc->version != info.abi_version) {
+    auto reason = "Descriptor ABI " + std::to_string(desc->version) +
+                  " differs from exported ABI " + std::to_string(info.abi_version);
+    Logger::instance().error(path + ": " + reason);
+    loader.report({Outcome::AbiMismatch, path, reason});
     engine::unload_shared_library(handle);
     return false;
   }
@@ -1695,14 +1696,21 @@ bool PluginLoader::load_plugin(const std::string &path) {
   }
 
   if (is_disabled(std::filesystem::path(path).filename().string())) {
+    report({Outcome::Disabled, path, "Disabled in settings"});
     Logger::instance().debug("Plugin disabled in settings, skipping: " + path);
     return false;
   }
 
+  auto load = [&] { return load_native(path); };
+  return load_guard_ ? load_guard_(path, load) : load();
+}
+
+bool PluginLoader::load_native(const std::string &path) {
   void *handle = engine::load_shared_library(path);
   if (!handle) {
-    Logger::instance().error("Failed to load plugin: " + path + " - " +
-                             engine::dlerror_message());
+    const std::string reason = engine::dlerror_message();
+    report({Outcome::Failed, path, reason});
+    Logger::instance().error("Failed to load plugin: " + path + " - " + reason);
     return false;
   }
 
@@ -1710,6 +1718,7 @@ bool PluginLoader::load_plugin(const std::string &path) {
   auto version_fn = reinterpret_cast<uint32_t (*)()>(
       engine::shared_library_symbol(handle, "gmm_abi_version"));
   if (!version_fn) {
+    report({Outcome::Failed, path, "Missing gmm_abi_version"});
     Logger::instance().error("Plugin missing gmm_abi_version: " + path);
     engine::unload_shared_library(handle);
     return false;
@@ -1717,19 +1726,27 @@ bool PluginLoader::load_plugin(const std::string &path) {
 
   uint32_t plugin_abi = version_fn();
 
+  const ApiSurface *surf = surface_for(plugin_abi);
+  if (!surf) {
+    std::string versions;
+    for (const auto &surface : kSurfaces) {
+      if (!versions.empty())
+        versions += ", ";
+      versions += std::to_string(surface.version);
+    }
+    auto reason = "Plugin ABI " + std::to_string(plugin_abi) +
+                  ". Host supports " + versions + ". Install a compatible version.";
+    report({Outcome::AbiMismatch, path, reason});
+    Logger::instance().error("ABI version mismatch: " + path + " - " + reason);
+    engine::unload_shared_library(handle);
+    return false;
+  }
+
   // Probe for the optional gmm_abi_features symbol.
   uint64_t plugin_features = 0;
   if (auto features_fn = reinterpret_cast<uint64_t (*)()>(
           engine::shared_library_symbol(handle, "gmm_abi_features"))) {
     plugin_features = features_fn();
-  }
-
-  const ApiSurface *surf = surface_for(plugin_abi);
-  if (!surf) {
-    Logger::instance().error("ABI version mismatch: plugin=" +
-                             std::to_string(plugin_abi) + " host supports 1, 2 and 3");
-    engine::unload_shared_library(handle);
-    return false;
   }
 
   PluginInfo info;
@@ -1741,9 +1758,14 @@ bool PluginLoader::load_plugin(const std::string &path) {
   info.loaded            = true;
   info.handle            = handle;
 
+  const auto before = discovery_.size();
   if (!surf->load(handle, path, *this, info, plugin_features)) {
+    if (discovery_.size() == before)
+      report({Outcome::Failed, path, std::string("Registration failed at ") +
+                                         surf->entry_symbol + ". See the application log."});
     return false;
   }
+  report({Outcome::Loaded, path, "Loaded ABI " + std::to_string(plugin_abi)});
   return true;
 }
 
@@ -1753,6 +1775,7 @@ bool PluginLoader::load_directory(const std::string &dir_path) {
   std::error_code ec;
   fs::directory_iterator it(dir_path, ec);
   if (ec) {
+    report({Outcome::Unavailable, dir_path, ec.message()});
     Logger::instance().warn("Cannot open plugin directory " + dir_path + ": " +
                             ec.message());
     return false;
@@ -1769,12 +1792,14 @@ bool PluginLoader::load_directory(const std::string &dir_path) {
     if (it->is_regular_file(ec)) {
       entries.push_back(it->path());
     } else if (ec) {
+      report({Outcome::Unavailable, it->path().string(), ec.message()});
       Logger::instance().warn("Cannot inspect plugin entry " + it->path().string() +
                               ": " + ec.message());
     }
 
     it.increment(ec);
     if (ec) {
+      report({Outcome::Unavailable, dir_path, ec.message()});
       Logger::instance().warn("Incomplete scan of plugin directory " + dir_path +
                               ": " + ec.message());
       break;
@@ -1803,11 +1828,18 @@ bool PluginLoader::load_directory(const std::string &dir_path) {
     // The Python loader checks for a registration entry before execution.
     if (ext == ".py") {
       if (is_disabled(path.filename().string())) {
+        report({Outcome::Disabled, path.string(), "Disabled in settings"});
         Logger::instance().debug("Plugin disabled in settings, skipping: " +
                                  path.string());
         continue;
       }
-      if (python_load_plugin(this, path.string()))
+      auto load = [&] {
+        bool ok = python_load_plugin(this, path.string());
+        report({ok ? Outcome::Loaded : Outcome::Failed, path.string(),
+                ok ? "Loaded Python plugin" : "Python load failed. See the application log."});
+        return ok;
+      };
+      if (load_guard_ ? load_guard_(path.string(), load) : load())
         loaded++;
     }
   }
@@ -1826,12 +1858,19 @@ bool PluginLoader::load_directory(const std::string &dir_path) {
   // Evaluate plugin dependency requirements now that every plugin is loaded.
   // check_requirements() calls each registered provider and returns the
   // requirements that are not satisfied by the loaded plugin/game set.
+  // A later search directory may satisfy an earlier dependency.
+  discovery_.erase(std::remove_if(discovery_.begin(), discovery_.end(),
+                                  [](const DiscoveryResult &result) {
+                                    return result.kind == Outcome::UnmetRequirement;
+                                  }),
+                   discovery_.end());
   auto unmet = RequirementsRegistry::instance().check_requirements(plugins_);
   for (const auto &u : unmet) {
     std::string msg = u.message.empty()
                           ? ("requires " + (u.type.empty() ? "dependency" : u.type) +
                              (u.name.empty() ? "" : " '" + u.name + "'"))
                           : u.message;
+    report({Outcome::UnmetRequirement, u.plugin_path, msg});
     Logger::instance().warn("Plugin requirement unmet (" + u.plugin_path + "): " + msg);
   }
   if (!unmet.empty()) {

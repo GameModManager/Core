@@ -67,6 +67,9 @@ void RegistrationSink::add_entity(const GameDescriptor &desc,
   // error: refuse the record loudly, keep the earlier registration.
   for (const auto &existing : plugin_->games) {
     if (existing.game_id == rec.game_id) {
+      if (loader_)
+        loader_->report({DiscoveryResult::Kind::DuplicateGame, plugin_->path,
+                         "Repeated game ID " + rec.game_id + " refused"});
       Logger::instance().error("Plugin " + plugin_->path + " registered game_id '" +
                                rec.game_id + "' twice; duplicate registration refused");
       return;
@@ -90,6 +93,9 @@ void RegistrationSink::add_entity(const GameDescriptor &desc,
         continue;
       for (const auto &other_rec : other.games) {
         if (other_rec.game_support && other_rec.game_id == dup_check_game_id) {
+          loader_->report({DiscoveryResult::Kind::DuplicateGame, plugin_->path,
+                           "Game " + dup_check_game_id + " already provided by " +
+                               other.path + ". Duplicate support refused."});
           duplicate = true;
           break;
         }
@@ -141,7 +147,7 @@ void RegistrationSink::settings_register(const char *const *keys,
                                          const char *name_alias) {
   auto &settings = plugin_->settings;
   for (size_t i = 0; i < count; ++i) {
-    if (!keys[i] || !values[i])
+    if (!keys[i] || !values[i] || !PluginSettingsRegistry::valid_component(keys[i]))
       continue;
     settings.emplace_back(keys[i], values[i]);
   }
@@ -163,7 +169,7 @@ void RegistrationSink::settings_tab_register(const char *title, const char *cons
   PluginInfo::SettingTab tab;
   tab.title = title;
   for (size_t i = 0; i < count; ++i) {
-    if (!keys[i] || !types[i])
+    if (!keys[i] || !types[i] || !PluginSettingsRegistry::valid_component(keys[i]))
       continue;
     PluginInfo::SettingTabEntry entry;
     entry.key  = keys[i];
@@ -179,8 +185,7 @@ void RegistrationSink::settings_tab_register(const char *title, const char *cons
           entry.choices.emplace_back(opts.substr(0, pos));
           opts.erase(0, pos + 1);
         }
-        if (!opts.empty())
-          entry.choices.emplace_back(std::move(opts));
+        entry.choices.emplace_back(std::move(opts));
       } else if (entry.type == "int") {
         entry.int_range = options[i];
       }

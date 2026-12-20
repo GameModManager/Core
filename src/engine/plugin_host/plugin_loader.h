@@ -8,6 +8,7 @@
 
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -289,6 +290,17 @@ static constexpr uint64_t GMM_FEATURE_SAVE_OVERLAY  = 1ull
 static constexpr uint64_t GMM_FEATURE_GAME_VARIANTS = 1ull
                                                       << 4;  // register_game_variant
 
+struct DiscoveryResult {
+  enum class Kind {
+    Loaded, Disabled, Interrupted, Unavailable, Failed, AbiMismatch,
+    DuplicateGame, UnmetRequirement
+  };
+  Kind kind;
+  std::string path;
+  std::string detail;
+  std::function<bool()> retry = {};
+};
+
 class PluginLoader {
 public:
   PluginLoader() = default;
@@ -296,6 +308,20 @@ public:
 
   PluginLoader(const PluginLoader &)            = delete;
   PluginLoader &operator=(const PluginLoader &) = delete;
+
+  using LoadGuard = std::function<bool(const std::string &, const std::function<bool()> &)>;
+  void set_load_guard(LoadGuard guard) { load_guard_ = std::move(guard); }
+  void report(DiscoveryResult result) { discovery_.push_back(std::move(result)); }
+  const std::vector<DiscoveryResult> &discovery() const { return discovery_; }
+
+  bool retry_on_restart(size_t index) {
+    auto &result = discovery_.at(index);
+    if (!result.retry || !result.retry())
+      return false;
+    result.retry = {};
+    result.detail = "Retry requested. Restart GameModManager to load this plugin.";
+    return true;
+  }
 
   bool load_plugin(const std::string &path);
   bool load_directory(const std::string &dir_path);
@@ -434,6 +460,9 @@ public:
   void collect_diagnostics(const std::string &game_id, PluginDb::Database &db);
 
 private:
+  LoadGuard load_guard_;
+  std::vector<DiscoveryResult> discovery_;
+  bool load_native(const std::string &path);
   void *dlopen_handle(const std::string &path);
   bool validate_game_dir_impl(const std::string &game_id,
                               const std::filesystem::path &dir) const;
