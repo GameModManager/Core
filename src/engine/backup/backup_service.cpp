@@ -286,12 +286,13 @@ namespace {
   // works because the stamp happens to be fixed-width (design 6.4).
   constexpr std::int64_t calendar_key(int year, int month, int day, int hour,
                                       int minute, int second) {
-    return static_cast<std::int64_t>(year) * 100000000LL +
-           static_cast<std::int64_t>(month) * 1000000LL +
-           static_cast<std::int64_t>(day) * 10000LL +
-           static_cast<std::int64_t>(hour) * 100LL +
-           static_cast<std::int64_t>(minute) * 100LL +
-           static_cast<std::int64_t>(second);
+    // Append each two-digit field to form YYYYMMDDhhmmss.
+    std::int64_t key = year;
+    key = key * 100 + month;
+    key = key * 100 + day;
+    key = key * 100 + hour;
+    key = key * 100 + minute;
+    return key * 100 + second;
   }
 
   // Split a suffix into its calendar key and its same-second disambiguator. The

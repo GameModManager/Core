@@ -287,6 +287,36 @@ TEST_CASE("retention keeps 10 stamped backups and never evicts anything else",
   fs::remove_all(dir);
 }
 
+TEST_CASE("the backup picker and eviction agree across hours and midnight",
+          "[engine][backup]") {
+  const fs::path dir = make_temp_dir("chronology");
+  engine::profile::ProfileManager profile(dir, std::chrono::milliseconds{50});
+  const auto live = profile.modlist_path();
+  write_text(live, "live\n");
+  const std::vector<std::string> newest_first{
+      "2026_10_02_00_00_00", "2026_10_01_23_59_59", "2026_10_01_12_00_00",
+      "2026_10_01_09_00_00", "2026_10_01_08_00_00", "2026_10_01_06_00_00",
+      "2026_10_01_04_00_00-10", "2026_10_01_04_00_00-2", "2026_10_01_04_00_00",
+      "2026_10_01_02_59_59", "2026_10_01_01_00_00", "2026_10_01_00_01_00-2"};
+  for (const auto &stamp : newest_first)
+    write_text(dir / ("modlist.txt." + stamp), "seed\n");
+
+  const auto entries = engine::backup::list_backups(live);
+  REQUIRE(entries.size() == newest_first.size());
+  for (std::size_t i = 0; i < entries.size(); ++i)
+    CHECK(entries[i].suffix == newest_first[i]);
+
+  const auto result = engine::backup::create_backup(
+      engine::backup::BackupKind::ModList, profile, [] { return true; },
+      at(kStampInstant) + std::chrono::hours(48));
+  REQUIRE(result.ok());
+  CHECK(count_stamped(live) == 10);
+  CHECK(read_text(dir / ("modlist.txt." + result.stamp)) == "live\n");
+  CHECK(fs::exists(dir / "modlist.txt.2026_10_01_04_00_00"));
+  CHECK_FALSE(fs::exists(dir / "modlist.txt.2026_10_01_02_59_59"));
+  fs::remove_all(dir);
+}
+
 // Ordering by the PARSED stamp, not by file-name sort. The fixture is built so
 // the two rules DISAGREE on the victim set, because with a single victim they
 // cannot: the plain stamp is both lexicographically first and copy index 0, so
