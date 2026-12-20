@@ -135,8 +135,13 @@ bool FetchStage::execute(Mod &mod, PipelineContext &ctx) {
   // Surface the resolved metadata (archive name + display name) as soon as
   // it is known - before the download starts - so the UI can replace its
   // placeholder row name immediately rather than at download_complete.
-  if (ctx.on_download_meta)
+  if (ctx.on_download_meta) {
+    // The UI uses this leaf to locate the partial file. Preserve an empty
+    // provider name so the row keeps its placeholder on fallback.
+    if (name_from_source)
+      info.archive_name = mod.archive_filename;
     ctx.on_download_meta(info.archive_name, info.display_name);
+  }
 
   auto dest_path = dest_dir / mod.archive_filename;
 
@@ -149,16 +154,14 @@ bool FetchStage::execute(Mod &mod, PipelineContext &ctx) {
   auto partial_path = dest_path;
   partial_path += ".unfinished";
 
-  // Resume support: if a partial download already exists (a paused download
-  // was aborted and kept its .unfinished file), continue from its size via
-  // HTTP Range. The partial name is the only place a half-written archive can
-  // live, so it is the only file whose size is a valid resume offset.
+  // Size is only a candidate offset. The network manager checks the paused
+  // file and its strong validator before allowing any bytes to be appended.
   ctx.download_resume_from = 0;
   if (std::filesystem::exists(partial_path, ec)) {
     auto sz = std::filesystem::file_size(partial_path, ec);
     if (!ec && sz > 0) {
       ctx.download_resume_from = static_cast<int64_t>(sz);
-      Logger::instance().debug("[FetchStage] Resuming partial download of " +
+      Logger::instance().debug("[FetchStage] Found partial download of " +
                                mod.download_source_id + " at byte " +
                                std::to_string(ctx.download_resume_from));
     }

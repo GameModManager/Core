@@ -235,10 +235,10 @@ bool Provider::fetch(const Mod &mod, PipelineContext &ctx,
 
       struct Entry {
         std::string name;
-        bool premium = false;
         std::string uri;
       };
       std::vector<Entry> entries;
+      std::vector<Servers::Discovery> mirrors;
       for (const auto &e : j) {
         if (!e.is_object())
           continue;
@@ -254,8 +254,8 @@ bool Provider::fetch(const Mod &mod, PipelineContext &ctx,
           name = long_name;
         const bool premium = contains_ci(long_name, "Premium");
         if (!name.empty())
-          Servers::instance().record_discovered(name, premium);
-        entries.push_back({name, premium, uri});
+          mirrors.push_back({name, premium});
+        entries.push_back({name, uri});
       }
 
       if (entries.empty()) {
@@ -264,6 +264,7 @@ bool Provider::fetch(const Mod &mod, PipelineContext &ctx,
         return false;
       }
 
+      Servers::instance().record_discovered(mirrors);
       std::stable_sort(entries.begin(), entries.end(),
                        [](const Entry &a, const Entry &b) {
                          const int pa = Servers::instance().preferred_rank(a.name);
@@ -279,7 +280,6 @@ bool Provider::fetch(const Mod &mod, PipelineContext &ctx,
 
       download_url = entries.front().uri;
       server_name  = entries.front().name;
-      Logger::instance().debug("[NexusProvider] Selected server: " + server_name);
       return true;
     } catch (const std::exception &) {
       // Parse errors can quote signed URLs from the response.

@@ -1,4 +1,5 @@
 #include "ui/main_window/main_window.h"
+#include "ui/main_window/source_update_worker.h"
 
 #include <QApplication>
 #include <QCloseEvent>
@@ -701,6 +702,9 @@ void MainWindow::closeEvent(QCloseEvent *event) {
   }
 
   draining_pipeline_ = true;
+  if (source_update_thread_)
+    source_update_thread_->cancel();
+
   if (pipeline_thread_ && pipeline_thread_->worker()) {
     disconnect(pipeline_thread_->worker(), nullptr, this, nullptr);
     pipeline_thread_->stop();

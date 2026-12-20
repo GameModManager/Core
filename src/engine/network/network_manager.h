@@ -201,6 +201,9 @@ struct Request {
   // Cap response bytes; 0 = no cap. Used by LoversLab scrape to bound
   // misconfigured servers.
   std::int64_t max_bytes = 0;
+  // Optional non-throwing predicate polled on the requesting thread during
+  // transfer and retry backoff. Returning true ends the request as "cancelled".
+  std::function<bool()> should_abort{};
 };
 
 struct Response {
@@ -213,6 +216,7 @@ struct Response {
   double total_time_ms     = 0.0;
   std::uint64_t request_id = 0;  // matches LogEntry::id for cross-reference
   std::string http_version;      // "http/3", "http/2", "http/1.1" etc.
+  std::string redirect_url;      // resolved Location when automatic redirects are disabled
 };
 
 // File download (with resume, progress callback, queue + parallel limit).
@@ -399,7 +403,18 @@ private:
 
   // Build + configure a CURL* easy handle for a file download.
   CURL *prepare_download(DownloadRequest &req, DownloadResult &out_res,
-                         std::ofstream &out_file, std::string &out_err);
+                         std::ofstream &out_file, std::string &out_err,
+                         const std::string &if_range);
+
+  // Only paused transfers in this session can authorize an append. No URL
+  // or credentials are stored alongside the archive.
+  struct Partial {
+    std::string url_digest;
+    std::string etag;
+    std::int64_t size;
+    std::filesystem::file_time_type modified;
+  };
+  std::unordered_map<std::filesystem::path, Partial> partials_;
 
   // Record an entry into the ring buffer + emit a debug log line. Caller
   // supplies everything except id (auto-assigned) and timestamps (filled
