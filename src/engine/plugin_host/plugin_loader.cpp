@@ -31,6 +31,9 @@
 #include "gmm_abi_v1.h"
 #include "gmm_abi_v2.h"
 #include "gmm_abi_v3.h"
+#if __has_include("gmm_abi_extensions.h")
+#include "gmm_abi_extensions.h"
+#endif
 
 #include "platform/platform.h"
 
@@ -47,6 +50,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <system_error>
 
@@ -931,6 +935,135 @@ static void cb_v2_register_modpage(GmmRegistrationCtxV2 *ctx, const char *url,
   bridge->sink->modpage_register(url, reinterpret_cast<void *>(fn), user_data);
 }
 
+namespace {
+  // Reject implausible lengths before walking plugin memory or allocating
+  // host storage. A rejected list is never presented as a partial save.
+  constexpr size_t max_save_items = 1u << 20;
+
+  void check_strings(const char *const *items, size_t count,
+                     size_t capacity = max_save_items) {
+    if (count > capacity || (count && !items))
+      throw SaveParseError("Invalid save string array or count");
+    for (size_t i = 0; i < count; ++i) {
+      if (!items[i])
+        throw SaveParseError("Null entry in save string array");
+    }
+  }
+
+  void copy_strings(std::vector<std::string> &dest, const char *const *items,
+                    size_t count) {
+    check_strings(items, count);
+    dest.reserve(count);
+    for (size_t i = 0; i < count; ++i)
+      dest.emplace_back(items[i]);
+  }
+
+  // Only for the original malloc/free convention. Counted output and
+  // overlays with release slots never reach these helpers.
+  void free_strings(char **items, size_t count) {
+    if (items && count <= max_save_items) {
+      for (size_t i = 0; i < count; ++i)
+        free(items[i]);
+    }
+    free(items);
+  }
+
+  void free_legacy_save(GmmSaveDataV2 *save) {
+    free(save->file_path);
+    free(save->game_id);
+    free(save->pc_name);
+    free(save->pc_location);
+    for (uint32_t i = 0; i < GMM_SAVE_MAX_PLUGINS; ++i) {
+      if (i < save->plugin_count)
+        free(save->plugins[i]);
+      if (i < save->light_plugin_count)
+        free(save->light_plugins[i]);
+      if (i < save->medium_plugin_count)
+        free(save->medium_plugins[i]);
+    }
+    free(save->screenshot_rgba);
+    free_strings(save->all_files, save->all_files_count);
+  }
+
+  void free_legacy_overlay(GmmSaveOverlayV2 *overlay) {
+    free_strings(overlay->kv_keys, overlay->kv_count);
+    free_strings(overlay->kv_values, overlay->kv_count);
+    free(overlay->title);
+    free(overlay->subtitle);
+    free(overlay);
+  }
+
+  void copy_overlay(SaveGame &out, const GmmSaveDataV2 &save,
+                    const PluginLoader &loader, const std::string &game_id) {
+    // Registration order is independent of parsing. Resolve the overlay
+    // and its deallocator together while PluginCallbackScope pins both DSOs.
+    const PluginInfo::SaveOverlay *best = nullptr;
+    auto release = &free_legacy_overlay;
+    for (const auto &plugin : loader.plugins()) {
+      for (const auto &binding : plugin.save_overlays) {
+        if (binding.game_id != game_id || (best && binding.priority <= best->priority))
+          continue;
+        best = &binding;
+#ifdef GMM_EXTENSIONS_V1
+        const auto *ext =
+            static_cast<const GmmPluginExtensionsV1 *>(plugin.v2_extensions);
+        release = ext && ext->release_overlay ? ext->release_overlay
+                                              : &free_legacy_overlay;
+#endif
+      }
+    }
+    if (!best)
+      return;
+    const auto fn = reinterpret_cast<GmmSaveOverlayFnV2>(best->fn);
+    std::unique_ptr<GmmSaveOverlayV2, decltype(release)> overlay(
+        fn(&save, best->user_data), release);
+    if (!overlay)
+      return;
+    check_strings(overlay->kv_keys, overlay->kv_count);
+    check_strings(overlay->kv_values, overlay->kv_count);
+    for (size_t i = 0; i < overlay->kv_count; ++i)
+      out.overlay.push_back({overlay->kv_keys[i], overlay->kv_values[i]});
+  }
+
+  void copy_save_metadata(SaveGame &out, const GmmSaveDataV2 &save, uint64_t features,
+                          const std::string &game_id) {
+    // Validate the fixed view before an overlay can iterate it, even when
+    // the authoritative plugin lists will come from the counted result.
+    check_strings(save.plugins, save.plugin_count, GMM_SAVE_MAX_PLUGINS);
+    check_strings(save.light_plugins, save.light_plugin_count, GMM_SAVE_MAX_PLUGINS);
+    check_strings(save.medium_plugins, save.medium_plugin_count, GMM_SAVE_MAX_PLUGINS);
+    out.file_path     = save.file_path ? save.file_path : "";
+    out.game_id       = save.game_id ? save.game_id : game_id;
+    out.creation_time = save.creation_time;
+    out.pc_name       = save.pc_name ? save.pc_name : "";
+    out.pc_level      = save.pc_level;
+    out.pc_location   = save.pc_location ? save.pc_location : "";
+    out.save_number   = save.save_number;
+    if (features & GMM_FEATURE_SAVE_ALL_FILES)
+      copy_strings(out.all_files, save.all_files, save.all_files_count);
+    else
+      check_strings(save.all_files, save.all_files_count);
+
+    if (save.screenshot_rgba || save.screenshot_size || save.screenshot_width ||
+        save.screenshot_height) {
+      if (!save.screenshot_rgba || save.screenshot_width <= 0 ||
+          save.screenshot_height <= 0)
+        throw SaveParseError("Invalid save screenshot");
+      const auto width = static_cast<size_t>(save.screenshot_width);
+      const auto height = static_cast<size_t>(save.screenshot_height);
+      if (width > out.screenshot.max_size() / 4 / height ||
+          save.screenshot_size != width * height * 4)
+        throw SaveParseError("Invalid save screenshot size");
+      if (features & GMM_FEATURE_SAVE_SCREENSHOT) {
+        out.screenshot.assign(save.screenshot_rgba,
+                              save.screenshot_rgba + save.screenshot_size);
+        out.screenshot_width  = save.screenshot_width;
+        out.screenshot_height = save.screenshot_height;
+      }
+    }
+  }
+}  // namespace
+
 static void cb_v2_register_save_parser(GmmRegistrationCtxV2 *ctx, const char *game_id,
                                        GmmSaveParserFnV2 fn, int priority,
                                        void *user_data) {
@@ -944,116 +1077,52 @@ static void cb_v2_register_save_parser(GmmRegistrationCtxV2 *ctx, const char *ga
     return;
   }
 
-  // Snapshot the registering plugin's v2.1 feature bits so the bridge
-  // copies new GmmSaveDataV2 fields ONLY when the plugin proves support
-  // via gmm_abi_features. Plugins built before v2.1 leave this at 0 and
-  // get the pre-v2.1 copy path (no new fields read). Load-time only, so
-  // no concurrency concern.
-  const uint64_t features   = bridge->current_plugin->features;
-  const bool has_screenshot = (features & GMM_FEATURE_SAVE_SCREENSHOT) != 0;
-  const bool has_medium     = (features & GMM_FEATURE_SAVE_MEDIUM) != 0;
-  const bool has_all_files  = (features & GMM_FEATURE_SAVE_ALL_FILES) != 0;
-  // Keep a reference to the loader so the wrapper can resolve the
-  // overlay fn at parse time (register_save_overlay may fire AFTER
-  // register_save_parser inside the plugin, so we cannot capture the
-  // overlay fn at registration time). unload_all drains parser calls
-  // before releasing the loader's plugin list or any overlay library.
+  const auto features = bridge->current_plugin->features;
   PluginLoader *loader = bridge->loader;
-
+#ifdef GMM_EXTENSIONS_V1
+  const auto *ext =
+      static_cast<const GmmPluginExtensionsV1 *>(bridge->current_plugin->v2_extensions);
+#endif
   bridge->sink->save_parser_register(
       gid,
-      [fn, user_data, has_screenshot, has_medium, has_all_files, gid, loader](
-          const std::filesystem::path &path, const std::string &game_id) -> SaveGame {
-        GmmSaveDataV2 c_out = {};
-        if (!fn(path.string().c_str(), game_id.c_str(), &c_out, user_data)) {
-          throw SaveParseError("plugin v2 parser returned 0");
-        }
+      [=](const std::filesystem::path &path, const std::string &game_id) -> SaveGame {
         SaveGame out;
-        out.file_path     = c_out.file_path ? c_out.file_path : "";
-        out.game_id       = c_out.game_id ? c_out.game_id : game_id;
-        out.creation_time = c_out.creation_time;
-        out.pc_name       = c_out.pc_name ? c_out.pc_name : "";
-        out.pc_level      = c_out.pc_level;
-        out.pc_location   = c_out.pc_location ? c_out.pc_location : "";
-        out.save_number   = c_out.save_number;
-        if (loader) {
-          for (const auto &p : loader->plugins()) {
-            if (p.save_overlay_fn && p.game_id == gid) {
-              auto *overlay_fn =
-                  reinterpret_cast<GmmSaveOverlayFnV2>(p.save_overlay_fn);
-              if (GmmSaveOverlayV2 *ov = overlay_fn(&c_out, p.save_overlay_user_data)) {
-                if (ov->kv_keys && ov->kv_values) {
-                  for (uint32_t i = 0; i < ov->kv_count; ++i) {
-                    out.overlay.push_back({ov->kv_keys[i] ? ov->kv_keys[i] : "",
-                                           ov->kv_values[i] ? ov->kv_values[i] : ""});
-                    free(ov->kv_keys[i]);
-                    free(ov->kv_values[i]);
-                  }
-                }
-                free(ov->kv_keys);
-                free(ov->kv_values);
-                free(ov->title);
-                free(ov->subtitle);
-                free(ov);
-              }
-              break;
-            }
-          }
+#ifdef GMM_EXTENSIONS_V1
+        if (ext) {
+          const auto utf8 = path.u8string();
+          GmmCountedSaveV1 result{};
+          result.struct_size = sizeof(result);
+          std::unique_ptr<GmmCountedSaveV1, decltype(ext->release_save)> guard(
+              &result, ext->release_save);
+          if (ext->parse_save(fn, user_data, reinterpret_cast<const char *>(utf8.c_str()),
+                              game_id.c_str(), &result) != 1)
+            throw SaveParseError("Counted save parser failed");
+          if (result.struct_size != sizeof(result) ||
+              (result.flags & GMM_SAVE_LIST_TRUNCATED))
+            throw SaveParseError("Invalid or truncated counted save");
+          copy_save_metadata(out, result.legacy, features, game_id);
+          copy_strings(out.plugins, result.plugins.items, result.plugins.count);
+          copy_strings(out.light_plugins, result.light_plugins.items,
+                       result.light_plugins.count);
+          copy_strings(out.medium_plugins, result.medium_plugins.items,
+                       result.medium_plugins.count);
+          if (loader)
+            copy_overlay(out, result.legacy, *loader, gid);
+          return out;
         }
-        for (uint32_t i = 0; i < c_out.plugin_count && i < 256; ++i) {
-          out.plugins.push_back(c_out.plugins[i] ? c_out.plugins[i] : "");
-          free(c_out.plugins[i]);
-        }
-        for (uint32_t i = 0; i < c_out.light_plugin_count && i < 256; ++i) {
-          out.light_plugins.push_back(c_out.light_plugins[i] ? c_out.light_plugins[i]
-                                                             : "");
-          free(c_out.light_plugins[i]);
-        }
-
-        // v2.1+ tail-append fields: gate on the plugin's feature bits.
-        // Pre-v2.1 plugins never set these bits, so the engine reads
-        // them as zeroed struct members (memset at function start) and
-        // leaves the SaveGame fields empty - exactly the v2.0 behavior.
-        if (has_screenshot && c_out.screenshot_rgba && c_out.screenshot_size &&
-            c_out.screenshot_width > 0 && c_out.screenshot_height > 0) {
-          const size_t expected =
-              static_cast<size_t>(c_out.screenshot_width) * c_out.screenshot_height * 4;
-          if (c_out.screenshot_size >= expected) {
-            out.screenshot.assign(c_out.screenshot_rgba,
-                                  c_out.screenshot_rgba + expected);
-            out.screenshot_width  = c_out.screenshot_width;
-            out.screenshot_height = c_out.screenshot_height;
-          }
-        }
-        if (has_medium) {
-          for (uint32_t i = 0;
-               i < c_out.medium_plugin_count && i < GMM_SAVE_MAX_PLUGINS; ++i) {
-            out.medium_plugins.push_back(
-                c_out.medium_plugins[i] ? c_out.medium_plugins[i] : "");
-            free(c_out.medium_plugins[i]);
-          }
-        }
-        if (has_all_files && c_out.all_files) {
-          for (uint32_t i = 0; i < c_out.all_files_count; ++i) {
-            out.all_files.push_back(c_out.all_files[i] ? c_out.all_files[i] : "");
-            free(c_out.all_files[i]);
-          }
-          // The outer char** array itself is plugin-malloc'd per the ABI
-          // ownership comment; free it now that we've copied all strings.
-          free(c_out.all_files);
-        }
-
-        // Free the pre-v2.1 string fields.
-        free(c_out.file_path);
-        free(c_out.game_id);
-        free(c_out.pc_name);
-        free(c_out.pc_location);
-        // Free v2.1+ plugin-malloc'd buffers (screenshot + medium strings
-        // were either copied above and we must still free the plugin's
-        // copy, OR not copied because the feature bit was off - in which
-        // case they're zeroed by the struct-init above and free(NULL)
-        // is well-defined).
-        free(c_out.screenshot_rgba);
+#endif
+        GmmSaveDataV2 save{};
+        std::unique_ptr<GmmSaveDataV2, decltype(&free_legacy_save)> guard(
+            &save, free_legacy_save);
+        if (!fn(path.string().c_str(), game_id.c_str(), &save, user_data))
+          throw SaveParseError("plugin v2 parser returned 0");
+        copy_save_metadata(out, save, features, game_id);
+        copy_strings(out.plugins, save.plugins, save.plugin_count);
+        copy_strings(out.light_plugins, save.light_plugins, save.light_plugin_count);
+        if (features & GMM_FEATURE_SAVE_MEDIUM)
+          copy_strings(out.medium_plugins, save.medium_plugins, save.medium_plugin_count);
+        if (loader)
+          copy_overlay(out, save, *loader, gid);
         return out;
       },
       priority, user_data);
@@ -1391,6 +1460,30 @@ static bool load_legacy_v2(void *handle, const std::string &path, PluginLoader &
     return false;
   }
 
+#ifdef GMM_EXTENSIONS_V1
+  static_assert(GMM_FEATURE_SAVE_SCREENSHOT == GMM_V2_FEATURE_SAVE_SCREENSHOT);
+  static_assert(GMM_FEATURE_SAVE_ALL_FILES == GMM_V2_FEATURE_SAVE_ALL_FILES);
+  static_assert(GMM_FEATURE_SAVE_MEDIUM == GMM_V2_FEATURE_SAVE_MEDIUM);
+  static_assert(GMM_FEATURE_SAVE_OVERLAY == GMM_V2_FEATURE_SAVE_OVERLAY);
+  static_assert(GMM_FEATURE_GAME_VARIANTS == GMM_V2_FEATURE_GAME_VARIANTS);
+
+  if (auto query = reinterpret_cast<GmmQueryExtensionsV1Fn>(
+          engine::shared_library_symbol(handle, "gmm_query_extensions_v1"))) {
+    const auto *ext = query(GMM_EXTENSIONS_V1, sizeof(GmmRegistrationCtxV2),
+                            sizeof(GmmSaveDataV2));
+    // A null response declines negotiation. Never register against a malformed
+    // table, since falling back could free module-owned output on the host.
+    if (ext && (ext->struct_size < sizeof(GmmPluginExtensionsV1) ||
+                ext->version != GMM_EXTENSIONS_V1 || !ext->parse_save ||
+                !ext->release_save)) {
+      Logger::instance().error("Invalid v2 plugin extension table: " + path);
+      engine::unload_shared_library(handle);
+      return false;
+    }
+    info.v2_extensions = ext;
+  }
+#endif
+
   RegistrationBridge bridge;
   bridge.loader         = &loader;
   bridge.current_plugin = &info;
@@ -1524,12 +1617,9 @@ static bool load_v3(void *handle, const std::string &path, PluginLoader &loader,
     std::string gid = c.game_id ? c.game_id : "";
     if (gid.empty() && desc->game_count > 0 && desc->games)
       gid = desc->games[0].game_id ? desc->games[0].game_id : "";
-    if (std::string(cid) == "detection.validator") {
-      // Rescued validator: store on the plugin (v2-compatible slot) so the
-      // instance-creation browse + secondary detection pass can consume it.
-      info.game_validator_fn        = reinterpret_cast<void *>(c.invoke);
-      info.game_validator_user_data = c.self;
-    } else if (std::string(cid) == "tool") {
+    // Validators are invoked through v3_caps only. Their trampoline is
+    // incompatible with the v2 GmmLooksValidFn slot.
+    if (std::string(cid) == "tool") {
       // Feed PluginToolRegistry via the sink. tool_id defaults to game_id when
       // the cap carries no explicit id (the ABI cap has no payload field).
       std::string tid = gid.empty() ? std::string(cid) : gid;
@@ -1883,55 +1973,49 @@ std::string PluginLoader::resolve_game_id(const std::string &game_id) const {
   return game_id;  // no match - return as-is
 }
 
+static bool validate_v3_directory(const GmmCapabilityObject &cap,
+                                  const std::filesystem::path &dir) {
+#ifdef GMM_EXTENSIONS_V1
+  const auto utf8 = dir.u8string();
+  GmmValidateDirArgs args{reinterpret_cast<const char *>(utf8.c_str())};
+  uint8_t verdict = 0;
+  const auto status = cap.invoke(cap.self, GMM_VALIDATE_DIR_UTF8, &args, &verdict);
+  if (status != GMM_UNSUPPORTED)
+    return status == GMM_OK && verdict == 1;
+#endif
+  // Historical SDK method 1 takes a live C++ path and a char output.
+  std::filesystem::path input = dir;
+  char valid = 0;
+  const auto legacy = cap.invoke(cap.self, GMM_VALIDATE_DIR, &input, &valid);
+  return legacy == GMM_UNSUPPORTED || (legacy == GMM_OK && valid == 1);
+}
+
 bool PluginLoader::validate_game_dir_impl(const std::string &game_id,
                                           const std::filesystem::path &dir) const {
-  bool any = false;
-  bool ok  = true;
+  bool ok = true;
   for (const auto &p : plugins_) {
-    // v2 validator
-    if (p.game_validator_fn && (p.game_id == game_id || p.game_id.empty())) {
-      any     = true;
-      auto fn = reinterpret_cast<GmmLooksValidFn>(p.game_validator_fn);
-      if (!fn(dir.string().c_str(), p.game_validator_user_data))
-        ok = false;
-    }
-    // v3 detection.validator capability
-    if (p.v3_caps) {
-      const auto *caps = static_cast<const GmmCapabilityObject *>(p.v3_caps);
-      for (uint32_t i = 0; i < p.v3_cap_count; ++i) {
-        const auto &c = caps[i];
-        if (!c.id || std::string(c.id) != "detection.validator")
-          continue;
-        std::string cid = c.game_id ? c.game_id : "";
-        if (!cid.empty() && cid != game_id)
-          continue;
-        if (!c.invoke)
-          continue;
-        any = true;
-        struct Args {
-          const char *dir;
-        } args{dir.string().c_str()};
-        int result = 0;
-        struct Out {
-          int result;
-        } out{0};
-        if (c.invoke(c.self, 1 /*GMM_VALIDATE_DIR*/, &args, &out) == 0) {
-          result = out.result;
-        } else {
-          // Fallback convention: args is the dir string, out is int*.
-          int r   = 0;
-          void *o = &r;
-          // Re-invoke with alternate convention only if first produced nothing?
-          // Keep first result.
-          result = r;
-        }
-        if (!result)
+    if (!p.v3_desc && !p.v3_caps) {
+      if (p.game_validator_fn && (p.game_id == game_id || p.game_id.empty())) {
+        auto fn = reinterpret_cast<GmmLooksValidFn>(p.game_validator_fn);
+        if (!fn(dir.string().c_str(), p.game_validator_user_data))
           ok = false;
       }
+      continue;
+    }
+
+    if (!p.v3_caps)
+      continue;
+    const auto *caps = static_cast<const GmmCapabilityObject *>(p.v3_caps);
+    for (uint32_t i = 0; i < p.v3_cap_count; ++i) {
+      const auto &cap = caps[i];
+      if (!cap.id || std::strcmp(cap.id, GMM_CAPID_DETECTION_VALIDATOR) != 0 ||
+          cap.version != 1 || !cap.invoke ||
+          (cap.game_id && *cap.game_id && game_id != cap.game_id))
+        continue;
+      if (!validate_v3_directory(cap, dir))
+        ok = false;
     }
   }
-  if (!any)
-    return true;
   return ok;
 }
 
