@@ -25,10 +25,6 @@
 #include <system_error>
 #include <thread>
 #include <unordered_set>
-#ifdef __linux__
-#include <fcntl.h>
-#include <unistd.h>
-#endif
 
 namespace engine {
 
@@ -218,22 +214,28 @@ namespace {
       const std::map<std::filesystem::path, std::filesystem::path> &old_ledger,
       std::filesystem::path &parked,
       std::string *why = nullptr) {
-    if (backup_root.empty() || is_within(target, backup_root))
+    namespace fs = std::filesystem;
+    if (backup_root.empty())
       return true;
-    std::error_code ec;
-    if (!std::filesystem::exists(target, ec) || ec)
-      return true;
-    if (std::filesystem::is_symlink(target))
-      return true;
-    if (old_ledger.count(target))
-      return true;
-
     const auto rel = target.lexically_relative(deploy_root);
-    if (rel.empty()) {
+    if (rel.empty() || rel == "." || std::find(rel.begin(), rel.end(), "..") != rel.end() ||
+        target == backup_root || is_within(target, backup_root)) {
       if (why)
-        *why = "the target is outside the game directory";
+        *why = "unsafe deploy target or collision with the backup directory";
       return false;
     }
+    std::error_code ec;
+    const auto status = fs::symlink_status(target, ec);
+    if (ec == std::errc::no_such_file_or_directory)
+      return true;
+    if (ec || !fs::status_known(status) || status.type() == fs::file_type::unknown) {
+      if (why)
+        *why = "could not inspect the original file at " + target.string();
+      return false;
+    }
+    if (!fs::exists(status) || fs::is_symlink(status) || old_ledger.count(target))
+      return true;
+
     const auto original = backup_root / rel;
     auto backup = original;
     for (size_t attempt = 0;; ++attempt) {
@@ -244,6 +246,8 @@ namespace {
                  ": " + ec.message();
         return false;
       }
+      // EXDEV is a hard refusal. Never degrade to copy/unlink across
+      // volumes or allow the strategy to overwrite an unparked original.
       ec = rename_no_replace(target, backup);
       if (ec != std::errc::file_exists)
         break;

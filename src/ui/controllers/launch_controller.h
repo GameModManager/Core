@@ -174,16 +174,6 @@ private:
   // resolves and stays editable; legacy per-shortcut icons recorded by
   // add_toolbar_shortcut_from_path are folded into the referenced entry.
   void materialize_toolbar_shortcuts();
-  // Writes a shell wrapper (under the instance cache) that exports the
-  // entry's environment variables and execs the real command with the
-  // working directory. Used by add_shortcut_to_desktop for entries with env
-  // vars - a .desktop Exec= line cannot set environment variables. Returns
-  // the wrapper path, or empty on failure. `base_name` keys the wrapper
-  // filename so it matches the .desktop file it belongs to.
-  QString write_desktop_wrapper(const Executables::Entry &entry,
-                                const std::filesystem::path &exec_path,
-                                const std::filesystem::path &work_dir,
-                                const QString &base_name);
   MainWindow *w_ = nullptr;
   // Transient legacy-icon handoff between load_order() (toolbar restore runs
   // before load_executables/populate_executables) and materialization. Keyed

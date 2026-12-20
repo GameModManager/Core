@@ -408,6 +408,7 @@ Instance create_instance_for_game(const DetectedGame &game,
   inst.info().game_dir     = game.install_path;
   inst.info().steam_appid  = game.steam_appid;
   inst.info().game_variant = options.game_variant;
+  inst.info().steam_appid  = instance_steam_appid(inst.info(), nullptr);
 
   // Per-folder overrides (empty = default).
   if (!options.mods_dir.empty())
@@ -473,6 +474,20 @@ Instance create_instance_for_game(const DetectedGame &game,
   return inst;
 }
 
+namespace {
+  // A missing file permits defaults. A dangling link, inaccessible path or
+  // damaged file must never silently select different deploy directories.
+  std::string instance_read_error(const Instance &inst) {
+    std::error_code ec;
+    const auto status = fs::symlink_status(inst.toml_path(), ec);
+    if (status.type() == fs::file_type::not_found &&
+        (!ec || ec == std::errc::no_such_file_or_directory))
+      return {};
+    return "instance.toml could not be read (" + inst.toml_path().string() +
+           "). Fix or restore the file, then launch again.";
+  }
+}  // namespace
+
 DeployConfig deploy_config_for(const fs::path &instance_root, const fs::path &game_dir,
                                const GameKnowledge &knowledge,
                                const std::string &game_id) {
@@ -483,8 +498,14 @@ DeployConfig deploy_config_for(const fs::path &instance_root, const fs::path &ga
   // previous instance_root/"mods" ignored a configured override entirely,
   // which broke any instance whose mods directory is not the default.
   Instance inst = Instance::from_root(instance_root);
-  if (!instance_root.empty())
-    inst.read_toml();
+  cfg.ledger_file = instance_root / ".gmm_deploy_ledger";
+  if (!instance_root.empty() && !inst.read_toml()) {
+    cfg.error = instance_read_error(inst);
+    if (!cfg.error.empty()) {
+      Logger::instance().error(cfg.error);
+      return cfg;
+    }
+  }
   cfg.mods_dir = inst.path_for(InstanceKind::Mods);
   cfg.game_dir = game_dir;
   // Deploy-target override (Workspace-6up): instance.toml "game_mods_dir"
@@ -535,7 +556,6 @@ DeployConfig deploy_config_for(const fs::path &instance_root, const fs::path &ga
   cfg.case_sensitive    = knowledge.get(game_id, "case_sensitive", "true") != "false";
   if (const char *cs = std::getenv("GMM_CASE_SENSITIVE"); cs)
     cfg.case_sensitive = (std::string(cs) == "1");
-  cfg.ledger_file = instance_root / ".gmm_deploy_ledger";
   // Empty game_dir -> empty backup_root (documented "caller opts out"):
   // "" / kOriginalFilesDirName would be a CWD-relative path that engine
   // file ops would happily create (Workspace-wk8).
@@ -572,7 +592,7 @@ LaunchParams prepare_launch_params(const std::filesystem::path &instance_root,
   return prepare_launch_params(req);
 }
 
-std::vector<std::string> split_launch_arguments(const std::string &args) {
+LaunchArguments parse_launch_arguments(const std::string &args) {
   // POSIX shell word rules, minus expansion: whitespace separates words;
   // '...' is literal; inside "..." only \" and \\ are escapes and every other
   // backslash is kept, so Windows paths ("C:\Games\Mods\x") survive intact;
@@ -597,8 +617,9 @@ std::vector<std::string> split_launch_arguments(const std::string &args) {
       ++i;
       while (i < n && args[i] != '\'')
         token += args[i++];
-      if (i < n)
-        ++i;
+      if (i == n)
+        return {{}, "Unmatched single quote in launch arguments."};
+      ++i;
     } else if (c == '"') {
       in_token = true;
       ++i;
@@ -607,8 +628,9 @@ std::vector<std::string> split_launch_arguments(const std::string &args) {
           ++i;
         token += args[i++];
       }
-      if (i < n)
-        ++i;
+      if (i == n)
+        return {{}, "Unmatched double quote in launch arguments."};
+      ++i;
     } else if (c == '\\' && i + 1 < n &&
                (std::isspace(static_cast<unsigned char>(args[i + 1])) ||
                 args[i + 1] == '"' || args[i + 1] == '\'')) {
@@ -623,7 +645,14 @@ std::vector<std::string> split_launch_arguments(const std::string &args) {
   }
   if (in_token)
     out.push_back(std::move(token));
-  return out;
+  return {std::move(out), {}};
+}
+
+std::vector<std::string> split_launch_arguments(const std::string &args) {
+  auto parsed = parse_launch_arguments(args);
+  if (!parsed.error.empty())
+    Logger::instance().error(parsed.error);
+  return std::move(parsed.values);
 }
 
 fs::path resolve_launch_cwd(const fs::path &game_dir, const std::string &start_in) {
@@ -714,6 +743,23 @@ namespace {
   }
 }  // namespace
 
+uint32_t instance_steam_appid(const Instance::Info &info,
+                              const GameKnowledge *knowledge) {
+  const auto variant = utf8_lower(info.game_variant);
+  if (variant == "epic" || variant == "gog")
+    return 0;
+  if (info.steam_appid || !knowledge || (!variant.empty() && variant != "steam"))
+    return info.steam_appid;
+  const auto id = knowledge->get(info.game_id, "steam_appid", "");
+  if (id.empty())
+    return 0;
+  try {
+    return static_cast<uint32_t>(std::stoul(id));
+  } catch (...) {
+    return 0;
+  }
+}
+
 ExecutableLaunchConfig lookup_executable_launch_config(const fs::path &instance_root,
                                                        const fs::path &game_dir,
                                                        const fs::path &executable) {
@@ -721,21 +767,20 @@ ExecutableLaunchConfig lookup_executable_launch_config(const fs::path &instance_
   if (instance_root.empty() || game_dir.empty() || executable.empty())
     return none;
 
-  // Canonicalize both spellings first (game_dir commonly goes through the
-  // ~/.steam symlink, so a raw comparison would dead-end), then match as a
-  // game-relative path. Paths escaping the game dir ("..") never match.
+  // The CLI joins --exe to the canonical game directory. A deployed
+  // executable can itself be a link into a mod outside that directory.
   std::error_code ec;
-  auto canon_base     = fs::weakly_canonical(game_dir, ec);
-  const fs::path base = (ec || canon_base.empty()) ? game_dir : canon_base;
-  auto canon_full     = fs::weakly_canonical(executable, ec);
-  if (ec || canon_full.empty())
-    canon_full = executable;
-  auto rel = fs::relative(canon_full, base, ec);
-  if (ec || rel.empty())
+  const auto base = fs::weakly_canonical(game_dir, ec);
+  if (ec || base.empty() || !executable.has_filename())
     return none;
-  if (rel.begin() != rel.end() && rel.begin()->string() == "..")
+  const auto parent = fs::weakly_canonical(executable.parent_path(), ec);
+  if (ec || executable.filename() == "." || executable.filename() == "..")
     return none;
-  const std::string rel_lower = utf8_lower(rel.generic_string());
+  const auto rel = (parent / executable.filename()).lexically_relative(base);
+  if (rel.empty() || *rel.begin() == "..")
+    return none;
+  const auto logical = rel.generic_string();
+  const auto folded = utf8_lower(logical);
 
   auto tbl = parse_instance_toml(instance_root / "instance.toml");
   if (!tbl)
@@ -743,28 +788,43 @@ ExecutableLaunchConfig lookup_executable_launch_config(const fs::path &instance_
   auto arr = (*tbl)["executables"].as_array();
   if (!arr)
     return none;
+  const toml::table *entry = nullptr;
+  size_t matches = 0;
   for (const auto &elem : *arr) {
-    auto entry = elem.as_table();
-    if (!entry)
-      continue;  // legacy plain-string entries carry no config
-    auto path_value = (*entry)["path"].value<std::string>();
-    if (!path_value || utf8_lower(*path_value) != rel_lower)
+    const auto *candidate = elem.as_table();
+    const auto path = candidate ? (*candidate)["path"].value<std::string>()
+                                : elem.value<std::string>();
+    if (!path)
       continue;
-    ExecutableLaunchConfig found;
-    found.found = true;
-    if (auto args_value = (*entry)["args"].value<std::string>())
-      found.args = split_launch_arguments(*args_value);
-    if (auto *env_arr = (*entry)["env"].as_array()) {
-      for (const auto &v : *env_arr) {
-        if (auto s = v.value<std::string>())
-          found.environment.push_back(*s);
-      }
+    if (*path == logical) {
+      entry = candidate;
+      matches = 1;
+      break;
     }
-    if (auto cwd_value = (*entry)["cwd"].value<std::string>())
-      found.cwd = resolve_launch_cwd(game_dir, *cwd_value);
-    return found;
+    if (utf8_lower(*path) == folded) {
+      entry = candidate;
+      ++matches;
+    }
   }
-  return none;
+  if (!entry || matches != 1)
+    return none;
+
+  ExecutableLaunchConfig found;
+  found.found = true;
+  if (auto args = (*entry)["args"].value<std::string>()) {
+    auto parsed = parse_launch_arguments(*args);
+    found.args = std::move(parsed.values);
+    found.argument_error = std::move(parsed.error);
+  }
+  if (auto *env = (*entry)["env"].as_array()) {
+    for (const auto &v : *env) {
+      if (auto value = v.value<std::string>())
+        found.environment.push_back(*value);
+    }
+  }
+  if (auto cwd = (*entry)["cwd"].value<std::string>())
+    found.cwd = resolve_launch_cwd(game_dir, *cwd);
+  return found;
 }
 
 namespace {
@@ -806,15 +866,12 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
   // instance.toml so every launch path (GUI + CLI) honors the selection.
   Instance inst = Instance::from_root(req.instance_root);
   const bool toml_read = inst.read_toml();
-  std::error_code toml_ec;
-  if (!toml_read && fs::exists(inst.toml_path(), toml_ec)) {
-    // The file is there but unreadable/damaged. Launching anyway silently drops
-    // the instance's Proton runner and environment, i.e. runs a different
-    // configuration than the one the user chose.
-    params.launch_blocked      = true;
-    params.launch_block_reason = "instance.toml could not be read (" +
-                                 inst.toml_path().string() +
-                                 "). Fix or restore the file, then launch again.";
+  if (!toml_read)
+    params.launch_block_reason = instance_read_error(inst);
+  if (!req.argument_error.empty())
+    params.launch_block_reason = req.argument_error;
+  if (!params.launch_block_reason.empty()) {
+    params.launch_blocked = true;
     Logger::instance().error("prepare_launch_params: " + params.launch_block_reason);
     return params;
   }
@@ -886,6 +943,12 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
   // same values (knowledge keys + GMM_CASE_SENSITIVE override included).
   const DeployConfig deploy_cfg =
       deploy_config_for(req.instance_root, req.game_dir, req.knowledge, req.game_id);
+
+  if (!deploy_cfg.error.empty()) {
+    params.launch_blocked = true;
+    params.launch_block_reason = deploy_cfg.error;
+    return params;
+  }
 
   // The engine deploy is synchronous: it returns only once the deploy tree
   // is fully populated, so every launch path chains launch on this return

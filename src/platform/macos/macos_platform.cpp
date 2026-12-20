@@ -3,6 +3,7 @@
 #endif
 
 #include "platform/macos/macos_platform.h"
+#include "engine/game/detect/game_detector.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -79,15 +80,25 @@ std::filesystem::path MacOSPlatform::cache_dir() const {
 
 // --- Steam discovery ---
 
+std::vector<std::filesystem::path> MacOSPlatform::steam_library_paths() const {
+  const auto root = find_steam_root();
+  if (root.empty())
+    return {};
+  return steam_metadata::libraries(root);
+}
+
 std::filesystem::path MacOSPlatform::find_steam_root() const {
-  auto home = home_dir();
+  auto home = home_dir_or_empty();
   if (home.empty())
     return {};
 
   auto root = home / "Library" / "Application Support" / "Steam";
-  if (std::filesystem::exists(root)) {
+  std::error_code ec;
+  const auto apps = root / "steamapps";
+  if (root.is_absolute() &&
+      (std::filesystem::is_regular_file(apps / "libraryfolders.vdf", ec) ||
+       std::filesystem::is_directory(apps / "common", ec)))
     return root;
-  }
   return {};
 }
 
@@ -350,6 +361,26 @@ std::string MacOSPlatform::current_protocol_handler(ProtocolHandler protocol) co
 }
 
 // --- Free-function forms (see platform.h) ---
+
+std::unique_ptr<Platform> make_platform() {
+  return std::make_unique<MacOSPlatform>();
+}
+
+bool supports_fakeroot() {
+  return false;
+}
+
+std::vector<std::filesystem::path> executable_fallback_roots() {
+  return {MacOSPlatform().home_dir() / "Applications", "/Applications"};
+}
+
+std::filesystem::path epic_manifest_dir() {
+  return {};
+}
+
+std::filesystem::path gog_install(const std::string &) {
+  return {};
+}
 
 std::string platform_id() {
   return MacOSPlatform().platform_name();
@@ -690,6 +721,42 @@ void unload_shared_library(void *handle) noexcept {
 const char *dlerror_message() {
   const char *msg = ::dlerror();
   return msg ? msg : "";
+}
+
+int wait_process_exit(std::int64_t pid) {
+  if (pid <= 0)
+    return -1;
+  int status;
+  pid_t result;
+  do {
+    result = ::waitpid(static_cast<pid_t>(pid), &status, 0);
+  } while (result < 0 && errno == EINTR);
+  return result > 0 ? status : -1;
+}
+
+int process_exit_code(int status, bool include_signal) {
+  if (status < 0)
+    return -1;
+  if (WIFEXITED(status))
+    return WEXITSTATUS(status);
+  return include_signal && WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1;
+}
+
+bool process_alive(std::int64_t pid) {
+  return pid > 0 && (::kill(static_cast<pid_t>(pid), 0) == 0 || errno == EPERM);
+}
+
+std::error_code terminate_process_group(std::int64_t pgid, bool force) {
+  if (pgid <= 1 || pgid > INT32_MAX)
+    return std::make_error_code(std::errc::invalid_argument);
+  if (::kill(-static_cast<pid_t>(pgid), force ? SIGKILL : SIGTERM) == 0)
+    return {};
+  return {errno, std::generic_category()};
+}
+
+std::vector<ProcessInfo>
+process_snapshot(const std::optional<std::vector<std::int64_t>> &) {
+  return {};
 }
 
 bool poll_process_exit(std::int64_t pid, int &status) {
