@@ -17,10 +17,12 @@ namespace engine::Git {
 
 // Origin remote URL recorded in `.git/config`, or an empty string when there
 // is no repository or no `origin` remote. For a worktree/submodule the
-// `gitdir:` indirection in the `.git` file is followed. GitHub URLs are
-// returned verbatim, including the .git suffix and any credentials a user
-// embedded in the URL.
+// `gitdir:` indirection in the `.git` file is followed.
+// Display values omit embedded credentials.
 [[nodiscard]] std::string remote_url(const std::filesystem::path &dir);
+
+// Apply the same redaction to a previously recorded remote.
+[[nodiscard]] std::string display_url(std::string url);
 
 // Host of a git remote URL, lowercased and without user or port:
 //   https://github.com/a/b.git  -> github.com

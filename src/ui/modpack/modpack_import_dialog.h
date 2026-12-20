@@ -58,10 +58,6 @@ private:
   void dragEnterEvent(QDragEnterEvent *event) override;
   void dropEvent(QDropEvent *event) override;
 
-  // Locate the gmmpack JSON schemas at runtime (installed share dir, or
-  // the Workspace input/ dir for dev runs). Empty when not found.
-  static std::filesystem::path resolve_schema_dir();
-
   QPushButton *pick_button_   = nullptr;
   QLabel *picked_file_label_  = nullptr;
   LineEditClear *url_edit_    = nullptr;

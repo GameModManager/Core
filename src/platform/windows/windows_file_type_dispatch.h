@@ -11,7 +11,7 @@ class WindowsFileTypeDispatcher : public FileTypeDispatcher {
 public:
   [[nodiscard]] bool can_launch(FileType type) const override;
 
-  [[nodiscard]] LaunchResult launch(const std::filesystem::path &file,
+  [[nodiscard]] FileTypeLaunchResult launch(const std::filesystem::path &file,
                                     const LaunchOptions &options = {}) const override;
 };
 

@@ -4,6 +4,7 @@
 #include "engine/game/esp/plugin_info.h"
 
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -12,11 +13,32 @@ namespace engine {
 
 class GameKnowledge;
 class Platform;
+class Instance;
 
 namespace PluginDb {
 
+  // Reconcile one installed folder before discovery/deploy. An empty
+  // result means the requested state was verified on disk.
+  [[nodiscard]] std::string reconcile_mod_sentinel(
+      const GameKnowledge &knowledge, const std::string &game_id,
+      const std::filesystem::path &folder, bool enabled);
+
+  struct DiscoverySettings {
+    std::string disable_mechanism;
+    std::string game_native;
+    bool force_core_files = true;
+    std::string creation_club_file = "skyrim.ccc";
+  };
+
+  DiscoverySettings discovery_settings(const GameKnowledge &knowledge,
+                                       const std::string &game_id, bool force_core);
+
   class Database {
   public:
+    bool discover(const std::filesystem::path &game_dir,
+                  const std::filesystem::path &mods_dir,
+                  const DiscoverySettings &settings);
+
     // Discover + parse all plugins from the game's merged Data view.
     //   game_dir   - game install root (Data/ holds vanilla + game-native plugins)
     //   mods_dir   - instance mods dir (per-mod priority lives in each
@@ -31,6 +53,8 @@ namespace PluginDb {
     //   disabled or moved, always load, and stay pinned above the user band.
     //   False releases that lock so a total conversion can manage them like
     //   any other plugin - the game then crashes if it needs one of them.
+    // Returns false if a plugin directory could not be enumerated. The
+    // partial view remains available for display only.
     bool refresh(const std::filesystem::path &game_dir,
                  const std::filesystem::path &mods_dir,
                  const std::string &disable_mechanism,
@@ -133,8 +157,17 @@ namespace PluginDb {
     // <profiles_dir>/<profile_name>/. Returns true when state was applied.
     // *repaired (optional) is set when the loaded order violated the native/CC
     // band invariant (a core plugin below user plugins) and was healed.
+    // With read_error, stop on a failed stream and report its path so a
+    // launch cannot mistake an unreadable profile for first run.
     bool load_profile(const std::filesystem::path &profiles_dir,
-                      const std::string &profile_name, bool *repaired = nullptr);
+                      const std::string &profile_name, bool *repaired = nullptr,
+                      std::filesystem::path *read_error = nullptr);
+
+    // Check all files before mutating live state. Missing is valid on first run.
+    enum class ProfileLoad { Missing, Loaded, Error };
+    [[nodiscard]] ProfileLoad load_profile_checked(const std::filesystem::path &profiles_dir,
+                                                   const std::string &profile_name,
+                                                   bool *repaired = nullptr);
 
     // Persist the current state in MO2-compatible files.
     bool save_profile(const std::filesystem::path &profiles_dir,
@@ -169,20 +202,32 @@ namespace PluginDb {
     // game's target (an instance.toml plugins_txt_path entry, or the
     // platform-resolved default). Honors a persisted profile's enable state;
     // without one, enables everything so installed mods actually load.
-    // Returns false (and skips silently) for games without plugin support.
+    // False with an empty error means unsupported (skip). A nonempty
+    // error means synchronization failed and launch must stop.
     static bool write_plugins_txt_for_launch(const std::filesystem::path &game_dir,
                                              const std::filesystem::path &instance_root,
                                              const std::string &game_id,
                                              uint32_t steam_appid,
                                              const GameKnowledge &knowledge,
                                              const Platform *platform,
-                                             const std::string &profile_name);
+                                             const std::string &profile_name,
+                                             std::string *error = nullptr);
+
+    // Discover plugins on a worker. Invoke the returned writer only after the
+    // GUI has checked that the instance and profile are still current.
+    // An empty writer means unsupported. Discovery errors return a writer
+    // that fails so launch cannot silently skip synchronization.
+    static std::function<bool()> prepare_plugin_writer(
+        const std::filesystem::path &game_dir, const std::filesystem::path &instance_root,
+        const std::string &game_id, uint32_t steam_appid, const GameKnowledge &knowledge,
+        const Platform *platform, const std::string &profile_name);
 
     // Default profile name (matches MO2's "Default" profile).
     static constexpr const char *kDefaultProfile = "Default";
 
   private:
     void rebuild_index();
+    bool write_plugin_list(const std::filesystem::path &path, bool profile_copy) const;
 
     // Reassert the fixed band invariant: game-native plugins first (declared
     // order, then any remaining), then Creation Club (ccc order, then any
@@ -231,6 +276,18 @@ namespace PluginDb {
     // refresh() into load_creation_club() (which runs after it). True locks
     // native + CC plugins; false leaves them ordinary draggable plugins.
     bool force_core_files_ = true;
+  };
+
+  // Prepared off-thread. Only commit after checking the active instance/profile.
+  struct LaunchOrder {
+    Database db;
+    std::filesystem::path target, profiles_dir;
+    std::string profile, game_id;
+    bool first_run = false;
+
+    bool prepare(const Instance &inst, const std::filesystem::path &game_dir,
+                 const DiscoverySettings &settings, std::string &error);
+    bool commit(std::string &error) const;
   };
 
 }  // namespace PluginDb

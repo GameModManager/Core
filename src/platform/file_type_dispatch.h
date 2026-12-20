@@ -99,7 +99,7 @@ struct LaunchOptions {
   bool background = true;             // true = detach from terminal
 };
 
-struct LaunchResult {
+struct FileTypeLaunchResult {
   bool ok     = false;
   int64_t pid = -1;  // child PID, -1 if unknown
 };
@@ -123,7 +123,7 @@ public:
 
   // Launch a file with type-appropriate dispatch.
   // Returns false if the type isn't supported or exec fails.
-  [[nodiscard]] virtual LaunchResult
+  [[nodiscard]] virtual FileTypeLaunchResult
   launch(const std::filesystem::path &file,
          const LaunchOptions &options = {}) const = 0;
 };

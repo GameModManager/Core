@@ -2,6 +2,7 @@
 #include "ui/widgets/web_link.h"
 
 #include <algorithm>
+#include <memory>
 #include <variant>
 
 #include <QButtonGroup>
@@ -9,6 +10,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QFormLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
@@ -41,11 +43,9 @@
 #include "engine/modpack/gmmpack/unpacker.h"
 #include "engine/mod/model/mod.h"
 #include "engine/pipeline/pipeline.h"
-#include "engine/source/loverslab/provider.h"
-#include "engine/source/modpub/provider.h"
+#include "engine/pipeline/fetch_stage.h"
 #include "engine/source/nexus/provider.h"
-#include "engine/source/registry.h"
-#include "engine/uri/modl/provider.h"
+#include "platform/platform.h"
 
 namespace ui {
 namespace {
@@ -297,6 +297,8 @@ namespace {
             return true;
           } else if constexpr (std::is_same_v<T, engine::gmmpack::ModSourceDirect>) {
             out.download_source_type = "direct";
+            out.download_source_id = mod.id;
+            out.download_nxm.update_policy = src.update_policy;
             out.download_url         = src.url;
             if (src.version)
               out.version = *src.version;
@@ -307,6 +309,7 @@ namespace {
             return true;
           } else if constexpr (std::is_same_v<T, engine::gmmpack::ModSourceModPub>) {
             out.download_source_type = "modpub";
+            out.download_nxm.update_policy = src.update_policy;
             std::visit(
                 [&](const auto &id) {
                   using I = std::decay_t<decltype(id)>;
@@ -326,6 +329,7 @@ namespace {
             return true;
           } else if constexpr (std::is_same_v<T, engine::gmmpack::ModSourceLoversLab>) {
             out.download_source_type = "loverslab";
+            out.download_nxm.update_policy = src.update_policy;
             std::visit(
                 [&](const auto &id) {
                   using I = std::decay_t<decltype(id)>;
@@ -350,22 +354,6 @@ namespace {
     if (!mapped)
       return std::nullopt;
     return out;
-  }
-
-  // The wizard runs outside MainWindow, so its Source::Registry may not have
-  // providers yet. Register the fetch-capable set once (guarded - the main
-  // window registers the same providers at startup).
-  void ensure_download_providers() {
-    auto &registry = engine::Source::Registry::instance();
-    if (registry.provider_for("nexus") == nullptr)
-      registry.register_provider(std::make_unique<engine::Source::Nexus::Provider>());
-    if (registry.provider_for("loverslab") == nullptr)
-      registry.register_provider(
-          std::make_unique<engine::Source::LoversLab::Provider>());
-    if (registry.provider_for("direct") == nullptr)
-      registry.register_provider(std::make_unique<engine::Uri::Modl::Provider>());
-    if (registry.provider_for("modpub") == nullptr)
-      registry.register_provider(std::make_unique<engine::Source::ModPub::Provider>());
   }
 
   namespace fs = std::filesystem;
@@ -459,64 +447,35 @@ namespace {
   public:
     using ProgressFn = std::function<void(int64_t, int64_t)>;
     using MetaFn     = std::function<void(const std::string &, const std::string &)>;
-    using DoneFn = std::function<void(bool, const std::string &, const std::string &)>;
+    using DoneFn = std::function<void(bool, const std::string &, const std::string &,
+                                      const std::string &)>;
 
     FetchThread(QString id, engine::Mod mod, std::filesystem::path dest_dir,
                 std::atomic_bool *cancel, ProgressFn on_progress, MetaFn on_meta,
-                DoneFn on_done, QObject *parent = nullptr)
+                DoneFn on_done, bool size_declared, QObject *parent = nullptr)
         : QThread(parent), id_(std::move(id)), mod_(std::move(mod)),
           dest_dir_(std::move(dest_dir)), cancel_(cancel),
           on_progress_(std::move(on_progress)), on_meta_(std::move(on_meta)),
-          on_done_(std::move(on_done)) {}
+          done_(std::move(on_done)), size_declared_(size_declared) {}
 
     void run() override {
-      auto *provider =
-          engine::Source::Registry::instance().provider_for(mod_.download_source_type);
-      if (provider == nullptr) {
-        on_done_(false, {},
-                 "no download provider for source type '" + mod_.download_source_type +
-                     "'");
+      const auto &nxm = mod_.download_nxm;
+      if (mod_.download_source_type == "nexus" && mod_.download_url.empty() &&
+          nxm.file_id <= 0 &&
+          !engine::Source::Nexus::Provider::allows_file_selection(nxm.update_policy)) {
+        on_done_(false, {}, "Exact Nexus download requires a file ID");
         return;
       }
-      const engine::Source::SourceDownloadInfo info =
-          provider->resolve_download_info(mod_);
-      on_meta_(info.archive_name, info.display_name);
-
-      std::string filename = info.archive_name;
-      if (filename.empty()) {
-        if (mod_.download_source_id.empty()) {
-          on_done_(false, {}, "provider supplied no archive filename");
-          return;
-        }
-        filename = mod_.download_source_id;
-        if (mod_.download_nxm.file_id > 0)
-          filename += "-" + std::to_string(mod_.download_nxm.file_id);
-        filename += ".zip";
-      }
-      if (!safe_leaf(filename) || !valid_directory(dest_dir_)) {
-        on_done_(false, {}, "invalid downloads directory or archive filename");
+      if (!valid_directory(dest_dir_)) {
+        on_done_(false, {}, "invalid downloads directory");
         return;
       }
-      if (!info.display_name.empty())
-        mod_.name = info.display_name;
-      mod_.archive_filename = filename;
-
       std::error_code ec;
-      std::filesystem::create_directories(dest_dir_, ec);
+      fs::create_directories(dest_dir_, ec);
       if (ec) {
         on_done_(false, {}, "cannot create downloads dir: " + ec.message());
         return;
       }
-      const std::filesystem::path dest = dest_dir_ / filename;
-
-      if (!missing(dest)) {
-        if (!mod_.expected_sha256.empty() && archive_matches(dest, mod_))
-          on_done_(true, dest.string(), {});
-        else
-          on_done_(false, {}, "destination exists and cannot be verified");
-        return;
-      }
-
       // Providers supply no trusted resume identity. Never append to an
       // existing file based on length alone, or expose a partial as complete.
       QTemporaryDir staging(QString::fromStdString((dest_dir_ / ".gmm-XXXXXX").string()));
@@ -524,9 +483,9 @@ namespace {
         on_done_(false, {}, "cannot stage download");
         return;
       }
-      const fs::path partial = fs::path(staging.path().toStdString()) / filename;
+      const auto staged_dir = QFileInfo(staging.path()).filesystemFilePath();
       engine::PipelineContext ctx;
-      ctx.download_resume_from = 0;
+      ctx.on_download_meta = on_meta_;
       ctx.should_abort = [this]() {
         return cancel_ != nullptr && cancel_->load();
       };
@@ -534,17 +493,35 @@ namespace {
         on_progress_(downloaded, total);
       };
 
-      const bool ok = provider->fetch(mod_, ctx, partial);
-      if (!ok) {
-        const std::string reason =
-            ctx.download_paused ? "download cancelled" : "download failed";
-        on_done_(false, {}, reason);
+      engine::FetchStage stage;
+      if (!stage.execute_to(mod_, ctx, staged_dir, size_declared_)) {
+        on_done_(false, {}, ctx.download_paused ? "download cancelled" : ctx.error_message);
         return;
       }
-      if (!archive_matches(partial, mod_) ||
-          !QFile::rename(QString::fromStdString(partial.string()),
-                         QString::fromStdString(dest.string()))) {
-        on_done_(false, {}, "cannot verify or publish downloaded archive");
+      if (!safe_leaf(mod_.archive_filename)) {
+        on_done_(false, {}, "missing or unsafe archive filename");
+        return;
+      }
+      const auto partial = staged_dir / mod_.archive_filename;
+      const auto dest = dest_dir_ / mod_.archive_filename;
+      if (!fs::is_regular_file(fs::symlink_status(partial, ec)) ||
+          fs::file_size(partial, ec) == 0 || ec ||
+          (digest_ = engine::Source::compute_file_sha256(partial.string())).empty()) {
+        on_done_(false, {}, "cannot verify downloaded archive");
+        return;
+      }
+      if (ctx.should_abort()) {
+        on_done_(false, {}, "download cancelled");
+        return;
+      }
+      if (!missing(dest)) {
+        if (mod_.expected_sha256.empty() || !archive_matches(dest, mod_) ||
+            !engine::Source::verify_file_hash(digest_, dest.string())) {
+          on_done_(false, {}, "destination exists and cannot be verified");
+          return;
+        }
+      } else if (engine::rename_no_replace(partial, dest)) {
+        on_done_(false, {}, "cannot publish downloaded archive");
         return;
       }
       on_done_(true, dest.string(), {});
@@ -557,7 +534,12 @@ namespace {
     std::atomic_bool *cancel_;
     ProgressFn on_progress_;
     MetaFn on_meta_;
-    DoneFn on_done_;
+    DoneFn done_;
+    std::string digest_;
+    void on_done_(bool ok, const std::string &archive, const std::string &error) {
+      done_(ok, archive, error, digest_);
+    }
+    bool size_declared_;
   };
 
 }  // namespace
@@ -678,9 +660,8 @@ ModpackInstallWizard::ModpackInstallWizard(engine::gmmpack::Gmmpack pack, Mode m
 }
 
 ModpackInstallWizard::~ModpackInstallWizard() {
-  // Abort an in-flight fetch and wait for the worker thread before any
-  // member (notably the cancel flag) goes away. Providers poll the flag
-  // per chunk, so the wait is short.
+  // Providers poll the cancel flag. An embedded install finishes its current
+  // transaction before the immutable pack it borrows can be destroyed.
   fetch_cancel_.store(true);
   if (fetch_thread_ != nullptr) {
     fetch_thread_->wait();
@@ -737,13 +718,21 @@ void ModpackInstallWizard::pump_download_queue() {
     const QString next = download_queue_.front();
     download_queue_.pop_front();
     const QString status = download_status_.value(next);
-    if (status != QStringLiteral("pending") && status != QStringLiteral("failed")) {
+    if (status != QStringLiteral("pending") && status != QStringLiteral("failed") &&
+        status != QStringLiteral("queued")) {
       continue;  // skipped or finished while queued
     }
     const ModEntry *mod = find_mod(pack_, next.toStdString());
     if (mod == nullptr)
       continue;
-    if (route_for(*mod).path != Collection::DownloadPath::Auto) {
+    const auto path = route_for(*mod).path;
+    if (path == Collection::DownloadPath::Embedded) {
+      extract_bundled_mod(next);
+      if (fetch_thread_ != nullptr)
+        return;
+      continue;
+    }
+    if (path != Collection::DownloadPath::Auto) {
       continue;  // browser/external rows never auto-fetch
     }
     start_fetch(next);
@@ -759,7 +748,6 @@ void ModpackInstallWizard::start_fetch(const QString &mod_id) {
   const std::optional<engine::Mod> engine_mod = build_engine_mod(*mod);
   if (!engine_mod.has_value())
     return;
-  ensure_download_providers();
 
   const QString dest_dir = downloads_dir();
 
@@ -791,19 +779,26 @@ void ModpackInstallWizard::start_fetch(const QString &mod_id) {
         Qt::QueuedConnection);
   };
   auto on_done = [this, mod_id](bool ok, const std::string &archive,
-                                const std::string &error) {
+                                const std::string &error, const std::string &digest) {
     QMetaObject::invokeMethod(
         this,
-        [this, mod_id, ok, archive, error]() {
+        [this, mod_id, ok, archive, error, digest]() {
+          if (ok)
+            fetched_sha256_[mod_id] = QString::fromStdString(digest);
           on_fetch_done(mod_id, ok, QString::fromStdString(archive),
                         QString::fromStdString(error));
         },
         Qt::QueuedConnection);
   };
+  const auto *nexus = std::get_if<engine::gmmpack::ModSourceNexus>(&mod->source);
+  // A declared zero is a constraint even for latest. Legacy exports with an
+  // unresolved zero must be regenerated rather than silently relaxing a pin.
+  const bool size_declared = nexus && nexus->file_size.has_value();
   auto *thread  = new FetchThread(mod_id, *engine_mod,
                                   std::filesystem::path(dest_dir.toStdString()),
                                   &fetch_cancel_, std::move(on_progress),
-                                  std::move(on_meta), std::move(on_done), this);
+                                  std::move(on_meta), std::move(on_done),
+                                  size_declared, this);
   fetch_thread_ = thread;
   connect(thread, &QThread::finished, this, [this, thread]() {
     if (fetch_thread_ != thread)
@@ -988,6 +983,10 @@ void ModpackInstallWizard::refresh_chrome() {
 
 void ModpackInstallWizard::refresh_next_enabled() {
   if (steps_[current_].id == Step::Downloads) {
+    // Keep the chosen mods path fixed until all requested installs settle.
+    const bool busy = embedded_install_pending();
+    sidebar_->setEnabled(!busy);
+    back_button_->setEnabled(!busy);
     next_button_->setEnabled(downloads_complete());
   } else {
     next_button_->setEnabled(true);
@@ -1003,6 +1002,17 @@ bool ModpackInstallWizard::choices_complete() const {
       return false;
   }
   return true;
+}
+
+bool ModpackInstallWizard::embedded_install_pending() const {
+  for (const auto &mod : pack_.mods) {
+    if (!std::holds_alternative<engine::gmmpack::ModSourceEmbedded>(mod.source))
+      continue;
+    const auto status = download_status_.value(QString::fromStdString(mod.id));
+    if (status == QStringLiteral("queued") || status == QStringLiteral("downloading"))
+      return true;
+  }
+  return false;
 }
 
 // Recheck at navigation time, never hash archives on progress callbacks.
@@ -1021,7 +1031,11 @@ bool ModpackInstallWizard::verify_required_downloads() {
                    std::get_if<engine::gmmpack::ModSourceEmbedded>(&mod.source)) {
       const auto root = fs::path(mods_dir().toStdString()) / mod.id;
       present = embedded_matches(root, *embedded);
-    } else if (const auto expected = build_engine_mod(mod)) {
+    } else if (auto expected = build_engine_mod(mod)) {
+      if (fetched_sha256_.contains(mid)) {
+        expected->expected_sha256 = fetched_sha256_.value(mid).toStdString();
+        expected->expected_file_size = 0;
+      }
       const fs::path file(download_archive_.value(mid).toStdString());
       const fs::path dir(downloads_dir().toStdString());
       std::error_code ec;
@@ -1039,6 +1053,8 @@ bool ModpackInstallWizard::verify_required_downloads() {
 }
 
 bool ModpackInstallWizard::downloads_complete() const {
+  if (embedded_install_pending())
+    return false;
   for (const auto &mod : pack_.mods) {
     if (mod.category != ModCategory::Required)
       continue;
@@ -1560,7 +1576,9 @@ void ModpackInstallWizard::refresh_downloads_ui() {
 
     QWidget *cell          = nullptr;
     const bool is_optional = mod->category == ModCategory::Optional;
-    if (status == QStringLiteral("downloading")) {
+    if (status == QStringLiteral("queued")) {
+      cell = new QLabel(tr("Queued"), downloads_table_);
+    } else if (status == QStringLiteral("downloading")) {
       cell = new QLabel(status_icon(status) + tr(" active..."), downloads_table_);
     } else if (status == QStringLiteral("downloaded") ||
                status == QStringLiteral("skipped")) {
@@ -1770,14 +1788,11 @@ void ModpackInstallWizard::on_download_start_all() {
     const ModEntry *mod = find_mod(pack_, mid.toStdString());
     if (mod == nullptr)
       continue;
-    // A bundled mod is local I/O with nothing to wait for: do it now rather
-    // than leaving it pending behind a queue it never enters.
-    if (route_for(*mod).path == Collection::DownloadPath::Embedded) {
-      extract_bundled_mod(mid);
-      continue;
-    }
+    if (route_for(*mod).path == Collection::DownloadPath::Embedded)
+      download_status_[mid] = QStringLiteral("queued");
     download_queue_.push_back(mid);
   }
+  refresh_downloads_ui();
   pump_download_queue();
 }
 
@@ -1828,6 +1843,7 @@ void ModpackInstallWizard::on_download_verify() {
           !archive_matches(file, *expected)) {
         error = tr("Choose a matching archive in the selected downloads folder.");
       } else {
+        fetched_sha256_.remove(mid);
         download_archive_[mid] = selected;
       }
     }
@@ -1910,7 +1926,13 @@ void ModpackInstallWizard::on_download_extract() {
   const auto *button = qobject_cast<const QPushButton *>(sender());
   if (button == nullptr)
     return;
-  extract_bundled_mod(button->property("mod_id").toString());
+  const auto mid = button->property("mod_id").toString();
+  download_status_[mid] = QStringLiteral("queued");
+  if (fetch_thread_ != nullptr)
+    refresh_downloads_ui();
+  std::erase(download_queue_, mid);
+  download_queue_.push_front(mid);
+  pump_download_queue();
 }
 
 void ModpackInstallWizard::extract_bundled_mod(const QString &mid) {
@@ -1934,33 +1956,47 @@ void ModpackInstallWizard::extract_bundled_mod(const QString &mid) {
     refresh_downloads_ui();
     return;
   }
-  const auto dest = base / mod->id;
-  std::string error;
+  // Share the phase-ordered worker slot with provider downloads. Only the
+  // immutable pack is borrowed, and the destructor joins before releasing it.
+  struct Result {
+    bool ok = false;
+    std::string error;
+  };
+  auto result = std::make_shared<Result>();
+  auto *thread = QThread::create([pack = &pack_, id = mod->id, base, src, result] {
+    try {
+      fs::create_directories(base);
+      QTemporaryDir staging(QString::fromStdU16String((base / ".gmm-XXXXXX").u16string()));
+      if (!staging.isValid()) {
+        result->error = "cannot stage bundled mod";
+        return;
+      }
+      // The unpacker requires an unused leaf and publishes it atomically.
+      const auto staged = QFileInfo(staging.path()).filesystemFilePath() / id;
+      if (!engine::gmmpack::extract_embedded_mod(*pack, id, staged, result->error))
+        return;
+      if (!embedded_matches(staged, *src) || engine::rename_no_replace(staged, base / id)) {
+        result->error = "cannot verify or publish bundled mod";
+        return;
+      }
+      result->ok = true;
+    } catch (const std::exception &e) {
+      result->error = e.what();
+    }
+  });
+  thread->setParent(this);
+  fetch_thread_ = thread;
   download_status_[mid] = QStringLiteral("downloading");
+  download_error_.remove(mid);
   refresh_downloads_ui();
-  // Stage under the selected folder so a failed write leaves no partial mod.
-  std::error_code ec;
-  fs::create_directories(base, ec);
-  QTemporaryDir staging(QString::fromStdString((base / ".gmm-XXXXXX").string()));
-  if (!ec && staging.isValid() &&
-      engine::gmmpack::extract_embedded_mod(pack_, mod->id,
-                                            staging.path().toStdString(), error) &&
-      embedded_matches(staging.path().toStdString(), *src) &&
-      QDir().rename(staging.path(), QString::fromStdString(dest.string()))) {
-    staging.setAutoRemove(false);
-    download_status_[mid] = QStringLiteral("downloaded");
-    download_error_.remove(mid);
-    engine::Logger::instance().debug("[Modpack] extracted bundled mod " + mod->id +
-                                     " to " + dest.string());
-  } else {
-    download_status_[mid] = QStringLiteral("failed");
-    if (error.empty())
-      error = "cannot verify or publish bundled mod";
-    download_error_[mid]  = QString::fromStdString(error);
-    engine::Logger::instance().warn("[Modpack] extracting " + mod->id +
-                                    " failed: " + error);
-  }
-  refresh_downloads_ui();
+  connect(thread, &QThread::finished, this, [this, thread, mid, result] {
+    thread->wait();
+    on_fetch_done(mid, result->ok, {}, QString::fromStdString(result->error));
+    fetch_thread_ = nullptr;
+    thread->deleteLater();
+    pump_download_queue();
+  }, Qt::QueuedConnection);
+  thread->start();
 }
 
 void ModpackInstallWizard::on_patch_allow_all() {

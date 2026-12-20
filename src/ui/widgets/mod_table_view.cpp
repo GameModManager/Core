@@ -1,4 +1,5 @@
 #include "ui/widgets/mod_table_view.h"
+#include "engine/mod/archive/archive_extractor.h"
 #include "ui/widgets/mod_list_model.h"
 #include "ui/settings/settings.h"
 
@@ -110,12 +111,7 @@ bool FlagsDelegate::helpEvent(QHelpEvent *event, QAbstractItemView *view,
 }
 
 static bool is_supported_archive(const QString &path) {
-  static const QStringList exts = {".zip", ".rar", ".7z", ".7zip", ".gz", ".tar"};
-  for (const auto &ext : exts) {
-    if (path.endsWith(ext, Qt::CaseInsensitive))
-      return true;
-  }
-  return false;
+  return engine::ArchiveExtractor::drop_candidate(path.toStdString());
 }
 
 IndentDelegate::IndentDelegate(int indent_depth_role, int is_last_child_role,
@@ -546,6 +542,11 @@ void ModView::dropEvent(QDropEvent *event) {
         overwrite_paths.append(path);
     }
 
+    // Never acknowledge a source-side move for archives we only copy.
+    if (!archives.isEmpty() && !event->possibleActions().testFlag(Qt::CopyAction)) {
+      event->ignore();
+      return;
+    }
     if (!overwrite_paths.isEmpty()) {
       const QModelIndex idx = indexAt(event->position().toPoint());
       int row = idx.row();
@@ -553,13 +554,20 @@ void ModView::dropEvent(QDropEvent *event) {
         row = proxy->mapToSource(idx).row();
       if (row >= 0) {
         emit overwrite_files_dropped(overwrite_paths, row);
-        event->acceptProposedAction();
+        if (!archives.isEmpty()) {
+          event->setDropAction(Qt::CopyAction);
+          event->accept();
+          emit files_dropped(archives);
+        } else {
+          event->acceptProposedAction();
+        }
         return;
       }
     }
     if (!archives.isEmpty()) {
+      event->setDropAction(Qt::CopyAction);
+      event->accept();
       emit files_dropped(archives);
-      event->acceptProposedAction();
       return;
     }
   }

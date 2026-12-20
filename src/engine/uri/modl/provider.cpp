@@ -18,8 +18,8 @@ bool Provider::fetch(const Mod &mod, PipelineContext &ctx,
   // here with it in mod.download_url. The mod's source attribution
   // (modpub / manual / ...) is its download_source_type; this class only
   // cares that there is a URL to fetch.
-  if (mod.download_url.empty()) {
-    Logger::instance().error("ModlProvider: no download URL");
+  if (!network::valid_download_url(mod.download_url)) {
+    Logger::instance().error("ModlProvider: invalid HTTPS download URL");
     return false;
   }
 

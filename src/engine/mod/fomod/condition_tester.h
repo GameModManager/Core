@@ -5,14 +5,13 @@
 // are behind two seams so the engine stays Qt-free:
 //   - FomodFileStateResolver  → GameModManager's plugin database / game tree
 //   - FomodGameVersionProvider → optional game-version source; when unset,
-//     game-version conditions pass with a logged warning.
+//     game-version conditions fail with a logged warning.
 
 #include "engine/mod/fomod/module_config.h"
 #include "engine/mod/fomod/view_models.h"
 
 #include <memory>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace engine {
@@ -28,8 +27,8 @@ public:
 class FomodGameVersionProvider {
 public:
   virtual ~FomodGameVersionProvider() = default;
-  // The game's version string (e.g. "1.6.640"). Compared lexicographically
-  // against gameDependency versions, matching MO2 behavior.
+  // The game's version string (e.g. "1.6.640"). Compared numerically
+  // against gameDependency versions.
   virtual std::string game_version() = 0;
 };
 
@@ -66,8 +65,6 @@ private:
 
   [[nodiscard]] FileDependencyTypeEnum
   getFileDependencyState(const std::string &fileName) const;
-
-  mutable std::unordered_map<std::string, FileDependencyTypeEnum> fileDependencyCache;
 };
 
 }  // namespace engine

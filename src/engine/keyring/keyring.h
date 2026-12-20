@@ -75,15 +75,8 @@ private:
 
   // The 16-byte random seed in <config_dir>/.keyring_seed, created on
   // first use. Static so the legacy blob reader (which has a config dir but no
-  // instance) resolves the seed the same way.
+  // instance) resolves the seed the same way. Empty disables writes.
   static std::string load_or_create_seed(const std::filesystem::path &dir);
-  static bool write_seed(const std::filesystem::path &dir,
-                         const std::string &seed);
-
-  // Writes and closes the blob, then tightens it - a still-open fd would be
-  // re-created with the wider mode.
-  static bool write_blob(const std::filesystem::path &path,
-                         const std::string &ciphertext);
 
   static std::string derive_key(const std::string &seed);
   static std::string base64_encode(const std::string &in);
