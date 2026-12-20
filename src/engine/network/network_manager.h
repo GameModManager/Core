@@ -157,8 +157,12 @@ using Headers = std::vector<std::string>;
 // reach into QSettings. All fields have safe defaults.
 struct NetworkOptions {
   bool offline_mode = false;
-  bool use_proxy    = false;
-  std::string proxy_host;  // e.g. "127.0.0.1"
+  // Without an explicit proxy, libcurl inherits proxy environment variables.
+  // NO_PROXY still applies with an explicit proxy. No separate credentials
+  // are configured here.
+  bool use_proxy = false;
+  std::string proxy_host;  // Optional scheme and port, e.g. socks5://[::1]:1080
+  // Used only when proxy_host omits the port.
   int proxy_port = 8080;
   // Max concurrent downloads (Network:: download paths + PipelineWorker).
   // 0 = legacy 2-slot behaviour (matches the previous PipelineWorker

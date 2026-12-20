@@ -70,8 +70,9 @@ namespace redaction {
          "x-csrf-token", "csrf-token", "proxy-authorization",
          // Generic secret keys (URL-encoded query params and JSON bodies).
          "key", "token", "password", "secret", "session", "csrfkey",
+         "api_key", "access_token", "refresh_token",
          // Signed-URL signatures (modl direct URLs carry ?signature=).
-         "signature"});
+         "signature", "sig"});
   }
 
   std::string redact_header_line(const std::string &line) {
@@ -647,17 +648,42 @@ Manager::~Manager() {
   }
 }
 
-void Manager::apply_options(CURL *curl) const {
-  if (opts_.use_proxy && !opts_.proxy_host.empty()) {
-    // libcurl expects a scheme ("http://", "socks5://") on CURLOPT_PROXY;
-    // a bare "host:port" string is mis-parsed by libcurl and silently
-    // ignored on most versions. Prepend http:// unless the host already
-    // carries a scheme (rare, but supported).
-    std::string proxy_url = opts_.proxy_host;
-    if (proxy_url.find("://") == std::string::npos) {
-      proxy_url = "http://" + proxy_url;
+namespace {
+
+  std::string normalized_proxy_url(std::string url, int port) {
+    if (url.find("://") == std::string::npos)
+      url = "http://" + url;
+
+    const auto start = url.find("://") + 3;
+    const auto end = url.find_first_of("/?#", start);
+    const auto authority = url.substr(start, end - start);
+    const auto at = authority.rfind('@');
+    const auto offset = at == std::string::npos ? 0 : at + 1;
+    auto host = authority.substr(offset);
+    if (host.empty())
+      return url;
+
+    // Bare IPv6 literals use the fallback port. An inline IPv6 port
+    // requires brackets around the address.
+    if (host.front() == '[') {
+      if (host.back() != ']')
+        return url;
+    } else if (host.find(':') != std::string::npos) {
+      if (host.find(':') == host.rfind(':'))
+        return url;
+      host = "[" + host + "]";
     }
-    proxy_url += ":" + std::to_string(opts_.proxy_port);
+    url.replace(start + offset, authority.size() - offset,
+                host + ":" + std::to_string(port));
+    return url;
+  }
+
+}  // namespace
+
+void Manager::apply_options(CURL *curl) const {
+  curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
+  if (opts_.use_proxy && !opts_.proxy_host.empty()) {
+    const auto proxy_url = normalized_proxy_url(opts_.proxy_host, opts_.proxy_port);
     curl_easy_setopt(curl, CURLOPT_PROXY, proxy_url.c_str());
   }
   curl_easy_setopt(curl, CURLOPT_USERAGENT, "GameModManager/" VERSION);
@@ -797,7 +823,6 @@ CURL *Manager::prepare_download(DownloadRequest &req, DownloadResult &out_res,
 
   curl_easy_setopt(curl, CURLOPT_URL, req.url.c_str());
   curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-  curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
   // HTTP/3 (QUIC) only works over HTTPS. Set per-request where URL is known.
   if (!opts_.use_proxy && opts_.use_http3 && req.url.rfind("https://", 0) == 0) {
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_3);
