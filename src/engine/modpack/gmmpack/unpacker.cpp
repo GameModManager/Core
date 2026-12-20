@@ -8,10 +8,12 @@
 #include <openssl/evp.h>
 
 #include <algorithm>
-#include <cstring>
+#include <cstdint>
 #include <fstream>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_set>
 
 namespace engine::gmmpack {
@@ -99,64 +101,112 @@ std::filesystem::path find_schema_dir(const std::filesystem::path &app_dir) {
 // Stage 1: Extract archive into memory
 // ---------------------------------------------------------------------------
 
+// Archive keys use forward slashes on every host. Reject aliases instead of
+// rewriting names that must match the manifest and embedded payload verbatim.
+bool valid_archive_path(std::string_view path) {
+  if (path.find_first_of("\\:") != std::string_view::npos ||
+      path.find('\0') != std::string_view::npos)
+    return false;
+  for (;;) {
+    auto slash = path.find('/');
+    auto part = path.substr(0, slash);
+    if (part.empty() || part == "." || part == "..")
+      return false;
+    if (slash == std::string_view::npos)
+      return true;
+    path.remove_prefix(slash + 1);
+  }
+}
+
 ExtractResult extract_archive(const std::filesystem::path &archive_path) {
   ExtractResult result;
+  auto fail = [](const std::string &path, const std::string &message) {
+    ExtractResult failure;
+    failure.diagnostics.push_back({Diagnostic::Severity::Error, path, message});
+    return failure;
+  };
 
-  struct archive *a = archive_read_new();
+  std::unique_ptr<struct archive, decltype(&archive_read_free)> reader(
+      archive_read_new(), archive_read_free);
+  auto *a = reader.get();
+  if (!a)
+    return fail("", "cannot allocate archive reader");
   archive_read_support_filter_all(a);
   archive_read_support_format_all(a);
 
   if (archive_read_open_filename(a, archive_path.string().c_str(), 10240) !=
-      ARCHIVE_OK) {
-    result.diagnostics.push_back({Diagnostic::Severity::Error, "",
-                                  "cannot open archive: " + archive_error_msg(a)});
-    archive_read_free(a);
-    return result;
-  }
+      ARCHIVE_OK)
+    return fail("", "cannot open archive: " + archive_error_msg(a));
 
-  struct archive_entry *entry;
-  while (archive_read_next_header(a, &entry) == ARCHIVE_OK) {
-    if (archive_entry_filetype(entry) == AE_IFDIR)
+  for (;;) {
+    struct archive_entry *entry;
+    int status = archive_read_next_header(a, &entry);
+    if (status == ARCHIVE_EOF)
+      break;
+    if (status != ARCHIVE_OK)
+      return fail("", "cannot read archive header: " + archive_error_msg(a));
+
+    const char *name = archive_entry_pathname(entry);
+    if (!name)
+      return fail("", "missing archive path");
+    std::string path(name);
+    if (archive_entry_hardlink(entry) || archive_entry_symlink(entry))
+      return fail(path, "archive links are not supported");
+    // ZIP writers often emit directory headers alongside the actual files.
+    // A single trailing slash is valid on those headers only.
+    if (archive_entry_filetype(entry) == AE_IFDIR) {
+      if (!path.empty() && path.back() == '/')
+        path.pop_back();
+      if (!valid_archive_path(path) || archive_read_data_skip(a) != ARCHIVE_OK)
+        return fail(path, "invalid archive directory");
       continue;
-
-    std::string path = archive_entry_pathname(entry);
-    la_int64_t size  = archive_entry_size(entry);
+    }
+    if (!valid_archive_path(path))
+      return fail(path, "invalid archive path");
+    if (archive_entry_filetype(entry) != AE_IFREG)
+      return fail(path, "archive entry is not a regular file");
+    if (result.archive.path_index.count(path))
+      return fail(path, "duplicate archive entry");
 
     std::string content;
-    content.resize(static_cast<size_t>(size));
+    const auto size = archive_entry_size(entry);
+    if (!archive_entry_size_is_set(entry) || size < 0 ||
+        static_cast<std::uintmax_t>(size) > content.max_size())
+      return fail(path, "invalid archive entry size");
+    const auto expected = static_cast<size_t>(size);
 
-    ssize_t total_read = 0;
-    const void *buf;
-    size_t buf_size;
-    la_int64_t offset;
-
-    while (total_read < size) {
+    // Read through EOF even for empty entries to catch trailing data and errors.
+    bool saw_empty_block = false;
+    for (;;) {
+      const void *buf;
+      size_t buf_size;
+      la_int64_t offset;
       int r = archive_read_data_block(a, &buf, &buf_size, &offset);
-      if (r == ARCHIVE_EOF || r == ARCHIVE_OK) {
-        if (buf_size == 0)
-          break;
-        size_t to_copy = std::min(static_cast<size_t>(size - total_read), buf_size);
-        std::memcpy(content.data() + total_read, buf, to_copy);
-        total_read += to_copy;
-      } else {
-        result.diagnostics.push_back(
-            {Diagnostic::Severity::Error, "",
-             "read error in " + path + ": " + archive_error_msg(a)});
-        archive_read_close(a);
-        archive_read_free(a);
-        return result;
+      if (r == ARCHIVE_EOF)
+        break;
+      if (r != ARCHIVE_OK)
+        return fail(path, "archive read error: " + archive_error_msg(a));
+      if (saw_empty_block || offset != static_cast<la_int64_t>(content.size()) ||
+          buf_size > expected - content.size())
+        return fail(path, "invalid archive data block");
+      // A compressed stream can finish with no output. Require EOF next.
+      if (buf_size == 0) {
+        saw_empty_block = true;
+        continue;
       }
+      if (!buf)
+        return fail(path, "invalid archive data block");
+      content.append(static_cast<const char *>(buf), buf_size);
     }
+    if (content.size() != expected)
+      return fail(path, "incomplete archive entry");
 
-    content.resize(static_cast<size_t>(total_read));
-
-    size_t idx                      = result.archive.files.size();
-    result.archive.path_index[path] = idx;
+    result.archive.path_index.emplace(path, result.archive.files.size());
     result.archive.files.push_back({std::move(path), std::move(content)});
   }
 
-  archive_read_close(a);
-  archive_read_free(a);
+  if (archive_read_close(a) != ARCHIVE_OK)
+    return fail("", "cannot close archive: " + archive_error_msg(a));
 
   // Parse manifest.json
   auto it = result.archive.path_index.find("manifest.json");

@@ -41,9 +41,8 @@ struct PatchPlan {
 bool parse_patch_json(const std::string &json_text, const std::string &filename,
                       BinaryPatch &out, std::string &error);
 
-// Group entries into chains (one per mod+target) in ascending sequence
-// order. Rejects gaps (sequences must run 1..N), duplicates, and mixing
-// sequenced with unsequenced entries for the same target.
+// Each mod has one unsequenced patch or a contiguous sequence 1..N
+// across all targets. Group validated steps by file in sequence order.
 bool group_patches(std::vector<BinaryPatch> entries,
                    std::vector<PatchChain> &out_chains, std::string &error);
 

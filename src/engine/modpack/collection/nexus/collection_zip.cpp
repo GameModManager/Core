@@ -2,11 +2,13 @@
 
 #include "engine/log/logger.h"
 #include "engine/mod/archive/archive_extractor.h"
+#include "engine/modpack/gmmpack/uuid.h"
 #include "engine/network/network_manager.h"
 #include "engine/network/nexus_v2/premium.h"
 #include "engine/source/nexus/auth.h"
 #include "engine/source/nexus/account.h"
 
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -38,7 +40,7 @@ namespace {
 }  // anonymous namespace
 
 bool fetch_collection_json(const std::string &download_link, std::string &out_json,
-                           std::string &out_error) {
+                           std::string &out_error) try {
   out_json.clear();
   out_error.clear();
   if (download_link.empty()) {
@@ -47,12 +49,31 @@ bool fetch_collection_json(const std::string &download_link, std::string &out_js
   }
 
   std::error_code ec;
-  const std::filesystem::path dir =
-      std::filesystem::temp_directory_path(ec) / "gmm-collection-nexus-fetch";
-  std::filesystem::remove_all(dir, ec);
-  std::filesystem::create_directories(dir, ec);
+  const auto temp = std::filesystem::temp_directory_path(ec);
   if (ec) {
+    out_error = "cannot locate the temporary directory for the collection archive";
+    return false;
+  }
+
+  // Only a successful creation grants ownership, even if a name collides.
+  const auto dir = temp / ("gmm-collection-nexus-fetch-" + generate_uuid_v4());
+  if (!std::filesystem::create_directory(dir, ec)) {
     out_error = "cannot create a temporary directory for the collection archive";
+    return false;
+  }
+  struct Cleanup {
+    const std::filesystem::path &path;
+    ~Cleanup() {
+      std::error_code cleanup_ec;
+      std::filesystem::remove_all(path, cleanup_ec);
+      if (cleanup_ec)
+        Logger::instance().warn("[NexusCollection] could not remove temporary directory");
+    }
+  } cleanup{dir};
+
+  std::filesystem::permissions(dir, std::filesystem::perms::owner_all, ec);
+  if (ec) {
+    out_error = "cannot restrict access to the collection archive directory";
     return false;
   }
   const std::filesystem::path zip = dir / "collection.zip";
@@ -80,7 +101,6 @@ bool fetch_collection_json(const std::string &download_link, std::string &out_js
     out_error = "could not download the collection archive (HTTP " +
                 std::to_string(res.http_code) + ")" +
                 (res.error.empty() ? std::string() : ": " + res.error);
-    std::filesystem::remove_all(dir, ec);
     return false;
   }
 
@@ -89,7 +109,6 @@ bool fetch_collection_json(const std::string &download_link, std::string &out_js
   if (!size_ec && size > kMaxZipBytes) {
     out_error = "the downloaded collection archive is implausibly large (" +
                 std::to_string(size) + " bytes)";
-    std::filesystem::remove_all(dir, ec);
     return false;
   }
 
@@ -104,7 +123,6 @@ bool fetch_collection_json(const std::string &download_link, std::string &out_js
   std::string extract_error;
   if (!ArchiveExtractor::extract(zip, unpacked, files, extract_error, {}, false)) {
     out_error = "could not read the collection archive: " + extract_error;
-    std::filesystem::remove_all(dir, ec);
     return false;
   }
 
@@ -131,12 +149,10 @@ bool fetch_collection_json(const std::string &download_link, std::string &out_js
 
   if (found.empty()) {
     out_error = "the collection archive contains no collection.json";
-    std::filesystem::remove_all(dir, ec);
     return false;
   }
 
   out_json = read_whole_file(found);
-  std::filesystem::remove_all(dir, ec);
   if (out_json.empty()) {
     out_error = "collection.json in the archive is empty or unreadable";
     return false;
@@ -146,6 +162,10 @@ bool fetch_collection_json(const std::string &download_link, std::string &out_js
                            download_link + " (" + std::to_string(out_json.size()) +
                            " bytes)");
   return true;
+} catch (const std::exception &e) {
+  out_json.clear();
+  out_error = std::string("could not fetch the collection archive: ") + e.what();
+  return false;
 }
 
 }  // namespace engine::Collection::Nexus

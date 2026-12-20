@@ -8,10 +8,9 @@ namespace engine {
 
 std::string generate_uuid_v4() {
   std::random_device rd;
-  std::mt19937_64 gen(rd());
   std::uniform_int_distribution<uint64_t> dist;
-  uint64_t hi = dist(gen);
-  uint64_t lo = dist(gen);
+  uint64_t hi = dist(rd);
+  uint64_t lo = dist(rd);
   // Version 4 + RFC 4122 variant bits.
   hi = (hi & 0xffffffffffff0fffULL) | 0x0000000000004000ULL;
   lo = (lo & 0x3fffffffffffffffULL) | 0x8000000000000000ULL;

@@ -1752,6 +1752,8 @@ void SettingsController::export_modpack() {
   ui::ExportWizard wizard(std::move(snapshot), mods_dir,
                           inst.path_for(engine::InstanceKind::Downloads), schema_dir,
                           w_);
+  if (w_->mod_model_)
+    wizard.set_conflict_reversed(w_->mod_model_->is_conflict_order_reversed());
   wizard.exec();
 }
 
