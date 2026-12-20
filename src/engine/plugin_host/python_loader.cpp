@@ -855,10 +855,12 @@ static std::vector<std::string> callback_strings(py::handle value,
                                                  size_t limit = SIZE_MAX) {
   if (!py::isinstance<py::list>(value) && !py::isinstance<py::tuple>(value))
     throw std::invalid_argument("expected a sequence of strings");
+  if (limit != SIZE_MAX && py::len(value) > limit)
+    throw std::invalid_argument("save plugin list exceeds " + std::to_string(limit) + " entries");
   std::vector<std::string> strings;
   for (auto item : value) {
     if (strings.size() == limit)
-      break;
+      throw std::invalid_argument("save plugin list exceeds " + std::to_string(limit) + " entries");
     strings.push_back(callback_string(item));
   }
   return strings;
@@ -911,10 +913,11 @@ std::optional<engine::SaveGame> py_save_parser_bridge(
       save.pc_location = callback_string(d["pc_location"]);
     if (d.contains("save_number"))
       save.save_number = integer_field<uint32_t>(d, "save_number");
+    constexpr size_t max_save_items = 1u << 20;  // Match counted native save lists.
     if (d.contains("plugins"))
-      save.plugins = callback_strings(d["plugins"], 256);
+      save.plugins = callback_strings(d["plugins"], max_save_items);
     if (d.contains("light_plugins"))
-      save.light_plugins = callback_strings(d["light_plugins"], 256);
+      save.light_plugins = callback_strings(d["light_plugins"], max_save_items);
     return save;
   } catch (const std::exception &e) {
     log_callback_error("save parser", e);
@@ -1271,6 +1274,9 @@ public:
   register_settings(const std::vector<std::pair<std::string, std::string>> &settings) {
     require_active();
     pending_.providers.has_settings = true;
+    for (const auto &setting : settings)
+      if (!engine::PluginSettingsRegistry::valid_component(setting.first))
+        throw py::value_error("register_settings: invalid settings key");
     plugin_->settings = settings;
 
     // Mirror into the process-wide settings registry so the host callbacks
@@ -1320,7 +1326,9 @@ public:
       if (py::len(t) < 3)
         continue;
       engine::PluginInfo::SettingTabEntry entry;
-      entry.key           = py::cast<std::string>(t[0]);
+      entry.key = py::cast<std::string>(t[0]);
+      if (!engine::PluginSettingsRegistry::valid_component(entry.key))
+        throw py::value_error("register_settings_tab: invalid settings key");
       entry.type          = py::cast<std::string>(t[1]);
       entry.default_value = py::cast<std::string>(t[2]);
       std::string opt;
@@ -1330,6 +1338,9 @@ public:
             entry.choices.push_back(o);
           std::string joined;
           for (size_t i = 0; i < entry.choices.size(); ++i) {
+            if (entry.choices[i].find_first_of("\r\n\0", 0, 3) != std::string::npos)
+              throw py::value_error(
+                  "register_settings_tab: choice labels cannot contain newlines or NUL");
             if (i)
               joined += '\n';
             joined += entry.choices[i];
@@ -1360,7 +1371,7 @@ public:
         keys.push_back(e.key.c_str());
         types.push_back(e.type.c_str());
         defaults.push_back(e.default_value.c_str());
-        options.push_back(owned_options[i].empty() ? nullptr : owned_options[i].c_str());
+        options.push_back(owned_options[i].empty() && e.choices.empty() ? nullptr : owned_options[i].c_str());
       }
 
       engine::PluginSettingsRegistry::instance().register_settings_tab(
@@ -1620,13 +1631,14 @@ public:
     provider->data  = data;
     void *user_data = pending_.providers.retain(std::move(provider));
 
-    pending_.publish.emplace_back([tag, priority, user_data,
-                                   source = plugin_->path] {
+    pending_.publish.emplace_back([tag, priority, user_data, plugin = plugin_] {
       ::HookRegistry::instance().register_hook(tag.c_str(), py_hook_bridge, priority,
-                                               user_data, source.c_str());
+                                               user_data, plugin->path.c_str(),
+                                               plugin->game_id);
     });
-    engine::Logger::instance().warn("Unsupported runtime hook dispatch for " + tag +
-                                     " (game=" + plugin_->game_id + ")");
+    if (!::HookRegistry::supports_event(tag))
+      engine::Logger::instance().warn("Unsupported runtime hook dispatch for " + tag +
+                                       " (game=" + plugin_->game_id + ")");
     return *this;
   }
 

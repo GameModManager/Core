@@ -67,6 +67,9 @@ void RegistrationSink::add_entity(const GameDescriptor &desc,
   // error: refuse the record loudly, keep the earlier registration.
   for (const auto &existing : plugin_->games) {
     if (existing.game_id == rec.game_id) {
+      if (loader_)
+        loader_->report({DiscoveryResult::Kind::DuplicateGame, plugin_->path,
+                         "Repeated game ID " + rec.game_id + " refused"});
       Logger::instance().error("Plugin " + plugin_->path + " registered game_id '" +
                                rec.game_id + "' twice; duplicate registration refused");
       return;
@@ -90,6 +93,9 @@ void RegistrationSink::add_entity(const GameDescriptor &desc,
         continue;
       for (const auto &other_rec : other.games) {
         if (other_rec.game_support && other_rec.game_id == dup_check_game_id) {
+          loader_->report({DiscoveryResult::Kind::DuplicateGame, plugin_->path,
+                           "Game " + dup_check_game_id + " already provided by " +
+                               other.path + ". Duplicate support refused."});
           duplicate = true;
           break;
         }
@@ -141,7 +147,7 @@ void RegistrationSink::settings_register(const char *const *keys,
                                          const char *name_alias) {
   auto &settings = plugin_->settings;
   for (size_t i = 0; i < count; ++i) {
-    if (!keys[i] || !values[i])
+    if (!keys[i] || !values[i] || !PluginSettingsRegistry::valid_component(keys[i]))
       continue;
     settings.emplace_back(keys[i], values[i]);
   }
@@ -163,7 +169,7 @@ void RegistrationSink::settings_tab_register(const char *title, const char *cons
   PluginInfo::SettingTab tab;
   tab.title = title;
   for (size_t i = 0; i < count; ++i) {
-    if (!keys[i] || !types[i])
+    if (!keys[i] || !types[i] || !PluginSettingsRegistry::valid_component(keys[i]))
       continue;
     PluginInfo::SettingTabEntry entry;
     entry.key  = keys[i];
@@ -179,8 +185,7 @@ void RegistrationSink::settings_tab_register(const char *title, const char *cons
           entry.choices.emplace_back(opts.substr(0, pos));
           opts.erase(0, pos + 1);
         }
-        if (!opts.empty())
-          entry.choices.emplace_back(std::move(opts));
+        entry.choices.emplace_back(std::move(opts));
       } else if (entry.type == "int") {
         entry.int_range = options[i];
       }
@@ -325,7 +330,7 @@ void RegistrationSink::knowledge_set(const std::string &game_id, const std::stri
 void RegistrationSink::hook_register(const std::string &hook_tag,
                                      const std::string &hook_data, void *fn,
                                      int priority, void *user_data) {
-  if (fn)
+  if (fn && !::HookRegistry::supports_event(hook_tag))
     Logger::instance().warn("Runtime hook dispatch unsupported for " + hook_tag +
                             " in " + plugin_->path);
   // Preserve explicit registry calls with the original registration data.
@@ -334,9 +339,10 @@ void RegistrationSink::hook_register(const std::string &hook_tag,
       [fn, user_data, hook_tag, hook_data](Mod &mod, PipelineContext &ctx) {
         (void)mod;
         (void)ctx;
-        if (fn)
-          reinterpret_cast<GmmHookFnV2>(fn)(
-              hook_tag.c_str(), const_cast<char *>(hook_data.c_str()), user_data);
+        if (fn) {
+          auto data = hook_data;
+          reinterpret_cast<GmmHookFnV2>(fn)(hook_tag.c_str(), data.data(), user_data);
+        }
       },
       priority, plugin_->path);
 }
@@ -344,7 +350,8 @@ void RegistrationSink::hook_register(const std::string &hook_tag,
 void RegistrationSink::hook_register_v2(const char *tag, void *fn, int priority,
                                         void *user_data, const char *plugin_path) {
   ::HookRegistry::instance().register_hook(tag, reinterpret_cast<GmmHookFnV2>(fn),
-                                           priority, user_data, plugin_path);
+                                           priority, user_data, plugin_path,
+                                           plugin_->game_id);
 }
 
 void RegistrationSink::order_encoding_register(void *fn, void *user_data) {
@@ -534,18 +541,12 @@ void RegistrationSink::game_variant_register(const char *game_id,
 void RegistrationSink::save_overlay_register(const char *game_id, void *fn,
                                              int priority, void *user_data) {
   std::string gid = game_id ? game_id : plugin_->game_id;
-  if (gid.empty()) {
+  if (gid.empty() || !fn) {
     Logger::instance().warn("Save overlay registered with empty game_id or null fn");
     return;
   }
 
-  // The Saves tab invokes this on every parsed save. Higher-priority
-  // overlays win; the engine currently keeps the LAST registration
-  // (plugin load order is the priority) - good enough for the single-
-  // overlay-per-game contract MO2 uses. Stored as void* in PluginInfo
-  // so this header doesn't drag the full v2 header in.
-  plugin_->save_overlay_fn        = fn;
-  plugin_->save_overlay_user_data = user_data;
+  plugin_->save_overlays.push_back({std::move(gid), fn, priority, user_data});
 }
 
 void RegistrationSink::category_register(const char *category) {

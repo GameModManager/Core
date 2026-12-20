@@ -4,7 +4,9 @@
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
+#include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <system_error>
@@ -285,6 +287,11 @@ enum class ExclusiveWriteResult { Written, Exists, Failed };
 // Atomically rename `from` over `to`. Readers see the whole old or new file.
 [[nodiscard]] bool atomic_replace(const std::filesystem::path &from,
                                   const std::filesystem::path &to);
+
+// Keep a real directory open so its identity cannot be recycled during a
+// confirmation dialog. An empty predicate means the directory was unsafe.
+using DirectoryMatch = std::function<bool(const std::filesystem::path &)>;
+[[nodiscard]] DirectoryMatch pin_directory(const std::filesystem::path &path);
 
 // Atomically rename a file or directory on the same filesystem. An existing
 // destination (even a dangling symlink) blocks the move. On failure, including

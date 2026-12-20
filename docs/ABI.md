@@ -110,6 +110,47 @@ Extracted → Installed → Staged → Deployed. Other requests leave the state 
 `gmm_conflict_add_file` ignores null and empty mod IDs. A missing path returns
 an empty winner. A populated path returns the first owner's nonempty ID.
 
+## Optional V2 save extensions
+
+With `gmm_abi_extensions.h`, Core queries each V2 library before registration
+using `gmm_query_extensions_v1(GMM_EXTENSIONS_V1, sizeof(GmmRegistrationCtxV2),
+sizeof(GmmSaveDataV2))`. An absent export or null reply selects legacy V2.
+Core rejects a non-null table with a short layout, wrong version or missing
+`parse_save` or `release_save`. The table stays immutable until unload.
+The optional `gmm_abi_features()` mask still controls screenshot and file
+copies and legacy medium-plugin support.
+
+Core passes the registered parser and its user data to the same module's
+`parse_save`. The output starts zeroed with `struct_size` set. Core copies
+all three counted lists in order, including entries beyond the 256 slots
+in the legacy overlay view. Each nonempty array must contain the declared
+number of non-null, NUL-terminated strings. Core rejects truncation, changed
+output size, invalid arrays, oversized fixed counts and inconsistent RGBA
+dimensions or byte lengths. Dynamic arrays over 1,048,576 entries fail
+explicitly. A parse error never retries the fixed-size parser.
+
+The module owns all counted output, including the legacy view. Core calls
+its `release_save` once after every invocation, even on failure. The highest
+priority overlay for the registered game ID runs while that view is live.
+Core copies the rows and releases each non-null overlay through the overlay
+provider's `release_overlay` when available, even if a different module
+parsed the save. Without that slot, overlays use legacy allocation rules.
+
+Legacy V2 save and overlay allocations must be separately freeable with
+Core's `free`, which requires a compatible C runtime. Core cleans up partial
+legacy output too. Leave unused pointers null and counts accurate on failure.
+Legacy fixed arrays cannot signal a list silently shortened to 256 entries.
+
+## V3 directory validation
+
+With the extended SDK, Core first passes `GMM_VALIDATE_DIR_UTF8` a
+`GmmValidateDirArgs` containing a borrowed UTF-8 path valid for the call.
+Return `GMM_OK` and write a `uint8_t` of 1 to accept or 0 to reject.
+Only `GMM_UNSUPPORTED` requests the historical `GMM_VALIDATE_DIR` call,
+which takes a live `std::filesystem::path` and a `char` output and requires
+a compatible C++ runtime. Core built with the original SDK uses that method
+directly. Unsupported legacy validation abstains. Errors reject the directory.
+
 ## Python callback lifetime and ordering
 
 Both stage registration methods call `fn(mod, instance, conflicts, profile)`
@@ -167,10 +208,22 @@ plugin deploy or removal strategies, or encode order edits through plugins.
 V1 discards order and deployment callbacks. V2 and Python retain providers
 for explicit registry calls. Registration logs a warning in each case.
 
-No hook tag has a production dispatch point or a typed runtime payload.
-Native hook registration still records game knowledge. Explicit registry calls and
-event bus subscriptions are separate mechanisms. A hook registration does
-not subscribe to events.
+Runtime hooks match the plugin's primary game ID exactly. Each registration
+runs synchronously, highest priority first and in registration order for ties.
+Native callbacks receive a private, NUL-terminated UTF-8 JSON string through
+`void *data`. Copy it before returning. Python receives the same JSON text
+as the second argument to `fn(tag, payload)`.
+
+For example, `{"event":"after_scan","game_id":"skyrim","count":23}` reports
+23 accepted rows. For `before_deploy`, `count` is the number of deployment
+candidates. For `conflict_resolution`, it is the number of resolved files.
+Changing the buffer has no effect on the operation or later callbacks.
+
+Registration data remains separate. Native registrations still set game
+knowledge even with a null callback. Other tags have no automatic dispatch.
+Explicit registry calls and event bus subscriptions remain independent.
+Registration changes affect subsequent dispatches. Unload waits for active
+snapshots, so never initiate unload from inside a callback.
 
 V1 diagnostics run per plugin row. V2 diagnostics run once per materialized
 Plugins panel refresh for the selected game, even with no plugin rows.
@@ -187,12 +240,10 @@ and unsupported versions produce loader warnings.
   the game ID as the tool ID, or `tool` for an app-wide binding.
   For the same V3 binding within one loader, the highest priority wins.
   Equal priorities retain the first provider.
-- `detection.validator` receives `GMM_VALIDATE_DIR` with a live
-  `std::filesystem::path` and a `char` output, as required by the bundled
-  C++ SDK. This requires a compatible C++ runtime. The ABI does not define
-  a portable C payload for this method. On `GMM_OK`, zero rejects the
-  directory. `GMM_UNSUPPORTED` abstains. Errors reject the directory.
-  All applicable validators must accept or abstain.
+- `detection.validator` follows [V3 directory validation](#v3-directory-validation).
+  Hosts with the extended SDK negotiate the UTF-8 method first. Only the
+  legacy method requires a compatible C++ runtime. All applicable validators
+  must accept or abstain.
 
 The legacy game record exposes the first Steam ID. `PluginLoader::game_lists`
 copies all Steam IDs, aliases and executable names from the owning descriptor.
