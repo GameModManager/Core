@@ -29,6 +29,14 @@ static std::string read_file_text(const std::filesystem::path &path) {
                      std::istreambuf_iterator<char>());
 }
 
+// A directory or named pipe with a metadata filename is not a metadata file.
+static std::string read_scan_metadata(const std::filesystem::path &path) {
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(path, ec))
+    return {};
+  return read_file_text(path);
+}
+
 // --- Helpers ---
 
 static std::vector<std::string> split_csv(const std::string &s) {
@@ -201,15 +209,17 @@ static bool content_looks_valid(const ScanConfig &cfg,
   if (cfg.valid_dirs.empty())
     return true;
 
+  std::error_code ec;
   if (!cfg.metadata_file.empty() &&
-      std::filesystem::exists(entry_path / cfg.metadata_file))
+      std::filesystem::exists(entry_path / cfg.metadata_file, ec))
     return true;
 
   static const std::vector<std::string> kPluginExts = {"esp", "esm", "esl", "bsa",
                                                        "ba2"};
 
-  std::error_code ec;
-  for (const auto &entry : std::filesystem::directory_iterator(entry_path, ec)) {
+  for (std::filesystem::directory_iterator it(entry_path, ec), end;
+       !ec && it != end; it.increment(ec)) {
+    const auto &entry = *it;
     // Check for recognized data subdirectories (MO2 GamebryoModDataChecker
     // allows mods with recognized folder names like textures/, meshes/, etc.)
     if (entry.is_directory(ec)) {
@@ -321,6 +331,47 @@ static void apply_mirror_state(ScannedMod &mod,
   if (!mod.mirror_source_path.empty() &&
       !std::filesystem::exists(mod.mirror_source_path, ec))
     mod.mirror_source_missing = true;
+}
+
+enum class FolderContent { Unknown, Empty, Present };
+
+// Deployment filters cannot prove a folder is safe to trash. Only regular
+// metadata files at the root are bookkeeping. Never follow links for cleanup.
+static FolderContent inspect_content(const std::filesystem::path &folder,
+                                     bool *has_hidden_files = nullptr) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  bool uncertain = false;
+  bool found = false;
+  for (fs::recursive_directory_iterator it(folder, ec), end;
+       !ec && it != end; it.increment(ec)) {
+    const auto status = it->symlink_status(ec);
+    if (ec)
+      break;
+    const auto &path = it->path();
+    if (fs::is_directory(status)) {
+      if (engine::is_skipped_directory(path.filename().string())) {
+        it.disable_recursion_pending();
+        uncertain = true;
+      }
+      continue;
+    }
+    if (!fs::is_regular_file(status)) {
+      uncertain = true;
+      continue;
+    }
+    if (has_hidden_files && engine::is_hidden_file(path))
+      *has_hidden_files = true;
+    if (it.depth() == 0 &&
+        (path.filename() == "meta.ini" || path.filename() == "metadata.xml"))
+      continue;
+    found = true;
+    if (!has_hidden_files || *has_hidden_files)
+      return FolderContent::Present;
+  }
+  if (found)
+    return FolderContent::Present;
+  return ec || uncertain ? FolderContent::Unknown : FolderContent::Empty;
 }
 
 // Classify a single mod folder. Returns nullopt for ignored folders, symlink
@@ -438,7 +489,7 @@ scan_entry(const std::filesystem::path &entry_path, const ScanConfig &cfg,
     mod.display_name =
         folder_name.substr(0, folder_name.size() - cfg.separator_suffix.size());
     auto meta_path    = entry_path / "meta.ini";
-    auto meta_content = read_file_text(meta_path);
+    auto meta_content = read_scan_metadata(meta_path);
     if (!meta_content.empty()) {
       engine::ModMeta meta;
       if (meta.parse(meta_content)) {
@@ -456,12 +507,13 @@ scan_entry(const std::filesystem::path &entry_path, const ScanConfig &cfg,
     // folder in Mods/); it is flagged no_metadata so the UI can warn it
     // wasn't installed by the manager.
     auto metadata_path = entry_path / cfg.metadata_file;
-    if (!std::filesystem::exists(metadata_path)) {
+    std::error_code metadata_ec;
+    if (!std::filesystem::exists(metadata_path, metadata_ec)) {
       mod.no_metadata  = true;
       mod.raw_name     = folder_name;
       mod.display_name = folder_name;
     } else {
-      auto content = read_file_text(metadata_path);
+      auto content = read_scan_metadata(metadata_path);
       auto raw_name =
           content.empty() ? std::string{} : xml_find_tag(content, cfg.name_tag);
       if (raw_name.empty()) {
@@ -537,10 +589,10 @@ scan_entry(const std::filesystem::path &entry_path, const ScanConfig &cfg,
     // installs for every game) is read as a fallback so pre-fix mods
     // keep loading - it is never written for non-XML games again.
     auto meta_path = entry_path / "meta.ini";
-    auto content   = read_file_text(meta_path);
+    auto content   = read_scan_metadata(meta_path);
     if (content.empty()) {
       auto legacy_path = entry_path / "metadata.xml";
-      auto legacy      = read_file_text(legacy_path);
+      auto legacy      = read_scan_metadata(legacy_path);
       if (!legacy.empty()) {
         mod.raw_name     = folder_name;
         mod.display_name = folder_name;
@@ -613,7 +665,7 @@ scan_entry(const std::filesystem::path &entry_path, const ScanConfig &cfg,
   // the game itself) so the marker suppresses both flags below.
   if (!mod.validated) {
     auto meta_path    = entry_path / "meta.ini";
-    auto meta_content = read_file_text(meta_path);
+    auto meta_content = read_scan_metadata(meta_path);
     if (!meta_content.empty()) {
       engine::ModMeta meta;
       if (meta.parse(meta_content) && meta.get("General", "validated") == "true") {
@@ -629,37 +681,23 @@ scan_entry(const std::filesystem::path &entry_path, const ScanConfig &cfg,
   // mirrored Isaac sources and their backups are flagged here too).
   apply_mirror_state(mod, entry_path);
 
-  // Walk the folder recursively to detect hidden files and empty mods.
-  // Mods store game files in subdirectories (textures/, meshes/, scripts/).
-  // A "Skip directories" entry is not descended into, so a mod whose only
-  // content lives under one still reports empty - the same verdict deploy
-  // gives it.
-  bool found_real_file = false;
-  std::error_code walk_ec;
-  for (auto it  = std::filesystem::recursive_directory_iterator(entry_path, walk_ec),
-            end = std::filesystem::recursive_directory_iterator();
-       it != end; ++it) {
-    if (it->is_directory() &&
-        engine::is_skipped_directory(it->path().filename().string())) {
-      it.disable_recursion_pending();
-      continue;
-    }
-    if (!it->is_regular_file())
-      continue;
-    if (engine::is_hidden_file(it->path()))
-      mod.has_hidden_files = true;
-    auto fname = it->path().filename().string();
-    if (fname != "meta.ini" && fname != "metadata.xml")
-      found_real_file = true;
-    if (mod.has_hidden_files && found_real_file)
-      break;
-  }
-  mod.is_empty = !found_real_file && !mod.is_separator && !mod.is_overwrite;
+  const auto content = inspect_content(entry_path, &mod.has_hidden_files);
+  mod.content_unknown = content == FolderContent::Unknown;
+  mod.is_empty = content == FolderContent::Empty && !mod.is_separator &&
+                 !mod.is_overwrite;
 
   // Check for disable sentinel
   if (!cfg.disable_file.empty()) {
     auto disable_path = entry_path / cfg.disable_file;
-    mod.enabled       = !std::filesystem::exists(disable_path);
+    std::error_code disable_ec;
+    const auto status = std::filesystem::symlink_status(disable_path, disable_ec);
+    mod.enabled = status.type() == std::filesystem::file_type::not_found &&
+                  (!disable_ec || disable_ec == std::errc::no_such_file_or_directory);
+    if (!mod.enabled && (disable_ec || !std::filesystem::status_known(status))) {
+      // An unreadable marker cannot prove that the mod is enabled or empty.
+      mod.content_unknown = true;
+      mod.is_empty = false;
+    }
   }
 
   // Map Steam Workshop tags to category IDs when the game provides
@@ -668,7 +706,7 @@ scan_entry(const std::filesystem::path &entry_path, const ScanConfig &cfg,
   // of {lowercase_tag: category_id} registered via the plugin hook.
   if (!cfg.workshop_tag_categories.empty()) {
     auto meta_path    = entry_path / "meta.ini";
-    auto meta_content = read_file_text(meta_path);
+    auto meta_content = read_scan_metadata(meta_path);
     if (!meta_content.empty()) {
       engine::ModMeta meta;
       if (meta.parse(meta_content)) {
@@ -957,7 +995,8 @@ ModScanner::prune_orphaned_empty_mods(const std::vector<ScannedMod> &scanned,
   // so a user-created shell still has no entry and still survives.
   bool tracker_dirty = false;
   for (const auto &mod : scanned) {
-    if (mod.is_empty || mod.is_separator || mod.is_overwrite || mod.is_game_native)
+    if (mod.content_unknown || mod.is_empty || mod.is_separator ||
+        mod.is_overwrite || mod.is_game_native)
       continue;
     if (tracked.entry(mod.folder_name) != nullptr)
       continue;
@@ -967,19 +1006,26 @@ ModScanner::prune_orphaned_empty_mods(const std::vector<ScannedMod> &scanned,
   }
 
   for (const auto &mod : scanned) {
-    if (!mod.is_empty || mod.is_separator || mod.is_overwrite || mod.is_game_native)
+    if (mod.content_unknown || !mod.is_empty || mod.is_separator ||
+        mod.is_overwrite || mod.is_game_native || mod.is_mirrored)
       continue;
     // Mirror backups (Workspace-0pi5) are NEVER pruned: an empty mirrored
     // folder is either a source whose content was removed externally (the
     // backup is the user's fallback) or the backup itself. The [Mirror]
     // marker in its meta.ini exempts it unconditionally - read live so a
     // hand-built scan row cannot bypass the exemption either.
-    {
-      std::error_code meta_ec;
-      auto meta_path = mods_dir / mod.folder_name / "meta.ini";
-      if (std::filesystem::is_regular_file(meta_path, meta_ec) &&
-          engine::ModMeta::load_file(meta_path).is_mirrored())
+    const auto folder = mods_dir / mod.folder_name;
+    const auto meta_path = folder / "meta.ini";
+    std::error_code ec;
+    engine::ModMeta meta;
+    if (std::filesystem::exists(meta_path, ec)) {
+      const auto text = read_scan_metadata(meta_path);
+      if (text.empty() && std::filesystem::file_size(meta_path, ec) != 0)
         continue;
+      if (!meta.parse(text) || meta.is_mirrored())
+        continue;
+    } else if (ec) {
+      continue;
     }
     // Legacy-ghost rule (Workspace-5jk3 follow-up): an untracked folder
     // whose meta.ini proves GMM installed it (a [GameModManager] section
@@ -991,24 +1037,17 @@ ModScanner::prune_orphaned_empty_mods(const std::vector<ScannedMod> &scanned,
     // entry; without an external dir the tracker entry stays the only
     // proof.
     bool source_gone = false;
-    if (!external_mods_dir.empty() && external_mods_dir != mods_dir) {
-      std::error_code meta_ec;
-      auto meta_path = mods_dir / mod.folder_name / "meta.ini";
-      if (std::filesystem::is_regular_file(meta_path, meta_ec)) {
-        auto meta = engine::ModMeta::load_file(meta_path);
-        if (meta.has_section("GameModManager") &&
-            meta.get("GameModManager", "imported_from_mo2") != "true") {
-          std::error_code ext_ec;
-          source_gone = !std::filesystem::is_directory(
-              external_mods_dir / mod.folder_name, ext_ec);
-        }
-      }
+    if (!external_mods_dir.empty() && external_mods_dir != mods_dir &&
+        meta.has_section("GameModManager") &&
+        meta.get("GameModManager", "imported_from_mo2") != "true") {
+      const auto source = external_mods_dir / mod.folder_name;
+      source_gone = !std::filesystem::exists(source, ec) && !ec;
     }
     // Only real instance folders are eligible: external-only mods (Isaac
     // game_dir/mods/) and synthesized game-native rows have no folder here.
     // Steam owns the external dir - it is never touched.
-    std::error_code ec;
-    if (!std::filesystem::is_directory(mods_dir / mod.folder_name, ec))
+    const auto status = std::filesystem::symlink_status(folder, ec);
+    if (ec || !std::filesystem::is_directory(status))
       continue;
     // The tracker entry proves the mod really existed (installed or
     // snapshotted). An empty folder with no entry is a user-created shell
@@ -1016,9 +1055,12 @@ ModScanner::prune_orphaned_empty_mods(const std::vector<ScannedMod> &scanned,
     // source is gone (rule above).
     if (tracked.entry(mod.folder_name) == nullptr && !source_gone)
       continue;
+    // The row may be stale or describe an external folder of the same name.
+    if (inspect_content(folder) != FolderContent::Empty)
+      continue;
     // Workspace-f4f7: pruned folders go to the platform trash bin
     // (recoverable) via remove_path - never permanently deleted.
-    if (!remove_path(mods_dir / mod.folder_name)) {
+    if (!remove_path(folder)) {
       Logger::instance().warn("ModScanner: failed to move orphaned empty "
                               "mod '" +
                               mod.folder_name + "' to trash; keeping it");

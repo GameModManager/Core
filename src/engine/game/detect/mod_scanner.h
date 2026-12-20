@@ -43,7 +43,7 @@ struct ScannedMod {
   bool validated = false;
   // Folder contains files hidden via .gmmhidden/.mohidden suffix.
   bool has_hidden_files = false;
-  // No real files outside meta.ini/metadata.xml (empty mod shell).
+  // Verified empty apart from root meta.ini/metadata.xml bookkeeping.
   bool is_empty = false;
   // Category IDs auto-assigned from Steam Workshop tags via the
   // workshop_tag_categories hook. Empty when no mapping is available.
@@ -62,6 +62,8 @@ struct ScannedMod {
   // in game_dir/mods/ while instance/mods/ only has a meta.ini stub.
   // Used by path resolution for mod info, file open, and file manager.
   std::filesystem::path content_dir;
+  // Neither proof of prior content for tracker seeding nor safe to prune.
+  bool content_unknown = false;
 };
 
 // Generic mod scanner - reads ALL game-specific config from GameKnowledge.
