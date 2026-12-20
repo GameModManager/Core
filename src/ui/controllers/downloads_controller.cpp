@@ -46,14 +46,11 @@
 #include "engine/source/loverslab/auth.h"
 #include "engine/source/nexus/auth.h"
 #include "engine/source/loverslab/provider.h"
-#include "engine/source/modpub/provider.h"
-#include "engine/source/nexus/provider.h"
 #include "engine/source/nexus/update_check.h"
 #include "engine/source/managed_games.h"
 #include "engine/source/interface.h"
 #include "engine/source/registry.h"
 #include "engine/uri/router.h"
-#include "engine/source/steam/provider.h"
 #include "ui/install/install_progress_dialog.h"
 #include "ui/main_window/main_window.h"
 #include "ui/network/network_options_bridge.h"
@@ -290,30 +287,6 @@ void DownloadsController::setup_pipeline() {
             if (dt)
               dt->update_progress(mod_id, dl, total, speed);
           });
-
-  // Register built-in source providers
-  engine::Source::Registry::instance().register_provider(
-      std::make_unique<engine::Source::Nexus::Provider>());
-  engine::Source::Registry::instance().register_provider(
-      std::make_unique<engine::Source::LoversLab::Provider>());
-  // modl:// is a URI handler, not a source, so its transport is NOT
-  // registered here. A modl link from mod.pub attributes to ModPub below;
-  // any other host names no source and the mod stays "manual", and
-  // FetchStage hands the already-resolved URL to the transport directly.
-  // ModPub is metadata-only (mod.pub has no public download API; the
-  // companion modl:// protocol is the actual download path). The
-  // provider is registered so the SourceTab / AddSourceDialog can
-  // attribute a mod to "modpub" and the metadata panel can scrape the
-  // page (single-source rule fqf5: modpub is its own source, never
-  // folded into nexus).
-  engine::Source::Registry::instance().register_provider(
-      std::make_unique<engine::Source::ModPub::Provider>());
-
-  std::string ws_db = engine::safe_home_dir().string() +
-                      "/.local/share/GameModManager/workshop_cache.db";
-  engine::Source::Registry::instance().register_provider(
-      std::make_unique<engine::Source::Steam::Provider>(
-          ws_db, Settings::instance().workshop_rate_limit_per_hour()));
 }
 
 void DownloadsController::setup_nxm_ipc() {

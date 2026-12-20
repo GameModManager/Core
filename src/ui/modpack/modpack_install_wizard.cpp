@@ -37,8 +37,6 @@
 #include "engine/modpack/gmmpack/unpacker.h"
 #include "engine/mod/model/mod.h"
 #include "engine/pipeline/pipeline.h"
-#include "engine/source/loverslab/provider.h"
-#include "engine/source/modpub/provider.h"
 #include "engine/source/nexus/provider.h"
 #include "engine/source/registry.h"
 #include "engine/uri/modl/provider.h"
@@ -346,22 +344,6 @@ namespace {
     return out;
   }
 
-  // The wizard runs outside MainWindow, so its Source::Registry may not have
-  // providers yet. Register the fetch-capable set once (guarded - the main
-  // window registers the same providers at startup).
-  void ensure_download_providers() {
-    auto &registry = engine::Source::Registry::instance();
-    if (registry.provider_for("nexus") == nullptr)
-      registry.register_provider(std::make_unique<engine::Source::Nexus::Provider>());
-    if (registry.provider_for("loverslab") == nullptr)
-      registry.register_provider(
-          std::make_unique<engine::Source::LoversLab::Provider>());
-    if (registry.provider_for("direct") == nullptr)
-      registry.register_provider(std::make_unique<engine::Uri::Modl::Provider>());
-    if (registry.provider_for("modpub") == nullptr)
-      registry.register_provider(std::make_unique<engine::Source::ModPub::Provider>());
-  }
-
   // One fetch on a worker thread: provider lookup, archive-name resolution,
   // resume-aware fetch into dest_dir, then a queued completion callback.
   // No Q_OBJECT needed - results travel back via queued functor invokes.
@@ -380,8 +362,20 @@ namespace {
           on_done_(std::move(on_done)) {}
 
     void run() override {
-      auto *provider =
-          engine::Source::Registry::instance().provider_for(mod_.download_source_type);
+      const auto &nxm = mod_.download_nxm;
+      if (mod_.download_source_type == "nexus" && mod_.download_url.empty() &&
+          nxm.file_id <= 0 &&
+          !engine::Source::Nexus::Provider::allows_file_selection(nxm.update_policy)) {
+        on_done_(false, {}, "Exact Nexus download requires a file ID");
+        return;
+      }
+
+      // Direct URLs use a transport, never an enumerable mod source.
+      engine::Uri::Modl::Provider direct;
+      auto *provider = mod_.download_source_type == "direct"
+                           ? &direct
+                           : engine::Source::Registry::instance().provider_for(
+                                 mod_.download_source_type);
       if (provider == nullptr) {
         on_done_(false, {},
                  "no download provider for source type '" + mod_.download_source_type +
@@ -613,7 +607,6 @@ void ModpackInstallWizard::start_fetch(const QString &mod_id) {
   const std::optional<engine::Mod> engine_mod = build_engine_mod(*mod);
   if (!engine_mod.has_value())
     return;
-  ensure_download_providers();
 
   QString dest_dir = downloads_dir();
   if (dest_dir.isEmpty()) {

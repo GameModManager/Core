@@ -76,6 +76,10 @@ public:
   // unparseable or empty.
   static FileList parse_file_list(const std::string &body);
 
+  static bool allows_file_selection(std::string_view policy) {
+    return policy == "prefer" || policy == "latest";
+  }
+
   // Which file to ask Nexus for, given the pack's declared policy. "exact"
   // takes the pin or nothing - it has no fallback to offer. "prefer" takes the
   // pin while it is still available and the mod's newest file once it is not,
