@@ -462,8 +462,9 @@ namespace Source {
     std::string display_name = mod.name.empty() ? folder_name : mod.name;
     const std::string nexus_mod_id =
         (mod.download_source_type == "nexus") ? mod.download_source_id : "";
-    ModMeta::write_game_metadata(dest_dir, ctx.metadata_file, display_name, mod.version,
-                                 nexus_mod_id, mod.archive_filename);
+    if (!ModMeta::write_game_metadata(dest_dir, ctx.metadata_file, display_name,
+                                      mod.version, nexus_mod_id, mod.archive_filename))
+      Logger::instance().warn("Could not write game metadata for " + folder_name);
 
     // FOMOD choice persistence: record the installer's selections in the mod
     // folder's meta.ini (MO2-style games only - Isaac's metadata.xml is the

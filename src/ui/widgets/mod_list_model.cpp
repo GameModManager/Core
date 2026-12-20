@@ -5,6 +5,8 @@
 #include "engine/source/nexus/update_check.h"
 #include "ui/theme/icon_manager.h"
 
+#include <algorithm>
+
 #include <QBrush>
 #include <QColor>
 #include <QCoreApplication>
@@ -1032,7 +1034,9 @@ bool ModList::dropMimeData(const QMimeData *data, Qt::DropAction action, int row
       targetRow = pin_end + 1;  // drop below the pinned block
   } else {
     if (ow_row >= 0 && targetRow > ow_row)
-      targetRow = ow_row;  // drop before Overwrite
+      targetRow = ow_row;
+    if (mg_row >= 0 && targetRow > mg_row)
+      targetRow = mg_row;
   }
 
   // Game-native (unmanaged) mods stay on top. Only a separator may enter
@@ -1348,6 +1352,74 @@ void ModList::remove_all_mods() {
   }
 }
 
+void ModList::step_priorities(const QStringList &ids, int step) {
+  if (ids.isEmpty() || (step != -1 && step != 1))
+    return;
+  const QSet<QString> selected(ids.cbegin(), ids.cend());
+  const auto movable = [](const ModEntry &m) {
+    return !m.is_separator && !m.is_overwrite && !m.is_merged && !m.is_game_native;
+  };
+  // Include children of selected parents exactly once, in source order.
+  QSet<QString> moving;
+  for (const auto &m : mods_) {
+    if (!movable(m))
+      continue;
+    if (selected.contains(m.id) || (nesting_enabled_ && moving.contains(m.parent_id)))
+      moving.insert(m.id);
+  }
+
+  // Visit the leading edge first. A blocked run stays put, and disjoint
+  // runs cannot overtake one another or cross a separator or pinned row.
+  bool changed = false;
+  const int count = rowCount();
+  for (int i = step < 0 ? 0 : count - 1; i >= 0 && i < count; i -= step) {
+    if (!moving.contains(mods_[i].id))
+      continue;
+    const int next = i + step;
+    if (next < 0 || next >= count || !movable(mods_[next]) ||
+        moving.contains(mods_[next].id))
+      continue;
+    int first = i, last = i;
+    while (first > 0 && moving.contains(mods_[first - 1].id))
+      --first;
+    while (last + 1 < count && moving.contains(mods_[last + 1].id))
+      ++last;
+    i = step < 0 ? last : first;
+    int dest = next;
+    if (nesting_enabled_) {
+      // Swap with a whole neighboring sibling subtree, never split it.
+      const QString parent = mods_[first].parent_id;
+      if (step < 0) {
+        while (dest > 0 && !mods_[dest].parent_id.isEmpty() &&
+               mods_[dest].parent_id != parent && movable(mods_[dest - 1]) &&
+               !moving.contains(mods_[dest - 1].id))
+          --dest;
+      } else {
+        while (dest + 1 < count && movable(mods_[dest + 1]) &&
+               !moving.contains(mods_[dest + 1].id) &&
+               is_descendant_of(dest + 1, mods_[next].id))
+          ++dest;
+      }
+      if (mods_[step < 0 ? dest : next].parent_id != parent)
+        continue;
+    }
+    const int before = step < 0 ? dest : dest + 1;
+    if (!beginMoveRows({}, first, last, {}, before))
+      continue;
+    auto base = mods_.begin();
+    if (step < 0)
+      std::rotate(base + before, base + first, base + last + 1);
+    else
+      std::rotate(base + first, base + last + 1, base + before);
+    endMoveRows();
+    changed = true;
+  }
+  if (changed) {
+    renumber_priorities();
+    emit mod_list_changed();
+  }
+}
+
 void ModList::move_mod(const QString &id, int new_row) {
   int src = -1;
   for (int i = 0; i < mods_.size(); ++i) {
@@ -1358,7 +1430,7 @@ void ModList::move_mod(const QString &id, int new_row) {
   }
   if (src < 0 || src == new_row)
     return;
-  if (mods_[src].is_game_native)
+  if (mods_[src].is_game_native || mods_[src].is_merged || mods_[src].is_overwrite)
     return;
 
   // Subtree ride-along: with nesting on, the move block is the row plus all
@@ -1476,14 +1548,13 @@ void ModList::move_mod(const QString &id, int new_row) {
     targetRow = 0;
   if (targetRow > mods_.size())
     targetRow = mods_.size();
-  // Prevent inserting onto or past Overwrite (always at bottom).
-  int ow_row = overwrite_row();
-  if (ow_row >= 0 && targetRow > ow_row)
-    targetRow = ow_row;
-  // Native band (post-removal bounds). A separator block may enter the band
-  // region; any non-separator block is clamped below it. The block is uniform
-  // in kind (descendants always match the parent), so src decides the rule.
-  if (mods_[src].is_separator) {
+  // Bounds are post-removal. The old src index may now be past the end.
+  for (const int pin : {overwrite_row(), merged_row()}) {
+    if (pin >= 0)
+      targetRow = pinned_at_top() ? std::max(targetRow, pin + 1)
+                                  : std::min(targetRow, pin);
+  }
+  if (blockEntries.front().is_separator) {
     int nb_first = native_band_first();
     int nb_last  = native_band_last();
     if (nb_first >= 0 && targetRow > nb_first && targetRow <= nb_last)
@@ -1552,6 +1623,34 @@ void ModList::toggle_mod(const QString &id) {
       return;
     }
   }
+}
+
+void ModList::set_mods_enabled(
+    const QStringList &ids, bool enabled,
+    const std::function<void(const QStringList &, bool)> &sync) {
+  QStringList changed;
+  int first = rowCount(), last = -1;
+  for (const auto &id : ids) {
+    const int row = row_of(id);
+    if (row < 0)
+      continue;
+    auto &m = mods_[row];
+    if (m.is_overwrite || m.is_merged || m.is_game_native || m.is_separator ||
+        m.enabled == enabled)
+      continue;
+    m.enabled = enabled;
+    changed.append(id);
+    first = std::min(first, row);
+    last = std::max(last, row);
+  }
+  if (changed.isEmpty())
+    return;
+  if (sync)
+    sync(changed, enabled);
+  // All roles refresh the span without triggering the single-checkbox
+  // CheckStateRole handler a second time for the first row.
+  emit dataChanged(index(first, Name), index(last, Name));
+  emit mod_list_changed();
 }
 
 void ModList::set_mod_enabled(const QString &id, bool enabled) {
@@ -1862,12 +1961,9 @@ void ModList::set_timestamps(const QString &id, qint64 install_ts, qint64 change
 }
 
 void ModList::set_separator_id(const QString &id, const QString &separator_id) {
-  for (int i = 0; i < mods_.size(); ++i) {
-    if (mods_[i].id == id) {
-      mods_[i].separator_id = separator_id;
-      return;
-    }
-  }
+  const int row = row_of(id);
+  if (row >= 0)
+    mods_[row].separator_id = separator_id;
 }
 
 int ModList::separator_band_end(int sep_row) const {
@@ -1921,14 +2017,10 @@ void ModList::move_to_separator(const QString &mod_id, const QString &sep_id) {
 }
 
 void ModList::set_priority(const QString &id, int priority) {
-  for (int i = 0; i < mods_.size(); ++i) {
-    if (mods_[i].id == id) {
-      if (mods_[i].priority != priority) {
-        mods_[i].priority = priority;
-        emit dataChanged(index(i, Priority), index(i, Priority));
-      }
-      return;
-    }
+  const int row = row_of(id);
+  if (row >= 0 && mods_[row].priority != priority) {
+    mods_[row].priority = priority;
+    emit dataChanged(index(row, Priority), index(row, Priority));
   }
 }
 

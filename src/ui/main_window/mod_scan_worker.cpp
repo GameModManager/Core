@@ -11,6 +11,7 @@
 #include <QThread>
 
 #include <algorithm>
+#include <exception>
 #include <sstream>
 #include <system_error>
 #include <unordered_set>
@@ -60,7 +61,7 @@ namespace {
 
 ModScanWorker::ModScanWorker(QObject *parent) : QObject(parent) {}
 
-void ModScanWorker::run(ModScanRequest request, quint64 generation) {
+static ModScanResult scan_mods(const ModScanRequest &request) {
   ModScanResult result;
   auto &scanned = result.scanned;
 
@@ -165,6 +166,10 @@ void ModScanWorker::run(ModScanRequest request, quint64 generation) {
             // and real files staged in the instance folder must not be
             // masked by an emptied external source either. Hidden-file
             // state unions the same way.
+            inst.content_unknown |= m.content_unknown;
+            inst.has_native_name |= m.has_native_name;
+            if (inst.xml_tags_csv.empty())
+              inst.xml_tags_csv = m.xml_tags_csv;
             inst.is_empty         = inst.is_empty && m.is_empty;
             inst.has_hidden_files = inst.has_hidden_files || m.has_hidden_files;
             // Mirror/backup marker (Workspace-0pi5): the external source's
@@ -325,21 +330,25 @@ void ModScanWorker::run(ModScanRequest request, quint64 generation) {
   }
 
   // One-time migration of manager sidecars ({instance_root}/meta/*.ini)
-  // into the MO2-compatible in-folder location (mods/{folder}/meta.ini),
-  // plus in-place enrichment of raw MO2 meta.ini files. Runs here so the
+  // to local mods/{folder}/meta.ini or instance-owned external-meta,
+  // plus in-place enrichment of local MO2 meta.ini files. Runs here so the
   // load path does no directory walking on the main thread. Idempotent:
   // folders without a sidecar and already-enriched folders are skipped,
   // so re-runs are cheap.
-  if (std::filesystem::exists(request.mods_dir)) {
+  namespace fs = std::filesystem;
+  const auto external_mods_dir = explicit_game_mods_dir
+      ? engine::resolve_game_mods_dir(game_id, request.game_dir, knowledge,
+                                      request.game_mods_dir.string())
+      : fs::path{};
+  // Portable mode can point mods_dir directly at game content.
+  if (!request.instance_root.empty() && fs::is_directory(request.mods_dir) &&
+      (external_mods_dir.empty() || !fs::exists(external_mods_dir) ||
+       !fs::equivalent(request.mods_dir, external_mods_dir))) {
     // Steam appid for this game (needed for Workshop mods)
     auto steam_appid_str  = knowledge.get(game_id, "steam_appid", "0");
     const bool have_appid = !steam_appid_str.empty() && steam_appid_str != "0";
 
-    // Legacy sidecars live at {instance_root}/meta (never overridden -
-    // Instance has no path override for them). Empty in portable mode.
-    const std::filesystem::path legacy_dir = request.instance_root.empty()
-                                                 ? std::filesystem::path{}
-                                                 : request.instance_root / "meta";
+    const auto legacy_dir = request.instance_root / "meta";
 
     // NOTE: meta.bak/ is a rescue copy and is never wiped here - it must
     // survive at least one release (Workspace-pmrh M1). The orphan sweep
@@ -368,68 +377,57 @@ void ModScanWorker::run(ModScanRequest request, quint64 generation) {
       }
     };
 
-    // Move a legacy sidecar into folder_dir/meta.ini: merge when the
-    // folder already has one (the sidecar wins manager keys, the folder
-    // wins game keys), plain move otherwise. Stamps steam_appid when
-    // known. Returns true when the sidecar was consumed. Used for
-    // instance folders below, and for external game-dir folders + the
-    // meta.bak/ recovery in the orphan sweep (Workspace-7tjz).
-    auto move_sidecar_into = [&](const std::filesystem::path &sidecar,
-                                 const std::filesystem::path &folder_dir,
-                                 const std::string &folder_name) {
-      const auto in_folder = folder_dir / "meta.ini";
-      std::error_code mec2;
-      if (std::filesystem::exists(in_folder, mec2)) {
-        auto merged = engine::ModMeta::load_file(in_folder);
-        merge_sidecar(merged, engine::ModMeta::load_file(sidecar));
-        if (have_appid)
-          merged.set("GameModManager", "steam_appid", steam_appid_str);
-        if (merged.save_file(in_folder)) {
-          std::filesystem::remove(sidecar, mec2);
-          if (mec2)
-            engine::Logger::instance().warn("Failed to remove migrated sidecar: " +
-                                            sidecar.string());
-          return true;
-        }
-        engine::Logger::instance().warn("Failed to save migrated meta: " + folder_name);
+    // External-only mods keep their manager state under external-meta.
+    // Consume a sidecar only after a checked read and atomic save.
+    auto migrate = [&](const fs::path &sidecar, const std::string &folder,
+                       bool recovery) {
+      if (!fs::is_regular_file(fs::symlink_status(sidecar)))
         return false;
-      }
-      // Sidecar only (XML-metadata games, separators): move it into
-      // the folder (rename; copy+delete across filesystems).
-      std::error_code mv_ec;
-      std::filesystem::rename(sidecar, in_folder, mv_ec);
-      if (mv_ec) {
-        std::filesystem::copy_file(sidecar, in_folder, mv_ec);
-        if (!mv_ec)
-          std::filesystem::remove(sidecar, mv_ec);
-      }
-      if (mv_ec) {
-        engine::Logger::instance().warn("Failed to migrate sidecar: " + folder_name);
+      const auto content = external_mods_dir.empty() ? fs::path{}
+                                                     : external_mods_dir / folder;
+      const auto files = engine::ManagerMetadata::resolve(
+          request.mods_dir, request.instance_root, folder, content);
+      if (files.target.empty() || (recovery && (fs::exists(files.target) ||
+                                               fs::exists(files.source))))
         return false;
-      }
-      auto migrated = engine::ModMeta::load_file(in_folder);
+      engine::ModMeta base, side;
+      const engine::ManagerMetadata legacy{sidecar, {}};
+      if (!legacy.read(side) || side.sections().empty() || !files.read(base))
+        return false;
+      if (base.sections().empty())
+        base = std::move(side);
+      else
+        merge_sidecar(base, side);
       if (have_appid)
-        migrated.set("GameModManager", "steam_appid", steam_appid_str);
-      (void)migrated.save_file(in_folder);
-      engine::Logger::instance().debug("Migrated sidecar meta: " + folder_name +
-                                       "/meta.ini");
+        base.set("GameModManager", "steam_appid", steam_appid_str);
+      if (!files.save(base)) {
+        engine::Logger::instance().warn("Failed to migrate sidecar: " + folder);
+        return false;
+      }
+      std::error_code remove_ec;
+      fs::remove(sidecar, remove_ec);
+      if (remove_ec)
+        engine::Logger::instance().warn("Failed to remove migrated sidecar: " +
+                                        sidecar.string());
       return true;
     };
 
-    std::error_code ec;
+    const auto bak_dir = request.instance_root / "meta.bak";
+    const bool local_legacy = fs::is_directory(fs::symlink_status(legacy_dir));
+    const bool local_backup = !fs::is_symlink(fs::symlink_status(bak_dir));
     for (const auto &entry : std::filesystem::directory_iterator(request.mods_dir)) {
-      if (!entry.is_directory())
+      if (!fs::is_directory(entry.symlink_status()))
         continue;
       auto folder_name     = entry.path().filename().string();
       const auto in_folder = entry.path() / "meta.ini";
 
       const bool has_sidecar =
-          !legacy_dir.empty() &&
-          std::filesystem::exists(legacy_dir / (folder_name + ".ini"), ec);
+          local_legacy &&
+          fs::exists(fs::symlink_status(legacy_dir / (folder_name + ".ini")));
 
       if (has_sidecar) {
         const auto sidecar = legacy_dir / (folder_name + ".ini");
-        (void)move_sidecar_into(sidecar, entry.path(), folder_name);
+        (void)migrate(sidecar, folder_name, false);
         continue;
       }
 
@@ -459,48 +457,29 @@ void ModScanWorker::run(ModScanRequest request, quint64 generation) {
       }
     }
 
-    // The external game-mods dir (Isaac's game_dir/mods/ via the plugin
-    // hook or the instance.toml override) - the same resolution the
-    // external scan above uses. Needed below so game-dir-only mods are
-    // not mistaken for orphans (Workspace-7tjz).
-    const std::filesystem::path external_mods_dir = engine::resolve_game_mods_dir(
-        game_id, request.game_dir, knowledge, request.game_mods_dir.string());
-    const auto bak_dir = request.instance_root / "meta.bak";
-
-    // Orphan sidecars (no matching mod folder - renamed/deleted mods) move
-    // to meta.bak/ for one release instead of being deleted outright.
-    // Before orphaning, check the external game-mods dir too: Steam
-    // Workshop mods (e.g. Isaac) live ONLY in game_dir/mods/, never in
-    // the instance mods dir - sweeping their sidecars to meta.bak/ would
-    // lose all manager state (source_type, source_id, categories,
-    // workshop_id). A folder in EITHER dir is migrated next to the mod
-    // it describes (instance folder preferred); an instance stub is never
-    // created for a game-dir mod - mkdir-ing mods/{folder}/ would promote
-    // the row into a scanned instance mod (Workspace-pmrh H1).
-    if (!legacy_dir.empty() && std::filesystem::exists(legacy_dir, ec)) {
+    // Instance folders were handled above. Keep failed migrations in place.
+    if (local_legacy) {
       int orphans = 0;
       int rescued = 0;
-      for (const auto &sentry : std::filesystem::directory_iterator(legacy_dir, ec)) {
-        std::error_code sec;
-        if (!sentry.is_regular_file(sec) || sentry.path().extension() != ".ini")
+      for (const auto &sentry : fs::directory_iterator(legacy_dir)) {
+        if (!fs::is_regular_file(sentry.symlink_status()) ||
+            sentry.path().extension() != ".ini")
           continue;
         const auto folder = sentry.path().stem().string();
-        std::filesystem::path target;
-        if (std::filesystem::is_directory(request.mods_dir / folder, sec))
-          target = request.mods_dir / folder;
-        else if (!external_mods_dir.empty() && external_mods_dir != request.mods_dir &&
-                 std::filesystem::is_directory(external_mods_dir / folder, sec))
-          target = external_mods_dir / folder;
-        if (!target.empty()) {
-          if (move_sidecar_into(sentry.path(), target, folder))
+        if (folder == "." || folder == ".." ||
+            fs::exists(fs::symlink_status(request.mods_dir / folder)))
+          continue;
+        if (!external_mods_dir.empty() && fs::is_directory(external_mods_dir / folder)) {
+          if (migrate(sentry.path(), folder, false))
             ++rescued;
           continue;
         }
+        if (!local_backup)
+          continue;
         // Never overwrite a previous rescue copy of the same sidecar - the
         // older copy stays until the user restores or deletes it by hand.
         // The leftover sidecar is retried (and skipped again) next scan.
-        std::error_code bak_ec;
-        if (std::filesystem::exists(bak_dir / sentry.path().filename(), bak_ec))
+        if (fs::exists(fs::symlink_status(bak_dir / sentry.path().filename())))
           continue;
         std::error_code mec;
         std::filesystem::create_directories(bak_dir, mec);
@@ -520,7 +499,7 @@ void ModScanWorker::run(ModScanRequest request, quint64 generation) {
       if (rescued > 0)
         engine::Logger::instance().debug(
             "Migrated " + std::to_string(rescued) +
-            " game-dir sidecars in-folder (Workspace-7tjz)");
+            " external sidecars to instance storage");
     }
 
     // Recovery (Workspace-7tjz): a previous release's orphan sweep may
@@ -530,38 +509,12 @@ void ModScanWorker::run(ModScanRequest request, quint64 generation) {
     // instance folder first, then the external game-mods dir. An
     // existing in-folder meta.ini is newer truth and never overwritten;
     // that rescue copy stays in meta.bak/ for a manual restore instead.
-    if (!legacy_dir.empty() && std::filesystem::is_directory(bak_dir, ec)) {
+    if (local_backup && fs::is_directory(bak_dir)) {
       int restored = 0;
-      for (const auto &bentry : std::filesystem::directory_iterator(bak_dir, ec)) {
-        std::error_code sec;
-        if (!bentry.is_regular_file(sec) || bentry.path().extension() != ".ini")
-          continue;
-        const auto folder = bentry.path().stem().string();
-        std::filesystem::path target;
-        if (std::filesystem::is_directory(request.mods_dir / folder, sec))
-          target = request.mods_dir / folder;
-        else if (!external_mods_dir.empty() && external_mods_dir != request.mods_dir &&
-                 std::filesystem::is_directory(external_mods_dir / folder, sec))
-          target = external_mods_dir / folder;
-        if (target.empty())
-          continue;
-        std::error_code tex;
-        if (std::filesystem::exists(target / "meta.ini", tex))
-          continue;
-        std::error_code mv_ec;
-        std::filesystem::rename(bentry.path(), target / "meta.ini", mv_ec);
-        if (mv_ec) {
-          std::filesystem::copy_file(bentry.path(), target / "meta.ini", mv_ec);
-          if (!mv_ec)
-            std::filesystem::remove(bentry.path(), mv_ec);
-        }
-        if (!mv_ec) {
-          auto revived = engine::ModMeta::load_file(target / "meta.ini");
-          if (have_appid)
-            revived.set("GameModManager", "steam_appid", steam_appid_str);
-          (void)revived.save_file(target / "meta.ini");
+      for (const auto &bentry : fs::directory_iterator(bak_dir)) {
+        if (bentry.path().extension() == ".ini" &&
+            migrate(bentry.path(), bentry.path().stem().string(), true))
           ++restored;
-        }
       }
       if (restored > 0)
         engine::Logger::instance().debug("Restored " + std::to_string(restored) +
@@ -599,6 +552,18 @@ void ModScanWorker::run(ModScanRequest request, quint64 generation) {
     }
   }
 
+  return result;
+}
+
+void ModScanWorker::run(ModScanRequest request, quint64 generation) {
+  ModScanResult result;
+  try {
+    result = scan_mods(request);
+  } catch (const std::exception &e) {
+    result.error = std::string("Mod scan failed: ") + e.what();
+  } catch (...) {
+    result.error = "Unknown mod scan failure";
+  }
   emit finished(std::move(result), generation);
 }
 

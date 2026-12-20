@@ -64,6 +64,8 @@ struct ScannedMod {
   std::filesystem::path content_dir;
   // Neither proof of prior content for tracker seeding nor safe to prune.
   bool content_unknown = false;
+  std::string xml_tags_csv;
+  bool has_native_name = false;
 };
 
 // Generic mod scanner - reads ALL game-specific config from GameKnowledge.
@@ -71,6 +73,12 @@ struct ScannedMod {
 // Each game plugin tells the engine how to discover and parse its mods.
 class ModScanner {
 public:
+  static int64_t workshop_id(const GameKnowledge &knowledge, const std::string &game_id,
+                             const std::string &folder);
+  static std::vector<int> workshop_categories(const GameKnowledge &knowledge,
+                                              const std::string &game_id,
+                                              const std::string &tags_csv);
+
   // Scan a game's mods directory using settings from GameKnowledge.
   // game_id is used to look up hooks in knowledge.
   // Mods-dir resolution goes through resolve_game_mods_dir: the per-instance

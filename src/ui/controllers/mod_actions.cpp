@@ -135,7 +135,11 @@ QStringList ModActions::selected_mod_ids() const {
 
 void ModActions::set_sync_mod_enable_state(
     std::function<void(const QString &, bool)> cb) {
-  sync_mod_enable_state_cb_ = std::move(cb);
+  set_sync_mod_enable_batch([cb = std::move(cb)](const QStringList &ids, bool enabled) {
+    if (cb)
+      for (const auto &id : ids)
+        cb(id, enabled);
+  });
 }
 
 void ModActions::set_refresh_data_tab(std::function<void()> cb) {
@@ -371,69 +375,22 @@ void ModActions::send_to_last_conflict(const QString &id) {
 }
 
 void ModActions::priority_move_selected(int step) {
-  const QStringList ids = selected_mod_ids();
-  if (ids.isEmpty())
-    return;
-
-  const int r      = w_->mod_model_->row_of(ids.first());
-  const auto &mods = w_->mod_model_->mods();
-  if (r < 0)
-    return;
-  const auto &e = mods[r];
-  if (e.is_separator || e.is_overwrite || e.is_merged)
-    return;
-
-  int target = r + step;
-  if (target < 0 || target >= mods.size())
-    return;
-  if (mods[target].is_separator || mods[target].is_overwrite || mods[target].is_merged)
-    return;
-
-  w_->mod_model_->move_mod(e.id, target);
+  w_->mod_model_->step_priorities(selected_mod_ids(), step);
 }
 
 void ModActions::toggle_selected_mods(bool enabled) {
-  // Ids, not rows: setData emits mod_list_changed, whose handlers can
-  // invalidate the sort proxy and shift rows under a half-finished loop.
-  for (const QString &id : selected_mod_ids()) {
-    const int r = w_->mod_model_->row_of(id);
-    if (r < 0)
-      continue;
-    const auto &entry = w_->mod_model_->mods()[r];
-    if (entry.is_separator || entry.is_overwrite || entry.is_game_native)
-      continue;
-    if (entry.enabled == enabled)
-      continue;
-
-    w_->mod_model_->setData(w_->mod_model_->index(r, ModList::Name),
-                            enabled ? Qt::Checked : Qt::Unchecked, Qt::CheckStateRole);
-    if (sync_mod_enable_state_cb_)
-      sync_mod_enable_state_cb_(id, enabled);
-  }
+  w_->mod_model_->set_mods_enabled(selected_mod_ids(), enabled, sync_mod_enable_batch_cb_);
 }
 
 void ModActions::toggle_all_mods(bool enabled) {
-  // The filter verdict decides inclusion, read off the model
-  // (ModList::is_row_filter_visible, recorded by apply_mod_filter before the
-  // fold override): MO2's setAllMatchingModsEnabled walks the model via
-  // flatIndex (modlistviewactions.cpp:214, modelutils.cpp:8-17), so mods
-  // inside folded separators are toggled even though the view hides them -
-  // the view's isRowHidden conflates the filter with folding and silently
-  // skipped those mods. Pseudo-rows never toggle, the same guard
-  // toggle_selected_mods applies.
-  const int rows = w_->mod_model_->rowCount();
-  for (int r = 0; r < rows; ++r) {
-    if (!w_->mod_model_->is_row_filter_visible(r))
-      continue;
-    const auto &entry = w_->mod_model_->mods()[r];
-    if (entry.is_separator || entry.is_overwrite || entry.is_game_native ||
-        entry.is_merged || entry.enabled == enabled)
-      continue;
-    w_->mod_model_->setData(w_->mod_model_->index(r, ModList::Name),
-                            enabled ? Qt::Checked : Qt::Unchecked, Qt::CheckStateRole);
-    if (sync_mod_enable_state_cb_)
-      sync_mod_enable_state_cb_(entry.id, enabled);
-  }
+  // Snapshot filter matches before changing any checkboxes. Folding alone
+  // hides a row in the view but does not exclude it from the operation.
+  auto *model = w_->mod_model_;
+  QStringList ids;
+  for (int r = 0; r < model->rowCount(); ++r)
+    if (model->is_row_filter_visible(r))
+      ids.append(model->mods()[r].id);
+  model->set_mods_enabled(ids, enabled, sync_mod_enable_batch_cb_);
 }
 
 void ModActions::reload_mod_list() {

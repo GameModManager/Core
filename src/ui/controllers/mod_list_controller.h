@@ -255,6 +255,14 @@ public slots:
   void switch_profile(const QString &profile);
 
 private:
+  struct MetadataBatch;
+  void restore_order(const MetadataBatch *batch);
+  void queue_metadata(ui::ModScanResult result, quint64 generation, bool scan);
+  void apply_scan(ui::ModScanResult result, const MetadataBatch &batch);
+  std::shared_ptr<int> scan_ticket_;
+  std::shared_ptr<int> refresh_ticket_;
+
+  void sync_mod_enable_batch(const QStringList &ids, bool enabled);
   // Recomputes the enabled-mod count and updates the mod-list QLCDNumber
   // (w_->mod_count_enabled_). Called on dataChanged (toggles) and
   // mod_list_changed (add/remove/move/load).
@@ -267,8 +275,9 @@ private:
                                  const QString &relative_path) const;
 
   void apply_mod_enable_state(const QString &mod_id, bool enabled,
-                              bool previous_enabled);
+                              QString row_content_dir, bool previous_enabled);
   QString installing_mod_id_;
+  bool install_previous_enabled_ = false;
   bool updating_checkbox_ = false;
 
   MainWindow *w_ = nullptr;
@@ -281,7 +290,23 @@ private:
   void update_hidden_flag(const QString &id, const std::filesystem::path &folder,
                           bool hid_regular_file);
 
+  struct ScanTarget {
+    std::filesystem::path instance;
+    std::string game;
+    std::filesystem::path mods;
+    bool operator==(const ScanTarget &) const = default;
+  };
+  ScanTarget scan_target() const;
+  ScanTarget displayed_target_;
+  ScanTarget sweep_target_;
+  bool sweep_refresh_pending_ = false;
+
   // Extracted sub-controllers for mod actions and context menu.
+  std::filesystem::path ui_state_dir_;
+  QHash<QString, std::pair<bool, QString>> saved_ui_state_;
+  bool ui_migration_complete_ = false;
+  bool legacy_order_pending_ = false;
+
   struct PriorityJob;
   void start_priority_flush();
   void finish_priority_flush(std::shared_ptr<PriorityJob> job);
