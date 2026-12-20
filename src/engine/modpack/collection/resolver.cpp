@@ -1,7 +1,7 @@
 #include "engine/modpack/collection/resolver.h"
 
 #include <algorithm>
-#include <unordered_set>
+#include <unordered_map>
 
 namespace engine::Collection {
 
@@ -71,43 +71,64 @@ bool Resolver::populate_mod_source(const ModSource &source, ::engine::Mod &mod) 
 // ---------------------------------------------------------------------------
 
 std::vector<RuleDiagnostic>
-Resolver::validate_rules(const std::vector<ResolvedMod> &mods,
-                         const std::vector<Rule> &rules) {
+Resolver::validate_rules(const Manifest &manifest) {
+  using Severity = RuleDiagnostic::Severity;
   std::vector<RuleDiagnostic> diags;
+  std::unordered_map<std::string, size_t> incoming;
+  std::unordered_map<std::string, std::vector<std::string>> successors;
+  for (const auto &mod : manifest.mods)
+    incoming.emplace(mod.id, 0);
 
-  // Build id set for existence checks.
-  std::unordered_set<std::string> mod_ids;
-  for (const auto &rm : mods) {
-    if (rm.entry)
-      mod_ids.insert(rm.entry->id);
-  }
-
-  for (const auto &rule : rules) {
-    // "requires" rules: "from" must be present if "to" is present.
-    if (rule.type == RuleType::Requires) {
-      bool from_present = mod_ids.count(rule.from) > 0;
-      bool to_present   = mod_ids.count(rule.to) > 0;
-      if (to_present && !from_present) {
-        diags.push_back({RuleDiagnostic::Severity::Error,
-                         "Mod '" + rule.to + "' requires '" + rule.from +
-                             "' but it is not in the collection",
+  for (const auto &rule : manifest.rules) {
+    const bool from = incoming.contains(rule.from);
+    const bool to = incoming.contains(rule.to);
+    if (!from || !to) {
+      if (from && rule.type == RuleType::Requires) {
+        diags.push_back({Severity::Error,
+                         "Mod '" + rule.from + "' requires missing '" + rule.to + "'",
                          rule.from, rule.to});
+      } else {
+        for (const auto *id : {&rule.from, &rule.to}) {
+          if (!incoming.contains(*id))
+            diags.push_back({Severity::Warning, "Unknown rule endpoint '" + *id + "'",
+                             rule.from, rule.to});
+        }
       }
+      continue;
     }
 
-    // Warn on references to unknown mod ids.
-    if (mod_ids.count(rule.from) == 0) {
-      diags.push_back({RuleDiagnostic::Severity::Warning,
-                       "Rule references unknown mod id '" + rule.from + "'", rule.from,
-                       rule.to});
-    }
-    if (mod_ids.count(rule.to) == 0) {
-      diags.push_back({RuleDiagnostic::Severity::Warning,
-                       "Rule references unknown mod id '" + rule.to + "'", rule.from,
-                       rule.to});
+    if (rule.type == RuleType::Conflicts) {
+      diags.push_back({Severity::Error, rule.from + " conflicts with " + rule.to,
+                       rule.from, rule.to});
+    } else if (rule.type == RuleType::Before || rule.type == RuleType::After ||
+               rule.type == RuleType::Requires) {
+      const bool forward = rule.type == RuleType::Before;
+      const auto &first = forward ? rule.from : rule.to;
+      const auto &last = forward ? rule.to : rule.from;
+      successors[first].push_back(last);
+      ++incoming[last];
     }
   }
 
+  // Peel off runnable nodes. A remaining edge implies a cycle, including
+  // mixed dependency/order cycles. Never reorder the curator's manifest.
+  std::vector<std::string> ready;
+  for (const auto &[id, count] : incoming)
+    if (count == 0)
+      ready.push_back(id);
+  while (!ready.empty()) {
+    auto id = std::move(ready.back());
+    ready.pop_back();
+    for (const auto &next : successors[id])
+      if (--incoming[next] == 0)
+        ready.push_back(next);
+  }
+  for (const auto &mod : manifest.mods) {
+    if (incoming.at(mod.id) != 0) {
+      diags.push_back({Severity::Error, "Ordering cycle blocks " + mod.id, mod.id, {}});
+      break;
+    }
+  }
   return diags;
 }
 
@@ -155,7 +176,7 @@ ResolvedCollection Resolver::resolve(const Manifest &manifest) const {
   }
 
   // Phase 3: validate rules.
-  result.diagnostics = validate_rules(result.mods, manifest.rules);
+  result.diagnostics = validate_rules(manifest);
 
   return result;
 }

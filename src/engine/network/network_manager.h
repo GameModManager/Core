@@ -228,6 +228,8 @@ struct DownloadRequest {
   // timeout. Matches the pre-Network:: curl_download long_lived flag.
   bool long_lived          = false;
   std::int64_t resume_from = 0;
+  std::int64_t max_bytes = 0;  // zero leaves the response size unrestricted
+  bool follow_redirect = true;
 };
 
 struct DownloadResult {
@@ -250,6 +252,7 @@ struct DownloadResult {
   // returned and corrupted the destination string.
   std::string response_headers;
   std::string http_version;  // protocol version used for this download
+  std::string redirect_url;  // resolved Location for caller-managed redirects
 };
 
 // One ring-buffer entry per request (active + finished). Logged to file and

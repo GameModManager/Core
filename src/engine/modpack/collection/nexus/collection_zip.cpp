@@ -1,43 +1,144 @@
 #include "engine/modpack/collection/nexus/collection_zip.h"
 
 #include "engine/log/logger.h"
-#include "engine/mod/archive/archive_extractor.h"
 #include "engine/modpack/gmmpack/uuid.h"
 #include "engine/network/network_manager.h"
-#include "engine/network/nexus_v2/premium.h"
-#include "engine/source/nexus/auth.h"
 #include "engine/source/nexus/account.h"
+#include "engine/source/nexus/auth.h"
+
+#include <archive.h>
+#include <archive_entry.h>
 
 #include <exception>
 #include <filesystem>
-#include <fstream>
-#include <sstream>
+#include <memory>
+#include <string_view>
 
 namespace engine::Collection::Nexus {
 
 namespace {
 
-  // Where the collection.json lives inside the archive. Nexus always writes it
-  // at the root; the fallback is for archives that wrapped everything in one
-  // folder.
-  const char *kJsonNames[] = {"collection.json"};
+  constexpr std::int64_t kMaxZipBytes = 64 * 1024 * 1024;
 
-  // A guard against a download that returns something enormous. A collection
-  // archive is a JSON file plus a handful of documents and images; anything
-  // past this is not one, and streaming it to disk would be a way to fill a
-  // disk rather than to read a collection.
-  constexpr int64_t kMaxZipBytes = 64 * 1024 * 1024;
-
-  std::string read_whole_file(const std::filesystem::path &path) {
-    std::ifstream f(path, std::ios::binary);
-    if (!f)
-      return {};
-    std::ostringstream ss;
-    ss << f.rdbuf();
-    return ss.str();
+  bool download_archive(network::DownloadRequest &req, std::string &error) {
+    // Resolve each Location separately so a custom API header cannot follow a
+    // redirect to a CDN. Signed HTTPS URLs outside the API need no credentials.
+    req.follow_redirect = false;
+    req.max_bytes       = kMaxZipBytes;
+    for (int hop = 0; hop <= 5; ++hop) {
+      std::string_view url(req.url);
+      if (!url.starts_with("https://") || url.find_first_of(" \t\r\n\\") != url.npos ||
+          url.find('\0') != url.npos) {
+        error = "collection downloads require an HTTPS URL";
+        return false;
+      }
+      url.remove_prefix(8);
+      const auto authority = url.substr(0, url.find_first_of("/?#"));
+      if (authority.empty() || authority.find('@') != authority.npos) {
+        error = "invalid collection download host";
+        return false;
+      }
+      req.headers.clear();
+      const bool api =
+          authority == "api.nexusmods.com" || authority == "api.nexusmods.com:443";
+      if (api) {
+        const auto key = Source::Nexus::Auth::instance().get_api_key();
+        if (!key.empty())
+          req.headers.push_back("apikey: " + key);
+      }
+      const auto res = network::instance().download(req);
+      if (api && res.response_headers.size() > 20)
+        Source::Nexus::Account::parse_rate_limits(res.response_headers);
+      if (!res.ok) {
+        error = "could not download the collection archive (HTTP " +
+                std::to_string(res.http_code) + "): " + res.error;
+        return false;
+      }
+      std::error_code ec;
+      const auto size = std::filesystem::file_size(req.dest, ec);
+      if (ec || size > static_cast<std::uintmax_t>(req.max_bytes)) {
+        error = "collection archive unavailable or too large";
+        return false;
+      }
+      if (res.http_code == 200)
+        return true;
+      if ((res.http_code != 301 && res.http_code != 302 && res.http_code != 303 &&
+           res.http_code != 307 && res.http_code != 308) ||
+          res.redirect_url.empty() ||
+          size == static_cast<std::uintmax_t>(req.max_bytes)) {
+        error = "unexpected collection response (HTTP " +
+                std::to_string(res.http_code) + ")";
+        return false;
+      }
+      req.max_bytes -= static_cast<std::int64_t>(size);
+      req.url = res.redirect_url;
+    }
+    error = "too many collection archive redirects";
+    return false;
   }
 
-}  // anonymous namespace
+  bool read_metadata(const std::filesystem::path &zip, std::string &json,
+                     std::string &error) {
+    using Reader = std::unique_ptr<archive, decltype(&archive_read_free)>;
+    Reader reader(archive_read_new(), archive_read_free);
+    error = "cannot read collection ZIP";
+    if (!reader ||
+        archive_read_support_format_zip_seekable(reader.get()) != ARCHIVE_OK ||
+        archive_read_open_filename(reader.get(), zip.string().c_str(), 10240) !=
+            ARCHIVE_OK)
+      return false;
+
+    // Seek past unrelated assets without expanding them. Prefer a root entry
+    // over a wrapped copy, charging both against the same expansion budget.
+    std::size_t remaining = kMaxZipBytes;
+    archive_entry *entry  = nullptr;
+    for (int count = 0; count < 100000; ++count) {
+      const int status = archive_read_next_header(reader.get(), &entry);
+      if (status == ARCHIVE_EOF) {
+        if (!json.empty())
+          return true;
+        error = "the collection archive contains no readable collection.json";
+        return false;
+      }
+      if (status != ARCHIVE_OK)
+        return false;
+      const char *name = archive_entry_pathname(entry);
+      if (!name || archive_entry_filetype(entry) != AE_IFREG ||
+          archive_entry_hardlink(entry) || archive_entry_symlink(entry))
+        continue;
+      const std::string_view path(name);
+      const auto slash = path.find('/');
+      const bool root  = path == "collection.json";
+      if (!root && (!json.empty() || slash == path.npos || slash == 0 ||
+                    path.substr(0, slash) == ".." || path.find('\\') != path.npos ||
+                    path.substr(slash + 1) != "collection.json"))
+        continue;
+      std::string data;
+      char buffer[16384];
+      for (;;) {
+        const auto n = archive_read_data(reader.get(), buffer, sizeof(buffer));
+        if (n < 0)
+          return false;
+        if (!n)
+          break;
+        if (static_cast<std::size_t>(n) > remaining) {
+          error = "collection.json exceeds the metadata size limit";
+          return false;
+        }
+        remaining -= static_cast<std::size_t>(n);
+        data.append(buffer, static_cast<std::size_t>(n));
+      }
+      if (data.empty())
+        continue;
+      json = std::move(data);
+      if (root)
+        return true;
+    }
+    error = "too many collection archive entries";
+    return false;
+  }
+
+}  // namespace
 
 bool fetch_collection_json(const std::string &download_link, std::string &out_json,
                            std::string &out_error) try {
@@ -57,110 +158,41 @@ bool fetch_collection_json(const std::string &download_link, std::string &out_js
 
   // Only a successful creation grants ownership, even if a name collides.
   const auto dir = temp / ("gmm-collection-nexus-fetch-" + generate_uuid_v4());
+  const auto zip = dir / "collection.zip";
   if (!std::filesystem::create_directory(dir, ec)) {
     out_error = "cannot create a temporary directory for the collection archive";
     return false;
   }
   struct Cleanup {
-    const std::filesystem::path &path;
+    const std::filesystem::path &zip;
+    const std::filesystem::path &dir;
     ~Cleanup() {
       std::error_code cleanup_ec;
-      std::filesystem::remove_all(path, cleanup_ec);
+      std::filesystem::remove(zip, cleanup_ec);
+      if (cleanup_ec)
+        Logger::instance().warn("[NexusCollection] could not remove temporary archive");
+      std::filesystem::remove(dir, cleanup_ec);
       if (cleanup_ec)
         Logger::instance().warn("[NexusCollection] could not remove temporary directory");
     }
-  } cleanup{dir};
+  } cleanup{zip, dir};
 
   std::filesystem::permissions(dir, std::filesystem::perms::owner_all, ec);
   if (ec) {
     out_error = "cannot restrict access to the collection archive directory";
     return false;
   }
-  const std::filesystem::path zip = dir / "collection.zip";
-
   network::DownloadRequest req;
-  req.url        = download_link;
-  req.dest       = zip;
-  req.caller     = NET_CALLER;
-  req.long_lived = true;
-  // The GraphQL download link is served by Nexus's CDN, which authenticates the
-  // same way every other Nexus endpoint does. Without a key the CDN answers
-  // 401, which surfaces below as an ordinary HTTP failure the caller reports.
-  if (const std::string api_key = Source::Nexus::Auth::instance().get_api_key();
-      !api_key.empty()) {
-    req.headers.push_back("apikey: " + api_key);
-  }
-
-  const network::DownloadResult res = network::instance().download(req);
-
-  // Same rate-limit bookkeeping the API-key path does for every Nexus response.
-  if (res.response_headers.size() > 20)
-    Source::Nexus::Account::parse_rate_limits(res.response_headers);
-
-  if (!res.ok) {
-    out_error = "could not download the collection archive (HTTP " +
-                std::to_string(res.http_code) + ")" +
-                (res.error.empty() ? std::string() : ": " + res.error);
+  req.url    = download_link;
+  req.dest   = zip;
+  req.caller = NET_CALLER;
+  if (!download_archive(req, out_error))
     return false;
-  }
-
-  std::error_code size_ec;
-  const auto size = std::filesystem::file_size(zip, size_ec);
-  if (!size_ec && size > kMaxZipBytes) {
-    out_error = "the downloaded collection archive is implausibly large (" +
-                std::to_string(size) + " bytes)";
+  std::string json;
+  if (!read_metadata(req.dest, json, out_error))
     return false;
-  }
-
-  // The archive is read through the same libarchive-backed extractor the
-  // install pipeline uses, rather than a second unzip of our own.
-  // ponytail: the whole archive is extracted, not just collection.json. A
-  // collection zip is metadata plus a few documents, so the cost is a few MB;
-  // a single-entry reader is worth adding only if real archives turn out to
-  // bundle mod assets.
-  const std::filesystem::path unpacked = dir / "unpacked";
-  std::vector<ExtractedFile> files;
-  std::string extract_error;
-  if (!ArchiveExtractor::extract(zip, unpacked, files, extract_error, {}, false)) {
-    out_error = "could not read the collection archive: " + extract_error;
-    return false;
-  }
-
-  // Locate collection.json: at the root, or one level down.
-  std::filesystem::path found;
-  for (const char *name : kJsonNames) {
-    std::error_code probe_ec;
-    const std::filesystem::path at_root = unpacked / name;
-    if (std::filesystem::is_regular_file(at_root, probe_ec)) {
-      found = at_root;
-      break;
-    }
-    for (const auto &entry : std::filesystem::directory_iterator(unpacked, probe_ec)) {
-      if (!entry.is_regular_file())
-        continue;
-      if (entry.path().filename() == name) {
-        found = entry.path();
-        break;
-      }
-    }
-    if (!found.empty())
-      break;
-  }
-
-  if (found.empty()) {
-    out_error = "the collection archive contains no collection.json";
-    return false;
-  }
-
-  out_json = read_whole_file(found);
-  if (out_json.empty()) {
-    out_error = "collection.json in the archive is empty or unreadable";
-    return false;
-  }
-
-  Logger::instance().debug("[NexusCollection] read collection.json from " +
-                           download_link + " (" + std::to_string(out_json.size()) +
-                           " bytes)");
+  out_json = std::move(json);
+  out_error.clear();
   return true;
 } catch (const std::exception &e) {
   out_json.clear();

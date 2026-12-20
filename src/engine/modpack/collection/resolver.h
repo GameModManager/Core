@@ -95,10 +95,10 @@ public:
   // the caller should set resolvable=false.
   static bool populate_mod_source(const ModSource &source, ::engine::Mod &mod);
 
-private:
-  // Validate rules against the resolved mod set.
+  // "from" requires "to", so "to" precedes "from" in install order.
+  // Importers can validate without materializing mods or allocating phases.
   static std::vector<RuleDiagnostic>
-  validate_rules(const std::vector<ResolvedMod> &mods, const std::vector<Rule> &rules);
+  validate_rules(const Manifest &manifest);
 };
 
 }  // namespace engine::Collection

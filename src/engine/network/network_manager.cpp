@@ -462,6 +462,7 @@ namespace {
   struct FileWriteState {
     std::ofstream *file         = nullptr;
     std::int64_t bytes_written  = 0;
+    std::int64_t max_bytes      = 0;
     ProgressForwarder *progress = nullptr;
     std::chrono::steady_clock::time_point started{};
     std::uint64_t last_speed_update_ms = 0;
@@ -472,6 +473,9 @@ namespace {
     if (!st || !st->file || !st->file->is_open())
       return 0;
     const std::size_t bytes = size * nmemb;
+    if (st->max_bytes > 0 &&
+        bytes > static_cast<std::uint64_t>(st->max_bytes - st->bytes_written))
+      return 0;
     st->file->write(ptr, static_cast<std::streamsize>(bytes));
     if (!st->file->good())
       return 0;
@@ -796,8 +800,11 @@ CURL *Manager::prepare_download(DownloadRequest &req, DownloadResult &out_res,
   }
 
   curl_easy_setopt(curl, CURLOPT_URL, req.url.c_str());
-  curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+  curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, req.follow_redirect ? 1L : 0L);
   curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
+  if (req.max_bytes > 0)
+    curl_easy_setopt(curl, CURLOPT_MAXFILESIZE_LARGE,
+                     static_cast<curl_off_t>(req.max_bytes));
   // HTTP/3 (QUIC) only works over HTTPS. Set per-request where URL is known.
   if (!opts_.use_proxy && opts_.use_http3 && req.url.rfind("https://", 0) == 0) {
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_3);
@@ -820,6 +827,7 @@ CURL *Manager::prepare_download(DownloadRequest &req, DownloadResult &out_res,
   auto *fws          = new FileWriteState;
   fws->file          = &out_file;
   fws->bytes_written = 0;
+  fws->max_bytes     = req.max_bytes;
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_to_file);
   curl_easy_setopt(curl, CURLOPT_WRITEDATA, fws);
 
@@ -1203,6 +1211,12 @@ DownloadResult Manager::download(DownloadRequest &req) {
   curl_easy_getinfo(curl, CURLINFO_EFFECTIVE_URL, &eff);
   if (eff)
     res.effective_url = eff;
+  if (!req.follow_redirect) {
+    char *location = nullptr;
+    curl_easy_getinfo(curl, CURLINFO_REDIRECT_URL, &location);
+    if (location)
+      res.redirect_url = location;
+  }
   // Wire-byte counters: feeds the Debug Network IO chart and the per-
   // request LogEntry below. CURLINFO_SIZE_*_T includes headers +
   // retransmits and matches what an outside observer would count on
