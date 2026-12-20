@@ -10,6 +10,7 @@
 #include "runtime/runtime.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -220,6 +221,13 @@ LaunchResult launch_game(const LaunchParams &params) {
   }
 
 #ifdef GMM_PLATFORM_LINUX
+  // HeadlessLauncher reads a normal exit code. Use shell convention for signals.
+  const auto exit_code = [](int status) {
+    if (WIFEXITED(status))
+      return WEXITSTATUS(status);
+    return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1;
+  };
+
   // Create cgroup v2 scope for reliable process tracking.
   // When delegation is available, all game descendants land in this
   // cgroup automatically (fork inherits the parent's cgroup).
@@ -271,8 +279,21 @@ LaunchResult launch_game(const LaunchParams &params) {
       wire.pid             = lr.pid;
       wire.overlay_launched = lr.overlay_launched;
       std::strncpy(wire.error, lr.error.c_str(), sizeof(wire.error) - 1);
-      write(result_pipe[1], &wire, sizeof(wire));
+      ssize_t written;
+      do {
+        written = write(result_pipe[1], &wire, sizeof(wire));
+      } while (written < 0 && errno == EINTR);
       close(result_pipe[1]);
+      // Report startup immediately, then wait for the exact native child.
+      // A wrapper handoff can return our own PID instead of a waitable child.
+      if (!params.is_windows_exe && lr.pid > 0 && lr.pid != getpid()) {
+        int status;
+        pid_t waited;
+        do {
+          waited = waitpid(static_cast<pid_t>(lr.pid), &status, 0);
+        } while (waited < 0 && errno == EINTR);
+        _exit(waited > 0 ? exit_code(status) : 1);
+      }
       _exit(0);
     }
     close(result_pipe[1]);
@@ -286,11 +307,21 @@ LaunchResult launch_game(const LaunchParams &params) {
     // raw_append() bypasses the logger mutex + callbacks: this process
     // was forked from a multithreaded Qt app, so taking the mutex here
     // could deadlock on a lock a vanished thread held at fork time.
+    int result = params.is_windows_exe ? 0 : 1;
     while (true) {
       int status;
       pid_t p = waitpid(-1, &status, 0);
-      if (p < 0 && errno == ECHILD)
-        break;
+      if (p < 0) {
+        if (errno == EINTR)
+          continue;
+        _exit(errno == ECHILD ? result : 1);
+      }
+      // Adopted descendants may outlive the command. Only its launcher
+      // supplies the result, and Proton wrappers retain their old behavior.
+      if (!params.is_windows_exe && p == game) {
+        result = exit_code(status);
+        game = -1;
+      }
       std::string line;
       if (WIFEXITED(status)) {
         line = "[INF] [supervisor] reaped child " + std::to_string(p) +
@@ -304,24 +335,28 @@ LaunchResult launch_game(const LaunchParams &params) {
       }
       Logger::instance().raw_append(line + "\n");
     }
-    _exit(0);
   }
 
   // ---- parent (the returned caller) ----
   close(result_pipe[1]);
   LaunchResultWire wire;
-  ssize_t n = read(result_pipe[0], &wire, sizeof(wire));
+  ssize_t n;
+  do {
+    n = read(result_pipe[0], &wire, sizeof(wire));
+  } while (n < 0 && errno == EINTR);
   close(result_pipe[0]);
 
+  if (n != sizeof(wire) || wire.pid <= 0) {
+    while (waitpid(supervisor, nullptr, 0) < 0 && errno == EINTR) {
+    }
+  }
   if (n != sizeof(wire)) {
-    waitpid(supervisor, nullptr, 0);
     return launch_failure("The launch process ended before reporting a result.");
   }
   // do_launch failed inside the child: the supervisor has nothing to supervise
   // and exits. Returning its PID as if the game started made the caller think a
   // launch had succeeded and then watch an already-dead process.
   if (wire.pid <= 0) {
-    waitpid(supervisor, nullptr, 0);
     wire.error[sizeof(wire.error) - 1] = '\0';
     LaunchResult failed;
     failed.error = wire.error[0] ? std::string(wire.error)
