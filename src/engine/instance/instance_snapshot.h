@@ -41,6 +41,7 @@ struct ExecutableEntry {
 struct DeployedFile {
   std::string target;
   std::string source;
+  std::string record;  // optional, compared only with local evidence
 };
 
 // Snapshot of one profile's state.
@@ -84,7 +85,7 @@ struct InstanceSnapshot {
   // Executables from instance.toml [[executables]].
   std::vector<ExecutableEntry> executables;
 
-  // Portable path pairs without machine-local deployment metadata.
+  // Deployment manifest. Imported records never grant ownership.
   std::vector<DeployedFile> deployed_files;
 
   // Capture all tracked state from an instance on disk. Throws on read,

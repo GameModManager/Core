@@ -396,12 +396,15 @@ InstanceSnapshot InstanceSnapshot::capture(const Instance &instance) {
     throw std::runtime_error("Cannot load " + inst.toml_path().string());
   snap.executables = parse_executables_from_toml(*tbl);
 
-  // Export paths only. Ownership metadata stays with the local deployment.
+  // Preserve the exact identity without granting imported records ownership.
   const auto ledger_path = info.root / kDeployLedgerFileName;
   read_file_text(ledger_path, Input::Optional);
   const auto ledger = DeployLedger::load(ledger_path);
+  if (!ledger.valid() || std::filesystem::exists(ledger_path.string() + ".pending"))
+    throw std::runtime_error("Cannot snapshot an incomplete deployment");
   for (const auto &[target, entry] : ledger.entries)
-    snap.deployed_files.push_back({target.string(), entry.source.string()});
+    snap.deployed_files.push_back({target.string(), entry.source.string(),
+                                   DeployLedger::record(entry)});
 
   return snap;
 }
@@ -418,14 +421,17 @@ bool InstanceSnapshot::apply(const Instance &instance) const {
   // snapshot omits deployment data.
   if (!deployed_files.empty()) {
     const auto ledger = DeployLedger::load(root / kDeployLedgerFileName);
-    std::unordered_map<std::string, std::string> local;
+    if (!ledger.valid() || std::filesystem::exists((root / kDeployLedgerFileName).string() + ".pending"))
+      return false;
+    std::unordered_map<std::string, const LedgerEntry *> local;
     for (const auto &[target, entry] : ledger.entries) {
       if (entry.kind != LedgerEntry::Kind::Unknown)
-        local.emplace(target.string(), entry.source.string());
+        local.emplace(target.string(), &entry);
     }
     const auto matches_local = [&](const DeployedFile &file) {
       auto it = local.find(file.target);
-      if (it == local.end() || it->second != file.source)
+      if (it == local.end() || it->second->source.string() != file.source ||
+          (!file.record.empty() && file.record != DeployLedger::record(*it->second)))
         return false;
       local.erase(it);  // Reject duplicate targets regardless of order.
       return true;
@@ -653,6 +659,8 @@ nlohmann::json InstanceSnapshot::to_json() const {
     nlohmann::json dj;
     dj["target"] = d.target;
     dj["source"] = d.source;
+    if (!d.record.empty())
+      dj["record"] = d.record;
     deployed_arr.push_back(std::move(dj));
   }
   j["deployed_files"] = std::move(deployed_arr);
@@ -782,6 +790,7 @@ InstanceSnapshot InstanceSnapshot::from_json(const nlohmann::json &j) try {
     DeployedFile d;
     dj.at("target").get_to(d.target);
     dj.at("source").get_to(d.source);
+    d.record = dj.value("record", "");
     if (d.target.empty() || d.source.empty())
       return {};
     snap.deployed_files.push_back(std::move(d));

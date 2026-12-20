@@ -165,6 +165,11 @@ struct DeployFailure {
 // Failures of the most recent deploy (any variant). Cleared by the next deploy.
 [[nodiscard]] std::vector<DeployFailure> last_deploy_failures();
 
+struct DeployConfig;
+// Before moving a mod to trash, reconcile just its active ledger targets.
+[[nodiscard]] bool reconcile_mod_removal(const DeployConfig &config,
+                                         const std::string &folder);
+
 [[nodiscard]] bool deploy_all_enabled_mods_parallel(
     const path &mods_dir, const path &staging_dir, const std::string &deploy_prefix,
     bool deploy_include_mod_id, const std::string &disable_mechanism,

@@ -286,6 +286,12 @@ enum class ExclusiveWriteResult { Written, Exists, Failed };
 [[nodiscard]] bool atomic_replace(const std::filesystem::path &from,
                                   const std::filesystem::path &to);
 
+#ifdef _WIN32
+[[nodiscard]] bool probe_file_symlink(const std::filesystem::path &directory);
+#else
+inline bool probe_file_symlink(const std::filesystem::path &) { return true; }
+#endif
+
 // Atomically rename a file or directory on the same filesystem. An existing
 // destination (even a dangling symlink) blocks the move. On failure, including
 // lack of native support, leave the source in place.

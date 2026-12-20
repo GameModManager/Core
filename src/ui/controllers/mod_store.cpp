@@ -1,6 +1,7 @@
 #include "ui/controllers/mod_store.h"
 
 #include "engine/events/event_bus.h"
+#include "engine/instance/instance_utils.h"
 #include "engine/log/logger.h"
 #include "engine/mod/meta/mod_meta.h"
 #include "engine/util/fs_utils.h"
@@ -78,6 +79,32 @@ ModStore::RemoveResult ModStore::remove(const QStringList &ids) {
       archive   = meta.get("General", "installationFile");
       if (archive.empty())
         archive = meta.get("General", "installationfile");
+    }
+
+    if (!it->is_separator && !w_->current_instance_root_.empty()) {
+      bool ready = !w_->launch_prep_pending_;
+      try {
+        const auto ledger = w_->current_instance_root_ / ".gmm_deploy_ledger";
+        if (ready && (std::filesystem::exists(std::filesystem::symlink_status(ledger)) ||
+                      std::filesystem::exists(std::filesystem::symlink_status(
+                          ledger.string() + ".pending")))) {
+          ready = w_->knowledge_ && engine::reconcile_mod_removal(
+              engine::deploy_config_for(w_->current_instance_root_, w_->current_game_dir_,
+                                        *w_->knowledge_, w_->current_game_id_),
+              id.toStdString());
+        }
+      } catch (const std::exception &error) {
+        engine::Logger::instance().error(error.what());
+        ready = false;
+      }
+      if (!ready) {
+        result.failed.append(
+            {id, QCoreApplication::translate(
+                     "ModStore", "Cannot safely update deployed files for \"%1\". "
+                                 "Finish deployment or check the deployment log.")
+                     .arg(it->name)});
+        continue;
+      }
     }
 
     // Disk first. The folder is mods_dir/<id> for every game; a separator may
