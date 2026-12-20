@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "cli/headless_launcher.h"
+#include "engine/deploy/launch/executable_kind.h"
 #include "engine/deploy/launch/launcher.h"
 #include "engine/instance/instance.h"
 #include "engine/instance/instance_utils.h"
@@ -564,14 +565,7 @@ int Application::run() {
     auto exec_path =
         (ce || canon_game.empty() ? inst.info().game_dir : canon_game) / exe_rel;
 
-    bool is_windows_exe = false;
-    auto ext            = exec_path.extension().string();
-    if (!ext.empty() && ext[0] == '.') {
-      auto lower = ext.substr(1);
-      for (auto &c : lower)
-        c = std::tolower(c);
-      is_windows_exe = (lower == "exe");
-    }
+    const bool is_windows_exe = engine::is_windows_executable(exec_path);
 
     // Look up steam_appid from plugin game knowledge
     uint32_t steam_appid = inst.info().steam_appid;

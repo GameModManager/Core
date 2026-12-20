@@ -1,4 +1,5 @@
 #include "ui/controllers/launch_controller.h"
+#include "engine/deploy/launch/executable_kind.h"
 #include "engine/deploy/launch/elevation.h"
 #include "engine/util/fs_utils.h"
 #include "platform/platform.h"
@@ -760,8 +761,7 @@ void LaunchController::launch_with_executable(
   req.knowledge           = w_->knowledge_ ? *w_->knowledge_ : engine::GameKnowledge();
   req.game_id             = w_->current_game_id_;
   req.steam_appid         = steam_appid;
-  req.is_windows_exe      = (exec_path.extension().string() == ".exe" ||
-                             exec_path.extension().string() == ".EXE");
+  req.is_windows_exe      = engine::is_windows_executable(exec_path);
   req.local_saves_enabled = Settings::instance().local_saves();
   req.platform            = w_->platform_;
 
@@ -2022,7 +2022,7 @@ InstanceOptionsParams LaunchController::instance_options_params() const {
                                 knowledge, w_->current_game_id_);
   const auto current_entry = w_->right_panel_->exec_controls()->current_entry();
   p.selected_executable_is_windows =
-      current_entry.path.endsWith(QStringLiteral(".exe"), Qt::CaseInsensitive);
+      engine::is_windows_executable(current_entry.path.toStdString());
   for (const auto &value : current_entry.environment)
     p.executable_environment.push_back(value.toStdString());
   p.valid = true;
