@@ -19,9 +19,8 @@ struct ConflictStats {
 
 // Unified conflict computation engine.
 //
-// Quick-token caching: each mod dir's mtime + file-count is stored alongside
-// its file list.  On subsequent runs, only mods whose token changed get
-// re-scanned.  The cache is persisted as JSON at the caller's chosen path.
+// Each cached scan fingerprints nested file paths before reusing a mod's
+// filtered, sorted file list. The cache is persisted as JSON.
 class ConflictEngine {
 public:
   ConflictEngine() = default;

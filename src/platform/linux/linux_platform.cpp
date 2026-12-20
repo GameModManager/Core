@@ -513,18 +513,23 @@ LinuxPlatform::prefix_user_dir(const std::filesystem::path &prefix) {
 
   // Proton prefixes store drive_c under a `pfx` subdirectory
   // (compatdata/<appid>/pfx/drive_c/users/<user>).
+  std::error_code ec;
   auto users_dir = prefix / "drive_c" / "users";
-  if (!std::filesystem::exists(users_dir)) {
+  if (!std::filesystem::exists(users_dir, ec)) {
+    if (ec)
+      return {};
     users_dir = prefix / "pfx" / "drive_c" / "users";
   }
-  if (!std::filesystem::exists(users_dir))
+  if (!std::filesystem::is_directory(users_dir, ec))
     return {};
 
   // Proton prefixes use "steamuser" by default. Prefer it when present,
   // otherwise pick the first non-system user directory.
   const std::filesystem::path steamuser = users_dir / "steamuser";
-  if (std::filesystem::is_directory(steamuser))
+  if (std::filesystem::is_directory(steamuser, ec))
     return steamuser;
+  if (ec && ec != std::errc::no_such_file_or_directory)
+    return {};
 
   static const std::vector<std::string> system_users = {
       "Public",
@@ -533,10 +538,11 @@ LinuxPlatform::prefix_user_dir(const std::filesystem::path &prefix) {
       "All Users",
   };
 
-  std::error_code ec;
   std::filesystem::path fallback;
-  for (const auto &entry : std::filesystem::directory_iterator(users_dir, ec)) {
-    if (!entry.is_directory())
+  for (std::filesystem::directory_iterator it(users_dir, ec), end;
+       !ec && it != end; it.increment(ec)) {
+    const auto &entry = *it;
+    if (!entry.is_directory(ec))
       continue;
     auto name = entry.path().filename().string();
     if (std::find(system_users.begin(), system_users.end(), name) != system_users.end())
@@ -546,6 +552,8 @@ LinuxPlatform::prefix_user_dir(const std::filesystem::path &prefix) {
     if (fallback.empty())
       fallback = entry.path();
   }
+  if (ec)
+    return {};
   return fallback;
 }
 
@@ -644,18 +652,11 @@ std::filesystem::path LinuxPlatform::steam_userdata_dir() const {
 
 // --- Wine discovery ---
 
+static std::filesystem::path find_in_path(const std::string &name);
+
 std::filesystem::path LinuxPlatform::find_wine() const {
-  auto *path = std::getenv("PATH");
-  if (path) {
-    std::istringstream ss(path);
-    std::string token;
-    while (std::getline(ss, token, ':')) {
-      auto wine_path = std::filesystem::path(token) / "wine";
-      if (std::filesystem::exists(wine_path)) {
-        return wine_path;
-      }
-    }
-  }
+  if (auto wine = find_in_path("wine"); !wine.empty())
+    return wine;
 
   std::vector<std::filesystem::path> candidates = {
       "/usr/bin/wine",
@@ -664,7 +665,8 @@ std::filesystem::path LinuxPlatform::find_wine() const {
   };
 
   for (const auto &c : candidates) {
-    if (std::filesystem::exists(c))
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(c, ec) && ::access(c.c_str(), X_OK) == 0)
       return c;
   }
   return {};
@@ -1713,10 +1715,18 @@ const char *dlerror_message() {
 }
 
 bool poll_process_exit(std::int64_t pid, int &status) {
-  if (pid <= 0)
-    return true;
-  const pid_t r = ::waitpid(static_cast<pid_t>(pid), &status, WNOHANG);
-  return r == static_cast<pid_t>(pid) || (r < 0 && errno == ECHILD);
+  pid_t r = -1;
+  if (pid > 0) {
+    do {
+      r = ::waitpid(static_cast<pid_t>(pid), &status, WNOHANG);
+    } while (r < 0 && errno == EINTR);
+  }
+  if (r < 0) {
+    if (pid > 0 && errno != ECHILD)
+      return false;
+    status = -1;
+  }
+  return r != 0;
 }
 
 void terminate_process(std::int64_t pid) {
