@@ -13,6 +13,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -210,7 +211,12 @@ namespace {
   std::string narrow(CFStringRef s) {
     if (!s)
       return {};
-    const CFIndex cap = CFStringGetMaximumSizeForEncoding(kCFStringEncodingUTF8, s) + 1;
+    const CFIndex max_bytes =
+        CFStringGetMaximumSizeForEncoding(CFStringGetLength(s), kCFStringEncodingUTF8);
+    if (max_bytes < 0 || max_bytes == std::numeric_limits<CFIndex>::max() ||
+        static_cast<std::size_t>(max_bytes) >= std::string{}.max_size())
+      return {};
+    const CFIndex cap = max_bytes + 1;
     std::string out(static_cast<std::size_t>(cap), '\0');
     const bool ok = CFStringGetCString(s, out.data(), cap, kCFStringEncodingUTF8);
     if (ok)
