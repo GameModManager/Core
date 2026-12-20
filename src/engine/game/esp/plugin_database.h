@@ -136,6 +136,12 @@ namespace PluginDb {
     bool load_profile(const std::filesystem::path &profiles_dir,
                       const std::string &profile_name, bool *repaired = nullptr);
 
+    // Check all files before mutating live state. Missing is valid on first run.
+    enum class ProfileLoad { Missing, Loaded, Error };
+    [[nodiscard]] ProfileLoad load_profile_checked(const std::filesystem::path &profiles_dir,
+                                                   const std::string &profile_name,
+                                                   bool *repaired = nullptr);
+
     // Persist the current state in MO2-compatible files.
     bool save_profile(const std::filesystem::path &profiles_dir,
                       const std::string &profile_name) const;

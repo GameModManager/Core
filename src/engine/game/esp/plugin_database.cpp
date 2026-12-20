@@ -10,6 +10,7 @@
 #include "engine/mod/meta/mod_meta.h"
 #include "engine/mod/meta/priority_store.h"
 #include "engine/profile/safe_write_file.h"
+#include "engine/profile/profile_creation.h"
 #include "platform/platform.h"
 
 #include <algorithm>
@@ -1028,15 +1029,62 @@ void Database::apply_locked_order() {
 
 bool Database::load_profile(const std::filesystem::path &profiles_dir,
                             const std::string &profile_name, bool *repaired) {
-  const auto dir = profiles_dir / profile_name;
-  bool applied   = false;
+  return load_profile_checked(profiles_dir, profile_name, repaired) == ProfileLoad::Loaded;
+}
+
+Database::ProfileLoad Database::load_profile_checked(
+    const std::filesystem::path &profiles_dir, const std::string &profile_name,
+    bool *repaired) {
   if (repaired)
     *repaired = false;
+  std::string error;
+  const auto dir = profile::resolve_profile_directory(profiles_dir, profile_name, &error, true);
+  if (dir.empty()) {
+    Logger::instance().error(error);
+    return ProfileLoad::Error;
+  }
+
+  // Read to EOF before applying any changes, including lock and order updates.
+  const auto read = [&](const char *name, std::istringstream &stream, bool &present) {
+    const auto path = dir / name;
+    std::error_code ec;
+    const auto status = std::filesystem::symlink_status(path, ec);
+    if (status.type() == std::filesystem::file_type::not_found &&
+        (!ec || ec == std::errc::no_such_file_or_directory))
+      return true;
+    if (!ec && std::filesystem::is_regular_file(path, ec)) {
+      std::ifstream input(path, std::ios::binary);
+      std::string bytes;
+      char buffer[8192];
+      while (input.read(buffer, sizeof(buffer)))
+        bytes.append(buffer, sizeof(buffer));
+      if (input.eof() && !input.bad()) {
+        bytes.append(buffer, static_cast<std::size_t>(input.gcount()));
+        stream.str(std::move(bytes));
+        present = true;
+        return true;
+      }
+    }
+    Logger::instance().error("Cannot read plugin state: " + path.string());
+    return false;
+  };
+  std::istringstream plugins, order_file, locks;
+  bool has_plugins = false, has_order = false, has_locks = false;
+  if (!read("plugins.txt", plugins, has_plugins) ||
+      !read("loadorder.txt", order_file, has_order) ||
+      !read("lockedorder.txt", locks, has_locks))
+    return ProfileLoad::Error;
+
+  locked_order_.clear();
+  for (auto &plugin : plugins_)
+    plugin.locked = false;
+  if (!has_plugins && !has_order && !has_locks)
+    return ProfileLoad::Missing;
 
   // Enable state: plugins.txt (* = enabled).
-  if (std::filesystem::is_regular_file(dir / "plugins.txt")) {
+  if (has_plugins) {
     std::vector<bool> touched(plugins_.size(), false);
-    std::ifstream in(dir / "plugins.txt");
+    auto &in = plugins;
     std::string line;
     while (std::getline(in, line)) {
       strip_cr(line);
@@ -1053,7 +1101,6 @@ bool Database::load_profile(const std::filesystem::path &profiles_dir,
     for (auto &p : plugins_)
       if (p.force_loaded)
         p.enabled = true;
-    applied = true;
 
     // Plugins discovered after the profile was saved (a freshly installed
     // mod) are not in plugins.txt, so the file leaves them at their
@@ -1088,8 +1135,8 @@ bool Database::load_profile(const std::filesystem::path &profiles_dir,
   }
 
   // Order: loadorder.txt, first line = first loaded.
-  if (std::filesystem::is_regular_file(dir / "loadorder.txt")) {
-    std::ifstream in(dir / "loadorder.txt");
+  if (has_order) {
+    auto &in = order_file;
     std::vector<std::string> order;
     std::string line;
     while (std::getline(in, line)) {
@@ -1115,14 +1162,13 @@ bool Database::load_profile(const std::filesystem::path &profiles_dir,
       rebuild_index();
       for (size_t i = 0; i < plugins_.size(); ++i)
         plugins_[i].priority = static_cast<int>(i);
-      applied = true;
     }
   }
 
   // Locked plugins: "Name|priority" lines; a locked plugin is re-pinned at
   // its recorded priority regardless of what plugins.txt/loadorder.txt say.
-  if (std::filesystem::is_regular_file(dir / "lockedorder.txt")) {
-    std::ifstream in(dir / "lockedorder.txt");
+  if (has_locks) {
+    auto &in = locks;
     std::string line;
     bool read_lock = false;
     while (std::getline(in, line)) {
@@ -1153,7 +1199,6 @@ bool Database::load_profile(const std::filesystem::path &profiles_dir,
         continue;  // never lock core
       plugins_[it->second].locked = true;
       locked_order_[name]         = prio;
-      applied                     = true;
     }
     if (read_lock)
       apply_locked_order();
@@ -1163,15 +1208,17 @@ bool Database::load_profile(const std::filesystem::path &profiles_dir,
   // to park a core plugin below user ones - heal the band if it tried.
   if (repaired && reassert_band())
     *repaired = true;
-  return applied;
+  return ProfileLoad::Loaded;
 }
 
 bool Database::save_profile(const std::filesystem::path &profiles_dir,
                             const std::string &profile_name) const {
-  const auto dir = profiles_dir / profile_name;
+  const auto dir = profile::resolve_profile_directory(profiles_dir, profile_name, nullptr, true);
+  if (dir.empty())
+    return false;
   std::error_code ec;
   std::filesystem::create_directories(dir, ec);
-  if (ec)
+  if (ec || !profile::profile_state_readable(dir))
     return false;
   bool ok = true;
   ok &= write_game_plugins_txt(dir / "plugins.txt");
@@ -1260,10 +1307,17 @@ bool Database::write_plugins_txt_for_launch(
   const auto profiles_dir = inst.path_for(InstanceKind::Profiles);
   const std::string active_profile =
       profile_name.empty() ? kDefaultProfile : profile_name;
-  if (!db.load_profile(profiles_dir, active_profile)) {
+  const auto dir = profile::resolve_profile_directory(profiles_dir, active_profile, nullptr, true);
+  if (dir.empty())
+    return false;
+  const auto loaded = db.load_profile_checked(profiles_dir, active_profile);
+  if (loaded == ProfileLoad::Error)
+    return false;
+  if (loaded == ProfileLoad::Missing) {
     // First run: no persisted state - enable everything so installed mods load.
     db.set_all_enabled();
-    db.save_profile(profiles_dir, active_profile);
+    if (!db.save_profile(profiles_dir, active_profile))
+      return false;
   }
   db.set_missing_masters();
   db.generate_mod_indexes();
@@ -1271,7 +1325,8 @@ bool Database::write_plugins_txt_for_launch(
   std::error_code ec;
   std::filesystem::create_directories(target.parent_path(), ec);
   const bool ok = db.write_game_plugins_txt(target);
-  db.write_load_order_txt(profiles_dir / active_profile / "loadorder.txt");
+  if (!db.write_load_order_txt(dir / "loadorder.txt"))
+    return false;
   if (ok) {
     Logger::instance().debug("Plugin::Database: wrote " +
                              std::to_string(db.plugins().size()) + " plugins to " +
