@@ -965,6 +965,8 @@ void ModListController::switch_profile(const QString &profile) {
   // it to the game INI is a deploy concern outside this ticket.
   callbacks.set_archive_invalidation = {};
 
+  // Invalidate before the switcher can replace the live plugin order.
+  ++plugin_generation_;
   auto result = engine::profile::switch_profile(profiles_dir, profile.toStdString(),
                                                 w_->active_profile_.get(), state,
                                                 &w_->plugins_db_, callbacks);
@@ -3655,6 +3657,7 @@ void ModListController::refresh_conflicts_tab() {
 void ModListController::refresh_plugins_tab(bool write_back) {
   if (w_->loading_)
     return;
+  ++plugin_generation_;
   if (!w_->knowledge_ || w_->current_game_id_.empty() ||
       w_->current_game_dir_.empty()) {
     w_->plugins_tab_widget_ = nullptr;
@@ -3845,8 +3848,8 @@ void ModListController::refresh_archives_tab() {
 }
 
 void ModListController::run_loot_sort() {
-  if (w_->loading_ || w_->current_game_id_.empty() || w_->current_game_dir_.empty() ||
-      !w_->knowledge_)
+  if (pending_loot_ || w_->loading_ || w_->current_game_id_.empty() ||
+      w_->current_game_dir_.empty() || !w_->knowledge_)
     return;
 
   const std::string loot_game_id =
@@ -3896,6 +3899,10 @@ void ModListController::run_loot_sort() {
     }
   }
 
+  pending_loot_ = LootContext{w_->current_instance_root_, request.game_dir,
+                              w_->profiles_dir_path(), request.game_id,
+                              w_->current_profile_name_, w_->plugin_db_generation_,
+                              plugin_generation_};
   if (!w_->loot_sort_thread_) {
     w_->loot_sort_thread_ = new ui::LootSortThread(w_);
     connect(w_->loot_sort_thread_->worker(), &ui::LootSortWorker::progress, this,
@@ -3922,13 +3929,6 @@ void ModListController::run_loot_sort() {
   // MO2's lockGUI gate over ProcessRunner (processrunner.cpp:873-880). Taken
   // here, after every refusal above, so no early return can strand it, and
   // released in on_loot_finished - the single point all exit paths reach.
-  //
-  // While it is engaged the sort cannot be started again: LootReportDialog is
-  // modeless (shown with show(), not exec()), so without this a second click
-  // queued a second sort behind the first (Workspace-y24o). LootSortThread
-  // delivers requests through a QueuedConnection, so the two would not have
-  // raced in memory - they would have run back to back, and on_loot_finished
-  // would have applied and saved the load order twice.
   loot_locked_ = w_->lock_ui(LockReason::LockUI);
   w_->loot_sort_thread_->start(std::move(request));
 }
@@ -3966,6 +3966,8 @@ void ModListController::on_loot_progress(int stage, const QString &) {
 }
 
 void ModListController::on_loot_finished(engine::Sorter::Loot::Result result) {
+  if (!pending_loot_)
+    return;
   // The run is over on every path below, failure included, so the bar comes
   // down here rather than at each exit. The message that replaces it is set
   // by whichever branch is taken.
@@ -3979,6 +3981,21 @@ void ModListController::on_loot_finished(engine::Sorter::Loot::Result result) {
   if (loot_locked_) {
     loot_locked_ = false;
     w_->unlock_ui();
+  }
+  const auto context = std::move(*pending_loot_);
+  pending_loot_.reset();
+  if (w_->loading_ || context.instance_root != w_->current_instance_root_ ||
+      context.game_dir != w_->current_game_dir_ || context.game_id != w_->current_game_id_ ||
+      context.profiles_dir != w_->profiles_dir_path() ||
+      context.profile != w_->current_profile_name_ ||
+      context.preload_generation != w_->plugin_db_generation_ ||
+      context.plugin_generation != plugin_generation_) {
+    const auto reason = tr("LOOT result discarded because the game, profile, or plugins changed.");
+    if (w_->status_bar_)
+      w_->status_bar_->set_status(reason);
+    if (loot_dialog_)
+      loot_dialog_->show_error(reason);
+    return;
   }
   if (!result.ok) {
     engine::Logger::instance().warn("LOOT sort failed: " + result.error);
@@ -3999,7 +4016,7 @@ void ModListController::on_loot_finished(engine::Sorter::Loot::Result result) {
       loot_dialog_->show_error(reason);
     return;
   }
-  w_->plugins_db_.save_profile(w_->profiles_dir_path(), w_->current_profile_name_);
+  w_->plugins_db_.save_profile(context.profiles_dir, context.profile);
   // Per-plugin LOOT findings (MO2 LootDialog::showReport -> addLootReport
   // parity, lootdialog.cpp:287-295): replace the previous run's reports so
   // tooltips and emblems reflect this sort.
@@ -4040,6 +4057,7 @@ void ModListController::on_plugin_toggle(const std::string &name, bool enabled) 
       QMessageBox::warning(w_, tr("Plugins"), QString::fromStdString(err));
     return;
   }
+  ++plugin_generation_;
   w_->plugins_db_.save_profile(w_->profiles_dir_path(), w_->current_profile_name_);
   auto *pt = w_->right_panel_->plugins_tab();
   if (pt)
