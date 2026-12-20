@@ -10,6 +10,8 @@
 
 namespace engine {
 
+void refresh_appimage_handlers();
+
 // Only for the child between fork and exec. Compute the fallback limit
 // before fork for older kernels without close_range.
 void close_child_descriptors(unsigned first, long limit) noexcept;
@@ -38,6 +40,13 @@ public:
   game_documents_dir(uint32_t steam_appid) const override;
   [[nodiscard]] std::filesystem::path
   game_local_appdata_dir(uint32_t steam_appid) const override;
+  [[nodiscard]] std::optional<std::filesystem::path>
+  launch_proton_prefix(uint32_t steam_appid,
+                       const std::vector<std::string> &environment) const override;
+  [[nodiscard]] std::filesystem::path
+  local_appdata_for_prefix(const std::filesystem::path &prefix) const override;
+  [[nodiscard]] std::filesystem::path
+  documents_for_prefix(const std::filesystem::path &prefix) const override;
   [[nodiscard]] std::filesystem::path native_documents_dir() const override;
   [[nodiscard]] std::filesystem::path native_appdata_dir() const override;
   [[nodiscard]] std::filesystem::path native_localappdata_dir() const override;
@@ -94,16 +103,6 @@ private:
   static std::filesystem::path resolve_env_dir(const char *env_var,
                                                const std::filesystem::path &fallback);
 
-  // VDF parsing helpers (Steam config files)
-  static std::string vdf_value_for_key(const std::string &line, const std::string &key);
-  // Per-game Proton tool override from Steam's config.vdf ("proton_experimental", ...)
-  std::string read_steam_compat_tool(uint32_t steam_appid) const;
-  // Map a tool name to its install directory via compatibilitytool.vdf
-  std::filesystem::path resolve_tool_dir(const std::string &tool_name) const;
-  // Every Proton runner Steam manages: dirs under steamapps/common with a
-  // `proton` script, plus compatibility tool entries (GE-Proton etc.).
-  // `binary` is only non-empty when a `proton` script actually exists.
-  std::vector<ProtonVersionInfo> scan_proton_runners() const;
   // Windows user profile dir inside a Proton prefix ("drive_c/users/<user>"),
   // resolved by scanning drive_c/users/ (preferring "steamuser"). Empty when
   // the prefix is empty or has no user dir.

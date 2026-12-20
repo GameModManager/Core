@@ -24,14 +24,10 @@ enum class InstanceKind {
 
 // Resolve a configured instance path against the instance root `base`.
 //
-// Substitutes $BASE_DIRECTORY and MO2's %BASE_DIR% with `base`, expands a
-// leading ~ to the home directory and any $NAME / %NAME% environment
-// variable, then anchors a relative result at `base` and normalises the
-// result. Substitution is a single pass - a substituted value is never
-// re-scanned. A variable that is not set is left literal rather than
-// replaced with nothing, so a typo stays visible instead of silently
-// pointing at the root. No containment check is applied: the resolved
-// directory may lie outside the instance.
+// Expand $BASE_DIRECTORY, ${BASE_DIRECTORY}, %BASE_DIR%, leading ~ and
+// $NAME / ${NAME} / %NAME% environment variables in a single pass. Relative
+// paths start at base. Parent traversal respects symlinks and may leave base.
+// Unavailable substitutions remain literal for inspection.
 [[nodiscard]] std::filesystem::path
 expand_instance_path(const std::filesystem::path &path,
                      const std::filesystem::path &base);
@@ -64,6 +60,9 @@ public:
     std::filesystem::path game_mods_dir;
     uint32_t steam_appid = 0;
     bool portable        = true;
+    // Construction default for reloads, never persisted. Keep beside portable
+    // in the alignment gap before the first path.
+    bool portable_default = true;
     // Per-folder overrides for the instance's working directories. Empty
     // means "use the default": <root>/mods, <root>/downloads, ... (MO2's
     // base_directory-relative defaults). Persisted to instance.toml only
@@ -139,7 +138,17 @@ public:
 
   [[nodiscard]] Info &info() { return info_; }
   [[nodiscard]] const Info &info() const { return info_; }
+  // For inspection, unresolved substitutions remain visible. Use resolved_paths()
+  // before performing filesystem operations on configured directories.
+  struct Paths {
+    std::filesystem::path mods, downloads, cache, profiles, overwrite;
+  };
+  [[nodiscard]] std::optional<Paths> resolved_paths() const;
   [[nodiscard]] std::filesystem::path path_for(InstanceKind kind) const;
+
+  // Durable, instance-private launch output. Never use a shared/purgeable cache.
+  [[nodiscard]] std::filesystem::path
+  output_sessions_dir(const std::filesystem::path &game_dir) const;
   [[nodiscard]] std::filesystem::path toml_path() const;
 
   // Set/clear a per-folder override (empty clears -> default under root).
@@ -151,6 +160,13 @@ public:
   // `executables`, so a full rewrite would clobber them). Removes the key
   // when `value` is empty. Returns false on parse or I/O failure.
   bool write_key(const std::string &key, const std::string &value) const;
+  // Mutable callers installing this snapshot after a runner edit need the
+  // committed value (including a return to automatic selection).
+  bool write_key(const std::string &key, const std::string &value);
+
+  // Switching requires an existing, readable instance.
+  [[nodiscard]] bool save_active_profile(const std::string &name) const;
+  [[nodiscard]] bool save_toolbar_shortcuts(const std::vector<std::string> &paths) const;
 
   bool create_directories() const;
   bool write_toml() const;
@@ -162,7 +178,9 @@ public:
   // are trimmed so ".", ".." and "..." degrade to "".
   // "The Binding of Isaac: Rebirth" → "The Binding of Isaac Rebirth"
   // "My Skyrim Setup"               → "My Skyrim Setup"
-  // Returns "" for degenerate input; callers pick a fallback
+  // Device names are prefixed with "_". Returns "" for degenerate or
+  // oversized input (more than 255 bytes after conversion).
+  // For empty results, callers pick a fallback
   // (unique_instance_name does).
   static std::string to_instance_name(const std::string &display_name);
 
@@ -176,6 +194,7 @@ public:
   Instance() = default;
 
 private:
+  std::filesystem::path resolve_path(InstanceKind kind, bool strict) const;
   Info info_;
 };
 

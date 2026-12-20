@@ -10,7 +10,9 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMessageBox>
+#include <QProgressDialog>
 #include <QPushButton>
+#include <QThread>
 #include <QStyle>
 #include <QVBoxLayout>
 
@@ -27,6 +29,8 @@
 #include "ui/widgets/task_dialog.h"
 
 #include <algorithm>
+#include <memory>
+#include <utility>
 #include <unordered_set>
 #include <filesystem>
 
@@ -214,6 +218,13 @@ void InstanceSwitcherContentWidget::set_active_instance(
     const std::filesystem::path &root) {
   active_root_ = root;
   refresh_list();
+}
+
+void InstanceSwitcherContentWidget::set_active_instance_provider(
+    std::function<std::filesystem::path()> provider) {
+  active_instance_provider_ = std::move(provider);
+  if (active_instance_provider_)
+    set_active_instance(active_instance_provider_());
 }
 
 void InstanceSwitcherContentWidget::set_filter_text(const QString &text) {
@@ -490,28 +501,37 @@ void InstanceSwitcherContentWidget::delete_selected() {
   QString name = selected_instance();
   if (name.isEmpty())
     return;
-  // active guard
-  if (!active_root_.empty()) {
-    for (auto &e : entries_) {
-      if (e.name == name.toStdString() && e.root == active_root_) {
-        QMessageBox::information(this, tr("Delete instance"),
-                                 tr("The active instance cannot be deleted."));
-        return;
-      }
-    }
-  }
-  // also guard by root equality
-  for (auto &e : entries_) {
-    if (e.name == name.toStdString() && !active_root_.empty() &&
-        e.root == active_root_) {
+  const auto folder = name.toStdString();
+  const auto entry = std::find_if(entries_.begin(), entries_.end(),
+                                  [&folder](const auto &e) { return e.name == folder; });
+  if (entry == entries_.end())
+    return;
+
+  // The engine resolves by folder name across all registered roots. Verify
+  // it still points at the selected row, even after the dialog's event loop.
+  const auto can_delete = [this, &folder, root = entry->root]() {
+    const auto active = active_instance_provider_ ? active_instance_provider_()
+                                                  : active_root_;
+    std::error_code ec;
+    if (!active.empty() &&
+        (root == active || std::filesystem::equivalent(root, active, ec))) {
       QMessageBox::information(this, tr("Delete instance"),
                                tr("The active instance cannot be deleted."));
-      return;
+      return false;
     }
-  }
+    if (ec || !std::filesystem::equivalent(
+                  root, engine::resolve_instance_path(folder), ec)) {
+      QMessageBox::warning(this, tr("Delete instance"),
+                           tr("Could not verify the instance folder."));
+      return false;
+    }
+    return true;
+  };
+  if (!can_delete())
+    return;
 
   // external paths
-  auto ext = engine::instance_external_paths(name.toStdString());
+  auto ext = engine::instance_external_paths(folder);
 
   // TaskDialog
   ui::TaskDialog dlg(this, tr("Deleting instance"));
@@ -537,7 +557,7 @@ void InstanceSwitcherContentWidget::delete_selected() {
   dlg.add_button({"Cancel", "", QMessageBox::Cancel});
 
   auto reply = dlg.exec();
-  if (reply == QMessageBox::Cancel)
+  if ((reply != QMessageBox::Yes && reply != QMessageBox::No) || !can_delete())
     return;
 
   bool permanent = (reply == QMessageBox::No);
@@ -549,7 +569,7 @@ void InstanceSwitcherContentWidget::delete_selected() {
     }
   }
 
-  if (!engine::delete_instance(name.toStdString(), permanent)) {
+  if (!engine::delete_instance(folder, permanent)) {
     QMessageBox::warning(this, tr("Delete instance"),
                          tr("Failed to delete instance %1.").arg(name));
     return;
@@ -602,23 +622,54 @@ void InstanceSwitcherContentWidget::duplicate_selected() {
   if (new_name.isEmpty())
     return;
 
-  // warn about external overrides not cloned
-  auto ext = engine::instance_external_paths(name.toStdString());
-  if (!ext.empty()) {
-    QMessageBox::information(
-        this, tr("Duplicate instance"),
-        tr("External override folders are not cloned; the new instance will use "
-           "default paths under its own root."));
-  }
-
-  auto inst = engine::clone_instance(name.toStdString(), new_name.toStdString());
-  if (inst.info().game_id.empty() && inst.info().root.empty()) {
-    QMessageBox::warning(this, tr("Duplicate instance"),
-                         tr("Failed to duplicate instance %1.").arg(name));
+  QString details = tr("The copy keeps the pack ID and revision. It uses the same "
+                       "game installation and deployment target. Symbolic links "
+                       "may still point to shared files. The copy uses the default "
+                       "Plugins.txt location.");
+  if (!engine::instance_external_paths(name.toStdString()).empty())
+    details += tr("\n\nExternal override folders are not copied. The new instance "
+                  "uses default folders under its own root.");
+  if (QMessageBox::question(this, tr("Duplicate instance"),
+                            details + tr("\n\nCreate the copy?")) != QMessageBox::Yes)
     return;
-  }
-  refresh_list();
-  emit instances_changed();
+
+  auto *progress = new QProgressDialog(tr("Duplicating %1…").arg(name),
+                                       tr("Cancel"), 0, 0, this);
+  progress->setWindowTitle(tr("Duplicate instance"));
+  progress->setWindowModality(Qt::ApplicationModal);
+  progress->setMinimumDuration(0);
+  struct CloneResult {
+    std::string error;
+    bool created = false;
+  };
+  auto result = std::make_shared<CloneResult>();
+  auto *worker = QThread::create([source = name.toStdString(),
+                                  target = new_name.toStdString(), result] {
+    const auto cancelled = [] {
+      return QThread::currentThread()->isInterruptionRequested();
+    };
+    auto inst = engine::clone_instance(source, target, cancelled, &result->error);
+    result->created = !inst.info().root.empty();
+  });
+  connect(progress, &QProgressDialog::canceled, worker, &QThread::requestInterruption);
+  connect(this, &QObject::destroyed, worker, &QThread::requestInterruption);
+  connect(worker, &QThread::finished, this, [this, progress, result, name] {
+    progress->hide();
+    progress->deleteLater();
+    if (!result->error.empty()) {
+      QMessageBox::warning(this, tr("Duplicate instance"),
+                           tr("Failed to duplicate instance %1.\n%2")
+                               .arg(name, QString::fromStdString(result->error)));
+      return;
+    }
+    if (result->created) {
+      refresh_list();
+      emit instances_changed();
+    }
+  });
+  connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+  worker->start();
+  progress->show();
 }
 
 void InstanceSwitcherContentWidget::open_folder_selected() {

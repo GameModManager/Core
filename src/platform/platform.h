@@ -1,10 +1,14 @@
 #pragma once
 
+#include <chrono>
+#include <cstdio>
 #include <cstdint>
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
+#include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <system_error>
@@ -14,7 +18,6 @@
 #include <windows.h>
 #elif defined(GMM_POSIX_OUTPUT_IMPLEMENTATION)
 #include <cerrno>
-#include <cstdio>
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -71,8 +74,8 @@ public:
   // On Linux this searches Steam tools for Proton installations.
   [[nodiscard]] virtual std::filesystem::path find_proton() const { return {}; }
 
-  // Per-game Proton runner selection, respecting Steam's per-game compat
-  // tool override. Falls back to the latest Proton when no override exists.
+  // Steam per-game mapping, then global mapping (ID zero), then automatic
+  // runner preference. Passing zero skips per-game lookup.
   [[nodiscard]] virtual std::filesystem::path
   find_proton_for_game([[maybe_unused]] uint32_t steam_appid) const {
     return find_proton();
@@ -98,6 +101,23 @@ public:
   // applicable (no Steam, or the platform has no Proton).
   [[nodiscard]] virtual std::filesystem::path
   resolve_proton_prefix([[maybe_unused]] uint32_t steam_appid) const {
+    return {};
+  }
+
+  // nullopt means native lookup. An engaged but empty path means Proton
+  // was selected without a usable prefix and must not fall back.
+  [[nodiscard]] virtual std::optional<std::filesystem::path>
+  launch_proton_prefix(uint32_t, const std::vector<std::string> &) const {
+    return std::nullopt;
+  }
+
+  [[nodiscard]] virtual std::filesystem::path
+  local_appdata_for_prefix(const std::filesystem::path &) const {
+    return {};
+  }
+
+  [[nodiscard]] virtual std::filesystem::path
+  documents_for_prefix(const std::filesystem::path &) const {
     return {};
   }
 
@@ -188,8 +208,8 @@ public:
   // HKCU\Software\Classes registry, LaunchServices), so the UI goes through
   // these and never through a concrete adaptor.
 
-  // Point `protocol` at the manager binary `exe_path`. False when the OS
-  // refused the registration.
+  // Point `protocol` at the manager binary `exe_path`. False on incomplete
+  // registration, even if another association path made it effective.
   [[nodiscard]] virtual bool
   register_protocol_handler(ProtocolHandler protocol,
                             const std::filesystem::path &exe_path) const = 0;
@@ -243,7 +263,13 @@ public:
 // "linux", "windows" or "macos".
 [[nodiscard]] std::string platform_id();
 
-// Steam install root, validated by steamapps/libraryfolders.vdf. Empty when
+[[nodiscard]] std::unique_ptr<Platform> make_platform();
+[[nodiscard]] std::filesystem::path epic_manifest_dir();
+[[nodiscard]] std::filesystem::path gog_install(const std::string &id);
+[[nodiscard]] std::vector<std::filesystem::path> executable_fallback_roots();
+[[nodiscard]] bool supports_fakeroot();
+
+// Steam install root with a library index or a verified steamapps/common. Empty when
 // Steam is not installed.
 [[nodiscard]] std::filesystem::path find_steam_root();
 
@@ -258,6 +284,15 @@ public:
 // pointer here, so these forward to the virtuals above exactly like
 // find_steam_root() does - same forwarding, same "one implementation per OS"
 // guarantee. They exist so the UI never names LinuxPlatform/WindowsPlatform.
+// Secondary schemes can accompany explicit association, be repaired only
+// when unclaimed or ours, or be left alone during a startup prompt.
+struct DownloadHandlerPolicy {
+  void (*refresh_owned)() = nullptr;
+  bool (*needs_secondary_repair)(ProtocolHandler) = nullptr;
+  bool include_secondary_at_startup = true;
+};
+[[nodiscard]] DownloadHandlerPolicy download_handler_policy();
+
 [[nodiscard]] bool register_protocol_handler(ProtocolHandler protocol,
                                              const std::filesystem::path &exe_path);
 [[nodiscard]] bool unregister_protocol_handler(ProtocolHandler protocol);
@@ -285,6 +320,25 @@ enum class ExclusiveWriteResult { Written, Exists, Failed };
     const std::filesystem::path &path, const std::string &content,
     std::filesystem::perms access);
 
+// Same exclusive creation and completion guarantees, with owner-only access
+// from creation, including a protected DACL on Windows.
+[[nodiscard]] ExclusiveWriteResult write_private_file(
+    const std::filesystem::path &path, const std::string &content);
+
+struct IpcPaths {
+  std::filesystem::path directory;
+  std::filesystem::path url;
+  std::filesystem::path focus;
+};
+
+[[nodiscard]] IpcPaths resolve_ipc_paths(const std::filesystem::path &runtime,
+                                         const std::filesystem::path &home,
+                                         const std::filesystem::path &local_data,
+                                         const std::string &profile_id);
+
+enum class IpcListenAction { Listen, ProbeAndReclaim, ProbeAndRestrict, Reject };
+[[nodiscard]] IpcListenAction ipc_listen_action(const std::filesystem::path &path);
+
 // Sync the containing directory after atomic_replace. Windows requests
 // write-through during the move itself.
 [[nodiscard]] bool sync_replacement_directory(const std::filesystem::path &directory);
@@ -292,6 +346,65 @@ enum class ExclusiveWriteResult { Written, Exists, Failed };
 // Atomically rename `from` over `to`. Readers see the whole old or new file.
 [[nodiscard]] bool atomic_replace(const std::filesystem::path &from,
                                   const std::filesystem::path &to);
+
+// Keep a real directory open so its identity cannot be recycled during a
+// confirmation dialog. An empty predicate means the directory was unsafe.
+using DirectoryMatch = std::function<bool(const std::filesystem::path &)>;
+[[nodiscard]] DirectoryMatch pin_directory(const std::filesystem::path &path);
+
+// Exclusively create a staging directory with owner-only access from creation.
+[[nodiscard]] bool create_private_directory(const std::filesystem::path &path);
+
+// Native paths and large-file offsets for archive readers and writers.
+// The caller owns the returned stream and closes it with std::fclose.
+[[nodiscard]] std::FILE *open_archive_input(const std::filesystem::path &path);
+[[nodiscard]] std::FILE *create_archive_output(const std::filesystem::path &path);
+[[nodiscard]] int64_t seek_archive_input(std::FILE *file, int64_t offset, int origin);
+
+// Keep libarchive out of the platform library. Its native narrow names
+// are filesystem bytes on Unix, but on Windows we need the UTF-8 accessor.
+template <typename Reader>
+constexpr Reader archive_name_reader([[maybe_unused]] Reader native,
+                                     [[maybe_unused]] Reader utf8) {
+#ifdef _WIN32
+  return utf8;
+#else
+  return native;
+#endif
+}
+
+inline void apply_archive_metadata(
+    const std::filesystem::path &path, bool executable,
+    std::optional<std::chrono::sys_time<std::chrono::nanoseconds>> mtime) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+#ifndef _WIN32
+  // Keep the process umask. Only restore owner execute, never special bits.
+  if (executable)
+    fs::permissions(path, fs::perms::owner_exec, fs::perm_options::add, ec);
+#else
+  (void)executable;
+#endif
+  if (mtime && *mtime >= std::chrono::sys_days{std::chrono::year{1902}/1/1}) {
+#ifdef _MSC_VER
+    const auto time = std::chrono::clock_cast<fs::file_time_type::clock>(
+        std::chrono::time_point_cast<fs::file_time_type::duration>(*mtime));
+#else
+    const auto time = fs::file_time_type::clock::from_sys(*mtime);
+#endif
+    fs::last_write_time(
+        path, std::chrono::time_point_cast<fs::file_time_type::duration>(time), ec);
+  }
+}
+
+// Maximum filename length in native path units, or zero when unknown.
+[[nodiscard]] std::size_t filename_limit(const std::filesystem::path &directory);
+
+#ifdef _WIN32
+[[nodiscard]] bool probe_file_symlink(const std::filesystem::path &directory);
+#else
+inline bool probe_file_symlink(const std::filesystem::path &) { return true; }
+#endif
 
 // Atomically rename a file or directory on the same filesystem. An existing
 // destination (even a dangling symlink) blocks the move. On failure, including
@@ -306,11 +419,21 @@ enum class ExclusiveWriteResult { Written, Exists, Failed };
 [[nodiscard]] bool create_truncated_file(const std::filesystem::path &path,
                                          std::error_code &ec);
 
-// Move `path` to the OS trash, so it stays recoverable: the Recycle Bin via
-// SHFileOperationW on Windows, the freedesktop.org Trash spec on Linux, and the
-// volume-local .Trashes/<uid> (falling back to ~/.Trash) on macOS. False when
-// the OS refused, in which case nothing was removed.
+// Move the entry to the OS trash. A failed cross-device cleanup may
+// leave an incomplete source alongside a complete, restorable trash entry.
 [[nodiscard]] bool move_to_recycle_bin(const std::filesystem::path &path);
+
+// On failure, report the parked original or published copy when available.
+#ifdef __linux__
+[[nodiscard]] bool recycle_with_recovery(const std::filesystem::path &path,
+                                         std::filesystem::path &recovery);
+#else
+[[nodiscard]] inline bool recycle_with_recovery(const std::filesystem::path &path,
+                                                std::filesystem::path &recovery) {
+  recovery.clear();
+  return move_to_recycle_bin(path);
+}
+#endif
 
 // Open `path` with the OS default handler for its file type: xdg-open on
 // Linux, `open` (LaunchServices) on macOS, ShellExecuteW "open" on Windows.
@@ -320,6 +443,10 @@ enum class ExclusiveWriteResult { Written, Exists, Failed };
 // could not be started); the handler's own report (no association, ...) is
 // the OS's to give, not ours to pre-empt.
 [[nodiscard]] bool open_with_default_handler(const std::filesystem::path &path);
+
+// Prefix helpers require host Wine support and an absolute executable from PATH.
+[[nodiscard]] bool supports_wine_tools();
+[[nodiscard]] std::filesystem::path find_wine_helper(const std::string &name);
 
 // True when `path` exists and the current user may execute it.
 [[nodiscard]] bool path_is_executable(const std::filesystem::path &path);
@@ -694,12 +821,50 @@ spawn_detached_process(const std::filesystem::path &executable,
                        const std::filesystem::path &work_dir, bool shell_fallback,
                        const std::filesystem::path &stderr_log_path = {});
 
+// Scope handle retention to a synchronous game launch on the calling thread.
+// Ordinary detached launches still release their handles immediately.
+class GameProcessCapture {
+public:
+#ifdef _WIN32
+  GameProcessCapture();
+  ~GameProcessCapture();
+  GameProcessCapture(const GameProcessCapture &) = delete;
+  GameProcessCapture &operator=(const GameProcessCapture &) = delete;
+  std::shared_ptr<void> take(std::int64_t pid);
+
+private:
+  std::shared_ptr<void> process_;
+  std::shared_ptr<void> *previous_;
+#else
+  // POSIX waitpid retains the result until the parent collects it.
+  std::shared_ptr<void> take(std::int64_t) const { return {}; }
+#endif
+};
+
 // Non-blocking reap check for a detached child: true once it has exited and
 // been reaped, with its wait status in `status`. On POSIX an invalid PID or
 // ECHILD ends polling with status -1. Terminate asks a child to stop.
 // Both live here so callers outside src/platform/ carry no OS headers.
 [[nodiscard]] bool poll_process_exit(std::int64_t pid, int &status);
 void terminate_process(std::int64_t pid);
+[[nodiscard]] int wait_process_exit(std::int64_t pid);
+// Decode a native wait status. The session log includes signal exits as
+// 128 + signal, while the CLI treats abnormal termination as a launch error.
+[[nodiscard]] int process_exit_code(int status, bool include_signal = true);
+[[nodiscard]] bool process_alive(std::int64_t pid);
+[[nodiscard]] std::error_code terminate_process_group(std::int64_t pgid, bool force);
+
+struct ProcessInfo {
+  std::int64_t pid;
+  std::int64_t ppid;
+  std::string name;
+  char state;
+};
+
+// An engaged filter restricts the snapshot to the supplied process IDs.
+[[nodiscard]] std::vector<ProcessInfo>
+process_snapshot(const std::optional<std::vector<std::int64_t>> &members);
+
 struct GameProcessInfo {
   std::int64_t pid, ppid;
   std::string name;
@@ -836,6 +1001,18 @@ void unload_shared_library(void *handle) noexcept;
 // than a silent wrong answer.
 [[nodiscard]] std::filesystem::path recorded_install_location();
 
+// Shared by instance storage and the Workshop cache, including headless startup.
+// Keeps existing installations in place without migrating files.
+[[nodiscard]] std::filesystem::path application_data_dir();
+
+// Available during GUI construction, before MainWindow receives its Platform.
+[[nodiscard]] std::filesystem::path configured_data_dir();
+
+inline std::string workshop_cache_path() {
+  const auto path = (configured_data_dir() / "workshop_cache.db").u8string();
+  return {path.begin(), path.end()};
+}
+
 // Centralized home dir lookup for code paths without a Platform pointer.
 inline std::filesystem::path safe_home_dir() {
 #ifdef _WIN32
@@ -858,8 +1035,11 @@ using LaunchSetup = LaunchResult (*)(const std::vector<uint8_t> &, const Platfor
 using LaunchLog = void (*)(int);
 using LaunchTrace = void (*)(const std::string &);
 using LaunchDescendants = std::vector<int64_t> (*)(int64_t);
+using SaveRedirectMatch = std::function<bool(const std::filesystem::path &)>;
 #ifdef GMM_PLATFORM_LINUX
 inline constexpr bool uses_launch_supervisor = true;
+// Keep the newly written INI pinned until the OverlayFS setup reply.
+[[nodiscard]] SaveRedirectMatch pin_save_redirect(const std::filesystem::path &path);
 struct OverlayLaunchArgs {
   const char *game_dir;
   const char *mount_point;
@@ -887,6 +1067,8 @@ int64_t spawn_overlay(OverlayLaunchArgs args, const std::filesystem::path &log_p
 
 #else
 inline constexpr bool uses_launch_supervisor = false;
+// No launch-time local save bind mounts on these platforms.
+inline SaveRedirectMatch pin_save_redirect(const std::filesystem::path &) { return {}; }
 #endif
 int duplicate_launch_descriptor(int fd);
 void dispatch_launch_helper(const char *name, LaunchSetup setup, LaunchLog adopt,

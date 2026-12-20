@@ -12,6 +12,15 @@
 
 namespace engine {
 
+inline std::filesystem::path path_from_utf8(const std::string &text) {
+  return std::filesystem::path(std::u8string(text.begin(), text.end()));
+}
+
+inline std::string path_to_utf8(const std::filesystem::path &path) {
+  const auto text = path.u8string();
+  return {text.begin(), text.end()};
+}
+
 // ---------------------------------------------------------------------------
 // Game-root-relative -> mod-relative path bridge
 // ---------------------------------------------------------------------------
@@ -227,24 +236,32 @@ bool hide_file(const std::filesystem::path &path);
 // hidden. Returns true on success, false on failure.
 bool unhide_file(const std::filesystem::path &path);
 
-// Sanitize a directory name to be valid on disk (MO2's fixDirectoryName
-// equivalent): Windows-invalid characters (`: < > " ? * | /`, plus `\` on
-// Windows) and non-printable/control characters become '_'; leading dots and
-// trailing dots/spaces are stripped; reserved Windows device names
-// (con, prn, aux, nul, com1-9, lpt1-9) are prefixed with '_'.
-// Returns the sanitized name, or empty if nothing usable remains.
+// Preserve UTF-8 spelling regardless of locale. Replace Windows-invalid
+// characters, both separators and C0/DEL/C1 controls with underscores,
+// preserving literal underscores. Strip leading dots and trailing dots
+// and spaces, and prefix reserved Windows device names with an underscore.
+// Return empty for malformed UTF-8 or if nothing usable remains.
 [[nodiscard]] std::string sanitize_directory_name(std::string name);
+
+// Install-only component budget. Archive filenames must keep their extension.
+[[nodiscard]] std::string sanitize_mod_folder(std::string name);
+[[nodiscard]] bool is_install_scratch(const std::string &name);
 
 // Remove a file or directory from disk.
 //
 // By default the path is moved to the platform trash bin (recoverable).
 // Pass permanent=true to delete it irreversibly - a "permanently delete"
 // user setting will drive this later. Returns true if the path was removed
-// (or did not exist), false on failure.
+// (or was already missing), false on lookup or removal failure. A dangling
+// symlink counts as an entry to remove.
 //
 // This is the single canonical removal function: every mod / separator /
 // download removal in the app routes through it.
 bool remove_path(const std::filesystem::path &path, bool permanent = false);
+
+// As above, returning the parked original or trash path on incomplete cleanup.
+bool remove_path_with_recovery(const std::filesystem::path &path, bool permanent,
+                               std::filesystem::path &recovery);
 
 // Move a file or directory from source to dest.
 //
@@ -269,7 +286,9 @@ output_mod_path(const std::filesystem::path &mods_root,
 // nothing falls through to overwrite_dir (P2: the output mod is the full
 // write target, MO2 Custom Overwrites parity). overwrite_dir is ignored and
 // kept only for API stability. Only empty scratch subdirectories are
-// pruned. Rejected or failed moves remain in scratch for recovery.
+// pruned. An incomplete scan, unsafe mapping, duplicate destination or
+// file/directory conflict leaves the entire capture in scratch. Individual
+// move failures also leave their originals in scratch for recovery.
 //
 // Mapping rules (mirror the game plugin's on-disk layout, via the same
 // overwrite_to_mod_rel bridge the sync dialog uses):

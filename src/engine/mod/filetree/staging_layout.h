@@ -3,9 +3,8 @@
 // Staging-root layout analysis (PLAN §19 P1.1). Ports MO2 InstallerQuick's
 // getSimpleArchiveBase loop plus GMM's FOMOD guard so the wrapper-peel DECISION
 // runs on a file tree - over a mod folder on disk or an in-memory archive tree
-// alike - instead of on raw paths. The physical fs mutation (moving children
-// up) lives only in normalize_staging_root; analyze_staging_layout never
-// touches disk. Qt-free.
+// alike - instead of on raw paths. The physical moves live in peel_staging_wrapper.
+// analyze_staging_layout never touches disk. Qt-free.
 
 #include <filesystem>
 #include <memory>
@@ -31,8 +30,8 @@ struct StagingNormalizeResult {
   bool fomod = false;
   // True when the root already looked like the game's data dir (no peel).
   bool simple = false;
-  // True when a lone "<dataFolderName>" wrapper around only data + readme
-  // files was merged up into the root (MO2's isDataTextArchiveTopLayer).
+  // Merge a data wrapper alongside readme files and optionally overlapping
+  // game data folders. Check incomplete for the on-disk outcome.
   bool merged_data_dir = false;
   // True when the loop gave up: no level in the chain looked like the game's
   // data directory, no level was a DataText top layer, and there was no
@@ -41,9 +40,8 @@ struct StagingNormalizeResult {
   // archive into the manual layout dialog. It says the engine cannot vouch for
   // the root, NOT that the content is wrong.
   bool needs_review = false;
-  // True when a peel/merge could not move every entry. Nothing was deleted: the
-  // wrapper keeps whatever was not moved, and needs_review is set so the user
-  // gets the manual layout dialog instead of a mod with files missing.
+  // Validation, a move or an empty-directory removal failed. Earlier moves
+  // may have succeeded. Unmoved entries remain in place and extraction must stop.
   bool incomplete = false;
   // Name of the first peeled single-dir wrapper ("" when nothing was peeled).
   // Callers may use it as a name hint - never for a data-named wrapper.
@@ -97,6 +95,10 @@ layout_verdict(const std::filesystem::path &content_root,
 analyze_staging_root(const std::filesystem::path &staging_root,
                      const std::string &data_folder_name,
                      std::shared_ptr<const ModDataCheckerFeature> checker = nullptr);
+
+// Merge one extracted wrapper into its parent without overwriting siblings.
+// Failure invalidates this staging tree for installation.
+[[nodiscard]] bool peel_staging_wrapper(const std::filesystem::path &wrapper);
 
 // MO2-faithful archive root normalization ON DISK: analyze_staging_layout over
 // a DirectoryFileTree, then applies the verdict (peels the recorded wrappers,

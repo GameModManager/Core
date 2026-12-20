@@ -65,9 +65,10 @@ bool move_overwrite_entry_to_mod(const std::filesystem::path &overwrite_dir,
                                  bool include_mod_id       = false,
                                  const std::string &mod_id = {});
 
-// Move a single overwrite file into dest_mod_dir, removing any existing
-// destination first (MO2 SyncOverwriteDialog::applyTo). Returns false on
-// failure. Emptied overwrite dirs are pruned. include_mod_id / mod_id mirror
+// Move a single overwrite file into dest_mod_dir, replacing a regular file
+// only after the new contents are ready. Returns false on failure, including
+// source removal after publication. Emptied overwrite dirs are pruned.
+// include_mod_id / mod_id mirror
 // overwrite_to_mod_rel() for include_mod_id games (Isaac).
 bool sync_overwrite_file(const std::filesystem::path &overwrite_dir,
                          const std::string &overwrite_rel,

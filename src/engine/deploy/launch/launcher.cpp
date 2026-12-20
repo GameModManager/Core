@@ -5,6 +5,7 @@
 #include "engine/util/fs_utils.h"
 #include "engine/deploy/launch/overlay_launcher.h"
 #include "engine/deploy/launch/preload_interceptor.h"
+#include "engine/game/saves/local_saves.h"
 #include "platform/platform.h"
 #include "runtime/runtime.h"
 
@@ -37,6 +38,47 @@ using pid_t = int;
 namespace fs = std::filesystem;
 
 namespace engine {
+
+std::string LaunchParams::rollback_local_saves() const {
+  const auto error = save_redirect ? save_redirect->rollback() : std::string{};
+  return error.empty() ? error : "\n" + error;
+}
+
+static LaunchResult start_game(const LaunchParams &params);
+
+LaunchResult launch_game(const LaunchParams &params) {
+  LaunchResult result;
+  try {
+    result = start_game(params);
+  } catch (const std::exception &) {
+    result.error = "The launch ended without a reliable result.";
+    result.ownership_uncertain = true;
+  }
+  // Decide ownership before returning to a queued GUI callback. It may never
+  // run if the application closes while the supervisor is starting.
+  if (result.pid > 0 || result.ownership_uncertain) {
+    if (params.overlay_staging)
+      params.overlay_staging->retain();
+    if (params.save_redirect)
+      params.save_redirect->retain();
+  } else {
+    result.error += params.rollback_local_saves();
+  }
+  if (result.ownership_uncertain) {
+    result.error += "\nCannot verify game exit. Close the game and all helpers manually "
+                    "before restarting GMM.";
+    if (params.overlay_staging)
+      result.error += "\nStaging retained at " + params.overlay_staging->root().string();
+    const auto &output = params.output_capture_dir.empty() ? params.overwrite_dir
+                                                           : params.output_capture_dir;
+    if (params.use_overlay && !output.empty())
+      result.error += "\nOutput retained at " + output.string();
+    if (params.save_redirect)
+      result.error += "\n" + params.save_redirect->recovery();
+    Logger::instance().error(result.error);
+  }
+  return result;
+}
 
 void capture_overwrite(const fs::path &, const fs::path &, fs::file_time_type, bool) {
   // Redirected writes are already captured. Plain runtimes record no output
@@ -98,8 +140,7 @@ void apply_proton_env_defaults(
       // than the one on screen, and the log is where that gets noticed.
       Logger::instance().warn(
           "Launch env: " + key +
-          " is set by the user for this launch; Proton's default (" + value +
-          ") is not applied.");
+          " is set by the user for this launch; Proton's default is not applied.");
       continue;
     }
     (void)set_process_env_var(key, value);
@@ -155,6 +196,7 @@ std::vector<uint8_t> encode_launch(const LaunchParams &p, const CgroupHandle &gr
       {"appid", p.steam_appid}, {"windows", p.is_windows_exe}, {"platform", p.platform != nullptr},
       {"capture", p.output_capture_dir}, {"cache", p.cache_dir}, {"layers", p.extra_lowerdirs},
       {"overlay", p.use_overlay}, {"runner", p.proton_runner},
+      {"compat_data", p.compat_data ? Json(*p.compat_data) : Json(nullptr)},
       {"source", p.bind_mount_source}, {"target", p.bind_mount_target},
       {"environment", p.environment}, {"args", p.args}, {"cwd", p.cwd},
       {"elevation", elevation_to_string(p.elevation)}, {"saved", saved}, {"group", group.path}});
@@ -173,6 +215,8 @@ LaunchParams decode_launch(const Json &j, const Platform &platform) {
   j.at("layers").get_to(p.extra_lowerdirs);
   j.at("overlay").get_to(p.use_overlay);
   j.at("runner").get_to(p.proton_runner);
+  if (j.contains("compat_data") && !j.at("compat_data").is_null())
+    p.compat_data = j.at("compat_data").get<fs::path>();
   j.at("source").get_to(p.bind_mount_source);
   j.at("target").get_to(p.bind_mount_target);
   j.at("environment").get_to(p.environment);
@@ -192,11 +236,10 @@ LaunchResult setup_game(const std::vector<uint8_t> &request, const Platform &pla
   const auto j = Json::from_cbor(request);
   const auto params = decode_launch(j, platform);
   joined = join_launch_group(j.at("group").get<std::string>());
-  auto result = do_launch(params);
-  // Overlay exec is reported before exit, including a Proton wrapper.
-  // Non-overlay Proton retains the existing handoff semantics.
-  wait_for_child = !params.is_windows_exe || result.overlay_launched;
-  return result;
+  // Report startup first, then collect the command's status, including
+  // non-overlay Proton. The helper excludes self-PID wrapper handoffs.
+  wait_for_child = true;
+  return do_launch(params);
 }
 }  // namespace
 
@@ -226,7 +269,7 @@ const LaunchResult &ProcessRunner::last_result() const {
 
 // -- Backward-compatible free function --
 
-LaunchResult launch_game(const LaunchParams &params) {
+static LaunchResult start_game(const LaunchParams &params) {
   auto exec_path = params.executable;
   // Merged-view pre-check (same semantics as do_launch): the file may be
   // game-native (physical), deployed into .gmm_staging, or only visible
@@ -253,8 +296,10 @@ LaunchResult launch_game(const LaunchParams &params) {
   }
   auto result = spawn_launch_supervisor(request, std::move(group),
                                         Logger::instance().duplicate_launch_log());
-  if (result.pid <= 0)
-    return launch_failure(result.error);
+  if (result.pid <= 0) {
+    Logger::instance().error("Launch failed: " + result.error);
+    return result;
+  }
   Logger::instance().debug("launch_game spawned supervisor PID " + std::to_string(result.pid));
   return result;
 }
@@ -371,8 +416,14 @@ static LaunchResult do_launch(const LaunchParams &params) {
   // step around them.
   if (params.is_windows_exe && params.platform) {
     apply_proton_env_defaults(ProtonRuntime::proton_environment_defaults(
-                                  params.platform, params.game_dir, params.steam_appid),
+                                  params.platform, params.game_dir, params.steam_appid,
+                                  params.compat_data),
                               params.environment);
+    if (params.compat_data) {
+      const auto *actual = std::getenv("STEAM_COMPAT_DATA_PATH");
+      if (!actual || *params.compat_data != actual)
+        return launch_failure("The Proton compatibility directory changed during launch.");
+    }
   }
 
   auto log_graphical_environment = [](const char *name) {
@@ -386,6 +437,9 @@ static LaunchResult do_launch(const LaunchParams &params) {
   log_graphical_environment("XDG_SESSION_TYPE");
   log_graphical_environment("DBUS_SESSION_BUS_ADDRESS");
   log_graphical_environment("SDL_VIDEODRIVER");
+
+  const bool requires_save_mount =
+      !params.bind_mount_source.empty() || !params.bind_mount_target.empty();
 
 #ifdef GMM_PLATFORM_LINUX
   // Priority 1: OverlayFS - kernel VFS level, works for any binary format.
@@ -447,6 +501,8 @@ static LaunchResult do_launch(const LaunchParams &params) {
 
     if (requires_merged_view)
       return launch_failure("OverlayFS could not start the game with the staged mods.");
+    if (requires_save_mount)
+      return launch_failure("OverlayFS could not start the game with local saves.");
     Logger::instance().error("OverlayFS launcher returned failure, falling back");
   } else if (params.use_overlay) {
     if (requires_merged_view)
@@ -457,7 +513,7 @@ static LaunchResult do_launch(const LaunchParams &params) {
   // Priority 2: LD_PRELOAD - intercepts libc calls (native binaries only).
   // Overlay games only: it redirects writes into capture_dir, and direct-mode
   // games must write straight to game_dir.
-  if (pid <= 0 && !params.is_windows_exe && params.use_overlay) {
+  if (pid <= 0 && !params.is_windows_exe && params.use_overlay && !requires_save_mount) {
     if (PreloadInterceptor::is_supported()) {
       Logger::instance().debug("PreloadInterceptor: trying LD_PRELOAD launch");
       pid = PreloadInterceptor::launch(exec_path, params.game_dir, capture_dir,
@@ -476,6 +532,9 @@ static LaunchResult do_launch(const LaunchParams &params) {
 #else
   (void)pid;
 #endif
+
+  if (requires_save_mount)
+    return launch_failure("Cannot launch without the requested local saves mount.");
 
   // Fallback: standard runtime launch without write redirection
   {
@@ -499,6 +558,7 @@ static LaunchResult do_launch(const LaunchParams &params) {
       // while the OverlayFS path above honored it.
       auto proton = std::make_unique<ProtonRuntime>(params.platform);
       proton->set_runner_override(params.proton_runner);
+      proton->set_compat_data(params.compat_data);
       if (params.platform) {
         const auto runner = ProtonRuntime::find_proton_binary(
             params.platform, params.steam_appid, params.proton_runner);
@@ -720,7 +780,7 @@ const LaunchResult &ProcessRunner::last_result() const {
 
 // -- Backward-compatible free function --
 
-LaunchResult launch_game(const LaunchParams &params) {
+static LaunchResult start_game(const LaunchParams &params) {
   Logger::instance().debug("launch_game: Windows stub - launch not yet implemented");
   (void)params;
   return {};
