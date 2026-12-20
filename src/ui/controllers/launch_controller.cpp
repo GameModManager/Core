@@ -541,6 +541,12 @@ void LaunchController::launch_game() {
   if (w_->running_process_pid_ > 0) {
     engine::Logger::instance().debug("Launch skipped - game already running (pid " +
                                      std::to_string(w_->running_process_pid_) + ")");
+    // Say so: a Run click that does nothing looks like a hang. (A repeated
+    // click while the deploy is still preparing stays silent below - that one
+    // is a double-click, and the progress UI already shows the launch.)
+    QMessageBox::information(w_, tr("Launch"),
+                             tr("The game is already running. Close it before "
+                                "launching again."));
     return;
   }
 
@@ -611,6 +617,12 @@ void LaunchController::launch_with_executable(
   if (w_->running_process_pid_ > 0) {
     engine::Logger::instance().debug("Launch skipped - game already running (pid " +
                                      std::to_string(w_->running_process_pid_) + ")");
+    // Say so: a Run click that does nothing looks like a hang. (A repeated
+    // click while the deploy is still preparing stays silent below - that one
+    // is a double-click, and the progress UI already shows the launch.)
+    QMessageBox::information(w_, tr("Launch"),
+                             tr("The game is already running. Close it before "
+                                "launching again."));
     return;
   }
   // A previous launch's deploy is still running (P8.4: the deploy now runs
