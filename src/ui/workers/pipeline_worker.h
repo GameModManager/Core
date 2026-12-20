@@ -8,6 +8,7 @@
 #include <QThread>
 #include <atomic>
 #include <deque>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -16,6 +17,7 @@
 
 namespace engine {
 class Pipeline;
+class DownloadReservation;
 }
 
 namespace ui {
@@ -29,8 +31,7 @@ namespace ui {
 class FetchRunner : public QObject {
   Q_OBJECT
 public:
-  explicit FetchRunner(QObject *parent = nullptr);
-  ~FetchRunner();
+  FetchRunner() = default;
 
   // Cooperative pause flag, polled by the transfer callback. Written from the
   // worker thread (dispatch/pause), read from this runner's thread.
@@ -44,21 +45,22 @@ public:
   // worker thread (dispatch selects free slots, fetch_finished frees them).
   std::atomic_bool &busy() { return busy_; }
 
-  // quit() the slot thread and wait (bounded) for the in-flight transfer to
-  // abort. Called from the worker's destructor / stop path.
-  void stop();
-
 public slots:
   // Run one fetch (download only): produces the archive in the instance
   // downloads dir, then emits download_complete / paused. Snapshot-by-value
   // input (THREADING §3.5); runs on this runner's own thread.
   void run(const std::string &id, engine::Mod mod, const std::string &mods_dir);
+  void run_in_directory(const std::string &id, engine::Mod mod,
+                        const std::string &mods_dir,
+                        const std::filesystem::path &downloads_dir,
+                        std::shared_ptr<engine::DownloadReservation> reservation = {});
 
 signals:
   void download_progress(const std::string &mod_id, int64_t bytes_downloaded,
                          int64_t bytes_total, double speed_bytes_per_sec);
   void download_meta(const std::string &mod_id, const std::string &archive_name,
                      const std::string &display_name);
+  void download_auth_rejected(const std::string &id, const std::string &reason);
   void download_complete(const std::string &mod_id, bool success,
                          const std::string &archive_path, const std::string &name);
   void paused(const std::string &mod_id);
@@ -72,8 +74,6 @@ signals:
   void fetch_finished(const std::string &id);
 
 private:
-  std::unique_ptr<engine::Pipeline> fetch_pipeline_;
-  QThread *thread_ = nullptr;
   std::atomic_bool cancel_flag_{false};
   std::atomic_bool discard_partial_{false};
   std::atomic_bool busy_{false};
@@ -90,6 +90,16 @@ public:
 
   explicit PipelineWorker(QObject *parent = nullptr);
   ~PipelineWorker();
+
+  // Thread-safe. Do not reset cancellation when dispatching another slot.
+  void request_stop();
+
+  // Called directly on the GUI thread while the worker is busy.
+  bool request_install_cancel() {
+    auto state = CancelState::Open;
+    return install_cancel_.compare_exchange_strong(state, CancelState::Requested);
+  }
+  bool can_cancel_install() const { return install_cancel_.load() == CancelState::Open; }
 
   void set_pipeline(std::unique_ptr<engine::Pipeline> pipeline);
   void set_context(engine::PipelineContext ctx);
@@ -121,13 +131,21 @@ public slots:
   // downloads run on the fetch pool (kMaxConcurrentDownloads transfers in
   // parallel); excess downloads queue until a slot frees.
   void download_mod(const std::string &id, const engine::Uri::NxmLink &link,
-                    const std::string &game_id, const std::string &mods_dir);
+                    const std::string &mods_dir);
+  void download_mod_to(const std::string &id, const engine::Uri::NxmLink &link,
+                       const std::string &mods_dir,
+                       const std::filesystem::path &downloads_dir,
+                       std::shared_ptr<engine::DownloadReservation> reservation = {});
 
   // Download only, by pre-assembled URL (LoversLab and other no-API sites).
   // The provider fetches mod.download_url with the configured session
   // cookie. Same pause/progress/resume contract as download_mod.
   void download_mod_url(const std::string &id, const std::string &url,
-                        const std::string &game_id, const std::string &mods_dir);
+                        const std::string &mods_dir);
+  void download_mod_url_to(const std::string &id, const std::string &url,
+                           const std::string &mods_dir,
+                           const std::filesystem::path &downloads_dir,
+                           std::shared_ptr<engine::DownloadReservation> reservation = {});
 
   // Download only, via a modl:// link (mod.pub / MO2 modlhandler). The
   // decoded https direct URL lives in link.direct_url; the page URL
@@ -135,7 +153,11 @@ public slots:
   // section. Same pause/progress/resume contract as download_mod_url.
   // Not gated by the Nexus one-at-a-time rule.
   void download_modl(const std::string &id, const engine::Uri::ModlLink &link,
-                     const std::string &game_id, const std::string &mods_dir);
+                     const std::string &mods_dir);
+  void download_modl_to(const std::string &id, const engine::Uri::ModlLink &link,
+                        const std::string &mods_dir,
+                        const std::filesystem::path &downloads_dir,
+                        std::shared_ptr<engine::DownloadReservation> reservation = {});
 
   // Request a pause of an in-flight download (cooperative: the transfer
   // callback polls the flag and aborts, keeping the partial file). Also
@@ -156,11 +178,13 @@ signals:
                 const std::string &stage_name);
   void download_progress(const std::string &mod_id, int64_t bytes_downloaded,
                          int64_t bytes_total, double speed_bytes_per_sec);
+  void install_cancel_closed();
   // Per-stage install progress (extract/copy). percent is 0-100, or -1 for
   // a stage that cannot estimate progress (indeterminate bar); status is a
   // short human line ("Extracting SkyUI.zip…", "Installing to SkyUI…").
   void install_progress(const std::string &mod_id, int percent,
                         const std::string &status);
+  void download_auth_rejected(const std::string &id, const std::string &reason);
   // name is the real display name resolved by the provider (e.g. "SkyUI"),
   // or empty when no provider info was available.
   void download_complete(const std::string &mod_id, bool success,
@@ -202,10 +226,19 @@ signals:
   void all_done();
 
 private:
+  friend class PipelineThread;
+  void drain_fetches();
+  std::atomic_bool stopping_{false};
+
+  enum class CancelState { Closed, Open, Requested };
+  std::atomic<CancelState> install_cancel_{CancelState::Closed};
+
   struct PendingDownload {
     std::string id;
     engine::Mod mod;
     std::string mods_dir;
+    std::filesystem::path downloads_dir{};
+    std::shared_ptr<engine::DownloadReservation> reservation;
   };
 
   // Route a new download to a free pool slot; if every slot is busy, park it
@@ -222,7 +255,9 @@ private:
   engine::PipelineContext ctx_;
   // Fetch pool. Each runner has its own pipeline + thread; downloads fan out
   // over these and the worker thread itself never blocks on a transfer.
-  std::vector<std::unique_ptr<FetchRunner>> runners_;
+  // Thread controllers are children of this worker. Each thread deletes
+  // its runner on finished, in the runner's own event loop.
+  std::vector<FetchRunner *> runners_;
   std::size_t next_runner_ = 0;
   // Downloads that arrived while every slot was busy, FIFO.
   std::deque<PendingDownload> pending_;

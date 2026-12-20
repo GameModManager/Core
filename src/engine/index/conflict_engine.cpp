@@ -375,6 +375,17 @@ std::unordered_map<std::string, ConflictStats> ConflictEngine::compute(
     }
   }
 
+  // Registry consumers that select the first tied owner must see the
+  // same deterministic winner as deployment, regardless of scan order.
+  for (auto &[key, owners] : path_registry) {
+    if (owners.size() > 1)
+      std::sort(owners.begin(), owners.end(), [conflict_reversed](const auto &a,
+                                                                  const auto &b) {
+        return conflict_priority_wins(a.second, a.first, b.second, b.first,
+                                      conflict_reversed);
+      });
+  }
+
   // Phase 3 - derive per-mod conflict stats
   std::unordered_map<std::string, ConflictStats> results;
   for (const auto &[folder_name, priority] : mods) {
@@ -390,30 +401,10 @@ std::unordered_map<std::string, ConflictStats> ConflictEngine::compute(
       if (owners.size() <= 1)
         continue;  // no conflict
 
-      // The owner with the "winning" priority is:
-      //   reversed=false → highest priority number
-      //   reversed=true  → lowest  priority number
-      if (conflict_reversed) {
-        // Isaac convention: lower number = higher priority = wins
-        auto &winner = *std::min_element(owners.begin(), owners.end(),
-                                         [](const auto &a, const auto &b) {
-                                           return a.second < b.second;
-                                         });
-        if (winner.first == folder_name)
-          ++stats.wins;
-        else
-          ++stats.losses;
-      } else {
-        // Standard MO2: higher number = higher priority = wins
-        auto &winner = *std::max_element(owners.begin(), owners.end(),
-                                         [](const auto &a, const auto &b) {
-                                           return a.second < b.second;
-                                         });
-        if (winner.first == folder_name)
-          ++stats.wins;
-        else
-          ++stats.losses;
-      }
+      if (owners.front().first == folder_name)
+        ++stats.wins;
+      else
+        ++stats.losses;
     }
 
     results[folder_name] = stats;
