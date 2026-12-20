@@ -410,8 +410,9 @@ spawn_detached_process(const std::filesystem::path &executable,
                        const std::filesystem::path &stderr_log_path = {});
 
 // Non-blocking reap check for a detached child: true once it has exited and
-// been reaped, with its wait status in `status`. Terminate asks a child to
-// stop. Both live here so callers outside src/platform/ carry no OS headers.
+// been reaped, with its wait status in `status`. On POSIX an invalid PID or
+// ECHILD ends polling with status -1. Terminate asks a child to stop.
+// Both live here so callers outside src/platform/ carry no OS headers.
 [[nodiscard]] bool poll_process_exit(std::int64_t pid, int &status);
 void terminate_process(std::int64_t pid);
 
