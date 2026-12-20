@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QElapsedTimer>
 #include <QHash>
 #include <QObject>
 #include <QString>
@@ -8,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "engine/deploy/launch/launcher.h"
 #include "engine/instance/instance_utils.h"
 #include "ui/main_window/main_window.h"
 
@@ -180,6 +182,9 @@ private:
   [[nodiscard]] bool apply_deferred_queue();
   std::string launch_profile_;
 
+  void finish_launch(const std::filesystem::path &exec_path,
+                     const engine::LaunchResult &lresult);
+
   // Migration + materialization for toolbar shortcuts (Issue #34): after the
   // executables combo is populated, every pinned path that has no matching
   // Executables::Entry gets a minimal path-only entry materialized so the reference
@@ -190,6 +195,8 @@ private:
   std::filesystem::path pending_profile_dir_;
   std::filesystem::path pending_instance_root_;
   quint64 launch_plugin_generation_ = 0;
+  QElapsedTimer empty_group_timer_;
+  bool tracking_error_ = false;
   // Transient legacy-icon handoff between load_order() (toolbar restore runs
   // before load_executables/populate_executables) and materialization. Keyed
   // by the game-relative path; cleared after populate_executables.

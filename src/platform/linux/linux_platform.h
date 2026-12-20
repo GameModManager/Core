@@ -12,6 +12,10 @@ namespace engine {
 
 void refresh_appimage_handlers();
 
+// Only for the child between fork and exec. Compute the fallback limit
+// before fork for older kernels without close_range.
+void close_child_descriptors(unsigned first, long limit) noexcept;
+
 // Linux platform module - XDG paths, Proton/Wine discovery, FUSE capabilities.
 class LinuxPlatform : public Platform {
 public:

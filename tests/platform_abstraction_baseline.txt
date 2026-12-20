@@ -1,10 +1,7 @@
 engine/deploy/launch/launcher.cpp	include:dirent.h	1
-engine/deploy/launch/launcher.cpp	include:sys/prctl.h	1
-engine/deploy/launch/launcher.cpp	include:sys/wait.h	1
 engine/deploy/launch/launcher.cpp	include:unistd.h	1
-engine/deploy/launch/launcher.cpp	osbranch	6
-engine/deploy/launch/launcher.cpp	pathlit:/proc/	3
-engine/deploy/launch/launcher.cpp	pathlit:/sys/fs/cgroup	3
+engine/deploy/launch/launcher.cpp	osbranch	5
+engine/deploy/launch/launcher.cpp	pathlit:/proc/	2
 engine/deploy/launch/overlay_intercept.c	include:dirent.h	1
 engine/deploy/launch/overlay_intercept.c	include:dlfcn.h	1
 engine/deploy/launch/overlay_intercept.c	include:fcntl.h	1
@@ -19,7 +16,7 @@ engine/deploy/launch/overlay_launcher.cpp	include:sys/wait.h	1
 engine/deploy/launch/overlay_launcher.cpp	include:sys/xattr.h	1
 engine/deploy/launch/overlay_launcher.cpp	include:unistd.h	1
 engine/deploy/launch/overlay_launcher.cpp	osbranch	2
-engine/deploy/launch/overlay_launcher.cpp	pathlit:/proc/	15
+engine/deploy/launch/overlay_launcher.cpp	pathlit:/proc/	12
 engine/deploy/launch/preload_interceptor.cpp	include:fcntl.h	1
 engine/deploy/launch/preload_interceptor.cpp	include:sys/wait.h	1
 engine/deploy/launch/preload_interceptor.cpp	include:unistd.h	1

@@ -32,6 +32,7 @@
 #include <QRegularExpression>
 #include <QStandardPaths>
 #include <QTextStream>
+#include <QThread>
 #include <QTimer>
 #include <QToolButton>
 #include <QTreeWidget>
@@ -46,6 +47,7 @@
 #include "engine/profile/profile.h"
 #include "engine/profile/profile_creation.h"
 #include <iterator>
+#include <memory>
 #include <sstream>
 #include <thread>
 
@@ -98,28 +100,6 @@ namespace {
     return result.ec == std::errc{} && result.ptr == end ? id : 0;
   }
 
-  // Reap the subreaper supervisor forked by engine::launcher_game(). It never
-  // execs (stays "[gamemodmanager]"), so if the watchdog stops without
-  // waitpid()ing it, it remains a zombie forever. A cgroup-empty result means
-  // the game and its descendants are gone, so the supervisor exits as soon as
-  // its reap loop hits ECHILD; poll briefly so a stray reparented daemon can't
-  // hang the UI thread. Returns the supervisor's exit code, or -1
-  // when it could not be reaped.
-  int reap_supervisor(std::int64_t pid) {
-    if (pid <= 0)
-      return -1;
-    using namespace std::chrono;
-    for (int attempt = 0; attempt < 20; ++attempt) {
-      int status;
-      if (engine::poll_process_exit(pid, status))
-        return engine::process_exit_code(status);
-      std::this_thread::sleep_for(milliseconds(100));
-    }
-    engine::Logger::instance().warn("Watchdog: supervisor " + std::to_string(pid) +
-                                    " not reaped after 2s (stray child?)");
-    return -1;
-  }
-
   bool contains_ci(const std::string &text, const std::string &needle) {
     return std::search(text.begin(), text.end(), needle.begin(), needle.end(),
                        [](char a, char b) {
@@ -145,7 +125,7 @@ namespace {
     for (const char *name : {".gmm_overlay_stderr.log", ".gmm_proton_stderr.log"}) {
       auto p = cache_dir / name;
       std::error_code lec;
-      if (!std::filesystem::exists(p, lec))
+      if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(p, lec)))
         continue;
       auto mt = std::filesystem::last_write_time(p, lec);
       if (lec || mt < launch_time)
@@ -158,9 +138,22 @@ namespace {
     if (chosen.empty())
       return;
 
-    std::ifstream f(chosen);
+    // Debug Wine traces can be large. Keep the complete file on disk and
+    // limit work on the UI thread to a snapshot of its final 16 KiB.
+    std::ifstream f(chosen, std::ios::binary | std::ios::ate);
+    const std::streamoff size = f.tellg();
+    if (size <= 0)
+      return;
+    constexpr std::streamoff limit = 16 * 1024;
+    if (size > limit)
+      log.info("Showing the last 16 KiB of " + chosen.string());
+    f.seekg(size > limit ? size - limit : 0);
+    std::string tail(static_cast<std::size_t>(std::min(size, limit)), '\0');
+    f.read(tail.data(), static_cast<std::streamsize>(tail.size()));
+    tail.resize(static_cast<std::size_t>(f.gcount()));
+    std::istringstream lines(tail);
     std::string line;
-    while (std::getline(f, line)) {
+    while (std::getline(lines, line)) {
       if (line.empty())
         continue;
       const std::string msg = "[game] " + line;
@@ -858,8 +851,6 @@ void LaunchController::on_launch_params_prepared(engine::LaunchParams lparams) {
 
   auto &trace      = engine::TraceRecorder::instance();
   auto exec_path   = lparams.executable;
-  auto binary_name = QString::fromStdString(exec_path.filename().string());
-
   // The user may have switched instances while the deploy ran: the staging
   // tree belongs to the OLD instance. Drop the stale result - never launch
   // into the wrong game.
@@ -975,7 +966,41 @@ void LaunchController::on_launch_params_prepared(engine::LaunchParams lparams) {
 
   trace.begin_stage("launch", "Launch executable");
   w_->launch_time_ = std::filesystem::file_time_type::clock::now();
-  auto lresult     = engine::launch_game(lparams);
+  if (!engine::uses_launch_supervisor) {
+    finish_launch(exec_path, engine::launch_game(lparams));
+    return;
+  }
+  // Keep the deploy guard through the supervisor reply. Only the value
+  // snapshot crosses to the worker. All UI/session updates stay on this
+  // object's thread, including failure cleanup.
+  w_->launch_prep_pending_ = true;
+  // Neither action has a tracked PID yet. In particular, Kill would
+  // otherwise just dismiss the overlay while the game continues starting.
+  w_->unlock_button_->setEnabled(false);
+  w_->kill_button_->setEnabled(false);
+  auto result = std::make_shared<engine::LaunchResult>();
+  auto *worker = QThread::create([params = std::move(lparams), result] {
+    try {
+      *result = engine::launch_game(params);
+    } catch (const std::exception &) {
+      result->error = "Could not prepare the launch.";
+    }
+  });
+  worker->setParent(this);
+  connect(worker, &QThread::finished, this, [this, exec_path, result] {
+    w_->launch_prep_pending_ = false;
+    w_->unlock_button_->setEnabled(true);
+    w_->kill_button_->setEnabled(true);
+    finish_launch(exec_path, *result);
+  });
+  connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+  worker->start();
+}
+
+void LaunchController::finish_launch(const std::filesystem::path &exec_path,
+                                     const engine::LaunchResult &lresult) {
+  auto &trace = engine::TraceRecorder::instance();
+  const auto binary_name = QString::fromStdString(exec_path.filename().string());
 
   if (lresult.pid <= 0) {
     trace.end_stage("launch", false, "launch_game returned no PID");
@@ -1004,6 +1029,9 @@ void LaunchController::on_launch_params_prepared(engine::LaunchParams lparams) {
   w_->running_process_pid_      = lresult.pid;
   w_->running_root_wait_status_ = -1;
   w_->cgroup_path_              = lresult.cgroup_path;
+  empty_group_timer_.invalidate();
+  tracking_error_ = false;
+  w_->kill_button_->setText(tr("Kill"));
 
   // P1.3 event bus: mirror MO2 onAboutToRun - emitted only once the launch
   // actually succeeded (a PID exists) so a failed launch is not reported.
@@ -1039,126 +1067,115 @@ void LaunchController::check_running_process() {
     return;
   }
 
-  // ---- cgroup v2 path (primary) ----
-  if (!w_->cgroup_path_.empty()) {
-    if ((w_->process_tree_checkbox_ && w_->process_tree_checkbox_->isChecked()) &&
-        !engine::cgroup_is_empty({w_->cgroup_path_}))
-      refresh_process_tree();
-
-    if (engine::cgroup_is_empty({w_->cgroup_path_})) {
-      // A Steam handoff reparents the game's processes to the subreaper
-      // supervisor, which stays alive until its last child exits.  The
-      // cgroup can be empty in that window while the game still runs.
-      // Don't declare the game exited while the supervisor is waiting on
-      // reparented children - that would hide the lock overlay and clear
-      // the launch guard mid-session.
-      //
-      // But early-reap the supervisor first: once its last child is
-      // reaped it _exit(0)s, and a zombie supervisor still answers
-      // kill(pid,0)==0 - which would misclassify a cleanly-exited game
-      // as "reparented" forever, leaving the lock overlay up with zero
-      // processes.  Same rule as the PGID zombie-gate war story:
-      // waitpid(WNOHANG) before trusting kill() liveness.
-      int supervisor_status = -1;
-      const bool supervisor_gone =
-          engine::poll_process_exit(w_->running_process_pid_, supervisor_status);
-      if (!supervisor_gone && engine::process_alive(w_->running_process_pid_)) {
-        engine::Logger::instance().debug(
-            "Watchdog: cgroup empty but supervisor alive (reparented game) - "
-            "continuing");
-        if (w_->process_tree_checkbox_ && w_->process_tree_checkbox_->isChecked())
-          refresh_process_tree();
-        return;
-      }
-      engine::Logger::instance().debug("Watchdog: cgroup empty, game fully exited");
-      const int supervisor_exit =
-          supervisor_gone
-              ? engine::process_exit_code(supervisor_status)
-              : reap_supervisor(w_->running_process_pid_);
-      log_game_session_end(supervisor_exit, w_->cache_dir_path(), w_->launch_time_);
-      w_->running_process_pid_ = -1;
-      w_->queue_->flush_pending_changes();
-      hide_game_lock_overlay();
-      trace.end_stage("launch", true, "Game exited");
-      trace.end_flow("launch", true, "Game session finished");
-      engine::cgroup_remove({w_->cgroup_path_});
-      w_->cgroup_path_.clear();
-      if (w_->process_watch_timer_)
-        w_->process_watch_timer_->stop();
-      // P1.3 event bus: mirror MO2 onFinishedRun.
-      engine::EventBus::instance().dispatch(
-          engine::events::kGameFinished,
-          engine::json_obj({{"exit_code", std::to_string(supervisor_exit)}}));
-      trigger_saves_rescan_if_locked();
-      if (!w_->staging_dir_.empty()) {
-        std::error_code ec;
-        std::filesystem::remove_all(w_->staging_dir_, ec);
-        w_->staging_dir_.clear();
-      }
-      auto t = w_->launch_time_;
-      QTimer::singleShot(Settings::instance().overlay_capture_delay_ms(), this,
-                         [this, t]() {
-                           do_capture_overwrite(t);
-                         });
-    }
-    return;
-  }
-
-  // ---- fallback: subreaper + PGID / PPID walk ----
-  // Try to reap the root child on every tick.  is_process_group_alive()
-  // / kill(-pgid,0) considers zombie processes "alive" (they still have
-  // a task_struct entry), which would gate cleanup and cause a permanent
-  // zombie.  Early-reaping prevents that.
   int reap_status = -1;
-  const bool exited = engine::poll_process_exit(w_->running_process_pid_, reap_status);
-  if (exited && reap_status >= 0)
-    w_->running_root_wait_status_ = reap_status;
-
-  // Linux: track the entire process group (PGID), not a single PID.
-  int64_t pgid = w_->running_process_pid_;
-
-  if (!exited || engine::is_process_group_alive(pgid)) {
-    if (w_->process_tree_checkbox_ && w_->process_tree_checkbox_->isChecked())
-      refresh_process_tree();
-    return;
-  }
-
-  // PGID scan found nothing - try PPID descendant walk.
-  // This finds processes that created new sessions via setsid().
-  {
-    auto descendants = engine::get_process_descendants(pgid);
-    bool found_alive = false;
-    for (int64_t dpid : descendants) {
-      if (dpid == pgid)
-        continue;
-      if (engine::process_alive(dpid)) {
-        found_alive = true;
-        break;
+  bool supervisor_failed = false;
+  if (engine::uses_launch_supervisor) {
+    // The subreaper owns every descendant, including separate sessions.
+    // Never infer completion from a numeric PGID or a snapshot of /proc.
+    const auto supervisor = engine::supervisor_state(w_->running_process_pid_);
+    supervisor_failed = supervisor == engine::SupervisorState::Signaled;
+    const auto members = engine::session_membership(supervisor, {w_->cgroup_path_});
+    if (members == engine::Membership::Unknown) {
+      empty_group_timer_.invalidate();
+      if (!tracking_error_) {
+        tracking_error_ = true;
+        engine::Logger::instance().error("Watchdog: unable to verify launch session");
+        w_->game_lock_label_->setText(
+            tr("Cannot verify game exit. Changes are on hold.\n"
+               "Close the game and all helpers manually before restarting GMM."));
       }
+      return;
+    }
+    if (tracking_error_) {
+      tracking_error_ = false;
+      w_->game_lock_label_->setText(tr("Monitoring game session"));
+    }
+    if (supervisor == engine::SupervisorState::Running ||
+        members == engine::Membership::Populated) {
+      if (w_->process_tree_checkbox_ && w_->process_tree_checkbox_->isChecked())
+        refresh_process_tree();
+      if (supervisor_failed) {
+        empty_group_timer_.invalidate();
+        w_->game_lock_label_->setText(
+            tr("Launch supervisor failed. Waiting for remaining game processes to exit."));
+      } else if (!w_->cgroup_path_.empty() && members == engine::Membership::Empty) {
+        if (!empty_group_timer_.isValid())
+          empty_group_timer_.start();
+        // Steam handoffs can legitimately outlive the group. Offer recovery
+        // without silently terminating them or releasing queued changes.
+        if (empty_group_timer_.elapsed() >= 60000) {
+          w_->game_lock_label_->setText(
+              tr("The game group is empty. Other launch processes are still running."));
+          w_->kill_button_->setText(tr("Stop remaining processes"));
+        }
+      } else if (empty_group_timer_.isValid()) {
+        empty_group_timer_.invalidate();
+        w_->kill_button_->setText(tr("Kill"));
+        w_->game_lock_label_->setText(tr("Monitoring game session"));
+      }
+      return;
+    }
+    if (!engine::poll_process_exit(w_->running_process_pid_, reap_status) || reap_status < 0)
+      return;
+    w_->running_root_wait_status_ = reap_status;
+    engine::cgroup_remove({w_->cgroup_path_});
+  } else {
+    // ---- fallback: subreaper + PGID / PPID walk ----
+    // Try to reap the root child on every tick.  is_process_group_alive()
+    // / kill(-pgid,0) considers zombie processes "alive" (they still have
+    // a task_struct entry), which would gate cleanup and cause a permanent
+    // zombie.  Early-reaping prevents that.
+    const bool exited = engine::poll_process_exit(w_->running_process_pid_, reap_status);
+    if (exited && reap_status >= 0)
+      w_->running_root_wait_status_ = reap_status;
+
+    // Track the process group when the platform has no supervisor.
+    int64_t pgid = w_->running_process_pid_;
+
+    if (!exited || engine::is_process_group_alive(pgid)) {
+      if (w_->process_tree_checkbox_ && w_->process_tree_checkbox_->isChecked())
+        refresh_process_tree();
+      return;
     }
 
-    if (w_->process_tree_checkbox_ && w_->process_tree_checkbox_->isChecked())
-      refresh_process_tree();
+    // PGID scan found nothing - try PPID descendant walk.
+    // This finds processes that created new sessions via setsid().
+    {
+      auto descendants = engine::get_process_descendants(pgid);
+      bool found_alive = false;
+      for (int64_t dpid : descendants) {
+        if (dpid == pgid)
+          continue;
+        if (engine::process_alive(dpid)) {
+          found_alive = true;
+          break;
+        }
+      }
 
-    if (found_alive)
-      return;
+      if (w_->process_tree_checkbox_ && w_->process_tree_checkbox_->isChecked())
+        refresh_process_tree();
+
+      if (found_alive)
+        return;
+    }
+
+    engine::Logger::instance().debug("Watchdog: process group " + std::to_string(pgid) +
+                                     " fully exited, scheduling capture in 3s");
   }
-
-  engine::Logger::instance().debug("Watchdog: process group " + std::to_string(pgid) +
-                                   " fully exited, scheduling capture in 3s");
-
   w_->running_process_pid_ = -1;
   w_->queue_->flush_pending_changes();
   hide_game_lock_overlay();
-  trace.end_stage("launch", true, "Game exited");
-  trace.end_flow("launch", true, "Game session finished");
+  trace.end_stage("launch", !supervisor_failed,
+                  supervisor_failed ? "Launch supervisor failed" : "Game exited");
+  trace.end_flow("launch", !supervisor_failed,
+                 supervisor_failed ? "Launch supervisor failed" : "Game session finished");
   w_->cgroup_path_.clear();
   if (w_->process_watch_timer_)
     w_->process_watch_timer_->stop();
   // The root may have exited several ticks before its descendants.
   const int code = engine::process_exit_code(w_->running_root_wait_status_);
   log_game_session_end(code, w_->cache_dir_path(), w_->launch_time_);
-  // P1.3 event bus: mirror MO2 onFinishedRun (fallback PGID path).
+  // Publish the command status retained across descendant cleanup.
   engine::EventBus::instance().dispatch(
       engine::events::kGameFinished,
       engine::json_obj({{"exit_code", std::to_string(code)}}));
@@ -1794,22 +1811,18 @@ void LaunchController::create_game_lock_overlay() {
       return;
     }
 
-    // ---- cgroup v2 kill (primary) ----
-    if (!w_->cgroup_path_.empty()) {
-      engine::cgroup_kill({w_->cgroup_path_});
-      engine::Logger::instance().debug("Kill: cgroup.kill written for " +
-                                       w_->cgroup_path_);
-      reap_supervisor(w_->running_process_pid_);
-      engine::cgroup_remove({w_->cgroup_path_});
-      w_->running_process_pid_ = -1;
-      w_->cgroup_path_.clear();
-      if (w_->process_watch_timer_)
-        w_->process_watch_timer_->stop();
-      w_->queue_->flush_pending_changes();
-      hide_game_lock_overlay();
+    if (engine::uses_launch_supervisor) {
+      const auto error = engine::request_launch_stop(w_->running_process_pid_,
+                                                     {w_->cgroup_path_});
+      if (!error.empty()) {
+        engine::Logger::instance().error(error);
+        ui::report_error(QString::fromStdString(error), w_);
+        return;
+      }
+      w_->game_lock_label_->setText(tr("Waiting for game processes to exit…"));
+      // The watchdog alone owns reaping, queue flush and capture.
       return;
     }
-
     // ---- fallback: process group kill ----
     std::int64_t pgid = w_->running_process_pid_;
     if (pgid <= 0) {

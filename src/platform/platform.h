@@ -633,11 +633,19 @@ inline bool has_appimage_environment() {
   return (appimage && appimage[0] != '\0') || (appdir && appdir[0] != '\0');
 }
 
-inline void sanitize_appimage_environment() {
+// A Qt or library path alone is also a valid host setting. Only strip
+// bundle variables for an AppImage, before applying explicit child overrides.
+template <typename Unset>
+inline void sanitize_child_appimage_environment(Unset unset) {
   if (!has_appimage_environment())
     return;
   for (const auto &key : appimage_environment_keys())
-    (void)unset_process_env_var(key);
+    unset(key);
+}
+
+inline void sanitize_appimage_environment() {
+  sanitize_child_appimage_environment(
+      [](const std::string &key) { (void)unset_process_env_var(key); });
 }
 
 // --- Shared libraries --------------------------------------------------------
@@ -696,5 +704,52 @@ inline std::filesystem::path safe_home_dir() {
 #endif
   return std::filesystem::temp_directory_path();
 }
+
+// The platform owns the private self-exec channel, child identity and signals.
+// The engine supplies setup callbacks so the platform library stays standalone.
+struct LaunchResult;
+struct CgroupHandle;
+using LaunchSetup = LaunchResult (*)(const std::vector<uint8_t> &, const Platform &,
+                                     bool &joined, bool &wait_for_child);
+using LaunchLog = void (*)(int);
+using LaunchTrace = void (*)(const std::string &);
+using LaunchDescendants = std::vector<int64_t> (*)(int64_t);
+#ifdef GMM_PLATFORM_LINUX
+inline constexpr bool uses_launch_supervisor = true;
+struct OverlayLaunchArgs {
+  const char *game_dir;
+  const char *mount_point;
+  const char *orig_dir;
+  const char *overlay_data;
+  const char *bind_mount_source;
+  const char *bind_mount_target;
+  const char *cwd;
+  const char *uid_map;
+  size_t uid_map_len;
+  const char *gid_map;
+  size_t gid_map_len;
+  char *const *exec_argv;
+  char *const *sh_argv;
+  bool has_extra_lowerdirs;
+  bool is_wrapper;
+  int stderr_fd = -1;
+  int setup_fd = -1;
+};
+
+// Returns the child PID, or -1 with a setup code. Zero means exec closed
+// the status pipe. A negative setup code with a PID is an uncertain handoff.
+int64_t spawn_overlay(OverlayLaunchArgs args, const std::filesystem::path &log_path,
+                      int &setup_code, bool &capturing);
+
+#else
+inline constexpr bool uses_launch_supervisor = false;
+#endif
+int duplicate_launch_descriptor(int fd);
+void dispatch_launch_helper(const char *name, LaunchSetup setup, LaunchLog adopt,
+                            LaunchTrace trace, LaunchDescendants descendants);
+LaunchResult spawn_launch_supervisor(const std::vector<uint8_t> &request,
+                                     CgroupHandle group, int log);
+bool join_launch_group(const std::string &path);
+std::filesystem::path launch_executable_path(const std::filesystem::path &path);
 
 }  // namespace engine

@@ -43,6 +43,16 @@ public:
                         const std::filesystem::path &bind_mount_target            = {},
                         const std::filesystem::path &cwd                          = {});
 
+  static int64_t launch(const std::filesystem::path &executable,
+                        const std::filesystem::path &game_dir,
+                        const std::filesystem::path &upper_dir,
+                        const std::vector<std::string> &args,
+                        const std::vector<std::filesystem::path> &extra_lowerdirs,
+                        const std::filesystem::path &bind_mount_source,
+                        const std::filesystem::path &bind_mount_target,
+                        const std::filesystem::path &cwd,
+                        const std::filesystem::path &cache_dir);
+
   // Poll whether a launch()-ed process has exited (non-blocking).
   // Returns true if the process is gone.
   static bool has_exited(int64_t pid);

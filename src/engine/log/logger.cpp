@@ -81,6 +81,16 @@ void Logger::log(LogLevel level, const std::string &message) {
   }
 }
 
+int Logger::duplicate_launch_log() const {
+  std::lock_guard lock(mutex_);
+  return duplicate_launch_descriptor(log_fd_);
+}
+
+void Logger::adopt_launch_log(int fd) {
+  std::lock_guard lock(mutex_);
+  log_fd_ = fd;
+}
+
 bool Logger::set_log_file(const std::string &path) {
   std::lock_guard lock(mutex_);
   if (log_fd_ >= 0)

@@ -8,6 +8,14 @@
 #include "platform/file_type_dispatch.h"
 #include "platform/linux/linux_file_type_dispatch.h"
 
+#include "engine/deploy/launch/launcher.h"
+#include <chrono>
+#include <thread>
+#include <unordered_set>
+#include <sched.h>
+#include <sys/mount.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
@@ -2338,6 +2346,15 @@ void terminate_process(std::int64_t pid) {
     ::kill(static_cast<pid_t>(pid), SIGTERM);
 }
 
+void close_child_descriptors(unsigned first, long limit) noexcept {
+#ifdef SYS_close_range
+  if (::syscall(SYS_close_range, first, ~0U, 0) == 0)
+    return;
+#endif
+  for (long fd = first; fd < limit; ++fd)
+    ::close(static_cast<int>(fd));
+}
+
 std::int64_t spawn_detached_process(const std::filesystem::path &executable,
                                     const std::vector<std::string> &argv,
                                     const std::filesystem::path &work_dir,
@@ -2367,24 +2384,40 @@ std::int64_t spawn_detached_process(const std::filesystem::path &executable,
   const std::string wdir(work_dir.string());
   const std::string err_log(stderr_log_path.string());
 
+  const long limit = ::sysconf(_SC_OPEN_MAX);
+  if (limit < 0)
+    return -1;
   const pid_t pid = fork();
   if (pid < 0)
     return -1;
   if (pid == 0) {
-    // Child. Async-signal-safe calls only: setsid, chdir, open/dup2, exec.
-    ::setsid();
-    if (!wdir.empty())
-      (void)::chdir(wdir.c_str());
+    if (::setsid() < 0 || (!wdir.empty() && ::chdir(wdir.c_str()) != 0))
+      ::_exit(1);
+    // Keep stdout and, unless capture succeeds, stderr. An open may
+    // itself return the destination when a standard descriptor was closed.
+    close_child_descriptors(3, limit);
     const int devnull = ::open("/dev/null", O_RDONLY);
-    if (devnull >= 0) {
-      ::dup2(devnull, STDIN_FILENO);
+    if (devnull < 0 || ::dup2(devnull, STDIN_FILENO) < 0)
+      ::_exit(1);
+    if (devnull != STDIN_FILENO)
       ::close(devnull);
-    }
     if (!err_log.empty()) {
-      const int errfd = ::open(err_log.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+      // Verify the opened object before truncating it. A symlink, hard
+      // link or FIFO in the cache must not redirect or stall the launch.
+      const int errfd = ::open(err_log.c_str(),
+                               O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK, 0600);
       if (errfd >= 0) {
-        ::dup2(errfd, STDERR_FILENO);
-        ::close(errfd);
+        struct stat st {};
+        if (::fstat(errfd, &st) == 0 && S_ISREG(st.st_mode) &&
+            st.st_uid == ::geteuid() && st.st_nlink == 1 &&
+            ::ftruncate(errfd, 0) == 0) {
+          if (::dup2(errfd, STDERR_FILENO) < 0)
+            ::_exit(1);
+          if (errfd != STDERR_FILENO)
+            ::close(errfd);
+        } else {
+          ::close(errfd);
+        }
       }
     }
     // execvp, not execv: a bare name is resolved through PATH the way the
@@ -2395,8 +2428,8 @@ std::int64_t spawn_detached_process(const std::filesystem::path &executable,
       ::execv("/bin/sh", sh_args.data());
     ::_exit(1);
   }
-  // Parent: return immediately. The child is fully detached and must never be
-  // waited for here - that is what the setsid above bought.
+  // setsid isolates the terminal but preserves parentage. Return the waitable
+  // child so the launcher can report startup before collecting its status.
   return static_cast<std::int64_t>(pid);
 }
 
@@ -2457,10 +2490,8 @@ std::int64_t spawn_detached_process_with_env(
       unset_env_k(key);
   }
 
-  if (sanitize_appimage_env && has_appimage_environment()) {
-    for (const auto &key : appimage_environment_keys())
-      unset_env_k(key);
-  }
+  if (sanitize_appimage_env)
+    sanitize_child_appimage_environment(unset_env_k);
 
   for (const auto &[key, val] : env_overrides) {
     if (!key.empty() && key.find('=') == std::string::npos)
@@ -2669,6 +2700,636 @@ void write_raw_fd(int fd, const char *data, std::size_t size) {
 
 void close_raw_fd(int fd) {
   ::close(fd);
+}
+
+CgroupHandle create_launch_cgroup(const std::string &name) {
+  namespace fs = std::filesystem;
+  const auto uid = std::to_string(getuid());
+  const fs::path base = "/sys/fs/cgroup/user.slice/user-" + uid + ".slice/user@" +
+                        uid + ".service";
+  // Never create a delegation base or adopt a previous session directory.
+  for (const auto &parent : {base / "app.slice", base}) {
+    auto path = (parent / ("gmm-" + fs::path(name).filename().string() + "-XXXXXX")).string();
+    if (mkdtemp(path.data()))
+      return {path};
+  }
+  return {};
+}
+
+Membership launch_membership(const CgroupHandle &h) {
+  if (h.path.empty())
+    return Membership::Empty;
+  const int fd = open((h.path + "/cgroup.procs").c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0)
+    return Membership::Unknown;
+  char byte;
+  const auto count = read(fd, &byte, 1);
+  close(fd);
+  if (count < 0)
+    return Membership::Unknown;
+  if (count > 0)
+    return Membership::Populated;
+  // populated includes nested groups. Missing, malformed or unreadable
+  // events never authorize session cleanup.
+  std::ifstream events(h.path + "/cgroup.events");
+  std::string key;
+  int value;
+  while (events >> key >> value) {
+    if (key == "populated")
+      return value ? Membership::Populated : Membership::Empty;
+  }
+  return Membership::Unknown;
+}
+
+bool cgroup_kill(const CgroupHandle &h) {
+  if (h.path.empty())
+    return false;
+  const int fd = open((h.path + "/cgroup.kill").c_str(), O_WRONLY | O_CLOEXEC);
+  if (fd < 0)
+    return false;
+  const auto written = write(fd, "1", 1);
+  return close(fd) == 0 && written == 1;
+}
+
+void cgroup_remove(const CgroupHandle &h) {
+  if (h.path.empty())
+    return;
+  // Remove only an empty directory, never a file, symlink or populated group.
+  (void)::rmdir(h.path.c_str());
+}
+
+static bool peek_child(int64_t pid, siginfo_t &info) {
+  if (pid <= 0)
+    return false;
+  int result;
+  do {
+    result = waitid(P_PID, pid, &info, WEXITED | WNOHANG | WNOWAIT);
+  } while (result < 0 && errno == EINTR);
+  return result == 0;
+}
+
+SupervisorState supervisor_state(int64_t pid) {
+  siginfo_t info{};
+  if (!peek_child(pid, info))
+    return SupervisorState::Unknown;
+  if (!info.si_pid)
+    return SupervisorState::Running;
+  if (info.si_code == CLD_KILLED || info.si_code == CLD_DUMPED)
+    return SupervisorState::Signaled;
+  // A normal exit carries the command status after ECHILD, including failures.
+  return info.si_code == CLD_EXITED ? SupervisorState::Finished : SupervisorState::Unknown;
+}
+
+std::string request_launch_stop(int64_t pid, const CgroupHandle &h) {
+  const auto state = supervisor_state(pid);
+  const auto members = session_membership(state, h);
+  if (members == Membership::Unknown)
+    return "Cannot verify launch processes. Close the game and its helpers manually.";
+  if (members == Membership::Populated && !cgroup_kill(h))
+    return "Could not write cgroup.kill.";
+  // Also cover children handed off outside the original cgroup. The
+  // unreaped direct child pins this PID even if it exits before kill().
+  if (state == SupervisorState::Running && kill(pid, SIGTERM) != 0)
+    return std::string("Could not stop the launch supervisor: ") + std::strerror(errno);
+  return {};
+}
+
+namespace {
+// POD-only wire format for the launch result pipe. LaunchResult contains a
+// std::string (cgroup_path) whose internal heap pointers are only valid in the
+// child's address space after fork(); serializing the whole struct across the
+// pipe leaves the parent with garbage pointers, and a later std::string
+// assignment operator-deletes memory it never allocated (ASan
+// alloc-dealloc-mismatch). Only the trivially copyable fields cross the pipe;
+// the parent rebuilds cgroup_path from its own local CgroupHandle.
+struct LaunchResultWire {
+  int64_t pid           = -1;
+  bool joined_cgroup    = false;
+  bool overlay_launched = false;
+  char error[512]       = {};  // NUL-terminated, truncated; POD so it survives fork
+};
+
+constexpr char helper_name[] = "gmm-internal-launch-supervisor";
+constexpr char logged_helper_name[] = "gmm-internal-launch-supervisor-with-log";
+constexpr int control_fd = 3;
+constexpr int helper_log_fd = 4;
+
+bool send_all(int fd, const void *data, size_t size) {
+  auto *bytes = static_cast<const char *>(data);
+  while (size) {
+    const auto n = send(fd, bytes, size, MSG_NOSIGNAL);
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n <= 0)
+      return false;
+    bytes += n;
+    size -= n;
+  }
+  return true;
+}
+
+bool receive_result(int fd, LaunchResultWire &wire) {
+  auto *bytes = reinterpret_cast<char *>(&wire);
+  size_t remaining = sizeof(wire);
+  while (remaining) {
+    const auto n = recv(fd, bytes, remaining, 0);
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n <= 0)
+      return false;
+    bytes += n;
+    remaining -= n;
+  }
+  return true;
+}
+
+// Only signal direct, waitable children. This single-threaded subreaper
+// cannot reuse their PIDs until it reaps them. On each parent's exit its
+// surviving children (including setsid helpers) become direct children.
+static void stop_children(int sig, std::unordered_set<pid_t> &requested,
+                          LaunchDescendants descendants) {
+  auto signal_child = [&](pid_t child) {
+    siginfo_t info{};
+    if (!peek_child(child, info) || info.si_pid || (sig == SIGTERM && requested.count(child)))
+      return;
+    if (kill(child, sig) == 0)
+      requested.insert(child);
+  };
+  std::ifstream children("/proc/thread-self/children");
+  if (children) {
+    pid_t child;
+    while (children >> child)
+      signal_child(child);
+  } else {
+    // Older kernels may lack CONFIG_PROC_CHILDREN. The snapshot only
+    // supplies candidates, never authority to signal a numeric PID.
+    for (auto pid : descendants(getpid()))
+      signal_child(static_cast<pid_t>(pid));
+  }
+}
+
+[[noreturn]] void supervise_launch(bool has_log, LaunchSetup setup, LaunchLog adopt,
+                                   LaunchTrace trace, LaunchDescendants descendants) {
+  if (fcntl(control_fd, F_SETFD, FD_CLOEXEC) < 0)
+    _exit(1);
+  if (has_log) {
+    if (fcntl(helper_log_fd, F_SETFD, FD_CLOEXEC) < 0)
+      _exit(1);
+    adopt(helper_log_fd);
+  }
+  // HeadlessLauncher reads a normal exit code. Use shell convention for signals.
+  const auto exit_code = [](int status) {
+    if (WIFEXITED(status))
+      return WEXITSTATUS(status);
+    return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1;
+  };
+
+  sigset_t events, previous;
+  sigemptyset(&events);
+  sigaddset(&events, SIGTERM);
+  sigaddset(&events, SIGCHLD);
+  if (prctl(PR_SET_CHILD_SUBREAPER, 1) != 0 || setpgid(0, 0) != 0 ||
+      sigprocmask(SIG_BLOCK, &events, &previous) != 0 ||
+      signal(SIGCHLD, SIG_DFL) == SIG_ERR || signal(SIGTERM, SIG_DFL) == SIG_ERR)
+    _exit(1);
+
+  pid_t game = fork();
+  if (game < 0)
+    _exit(1);
+
+  if (game == 0) {
+    if (sigprocmask(SIG_SETMASK, &previous, nullptr) != 0)
+      _exit(1);
+    std::vector<uint8_t> request;
+    uint8_t buffer[8192];
+    for (;;) {
+      const auto n = recv(control_fd, buffer, sizeof(buffer), 0);
+      if (n < 0 && errno == EINTR)
+        continue;
+      if (n < 0)
+        _exit(1);
+      if (!n)
+        break;
+      request.insert(request.end(), buffer, buffer + n);
+    }
+    LaunchResultWire wire;
+    bool wait_for_child = false;
+    try {
+      LinuxPlatform platform;
+      const auto result = setup(request, platform, wire.joined_cgroup, wait_for_child);
+      wire.pid = result.pid;
+      wire.overlay_launched = result.overlay_launched;
+      std::strncpy(wire.error, result.error.c_str(), sizeof(wire.error) - 1);
+    } catch (const std::exception &) {
+      std::strcpy(wire.error, "The launch helper could not prepare the game.");
+    }
+    const bool reported = send_all(control_fd, &wire, sizeof(wire));
+    close(control_fd);
+    if (wait_for_child && wire.pid > 0 && wire.pid != getpid()) {
+      int status;
+      pid_t waited;
+      do {
+        waited = waitpid(static_cast<pid_t>(wire.pid), &status, 0);
+      } while (waited < 0 && errno == EINTR);
+      _exit(waited > 0 ? exit_code(status) : 1);
+    }
+    _exit(reported && wire.pid > 0 ? 0 : 1);
+  }
+  close(control_fd);
+  // Only the launcher supplies the exit code. Reap adopted descendants too.
+  int result = 1;
+  using Clock = std::chrono::steady_clock;
+  auto deadline = Clock::time_point::max();
+  std::unordered_set<pid_t> requested;
+  while (true) {
+    int status;
+    pid_t p = waitpid(-1, &status, WNOHANG);
+    if (p < 0) {
+      if (errno == ECHILD)
+        break;
+      if (errno == EINTR)
+        continue;
+      std::abort();
+    }
+    if (!p) {
+      // Synchronous signal consumption avoids a lost TERM between
+      // checking for children and sleeping. Never reset the grace period.
+      const bool stopping = deadline != Clock::time_point::max();
+      if (stopping)
+        stop_children(Clock::now() >= deadline ? SIGKILL : SIGTERM, requested, descendants);
+      const timespec interval{0, 100000000};
+      if (sigtimedwait(&events, nullptr, stopping ? &interval : nullptr) == SIGTERM &&
+          !stopping)
+        deadline = Clock::now() + std::chrono::seconds(3);
+      continue;
+    }
+    if (p == game) {
+      result = exit_code(status);
+      game = -1;
+    }
+    requested.erase(p);
+    std::string line;
+    if (WIFEXITED(status)) {
+      line = "[INF] [supervisor] reaped child " + std::to_string(p) +
+             " exited with code " + std::to_string(WEXITSTATUS(status));
+    } else if (WIFSIGNALED(status)) {
+      line = "[WRN] [supervisor] child " + std::to_string(p) + " killed by signal " +
+             std::to_string(WTERMSIG(status));
+    } else {
+      line = "[INF] [supervisor] reaped child " + std::to_string(p) + " status " +
+             std::to_string(status);
+    }
+    trace(line + "\n");
+  }
+  _exit(result);
+}
+}  // namespace
+
+void dispatch_launch_helper(const char *name, LaunchSetup setup, LaunchLog adopt,
+                            LaunchTrace trace, LaunchDescendants descendants) {
+  if (!name)
+    return;
+  const bool logged = std::strcmp(name, logged_helper_name) == 0;
+  if (logged || std::strcmp(name, helper_name) == 0)
+    supervise_launch(logged, setup, adopt, trace, descendants);
+}
+
+int duplicate_launch_descriptor(int fd) {
+  return fd < 0 ? -1 : fcntl(fd, F_DUPFD_CLOEXEC, 5);
+}
+
+bool join_launch_group(const std::string &path) {
+  if (path.empty())
+    return false;
+  std::ofstream membership(path + "/cgroup.procs");
+  membership << getpid();
+  membership.close();
+  return bool(membership);
+}
+
+std::filesystem::path launch_executable_path(const std::filesystem::path &exec_path) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  // Resolve linked game directories to match the overlay mount, but keep
+  // the final name (including an explicit executable symlink) for sibling
+  // lookup. A copied loader under a linked directory gets the same real
+  // parent. Missing staging-only components remain in the logical path.
+  const auto directory = exec_path.has_parent_path() ? exec_path.parent_path() : fs::path(".");
+  const auto parent = fs::weakly_canonical(directory, ec);
+  return !ec && !parent.empty() ? parent / exec_path.filename() : exec_path;
+}
+
+LaunchResult spawn_launch_supervisor(const std::vector<uint8_t> &request,
+                                     CgroupHandle cgroup, int log) {
+  const auto launch_failure = [](const std::string &why) {
+    LaunchResult failed;
+    failed.error = why;
+    return failed;
+  };
+  const long limit = sysconf(_SC_OPEN_MAX);
+  int channel[2];
+  if (limit < 0 || socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, channel) != 0) {
+    const int error = errno;
+    if (log >= 0)
+      close(log);
+    cgroup_remove(cgroup);
+    return launch_failure(std::string("Could not prepare launch: ") + std::strerror(error));
+  }
+
+  const char *name = log >= 0 ? logged_helper_name : helper_name;
+  char *const argv[] = {const_cast<char *>(name), nullptr};
+  const pid_t supervisor = fork();
+  if (supervisor == 0) {
+    // No locks, callbacks, allocations or filesystem traversal in the
+    // threaded parent's child. dup2(fd, fd) would leave CLOEXEC set.
+    if (dup2(channel[1], control_fd) < 0 || fcntl(control_fd, F_SETFD, 0) < 0)
+      _exit(1);
+    if (channel[0] < control_fd)
+      close(channel[0]);
+    if (channel[1] < control_fd)
+      close(channel[1]);
+    if (log >= 0 && dup2(log, helper_log_fd) < 0)
+      _exit(1);
+    close_child_descriptors(log >= 0 ? 5 : 4, limit);
+    execv("/proc/self/exe", argv);
+    _exit(1);
+  }
+  const int fork_error = errno;
+  if (log >= 0)
+    close(log);
+  close(channel[1]);
+  if (supervisor < 0) {
+    close(channel[0]);
+    cgroup_remove(cgroup);
+    return launch_failure(std::string("Could not fork the launch supervisor: ") +
+                          std::strerror(fork_error));
+  }
+
+  LaunchResultWire wire;
+  const bool sent = send_all(channel[0], request.data(), request.size());
+  shutdown(channel[0], SHUT_WR);
+  const bool received = sent && receive_result(channel[0], wire);
+  close(channel[0]);
+
+  // Never publish the supervisor PID for a failed or incomplete launch.
+  if (!received || wire.pid <= 0) {
+    // A reporter can die with live descendants. Request cancellation and
+    // retain ownership of the child and group until the final reap.
+    (void)kill(supervisor, SIGTERM);
+    const auto reap = [supervisor, cgroup] {
+      while (waitpid(supervisor, nullptr, 0) < 0 && errno == EINTR) {}
+      cgroup_remove(cgroup);
+    };
+    try {
+      std::thread(reap).detach();
+    } catch (const std::system_error &) {
+      reap();
+    }
+    if (!received)
+      return launch_failure("The launch process ended before reporting a result.");
+    wire.error[sizeof(wire.error) - 1] = '\0';
+    LaunchResult failed;
+    failed.error = wire.error[0] ? std::string(wire.error)
+                                 : std::string("The game could not be started.");
+    return failed;
+  }
+
+  // Rebuild the full result from the POD wire data + local state:
+  // cgroup_path is already held by the parent, and
+  // the tracked PID is the subreaper supervisor (existing behavior).
+  LaunchResult result;
+  result.pid              = static_cast<int64_t>(supervisor);
+  result.overlay_launched = wire.overlay_launched;
+  if (!wire.joined_cgroup) {
+    cgroup_remove(cgroup);
+    cgroup.path.clear();
+  }
+  result.cgroup_path = cgroup.path;
+  return result;
+}
+
+int64_t spawn_overlay(OverlayLaunchArgs ca, const std::filesystem::path &log_path,
+                      int &setup_code, bool &capturing) {
+  setup_code = -1;
+  // Publish a private file without truncating through a link or sharing an
+  // inode with a previous session that may still have the file open.
+  auto temporary = log_path.string() + ".XXXXXX";
+  int stderr_fd = mkostemp(temporary.data(), O_CLOEXEC);
+  if (stderr_fd >= 0 && rename(temporary.c_str(), log_path.c_str()) != 0) {
+    close(stderr_fd);
+    unlink(temporary.c_str());
+    stderr_fd = -1;
+  }
+  capturing = stderr_fd >= 0;
+
+  // A setup error writes one byte. Successful exec closes the pipe even
+  // when the new executable immediately exits with a setup-like exit code.
+  int setup[2];
+  if (pipe2(setup, O_CLOEXEC) != 0) {
+    if (stderr_fd >= 0)
+      close(stderr_fd);
+    return -1;
+  }
+
+  // Redirection below may replace any standard descriptor that was closed
+  // on entry. Keep the setup writer outside that range.
+  if (setup[1] <= STDERR_FILENO) {
+    const int writer = fcntl(setup[1], F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+    close(setup[1]);
+    if (writer < 0) {
+      close(setup[0]);
+      if (stderr_fd >= 0)
+        close(stderr_fd);
+      return -1;
+    }
+    setup[1] = writer;
+  }
+
+  ca.stderr_fd = stderr_fd;
+  ca.setup_fd = setup[1];
+  constexpr size_t STACK_SIZE = 256U * 1024U;
+
+  // Clone into new user + mount namespace.
+  // With CLONE_NEWUSER the child starts with the parent's UID in the new
+  // namespace, and IS the namespace owner, so it can write its own uid_map.
+  // CLONE_VFORK blocks the parent until the child execs or exits - after
+  // clone() returns the child's stack is no longer live, so we can unmap it
+  // immediately (no waiting needed).
+  GuardedStack stack = allocate_guarded_stack(STACK_SIZE);
+  if (!stack.valid()) {
+    close(setup[0]);
+    close(setup[1]);
+    if (stderr_fd >= 0)
+      close(stderr_fd);
+    return -1;
+  }
+
+  pid_t pid = clone(
+      [](void *arg) -> int {
+        auto *ca       = static_cast<const OverlayLaunchArgs *>(arg);
+        auto write_str = [](const char *s) {
+          if (!s)
+            return;
+          size_t n = 0;
+          while (s[n] != '\0')
+            ++n;
+          (void)write(STDERR_FILENO, s, n);
+        };
+        auto write_err = [&write_str](const char *prefix, int err) {
+          write_str(prefix);
+          char buf[24];
+          size_t pos     = sizeof(buf);
+          unsigned int u = err >= 0 ? static_cast<unsigned int>(err) : 0U;
+          if (err < 0) {
+            write_str("-");
+            u = static_cast<unsigned int>(-(err + 1)) + 1U;
+          }
+          do {
+            buf[--pos] = static_cast<char>('0' + (u % 10U));
+            u /= 10U;
+          } while (u > 0U && pos > 0U);
+          (void)write(STDERR_FILENO, buf + pos, sizeof(buf) - pos);
+          write_str("\n");
+        };
+
+        // ---- In new user + mount namespace ----
+        // Namespace zero maps to the invoking host UID/GID. An executable
+        // sees namespace root, with no additional privileges on the host.
+        auto fail = [ca](unsigned char code) {
+          ssize_t n;
+          do {
+            n = write(ca->setup_fd, &code, sizeof(code));
+          } while (n < 0 && errno == EINTR);
+          _exit(code);
+        };
+        if (ca->stderr_fd >= 0) {
+          if (ca->stderr_fd == STDERR_FILENO) {
+            if (fcntl(STDERR_FILENO, F_SETFD, 0) < 0)
+              fail(17);
+          } else {
+            if (dup2(ca->stderr_fd, STDERR_FILENO) < 0)
+              fail(17);
+            close(ca->stderr_fd);
+          }
+        }
+        int fd = open("/proc/self/setgroups", O_WRONLY);
+        if (fd >= 0) {
+          if (write(fd, "deny", 4) < 0) {
+            close(fd);
+            fail(12);
+          }
+          close(fd);
+        }
+
+        fd = open("/proc/self/uid_map", O_WRONLY);
+        if (fd < 0)
+          fail(6);
+        if (write(fd, ca->uid_map, ca->uid_map_len) < 0) {
+          close(fd);
+          fail(13);
+        }
+        close(fd);
+
+        fd = open("/proc/self/gid_map", O_WRONLY);
+        if (fd < 0)
+          fail(7);
+        if (write(fd, ca->gid_map, ca->gid_map_len) < 0) {
+          close(fd);
+          fail(14);
+        }
+        close(fd);
+
+        // We retain full ns-owner capabilities - mount overlay
+        if (mount("none", "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0) {
+          write_err("Overlay: mount(MS_PRIVATE) failed, errno=", errno);
+          fail(8);
+        }
+
+        if (ca->has_extra_lowerdirs) {
+          if (mount(ca->game_dir, ca->orig_dir, "", MS_BIND, NULL) != 0) {
+            write_err("Overlay: mount(bind orig game_dir) failed, errno=", errno);
+            fail(16);
+          }
+        }
+
+        if (mount("overlay", ca->mount_point, "overlay", 0, ca->overlay_data) != 0) {
+          write_str("Overlay: mount(overlay) failed, data=");
+          write_str(ca->overlay_data);
+          write_err(" errno=", errno);
+          fail(9);
+        }
+
+        if (mount(ca->mount_point, ca->game_dir, "", MS_BIND, NULL) != 0) {
+          write_err("Overlay: mount(bind overlay mount over game_dir) failed, errno=",
+                    errno);
+          fail(10);
+        }
+
+        // Optional extra bind mount (e.g. per-profile local saves): mount the
+        // real source dir over the game-facing target dir so the game's writes
+        // to the target land in the source. Best-effort - a missing source or a
+        // mount failure logs to stderr but does not abort the launch (the game
+        // runs with plain (non-local) saves in that case).
+        if (ca->bind_mount_source[0] != '\0' && ca->bind_mount_target[0] != '\0') {
+          if (access(ca->bind_mount_source, R_OK | W_OK) == 0) {
+            if (mount(ca->bind_mount_source, ca->bind_mount_target, "", MS_BIND,
+                      NULL) != 0) {
+              write_err("Overlay: bind mount (local saves) failed, errno=", errno);
+            } else {
+              write_str("Overlay: bind mount (local saves) installed\n");
+            }
+          } else {
+            write_str("Overlay: bind mount (local saves) source missing, skipping\n");
+          }
+        }
+
+        setsid();
+
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+          dup2(devnull, STDIN_FILENO);
+          dup2(devnull, STDOUT_FILENO);
+          if (devnull > STDERR_FILENO)
+            close(devnull);
+        }
+
+        // Per-executable working directory (cwd, empty = game_dir). The
+        // overlay mount is already in place at this point, so a cwd inside
+        // the game dir resolves to the merged view.
+        (void)chdir(ca->cwd);
+
+        execv(ca->exec_argv[0], ca->exec_argv);
+
+        if (!ca->is_wrapper && ca->sh_argv)
+          execv("/bin/sh", ca->sh_argv);
+        write_err("Overlay: exec failed, errno=", errno);
+        fail(11);
+        return 11;
+      },
+      stack.top, CLONE_VFORK | CLONE_NEWUSER | CLONE_NEWNS | SIGCHLD, &ca);
+
+  close(setup[1]);
+  if (stderr_fd >= 0)
+    close(stderr_fd);
+  free_guarded_stack(stack);
+  if (pid < 0) {
+    close(setup[0]);
+    return -1;
+  }
+
+  unsigned char code = 0;
+  ssize_t n;
+  do {
+    n = read(setup[0], &code, sizeof(code));
+  } while (n < 0 && errno == EINTR);
+  close(setup[0]);
+  if (n > 0) {
+    while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
+    setup_code = code;
+    return -1;
+  }
+  setup_code = n < 0 ? -1 : 0;
+  return pid;
 }
 
 }  // namespace engine

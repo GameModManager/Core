@@ -264,8 +264,32 @@ HeadlessLauncher::StartedLaunch HeadlessLauncher::start() {
 
 int HeadlessLauncher::finish(const StartedLaunch &started,
                              std::optional<int> polled_status) {
-  const int status =
-      polled_status ? *polled_status : engine::wait_process_exit(started.pid);
+  int status = polled_status.value_or(-1);
+  if (!polled_status && engine::uses_launch_supervisor) {
+    for (;;) {
+      const auto supervisor = engine::supervisor_state(started.pid);
+      if (supervisor == engine::SupervisorState::Running) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        continue;
+      }
+      const auto members = engine::session_membership(supervisor, {started.cgroup_path});
+      if (members == engine::Membership::Unknown) {
+        engine::Logger::instance().error(
+            "Cannot verify game exit. Skipping capture. Close the game and all helpers "
+            "manually before restarting GMM.");
+        return 1;
+      }
+      if (members == engine::Membership::Empty && poll_for_exit(started.pid, status))
+        break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+  } else if (!polled_status) {
+    status = engine::wait_process_exit(started.pid);
+  }
+  if (engine::uses_launch_supervisor && status < 0) {
+    engine::Logger::instance().error("Cannot confirm supervisor exit. Skipping capture.");
+    return 1;
+  }
   // Remove the launch cgroup now that every process has exited (best-effort;
   // empty cgroup v2 dirs otherwise accumulate).
   engine::cgroup_remove({started.cgroup_path});
