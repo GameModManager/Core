@@ -78,8 +78,8 @@ public:
 
   // Find the Proton binary for a game (respects per-game compat tool
   // override). Returns empty path if none found. All discovery goes through
-  // `platform`. `runner_override`, when non-empty, wins over every
-  // automatic resolution.
+  // `platform`. A non-empty `runner_override` disables automatic selection,
+  // even when the pinned runner is missing.
   static std::filesystem::path
   find_proton_binary(const Platform *platform, uint32_t steam_appid = 0,
                      const std::string &runner_override = {});

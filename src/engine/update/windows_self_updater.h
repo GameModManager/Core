@@ -4,7 +4,7 @@
 
 namespace engine::update {
 
-// Windows updater - handles .exe/.msi installer-based updates.
+// Update checks remain available. Automatic installation is unsupported.
 class WindowsSelfUpdater : public SelfUpdater {
 public:
   UpdateInfo check_for_update() override;

@@ -343,6 +343,8 @@ private:
   // "Set Game Path" banner (Workspace-tnj): visible while a game-less
   // instance is loaded; lives at the top of the main area.
   GamePathBanner *game_path_banner_    = nullptr;
+  QPointer<QWidget> close_after_modal_;
+  bool draining_pipeline_ = false;
   PipelineThread *pipeline_thread_     = nullptr;
   engine::GameKnowledge *knowledge_    = nullptr;
   engine::PluginLoader *plugin_loader_ = nullptr;

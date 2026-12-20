@@ -4,7 +4,9 @@
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
+#include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <system_error>
@@ -286,6 +288,11 @@ enum class ExclusiveWriteResult { Written, Exists, Failed };
 [[nodiscard]] bool atomic_replace(const std::filesystem::path &from,
                                   const std::filesystem::path &to);
 
+// Keep a real directory open so its identity cannot be recycled during a
+// confirmation dialog. An empty predicate means the directory was unsafe.
+using DirectoryMatch = std::function<bool(const std::filesystem::path &)>;
+[[nodiscard]] DirectoryMatch pin_directory(const std::filesystem::path &path);
+
 // Exclusively create a staging directory with owner-only access from creation.
 [[nodiscard]] bool create_private_directory(const std::filesystem::path &path);
 
@@ -413,8 +420,9 @@ spawn_detached_process(const std::filesystem::path &executable,
                        const std::filesystem::path &stderr_log_path = {});
 
 // Non-blocking reap check for a detached child: true once it has exited and
-// been reaped, with its wait status in `status`. Terminate asks a child to
-// stop. Both live here so callers outside src/platform/ carry no OS headers.
+// been reaped, with its wait status in `status`. On POSIX an invalid PID or
+// ECHILD ends polling with status -1. Terminate asks a child to stop.
+// Both live here so callers outside src/platform/ carry no OS headers.
 [[nodiscard]] bool poll_process_exit(std::int64_t pid, int &status);
 void terminate_process(std::int64_t pid);
 

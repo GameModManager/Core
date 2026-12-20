@@ -23,6 +23,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -1384,4 +1385,67 @@ TEST_CASE("plugin database", "[engine]") {
   run_force_core_files_fixture();
   run_bulk_enable_fixture();
   run_real_skyrim();
+}
+
+TEST_CASE("Launch plugin sync distinguishes skips from recoverable failures",
+          "[engine][plugin_database]") {
+  const auto root = fs::temp_directory_path() /
+                    ("gmm-sync-" + std::to_string(std::random_device{}()));
+  REQUIRE(fs::create_directory(root));
+  struct Cleanup {
+    fs::path path;
+    ~Cleanup() {
+      std::error_code ec;
+      fs::remove_all(path, ec);
+    }
+  } cleanup{root};
+
+  using engine::PluginDatabase;
+  const auto game = root / "game";
+  const auto instance = root / "instance";
+  const auto target = root / "output" / "Plugins.txt";
+  fs::create_directory(instance);
+  auto inst = engine::Instance::from_root(instance);
+  engine::GameKnowledge knowledge;
+  knowledge.set("skyrim", "localappdata_folder", "Skyrim Special Edition");
+  std::string error = "stale";
+  const auto sync = [&](const std::string &id) {
+    return PluginDatabase::write_plugins_txt_for_launch(
+        game, instance, id, 0, knowledge, nullptr, PluginDatabase::kDefaultProfile,
+        &error);
+  };
+
+  REQUIRE_FALSE(sync("unsupported"));
+  REQUIRE(error.empty());
+  REQUIRE_FALSE(sync("skyrim"));
+  REQUIRE(contains(error, "Plugins.txt"));
+
+  fs::create_directories(game / "Data");
+  fs::create_directories(inst.path_for(engine::InstanceKind::Mods));
+  write_esp(game / "Data" / "Example.esp", false, {});
+  inst.info().plugins_txt_path = target;
+  REQUIRE(inst.write_toml());
+  const auto profile = inst.path_for(engine::InstanceKind::Profiles) /
+                       PluginDatabase::kDefaultProfile / "plugins.txt";
+
+  SECTION("an unreadable profile must not be treated as first run") {
+    fs::create_directories(profile);
+    REQUIRE_FALSE(sync("skyrim"));
+    REQUIRE(contains(error, profile.string()));
+    REQUIRE_FALSE(fs::exists(target));
+    REQUIRE(fs::remove(profile));
+  }
+  SECTION("a blocked target must fail even after the profile was saved") {
+    std::ofstream(target.parent_path()) << "block output directory";
+    REQUIRE(fs::is_regular_file(target.parent_path()));
+    REQUIRE_FALSE(sync("skyrim"));
+    REQUIRE(contains(error, target.string()));
+    REQUIRE(fs::is_regular_file(profile));
+    REQUIRE(fs::remove(target.parent_path()));
+  }
+
+  fs::create_directories(target.parent_path());
+  REQUIRE(sync("skyrim"));
+  REQUIRE(error.empty());
+  REQUIRE(contains(file_contents(target), "*Example.esp"));
 }
