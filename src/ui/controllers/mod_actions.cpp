@@ -379,10 +379,18 @@ void ModActions::priority_move_selected(int step) {
 }
 
 void ModActions::toggle_selected_mods(bool enabled) {
+  if (w_->loading_ || !w_->knowledge_ || !w_->active_profile_ ||
+      w_->current_game_id_.empty() || w_->current_game_dir_.empty() ||
+      w_->knowledge_->get(w_->current_game_id_, "mods_subpath", "").empty())
+    return;
   w_->mod_model_->set_mods_enabled(selected_mod_ids(), enabled, sync_mod_enable_batch_cb_);
 }
 
 void ModActions::toggle_all_mods(bool enabled) {
+  if (w_->loading_ || !w_->knowledge_ || !w_->active_profile_ ||
+      w_->current_game_id_.empty() || w_->current_game_dir_.empty() ||
+      w_->knowledge_->get(w_->current_game_id_, "mods_subpath", "").empty())
+    return;
   // Snapshot filter matches before changing any checkboxes. Folding alone
   // hides a row in the view but does not exclude it from the operation.
   auto *model = w_->mod_model_;

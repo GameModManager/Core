@@ -38,7 +38,7 @@ struct ProfileSaveState {
   // file are appended so the on-disk state matches the mods dir.
   std::vector<std::string> known_mods;
   std::vector<std::string> foreign_mods;
-  // Enabled archives (archives.txt). Always written (may be empty).
+  // Enabled archives. An empty list preserves an existing archives.txt.
   std::vector<std::string> archives;
   // Tweaked INI content (initweaks.ini). Written only when non-empty
   // (MO2's createTweakedIniFile "if needed").
@@ -72,7 +72,7 @@ struct ProfileSwitchCallbacks {
 //   2. plugins.txt / loadorder.txt / lockedorder.txt via
 //      PluginDatabase::save_profile when `plugin_db` is set (the live plugin
 //      state is the source of truth; skipped when null).
-//   3. archives.txt (always written, may be empty).
+//   3. archives.txt (create if missing, replace only with supplied entries).
 //   4. initweaks.ini when state.tweaked_ini is non-empty.
 //   5. settings.ini.
 // Returns false with *error set on the first failure.

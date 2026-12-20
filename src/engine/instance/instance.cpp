@@ -1,6 +1,7 @@
 #include "engine/instance/instance.h"
 
 #include "engine/instance/toml_utils.h"
+#include "engine/profile/safe_write_file.h"
 #include "platform/platform.h"
 
 #include <cctype>
@@ -10,6 +11,36 @@
 namespace engine {
 
 namespace {
+
+  // Bypass the read cache for edits. Never treat a failed read as a new
+  // instance, or replace a read-only file just because its parent is writable.
+  std::optional<toml::table> editable_table(const std::filesystem::path &path,
+                                             bool allow_create = true) {
+    std::error_code ec;
+    const auto status = std::filesystem::symlink_status(path, ec);
+    if (allow_create && status.type() == std::filesystem::file_type::not_found &&
+        (!ec || ec == std::errc::no_such_file_or_directory))
+      return toml::table{};
+    if (ec || !std::filesystem::is_regular_file(status))
+      return std::nullopt;
+    std::fstream file(path, std::ios::in | std::ios::out | std::ios::binary);
+    if (!file)
+      return std::nullopt;
+    std::string contents;
+    char buffer[8192];
+    while (file.read(buffer, sizeof(buffer)) || file.gcount())
+      contents.append(buffer, static_cast<size_t>(file.gcount()));
+    if (file.bad() || !file.eof())
+      return std::nullopt;
+    return parse_instance_toml_content(contents);
+  }
+
+  bool save_table(const std::filesystem::path &path, const toml::table &table) {
+    const auto result = profile::safe_write_file_result(path, serialize_instance_toml(table));
+    if (result != profile::SafeWriteResult::NotReplaced)
+      invalidate_instance_toml_cache(path);
+    return result == profile::SafeWriteResult::Replaced;
+  }
 
   // All-occurrence literal replace; std::string has no replace_all.
   void replace_all(std::string &s, const std::string &from, const std::string &to) {
@@ -233,13 +264,9 @@ bool Instance::create_directories() const {
 }
 
 bool Instance::write_toml() const {
-  // Read-modify-write: parse the existing file first so that app-owned
-  // sections (e.g. `executables`) survive untouched.  A missing or
-  // unparseable file starts from an empty table (fresh creation path).
-  auto tbl = parse_instance_toml(toml_path());
-  if (!tbl) {
-    tbl = toml::table{};
-  }
+  auto tbl = editable_table(toml_path());
+  if (!tbl)
+    return false;
 
   tbl->insert_or_assign("game_id", info_.game_id);
   tbl->insert_or_assign("name", info_.display_name);
@@ -359,14 +386,7 @@ bool Instance::write_toml() const {
     tbl->insert_or_assign("plugin_options", opts);
   }
 
-  std::ofstream out(toml_path());
-  if (!out)
-    return false;
-  out << serialize_instance_toml(*tbl);
-  const bool ok = out.good();
-  if (ok)
-    invalidate_instance_toml_cache(toml_path());
-  return ok;
+  return save_table(toml_path(), *tbl);
 }
 
 bool Instance::read_toml() {
@@ -480,27 +500,40 @@ bool Instance::read_toml() {
 
 bool Instance::write_key(const std::string &key, const std::string &value) const {
   auto path = toml_path();
-  // Read-modify-write: parse the full file (legacy repair included) so
-  // app-owned sections like `executables` survive untouched. A missing or
-  // unparseable file starts from an empty table.
-  auto tbl = parse_instance_toml(path);
-  if (!tbl) {
-    tbl = toml::table{};
-  }
+  auto tbl = editable_table(path);
+  if (!tbl)
+    return false;
   if (value.empty()) {
     tbl->erase(key);
   } else {
     tbl->insert_or_assign(key, value);
   }
 
-  std::ofstream out(path);
-  if (!out)
+  return save_table(path, *tbl);
+}
+
+bool Instance::save_active_profile(const std::string &name) const {
+  auto tbl = editable_table(toml_path(), false);
+  if (!tbl)
     return false;
-  out << serialize_instance_toml(*tbl);
-  const bool ok = out.good();
-  if (ok)
-    invalidate_instance_toml_cache(path);
-  return ok;
+  tbl->insert_or_assign("active_profile", name);
+  return save_table(toml_path(), *tbl);
+}
+
+bool Instance::save_toolbar_shortcuts(const std::vector<std::string> &paths) const {
+  auto tbl = editable_table(toml_path());
+  if (!tbl)
+    return false;
+  // Order now lives in PriorityStore, folding in the per-mod sidecar and
+  // icons in the referenced executable. Remove only the legacy keys.
+  for (const char *legacy : {"mod_order", "folded_separators", "folded_mods",
+                             "mod_parents", "toolbar_shortcut_icons"})
+    tbl->erase(legacy);
+  toml::array shortcuts;
+  for (const auto &path : paths)
+    shortcuts.push_back(path);
+  tbl->insert_or_assign("toolbar_shortcuts", std::move(shortcuts));
+  return save_table(toml_path(), *tbl);
 }
 
 std::string Instance::to_instance_name(const std::string &display_name) {

@@ -274,6 +274,7 @@ private:
   QString conflict_file_abs_path(const QString &mod_id,
                                  const QString &relative_path) const;
 
+  void populate_archives_tab(bool invalidation);
   void apply_mod_enable_state(const QString &mod_id, bool enabled,
                               QString row_content_dir, bool previous_enabled);
   QString installing_mod_id_;

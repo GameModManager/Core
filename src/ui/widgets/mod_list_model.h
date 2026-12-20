@@ -307,6 +307,10 @@ public:
   int rowCount(const QModelIndex &parent = {}) const override;
   int columnCount(const QModelIndex &parent = {}) const override;
   QVariant data(const QModelIndex &index, int role = Qt::DisplayRole) const override;
+  // Applies only to interactive edits. Scan and restore use set_mod_enabled.
+  void set_toggle_guard(std::function<bool()> guard) {
+    toggle_guard_ = std::move(guard);
+  }
   bool setData(const QModelIndex &index, const QVariant &value, int role) override;
   QVariant headerData(int section, Qt::Orientation, int role) const override;
   Qt::ItemFlags flags(const QModelIndex &index) const override;
@@ -554,6 +558,7 @@ signals:
   void rename_requested(int row, const QString &name);
 
 private:
+  std::function<bool()> toggle_guard_;
   void ensure_overwrite_present();
   // Reposition the Overwrite/MERGED pseudo-mods to the dominant end (bottom
   // for normal priority, top for conflict-reversed games). Called by

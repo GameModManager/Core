@@ -624,10 +624,16 @@ bool ModList::setData(const QModelIndex &index, const QVariant &value, int role)
     return false;
 
   if (role == Qt::CheckStateRole && index.column() == Name) {
-    if (m.is_separator)
+    const bool enabled = value.toInt() == Qt::Checked;
+    if (m.is_separator || m.enabled == enabled || (toggle_guard_ && !toggle_guard_()))
       return false;
-    mods_[index.row()].enabled = (value.toInt() == Qt::Checked);
+    const QString id = m.id;
+    m.enabled = enabled;
     emit dataChanged(index, index, {Qt::CheckStateRole});
+    // A failed sentinel write restores the previous state synchronously.
+    const int row = row_of(id);
+    if (row < 0 || mods_[row].enabled != enabled)
+      return false;
     emit mod_list_changed();
     return true;
   }

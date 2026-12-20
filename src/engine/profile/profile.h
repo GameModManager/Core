@@ -188,6 +188,8 @@ public:
   void write_modlist();
   // Flush a pending modlist.txt write immediately.
   void write_modlist_now();
+  // Drain pending edits and report whether the latest write succeeded.
+  [[nodiscard]] bool flush_modlist_checked();
   // Discard a pending modlist.txt write.
   void cancel_modlist_write();
 
@@ -249,6 +251,7 @@ private:
   mutable std::mutex mods_mutex_;
   std::vector<ModListEntry> mods_;
 
+  bool modlist_write_ok_ = true;
   DelayedFileWriter modlist_writer_;
 };
 
