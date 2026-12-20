@@ -61,7 +61,8 @@ std::string build_collection_revision_variables(const std::string &slug,
   vars["slug"] = slug;
   if (revision > 0)
     vars["revision"] = revision;
-  vars["viewAdultContent"] = true;
+  // The importer has no explicit adult-content opt-in.
+  vars["viewAdultContent"] = false;
   return vars.dump();
 }
 
@@ -110,10 +111,10 @@ bool parse_collection_revision_data(const std::string &data_json,
       if (file_it != m.end() && file_it->is_object()) {
         entry.mod_id    = as_int(*file_it, "modId");
         entry.file_name = as_string(*file_it, "name");
-        if (entry.file_id == 0)
+        if (entry.file_id <= 0)
           entry.file_id = as_int(*file_it, "fileId");
       }
-      if (entry.file_id == 0 && entry.game_id == 0)
+      if (entry.file_id <= 0 && entry.game_id <= 0 && entry.mod_id <= 0)
         continue;
       rev.mods.push_back(std::move(entry));
     }

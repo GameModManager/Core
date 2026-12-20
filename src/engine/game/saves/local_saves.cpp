@@ -1,6 +1,7 @@
 #include "engine/game/saves/local_saves.h"
 
 #include "engine/log/logger.h"
+#include "engine/profile/safe_write_file.h"
 
 #include <algorithm>
 #include <cctype>
@@ -45,16 +46,29 @@ namespace {
     return true;
   }
 
-  // Current value of a key in a section ("" when absent). Empty section name =
-  // keys outside any section.
-  std::string ini_get(const fs::path &path, const std::string &section,
-                      const std::string &key) {
+  using Lines = std::vector<std::string>;
+
+  bool read_ini(const fs::path &path, Lines &lines) {
+    std::error_code ec;
+    auto status = fs::symlink_status(path, ec);
+    if (ec == std::errc::no_such_file_or_directory)
+      return true;
+    if (ec || !fs::is_regular_file(status))
+      return false;
     std::ifstream in(path);
-    if (!in)
-      return {};
     std::string line;
+    while (std::getline(in, line))
+      lines.push_back(line);
+    return in.eof() && !in.bad();
+  }
+
+  std::string ini_get(const Lines &lines, const std::string &section,
+                      const std::string &key, bool *ambiguous = nullptr) {
+    std::string value;
+    bool found = false;
+    bool seen_section = false;
     bool in_section = section.empty();
-    while (std::getline(in, line)) {
+    for (const auto &line : lines) {
       auto t = trim(line);
       if (t.empty() || t[0] == ';' || t[0] == '#')
         continue;
@@ -64,6 +78,9 @@ namespace {
           continue;
         auto name  = trim(t.substr(1, close - 1));
         in_section = iequals(name, section);
+        if (in_section && seen_section && ambiguous)
+          *ambiguous = true;
+        seen_section |= in_section;
         continue;
       }
       if (!in_section)
@@ -77,32 +94,29 @@ namespace {
       auto v = trim(t.substr(eq + 1));
       // Strip a trailing comment? Win32 does not treat ";" as comment in
       // values; leave the value as-is.
-      return v;
+      if (!ambiguous)
+        return v;
+      if (found)
+        *ambiguous = true;
+      else
+        value = v;
+      found = true;
     }
-    return {};
+    return value;
   }
 
   // Set or remove a key. value == "" removes the key line (Win32 NULL-parity).
   // Comments and unrelated lines are preserved byte-for-byte; new keys are
   // inserted after the section header (or appended at the end when the section
   // is new / absent). Rewrites the file only when something changed.
-  void ini_set(const fs::path &path, const std::string &section, const std::string &key,
+  void ini_set(Lines &lines, const std::string &section, const std::string &key,
                const std::string &value) {
-    std::vector<std::string> lines;
-    {
-      std::ifstream in(path);
-      std::string line;
-      while (std::getline(in, line))
-        lines.push_back(line);
-    }
-
     const bool removing = value.empty();
 
     // Locate section span.
     int section_header = -1;
     int section_end    = -1;  // index of last line in section (inclusive)
     {
-      int idx         = 0;
       bool in_section = section.empty();
       for (size_t i = 0; i < lines.size(); ++i) {
         auto t = trim(lines[i]);
@@ -122,8 +136,6 @@ namespace {
             section_header = static_cast<int>(i);
           continue;
         }
-        if (in_section)
-          idx = static_cast<int>(i);
       }
       if (section_header >= 0 && section_end < 0)
         section_end = static_cast<int>(lines.size()) - 1;
@@ -133,7 +145,6 @@ namespace {
     // header for the global case).
     bool found = false;
     {
-      int lo = section_header >= 0 ? section_header + 1 : 0;
       int hi = section_header >= 0 ? section_end : -1;
       std::vector<std::string> kept;
       if (section.empty()) {
@@ -193,11 +204,13 @@ namespace {
         lines.push_back(kv);
       }
     }
+  }
 
-    std::ofstream out(path, std::ios::trunc);
-    for (size_t i = 0; i < lines.size(); ++i) {
-      out << lines[i] << "\n";
-    }
+  bool write_ini(const fs::path &path, const Lines &lines) {
+    std::string content;
+    for (const auto &line : lines)
+      content += line + "\n";
+    return profile::safe_write_file(path, content);
   }
 
 }  // namespace
@@ -230,101 +243,155 @@ LocalSavesConfig resolve_local_saves(const fs::path &my_games_dir,
 // apply_local_saves (MO2 prepareProfile parity)
 // ---------------------------------------------------------------------------
 
-bool apply_local_saves(const LocalSavesConfig &cfg) {
+LocalSavesConfig resolve_profile_saves(const fs::path &my_games_dir,
+                                       const fs::path &profile_dir,
+                                       const std::string &ini_file_name, bool enabled) {
+  if (my_games_dir.empty() || profile_dir.empty() || ini_file_name.empty() ||
+      fs::path(ini_file_name).has_parent_path() || ini_file_name == "." ||
+      ini_file_name == "..")
+    return {};
+  const auto ini = my_games_dir / ini_file_name;
+  auto backup = ini;
+  backup += ".gmm-savepath.ini";
+  return {enabled, ini, backup, profile_dir / "saves", my_games_dir / kLocalSavesDummy};
+}
+
+LocalSavesResult prepare_local_saves(const LocalSavesConfig &cfg) {
+  std::string recovery;
+  return prepare_local_saves(cfg, {}, recovery);
+}
+
+LocalSavesResult prepare_local_saves(const LocalSavesConfig &cfg,
+                                     const fs::path &instance_root,
+                                     std::string &recovery) {
+  recovery.clear();
+  using Result = LocalSavesResult;
   if (cfg.ini_path.empty() || cfg.backup_path.empty() ||
-      cfg.profile_saves_dir.empty() || cfg.local_saves_dir.empty()) {
-    Logger::instance().warn("local saves: incomplete config, no-op");
-    return false;
-  }
+      cfg.profile_saves_dir.empty() || cfg.local_saves_dir.empty())
+    return Result::Error;
 
-  const std::string dummy_value = std::string(kLocalSavesDummy) + "\\";
-  const std::string present     = "1";
+  Lines lines;
+  if (!read_ini(cfg.ini_path, lines))
+    return Result::Error;
+  bool duplicate = false;
+  const auto path = ini_get(lines, kLocalSaveSection, kLocalSavesPathKey, &duplicate);
+  const auto use = ini_get(lines, kLocalSaveSection, kLocalUseMyGamesKey, &duplicate);
+  const std::string dummy = std::string(kLocalSavesDummy) + "\\";
+  const bool local = iequals(path, dummy) || iequals(path, kLocalSavesDummy);
+  if (!cfg.enabled && !local)
+    return Result::Unchanged;
 
-  // Get the current state (Win32 default "SKIP_ME" when absent).
-  std::string current_path =
-      ini_get(cfg.ini_path, kLocalSaveSection, kLocalSavesPathKey);
-  std::string current_mygames =
-      ini_get(cfg.ini_path, kLocalSaveSection, kLocalUseMyGamesKey);
-  const bool key_present = !current_path.empty();
-
-  const std::string path_norm = trim(current_path);
-  // alreadyEnabled: the game INI already points at our dummy dir. MO2
-  // compares exactly ("__MO_Saves\\"); be lenient about a missing trailing
-  // separator since some games normalize it.
-  const bool already_enabled =
-      iequals(path_norm, dummy_value) || iequals(path_norm, kLocalSavesDummy);
-
+  std::error_code ec;
   if (cfg.enabled) {
-    // Create the local saves dir AND the profile dir that will back it.
-    // The latter is the bind-mount source - it must exist for the mount to
-    // install (MO2 creates the profile saves dir the same way via
-    // createTarget on the VFS mapping).
-    std::error_code ec;
-    fs::create_directories(cfg.local_saves_dir, ec);
-    if (ec) {
-      Logger::instance().error("local saves: create dir " +
-                               cfg.local_saves_dir.string() +
-                               " failed: " + ec.message());
-      return false;
+    for (const auto &dir : {cfg.local_saves_dir, cfg.profile_saves_dir}) {
+      fs::create_directories(dir, ec);
+      if (ec || !fs::is_directory(fs::symlink_status(dir, ec)) || ec)
+        return Result::Error;
     }
-    fs::create_directories(cfg.profile_saves_dir, ec);
-    if (ec) {
-      Logger::instance().error("local saves: create profile dir " +
-                               cfg.profile_saves_dir.string() +
-                               " failed: " + ec.message());
-      return false;
-    }
-    if (!already_enabled) {
-      // Back up the game's current values once, into savepath.ini.
-      if (key_present) {
-        std::ofstream backup(cfg.backup_path, std::ios::app);
-        if (backup) {
-          backup << "[" << kLocalSaveSection << "]\n";
-          backup << kLocalSavesPathKey << "=" << current_path << "\n";
-          if (!current_mygames.empty())
-            backup << kLocalUseMyGamesKey << "=" << current_mygames << "\n";
-        }
+    if (local && use == "1")
+      return Result::Unchanged;
+  }
+
+  // Atomic replacement alone would allow overwriting a read-only game INI.
+  if (fs::exists(cfg.ini_path, ec) &&
+      !std::fstream(cfg.ini_path, std::ios::in | std::ios::out))
+    return Result::Error;
+  if (ec)
+    return Result::Error;
+
+  auto shared_backup = cfg.ini_path;
+  shared_backup += ".gmm-savepath.ini";
+  const bool shared = cfg.backup_path == shared_backup;
+  const auto restore_point = [shared](const std::string &save_path,
+                                      const std::string &my_games) {
+    Lines original;
+    if (shared)
+      original.emplace_back("; GameModManager save path backup");
+    original.push_back("[" + std::string(kLocalSaveSection) + "]");
+    ini_set(original, kLocalSaveSection, kLocalSavesPathKey, save_path);
+    ini_set(original, kLocalSaveSection, kLocalUseMyGamesKey, my_games);
+    return original;
+  };
+  auto backup_path = cfg.backup_path;
+  const auto ambiguous = [&]() {
+    recovery = "Cannot verify the save redirect in " + cfg.ini_path.string() +
+               ". Back up the INI and check " + backup_path.string() +
+               " before manually restoring [General] sLocalSavePath and "
+               "bUseMyGamesDirectory to their original values. Then retry launch.";
+    return Result::Error;
+  };
+  Lines backup;
+  if (!read_ini(backup_path, backup))
+    return shared && !cfg.enabled ? ambiguous() : Result::Error;
+  if (cfg.enabled) {
+    if (!local && (shared || !path.empty() || !use.empty())) {
+      const auto original = restore_point(path, use);
+      // A retry after a failed INI write may already have the same backup.
+      if (backup.empty()) {
+        if (fs::exists(cfg.backup_path, ec) || ec || !write_ini(cfg.backup_path, original))
+          return Result::Error;
+      } else if (backup != original) {
+        return Result::Error;
       }
-      ini_set(cfg.ini_path, kLocalSaveSection, kLocalSavesPathKey, dummy_value);
-      ini_set(cfg.ini_path, kLocalSaveSection, kLocalUseMyGamesKey, present);
-      Logger::instance().debug("local saves: redirected game saves to " +
-                               cfg.local_saves_dir.string());
-      return true;
     }
-    return false;  // already local - nothing changed
-  }
-
-  // Disabling.
-  if (!already_enabled)
-    return false;  // nothing to undo
-
-  std::string saved_path;
-  std::string saved_mygames;
-  bool has_backup = false;
-  if (fs::exists(cfg.backup_path)) {
-    saved_path    = ini_get(cfg.backup_path, kLocalSaveSection, kLocalSavesPathKey);
-    saved_mygames = ini_get(cfg.backup_path, kLocalSaveSection, kLocalUseMyGamesKey);
-    has_backup    = true;
-  }
-
-  if (has_backup) {
-    if (!saved_path.empty())
-      ini_set(cfg.ini_path, kLocalSaveSection, kLocalSavesPathKey, saved_path);
-    else
-      ini_set(cfg.ini_path, kLocalSaveSection, kLocalSavesPathKey, "");
-    if (!saved_mygames.empty())
-      ini_set(cfg.ini_path, kLocalSaveSection, kLocalUseMyGamesKey, saved_mygames);
-    else
-      ini_set(cfg.ini_path, kLocalSaveSection, kLocalUseMyGamesKey, "");
-    std::error_code ec;
-    fs::remove(cfg.backup_path, ec);
+    ini_set(lines, kLocalSaveSection, kLocalSavesPathKey, dummy);
+    ini_set(lines, kLocalSaveSection, kLocalUseMyGamesKey, "1");
   } else {
-    // No backup: delete the keys outright (MO2 WriteRegistryValue NULL).
-    ini_set(cfg.ini_path, kLocalSaveSection, kLocalSavesPathKey, "");
-    ini_set(cfg.ini_path, kLocalSaveSection, kLocalUseMyGamesKey, "");
+    // The old launcher always used Default, even for another active profile.
+    // Never infer the instance from a potentially relocated profile directory.
+    const bool legacy = shared && backup.empty();
+    if (legacy) {
+      if (fs::exists(backup_path, ec) || ec || instance_root.empty())
+        return ambiguous();
+      const auto profiles = instance_root / "profiles";
+      const auto dir = profiles / "Default";
+      backup_path = dir / "savepath.ini";
+      for (const auto &parent : {instance_root, profiles, dir}) {
+        if (!fs::is_directory(fs::symlink_status(parent, ec)) || ec)
+          return ambiguous();
+      }
+      if (!read_ini(backup_path, backup))
+        return ambiguous();
+    }
+    // Both writers set this pair together. A changed flag or duplicate keys
+    // make it unsafe to replace the user's current settings.
+    if (shared && (duplicate || use != "1"))
+      return ambiguous();
+    const auto old_path = ini_get(backup, kLocalSaveSection, kLocalSavesPathKey);
+    const auto old_use = ini_get(backup, kLocalSaveSection, kLocalUseMyGamesKey);
+    if (legacy) {
+      // The old append-only writer emitted exactly one path-first record.
+      // Multiple records, absent paths and redirects cannot identify an original.
+      Lines record{"[General]", std::string(kLocalSavesPathKey) + "=" + old_path};
+      if (!old_use.empty())
+        record.push_back(std::string(kLocalUseMyGamesKey) + "=" + old_use);
+      if (backup != record || old_path.empty() || iequals(old_path, dummy) ||
+          iequals(old_path, kLocalSavesDummy))
+        return ambiguous();
+    } else if (shared && backup != restore_point(old_path, old_use)) {
+      return ambiguous();
+    }
+    Lines current;
+    if (!read_ini(cfg.ini_path, current) || current != lines)
+      return ambiguous();
+    ini_set(lines, kLocalSaveSection, kLocalSavesPathKey, old_path);
+    ini_set(lines, kLocalSaveSection, kLocalUseMyGamesKey, old_use);
   }
-  Logger::instance().debug("local saves: restored game save path from backup");
-  return true;
+  if (!write_ini(cfg.ini_path, lines))
+    return Result::Error;
+  if (!cfg.enabled && !backup.empty()) {
+    Lines current;
+    if (!read_ini(backup_path, current) || current != backup)
+      return Result::Error;
+    fs::remove(backup_path, ec);
+    if (ec)
+      return Result::Error;
+  }
+  return Result::Changed;
+}
+
+bool apply_local_saves(const LocalSavesConfig &cfg) {
+  return prepare_local_saves(cfg) == LocalSavesResult::Changed;
 }
 
 // ---------------------------------------------------------------------------

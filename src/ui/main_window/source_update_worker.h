@@ -80,6 +80,9 @@ public:
   explicit SourceUpdateThread(QObject *parent = nullptr);
   ~SourceUpdateThread() override;
 
+  // Shutdown only. Interruption stays requested until the thread exits.
+  void cancel();
+
   SourceUpdateWorker *worker() const { return worker_; }
 
   // Queue a sweep for the worker thread. The request is copied into the queued
