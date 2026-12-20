@@ -80,7 +80,7 @@ void QueueController::flush_pending_changes() {
   // ran)
   auto saved_pid           = w_->running_process_pid_;
   w_->running_process_pid_ = -1;  // bypass game-running guard in sync_priorities
-  w_->mod_list_->sync_priorities();
+  w_->mod_list_->sync_priorities_now();
   w_->running_process_pid_ = saved_pid;
 
   w_->pending_changes_.clear();

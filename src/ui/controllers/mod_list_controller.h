@@ -4,6 +4,7 @@
 #include <QObject>
 #include <QPointer>
 #include <QString>
+#include <QTimer>
 #include <QStringList>
 #include <filesystem>
 #include <functional>
@@ -72,7 +73,12 @@ public slots:
   // row was added - the install path fetches it from Nexus once the row is
   // already on screen, so the row is refreshed in place rather than rebuilt.
   void set_mod_version(const QString &mod_id, const QString &version);
+  // Persist changed priorities. Debounced and written off the UI thread: a
+  // reorder only schedules it. sync_priorities_now() is the blocking variant
+  // for callers that need the order on disk before they continue (launch,
+  // game exit, load tail, shutdown).
   void sync_priorities();
+  void sync_priorities_now();
   void sort_mods();
   void create_separator();
   QString create_separator_named(const QString &name, const QString &color);
@@ -262,6 +268,11 @@ private:
   MainWindow *w_ = nullptr;
 
   // Extracted sub-controllers for mod actions and context menu.
+  struct PriorityJob;
+  void start_priority_flush();
+  void finish_priority_flush(std::shared_ptr<PriorityJob> job);
+  QTimer *priority_timer_        = nullptr;
+  bool priority_flush_running_   = false;
   std::unique_ptr<ModStore> mod_store_;
   std::unique_ptr<ModActions> mod_actions_;
   std::unique_ptr<ModContextMenu> mod_context_menu_;

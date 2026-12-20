@@ -1933,15 +1933,23 @@ void ModList::set_priority(const QString &id, int priority) {
 }
 
 void ModList::renumber_priorities() {
+  int first = -1, last = -1;
   for (int i = 0; i < mods_.size(); ++i) {
     if (mods_[i].priority != i) {
       mods_[i].priority = i;
       // The persisted priority for this row now lags its row index;
       // sync_priorities() will write meta.ini for exactly these rows.
       dirty_priority_ids_.insert(mods_[i].id);
-      emit dataChanged(index(i, Priority), index(i, Priority));
+      if (first < 0)
+        first = i;
+      last = i;
     }
   }
+  // One signal for the changed span: a bottom-to-top move renumbers every
+  // row in between, and a signal per row made each view/proxy re-evaluate
+  // N times.
+  if (first >= 0)
+    emit dataChanged(index(first, Priority), index(last, Priority));
   // Structural changes (add/remove/move) can flip a separator's "has
   // content" band and therefore its arrow; the affected separator rows are
   // not repainted by the row insert/remove/move alone, so refresh the whole

@@ -36,6 +36,9 @@
 #include <QSet>
 #include <QTableWidget>
 #include <QTimer>
+#include <QEventLoop>
+#include <QCoreApplication>
+#include <QThreadPool>
 #include <QVBoxLayout>
 #include <algorithm>
 #include <fstream>
@@ -282,6 +285,9 @@ ModListController::ModListController(MainWindow *w, QObject *parent)
   mod_store_   = std::make_unique<ModStore>(w);
   mod_actions_ = std::make_unique<ModActions>(w);
   mod_actions_->set_mod_store(mod_store_.get());
+  // A debounced priority write must not be lost on quit.
+  connect(qApp, &QCoreApplication::aboutToQuit, this,
+          [this]() { sync_priorities_now(); });
   mod_actions_->set_sync_mod_enable_state([this](const QString &mod_id, bool enabled) {
     sync_mod_enable_state(mod_id, enabled);
   });
@@ -1332,89 +1338,175 @@ void ModListController::sync_mod_enable_state(const QString &mod_id, bool enable
                                         }));
 }
 
+// One reorder pass over the rows whose priority changed (ModList's dirty set).
+// Everything the worker needs is copied out of the model up front: it never
+// touches the model, the window or the EventBus, so it can run on a pool thread.
+struct ModListController::PriorityJob {
+  struct Row {
+    QString id;
+    int target = 0;
+    bool persistable = false;  // real folder row: priority goes to its meta.ini
+    bool notify      = false;  // fire kModMoved if the persisted value changes
+    std::filesystem::path native_folder;  // non-empty: game-native metadata write
+  };
+  struct Moved {
+    QString id;
+    int from = 0;
+    int to   = 0;
+  };
+  std::filesystem::path mods_dir;
+  std::string game_id;
+  const engine::GameKnowledge *knowledge = nullptr;
+  std::vector<Row> rows;
+  std::vector<Moved> moved;
+  QStringList failed;  // ids to retry on a later sync
+  std::vector<std::string> warnings;
+
+  void run() {
+    for (const auto &r : rows) {
+      const std::string id = r.id.toStdString();
+      bool ok              = true;
+      if (r.persistable) {
+        auto meta        = engine::ModMeta::load(mods_dir, id);
+        const int old_p  = meta.priority();
+        if (old_p != r.target) {
+          meta.set_priority(r.target);
+          if (meta.save(mods_dir, id)) {
+            if (r.notify && old_p >= 0)
+              moved.push_back({r.id, old_p, r.target});
+          } else {
+            ok = false;
+          }
+        }
+      }
+      if (!r.native_folder.empty() && knowledge &&
+          !engine::ModScanner::set_priority(*knowledge, game_id, r.native_folder,
+                                            r.target)) {
+        warnings.push_back("Sort order not written for '" + id + "' in " +
+                           r.native_folder.string());
+      }
+      if (!ok)
+        failed.append(r.id);
+    }
+  }
+};
+
 void ModListController::sync_priorities() {
   if (w_->loading_)
     return;
-  // Instance-owned persistence: priorities go to the mods' in-folder
-  // meta.ini files (and the game-native metadata write below self-guards
-  // on mods_subpath), so no game dir is required (Workspace-tnj).
+  if (!priority_timer_) {
+    priority_timer_ = new QTimer(this);
+    priority_timer_->setSingleShot(true);
+    priority_timer_->setInterval(400);
+    connect(priority_timer_, &QTimer::timeout, this,
+            [this]() { start_priority_flush(); });
+  }
+  priority_timer_->start();  // restarts: a burst of moves flushes once
+}
+
+void ModListController::sync_priorities_now() {
+  if (w_->loading_)
+    return;
+  if (priority_timer_)
+    priority_timer_->stop();
+  // Let an in-flight pool job finish so the blocking pass sees its result.
+  while (priority_flush_running_)
+    QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents, 20);
+
+  // Instance-owned persistence (Workspace-tnj): no game dir required.
   if (!w_->knowledge_ || w_->current_game_id_.empty())
     return;
+  if (w_->running_process_pid_ > 0)
+    return;  // full order is saved when the game exits
+  start_priority_flush();  // async; wait for it here
+  while (priority_flush_running_)
+    QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents, 20);
+}
 
-  // Game is running - skip disk write; full order saved at flush
-  if (w_->running_process_pid_ > 0) {
+void ModListController::start_priority_flush() {
+  if (w_->loading_ || priority_flush_running_)
     return;
-  }
+  if (!w_->knowledge_ || w_->current_game_id_.empty())
+    return;
+  // Game is running - skip the disk write; the dirty set is kept and the
+  // full order is saved when the game exits.
+  if (w_->running_process_pid_ > 0)
+    return;
 
-  auto mods_dir     = w_->mods_dir_path();
-  auto mods_subpath = w_->knowledge_->get(w_->current_game_id_, "mods_subpath", "");
+  const QSet<QString> dirty = w_->mod_model_->take_dirty_priority_ids();
+  if (dirty.isEmpty())
+    return;
 
-  // Workspace-fr71: an iteration must be about ONE row. The kModMoved
-  // dispatch below can reach a plugin handler that adds/removes/rebuilds the
-  // model, and the two writes an iteration performs (in-folder meta.ini here,
-  // game-native metadata after the dispatch) must not land on two different
-  // mods. So the row is copied out of the model once, up front, and nothing
-  // holds a reference into the model across the dispatch. ModEntry is
-  // implicitly shared (QString/QVector members), so the copy is a handful of
-  // refcount bumps next to the stat() + meta.ini read this loop already does
-  // per row. The loop bound stays a live read: a model that shrinks mid-loop
-  // (a plugin removed a row) just ends the loop earlier.
-  for (int i = 0; i < w_->mod_model_->mods().size(); ++i) {
-    const ModEntry mod = w_->mod_model_->mods()[i];
-    // Persist priority to the mod's in-folder meta.ini. Phantom rows
-    // (Overwrite/MERGED/game-native) have no folder under mods_dir - saving
-    // for them would mkdir mods/{id}/ and the next scan would list it as a
-    // real mod (Workspace-pmrh H1). Separators are real folders: kept.
-    // The is_directory check is belt-and-braces for future row kinds.
-    std::error_code dir_ec;
-    const bool persistable =
-        !mods_dir.empty() && !is_phantom_row(mod) &&
-        std::filesystem::is_directory(mods_dir / mod.id.toStdString(), dir_ec);
-    if (persistable) {
-      auto meta        = engine::ModMeta::load(mods_dir, mod.id.toStdString());
-      int old_priority = meta.priority();
-      if (old_priority != i) {
-        meta.set_priority(i);
-        meta.save(mods_dir, mod.id.toStdString());
-        // P1.3 event bus: mirror MO2 onModMoved - fired only for real
-        // moves, on the UI thread, after the priority persisted. Kept here
-        // on purpose: per-row and between the two writes, so a plugin sees
-        // the event after the in-folder meta.ini is already on disk.
-        if (old_priority >= 0 && !mod.is_overwrite && !mod.is_separator) {
-          engine::EventBus::instance().dispatch(
-              engine::events::kModMoved, engine::json_obj({
-                                             {"mod", mod.id.toStdString()},
-                                             {"from", std::to_string(old_priority)},
-                                             {"to", std::to_string(i)},
-                                         }));
-        }
-      }
-    }
-    // Write game-native priority - resolve actual mod folder location.
-    // Only games that encode priority into mod-folder metadata (Isaac's
-    // NNN prefix in metadata.xml, read by the game itself) get a folder
-    // write; MO2-style games persist priority in the in-folder meta.ini
-    // above and read load order from their plugins.txt / order encoding.
-    // is_phantom_row covers Overwrite and MERGED (both pseudo-rows have no
-    // folder, so set_priority would only ever fail + log on them).
-    if (!is_phantom_row(mod) && !mod.is_separator && !mods_subpath.empty()) {
-      auto metadata_file =
-          w_->knowledge_->get(w_->current_game_id_, "metadata_file", "meta.ini");
-      if (!metadata_file.empty() && metadata_file != "meta.ini") {
-        auto mod_folder = w_->resolve_mod_folder(mod.id.toStdString(), mods_subpath,
-                                                 mod.content_dir.toStdString());
-        // Checked, not (void): a discarded false here is what turned the
-        // missing content_dir into a two-week silent regression (Workspace-8tqw).
-        // Name the folder we tried so the log points at the right tree.
-        if (!engine::ModScanner::set_priority(*w_->knowledge_, w_->current_game_id_,
-                                              mod_folder, i)) {
-          engine::Logger::instance().warn("Sort order not written for '" +
-                                          mod.id.toStdString() + "': no " +
-                                          metadata_file + " in " + mod_folder.string());
-        }
-      }
-    }
+  auto job       = std::make_shared<PriorityJob>();
+  job->mods_dir  = w_->mods_dir_path();
+  job->game_id   = w_->current_game_id_;
+  job->knowledge = &*w_->knowledge_;
+  const auto mods_subpath = w_->knowledge_->get(w_->current_game_id_, "mods_subpath", "");
+  const auto metadata_file =
+      w_->knowledge_->get(w_->current_game_id_, "metadata_file", "meta.ini");
+  const bool native_meta = !mods_subpath.empty() && !metadata_file.empty() &&
+                           metadata_file != "meta.ini";
+
+  // Phantom rows (Overwrite/MERGED/game-native) have no folder under mods_dir:
+  // persisting for them would mkdir mods/{id}/ and the next scan would list it
+  // as a real mod (Workspace-pmrh H1). Separators are real folders: kept.
+  const auto &mods = w_->mod_model_->mods();
+  for (int i = 0; i < mods.size(); ++i) {
+    const ModEntry &mod = mods[i];
+    if (!dirty.contains(mod.id))
+      continue;
+    PriorityJob::Row r;
+    r.id          = mod.id;
+    r.target      = i;
+    r.persistable = !job->mods_dir.empty() && !is_phantom_row(mod);
+    r.notify      = !mod.is_overwrite && !mod.is_separator;
+    if (native_meta && !is_phantom_row(mod) && !mod.is_separator)
+      r.native_folder = w_->resolve_mod_folder(mod.id.toStdString(), mods_subpath,
+                                               mod.content_dir.toStdString());
+    job->rows.push_back(std::move(r));
   }
+  if (job->rows.empty())
+    return;
+
+  priority_flush_running_ = true;
+  QPointer<ModListController> self(this);
+  QThreadPool::globalInstance()->start([self, job]() {
+    // persistable also needs the folder to exist; checked here, off-thread.
+    for (auto &r : job->rows) {
+      std::error_code ec;
+      if (r.persistable &&
+          !std::filesystem::is_directory(job->mods_dir / r.id.toStdString(), ec))
+        r.persistable = false;
+    }
+    job->run();
+    QMetaObject::invokeMethod(
+        qApp, [self, job]() {
+          if (self)
+            self->finish_priority_flush(job);
+        },
+        Qt::QueuedConnection);
+  });
+}
+
+void ModListController::finish_priority_flush(std::shared_ptr<PriorityJob> job) {
+  priority_flush_running_ = false;
+  for (const auto &w : job->warnings)
+    engine::Logger::instance().warn(w);
+  for (const auto &id : job->failed)
+    w_->mod_model_->mark_priority_dirty(id);
+  // P1.3 event bus: mirror MO2 onModMoved - fired only for real moves, on the
+  // UI thread, after the priority persisted.
+  for (const auto &m : job->moved) {
+    engine::EventBus::instance().dispatch(
+        engine::events::kModMoved, engine::json_obj({
+                                       {"mod", m.id.toStdString()},
+                                       {"from", std::to_string(m.from)},
+                                       {"to", std::to_string(m.to)},
+                                   }));
+  }
+  // More moves landed while the job ran: go again.
+  if (!w_->mod_model_->dirty_priority_ids().isEmpty() && priority_timer_)
+    priority_timer_->start();
 }
 
 void ModListController::sort_mods() {

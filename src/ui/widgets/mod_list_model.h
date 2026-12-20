@@ -1,5 +1,7 @@
 #pragma once
 
+#include <utility>
+
 #include "engine/mod/model/mod_info.h"
 #include <QAbstractTableModel>
 #include <QColor>
@@ -494,6 +496,12 @@ public:
   // profile is the in-memory source of truth, not per-move disk reads).
   [[nodiscard]] QSet<QString> dirty_priority_ids() const { return dirty_priority_ids_; }
   void clear_dirty_priority_ids() { dirty_priority_ids_.clear(); }
+  // Hand the dirty set to the persister and empty it; ids whose write failed
+  // go back with mark_priority_dirty so a later sync retries them.
+  [[nodiscard]] QSet<QString> take_dirty_priority_ids() {
+    return std::exchange(dirty_priority_ids_, {});
+  }
+  void mark_priority_dirty(const QString &id) { dirty_priority_ids_.insert(id); }
   [[nodiscard]] int overwrite_row() const;
   [[nodiscard]] bool is_overwrite(int row) const;
   [[nodiscard]] int merged_row() const;

@@ -701,7 +701,7 @@ void LaunchController::launch_with_executable(
 
   // Ensure disk order matches UI before launching
   trace.begin_stage("launch", "Sync disk order");
-  w_->mod_list_->sync_priorities();
+  w_->mod_list_->sync_priorities_now();
   trace.end_stage("launch", true, "Disk order matches UI");
 
   // Delayed disable (plugin-declared capability): apply any deferred
