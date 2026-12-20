@@ -240,7 +240,13 @@ public:
 // "linux", "windows" or "macos".
 [[nodiscard]] std::string platform_id();
 
-// Steam install root, validated by steamapps/libraryfolders.vdf. Empty when
+[[nodiscard]] std::unique_ptr<Platform> make_platform();
+[[nodiscard]] std::filesystem::path epic_manifest_dir();
+[[nodiscard]] std::filesystem::path gog_install(const std::string &id);
+[[nodiscard]] std::vector<std::filesystem::path> executable_fallback_roots();
+[[nodiscard]] bool supports_fakeroot();
+
+// Steam install root with a library index or a verified steamapps/common. Empty when
 // Steam is not installed.
 [[nodiscard]] std::filesystem::path find_steam_root();
 
@@ -488,6 +494,23 @@ spawn_detached_process(const std::filesystem::path &executable,
 // Both live here so callers outside src/platform/ carry no OS headers.
 [[nodiscard]] bool poll_process_exit(std::int64_t pid, int &status);
 void terminate_process(std::int64_t pid);
+[[nodiscard]] int wait_process_exit(std::int64_t pid);
+// Decode a native wait status. The session log includes signal exits as
+// 128 + signal, while the CLI treats abnormal termination as a launch error.
+[[nodiscard]] int process_exit_code(int status, bool include_signal = true);
+[[nodiscard]] bool process_alive(std::int64_t pid);
+[[nodiscard]] std::error_code terminate_process_group(std::int64_t pgid, bool force);
+
+struct ProcessInfo {
+  std::int64_t pid;
+  std::int64_t ppid;
+  std::string name;
+  char state;
+};
+
+// An engaged filter restricts the snapshot to the supplied process IDs.
+[[nodiscard]] std::vector<ProcessInfo>
+process_snapshot(const std::optional<std::vector<std::int64_t>> &members);
 
 // Variant of spawn_detached_process that builds an explicit child environment
 // in the parent before fork() (no setenv in the child) and optionally uses a

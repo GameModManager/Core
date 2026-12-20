@@ -10,19 +10,10 @@
 #include "engine/profile/profile_creation.h"
 #include "platform/platform.h"
 
-#include <cerrno>
 #include <chrono>
 #include <filesystem>
 #include <map>
 #include <thread>
-#ifndef _WIN32
-#include <unistd.h>
-#include <sys/wait.h>
-#endif
-
-#ifdef _WIN32
-using pid_t = int;
-#endif
 
 namespace fs = std::filesystem;
 
@@ -120,6 +111,7 @@ engine::LaunchPrepRequest build_launch_request(const HeadlessLauncher::Config &c
   req.knowledge      = config.knowledge ? *config.knowledge : engine::GameKnowledge();
   req.game_id        = config.game_id;
   req.steam_appid    = config.steam_appid;
+  req.knowledge.set(req.game_id, "steam_appid", std::to_string(req.steam_appid));
   req.is_windows_exe = config.is_windows_exe;
   req.profile_name = config.profile;
   req.local_saves_enabled = config.local_saves_enabled;
@@ -128,6 +120,8 @@ engine::LaunchPrepRequest build_launch_request(const HeadlessLauncher::Config &c
   const auto entry = engine::lookup_executable_launch_config(
       config.instance_root, config.game_dir, config.executable);
   if (entry.found) {
+    if (!config.args_set)
+      req.argument_error = entry.argument_error;
     req.args        = entry.args;
     req.environment = entry.environment;
     req.cwd         = entry.cwd;
@@ -275,22 +269,11 @@ HeadlessLauncher::StartedLaunch HeadlessLauncher::start() {
 
 int HeadlessLauncher::finish(const StartedLaunch &started,
                              std::optional<int> polled_status) {
-#ifndef _WIN32
-  int status = polled_status.value_or(-1);
-  if (!polled_status && started.pid > 0) {
-    pid_t ret;
-    do {
-      ret = waitpid(static_cast<pid_t>(started.pid), &status, 0);
-    } while (ret == -1 && errno == EINTR);
-    if (ret <= 0)
-      status = -1;
-  }
+  const int status =
+      polled_status ? *polled_status : engine::wait_process_exit(started.pid);
   // Remove the launch cgroup now that every process has exited (best-effort;
   // empty cgroup v2 dirs otherwise accumulate).
   engine::cgroup_remove({started.cgroup_path});
-#else
-  (void)polled_status;
-#endif
 
   engine::Logger::instance().info(
       "Headless: game exited, waiting 3s for delayed writes");
@@ -307,11 +290,8 @@ int HeadlessLauncher::finish(const StartedLaunch &started,
   }
 
   engine::Logger::instance().debug("Headless: done");
-#ifndef _WIN32
-  return (status != -1 && WIFEXITED(status)) ? WEXITSTATUS(status) : 1;
-#else
-  return 0;
-#endif
+  const int code = engine::process_exit_code(status, /*include_signal=*/false);
+  return code < 0 ? 1 : code;
 }
 
 int HeadlessLauncher::run() {

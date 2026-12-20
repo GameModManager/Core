@@ -1,6 +1,7 @@
 #ifdef _WIN32
 
 #include "platform/windows/windows_platform.h"
+#include "engine/game/detect/game_detector.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -164,22 +165,16 @@ std::filesystem::path WindowsPlatform::steam_userdata_dir() const {
 
 // --- Steam discovery ---
 
+std::vector<std::filesystem::path> WindowsPlatform::steam_library_paths() const {
+  const auto root = find_steam_root();
+  if (root.empty())
+    return {};
+  return steam_metadata::libraries(root);
+}
+
 std::filesystem::path WindowsPlatform::find_steam_root() const {
   // 1. Try registry first
   auto reg_path = registry_read_string(LR"(SOFTWARE\Valve\Steam)", L"SteamPath");
-  if (!reg_path.empty()) {
-    // Registry stores forward slashes; normalize
-    std::string s = reg_path.string();
-    for (auto &c : s) {
-      if (c == '/')
-        c = '\\';
-    }
-    auto root = std::filesystem::path(s);
-    auto vdf  = root / "steamapps" / "libraryfolders.vdf";
-    if (std::filesystem::exists(vdf))
-      return root;
-  }
-
   // 2. Try common Windows install paths
   std::vector<std::filesystem::path> candidates = {
       LR"(C:\Program Files (x86)\Steam)",
@@ -188,13 +183,21 @@ std::filesystem::path WindowsPlatform::find_steam_root() const {
       expand_env(LR"(%PROGRAMFILES%\Steam)"),
   };
 
-  for (const auto &root : candidates) {
-    auto vdf = root / "steamapps" / "libraryfolders.vdf";
-    if (std::filesystem::exists(vdf))
-      return root;
-  }
+  if (!reg_path.empty())
+    candidates.insert(candidates.begin(), reg_path.make_preferred());
 
-  return {};
+  std::filesystem::path fallback;
+  for (const auto &root : candidates) {
+    std::error_code ec;
+    const auto apps = root / "steamapps";
+    if (!root.is_absolute() || !std::filesystem::is_directory(apps, ec))
+      continue;
+    if (std::filesystem::is_regular_file(apps / "libraryfolders.vdf", ec))
+      return root;
+    if (fallback.empty() && std::filesystem::is_directory(apps / "common", ec))
+      fallback = root;
+  }
+  return fallback;
 }
 
 // --- Registry access ---
@@ -543,6 +546,43 @@ std::string WindowsPlatform::current_protocol_handler(ProtocolHandler protocol) 
 }
 
 // --- Free-function forms (see platform.h) ---
+
+std::unique_ptr<Platform> make_platform() {
+  return std::make_unique<WindowsPlatform>();
+}
+
+bool supports_fakeroot() {
+  return false;
+}
+
+std::vector<std::filesystem::path> executable_fallback_roots() {
+  return {};
+}
+
+std::filesystem::path epic_manifest_dir() {
+  const auto data = env_path(L"ProgramData");
+  if (!data.is_absolute())
+    return {};
+  return data / L"Epic/EpicGamesLauncher/Data/Manifests";
+}
+
+std::filesystem::path gog_install(const std::string &id) {
+  if (id.empty() || id.find_first_not_of("0123456789") != std::string::npos)
+    return {};
+  const auto key = LR"(SOFTWARE\GOG.com\Games\)" + utf8_to_wide(id);
+  for (DWORD view : {RRF_SUBKEY_WOW6432KEY, RRF_SUBKEY_WOW6464KEY}) {
+    wchar_t buffer[32768];
+    DWORD size = sizeof(buffer);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, key.c_str(), L"path", RRF_RT_REG_SZ | view,
+                     nullptr, buffer, &size) != ERROR_SUCCESS)
+      continue;
+    const std::filesystem::path path(buffer);
+    std::error_code ec;
+    if (path.is_absolute() && std::filesystem::is_directory(path, ec))
+      return path;
+  }
+  return {};
+}
 
 std::string platform_id() {
   return WindowsPlatform().platform_name();
@@ -1065,10 +1105,50 @@ void unload_shared_library(void *handle) noexcept {
     FreeLibrary(static_cast<HMODULE>(handle));
 }
 
+namespace {
+  bool wait_for_pid(std::int64_t pid, DWORD timeout, int &status) {
+    status = -1;
+    if (pid <= 0)
+      return true;
+    HANDLE proc = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                              FALSE, static_cast<DWORD>(pid));
+    if (!proc)
+      return true;
+    const DWORD result = WaitForSingleObject(proc, timeout);
+    DWORD code;
+    if (result == WAIT_OBJECT_0 && GetExitCodeProcess(proc, &code))
+      status = static_cast<int>(code);
+    CloseHandle(proc);
+    return result != WAIT_TIMEOUT;
+  }
+}  // namespace
+
 bool poll_process_exit(std::int64_t pid, int &status) {
-  (void)pid;
-  (void)status;
-  return true;  // Windows launch path is not wired yet
+  return wait_for_pid(pid, 0, status);
+}
+
+int wait_process_exit(std::int64_t pid) {
+  int status;
+  wait_for_pid(pid, INFINITE, status);
+  return status;
+}
+
+int process_exit_code(int status, bool) {
+  return status;
+}
+
+bool process_alive(std::int64_t pid) {
+  int status;
+  return !poll_process_exit(pid, status);
+}
+
+std::error_code terminate_process_group(std::int64_t, bool) {
+  return std::make_error_code(std::errc::operation_not_supported);
+}
+
+std::vector<ProcessInfo>
+process_snapshot(const std::optional<std::vector<std::int64_t>> &) {
+  return {};
 }
 
 void terminate_process(std::int64_t pid) {

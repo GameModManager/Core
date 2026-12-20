@@ -489,6 +489,8 @@ namespace {
         why = "original changed before backup";
         return false;
       }
+      // EXDEV is a hard refusal. Never degrade to copy/unlink across
+      // volumes or allow the strategy to overwrite an unparked original.
       ec = rename_no_replace(target, backup);
     }
     if (ec) {
@@ -1154,6 +1156,7 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
         const auto status = fs::symlink_status(w.target, err);
         const bool occupied = status.type() != fs::file_type::not_found;
         ok = why.empty() && safe_parent(deploy_root, w.target) &&
+             fs::status_known(status) && status.type() != fs::file_type::unknown &&
              (!err || (!occupied && err == std::errc::no_such_file_or_directory)) &&
              (old != old_full.entries.end() || occupied == !w.created.parked.empty()) &&
              (!occupied || (!err && (old != old_full.entries.end()

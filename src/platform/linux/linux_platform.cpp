@@ -4,6 +4,7 @@
 
 #include "platform/linux/linux_platform.h"
 
+#include "engine/game/detect/game_detector.h"
 #include "platform/file_type_dispatch.h"
 #include "platform/linux/linux_file_type_dispatch.h"
 
@@ -122,17 +123,20 @@ std::filesystem::path LinuxPlatform::find_steam_root() const {
   };
   if (const char *xdg = std::getenv("XDG_DATA_HOME"); xdg && xdg[0] != '\0') {
     candidates.push_back(std::filesystem::path(xdg) / "Steam");
-  } else {
-    candidates.push_back(home_path / ".local" / "share" / "Steam");
   }
 
+  std::filesystem::path fallback;
   for (const auto &root : candidates) {
-    auto vdf = root / "steamapps" / "libraryfolders.vdf";
-    if (std::filesystem::exists(vdf)) {
+    std::error_code ec;
+    const auto apps = root / "steamapps";
+    if (!root.is_absolute() || !std::filesystem::is_directory(apps, ec))
+      continue;
+    if (std::filesystem::is_regular_file(apps / "libraryfolders.vdf", ec))
       return root;
-    }
+    if (fallback.empty() && std::filesystem::is_directory(apps / "common", ec))
+      fallback = root;
   }
-  return {};
+  return fallback;
 }
 
 // --- Proton discovery ---
@@ -493,8 +497,9 @@ std::filesystem::path LinuxPlatform::resolve_proton_prefix(uint32_t steam_appid)
   // Steam libraries are not all under the default root: a game (and its
   // compatdata prefix) may live on a secondary library. Search every
   // library from libraryfolders.vdf instead of assuming the default root.
+  const auto libraries = steam_metadata::libraries(steam_root);
   // 1. Prefer a library whose compatdata/<appid> already exists.
-  for (const auto &lib : steam_library_paths()) {
+  for (const auto &lib : libraries) {
     auto compat = lib / "steamapps" / "compatdata" / appid_str;
     std::error_code ec;
     if (std::filesystem::exists(compat, ec) &&
@@ -502,7 +507,7 @@ std::filesystem::path LinuxPlatform::resolve_proton_prefix(uint32_t steam_appid)
       return compat;
   }
   // 2. Else the library that owns the game's appmanifest.
-  for (const auto &lib : steam_library_paths()) {
+  for (const auto &lib : libraries) {
     auto manifest = lib / "steamapps" / ("appmanifest_" + appid_str + ".acf");
     std::error_code ec;
     if (std::filesystem::exists(manifest, ec))
@@ -517,24 +522,7 @@ std::vector<std::filesystem::path> LinuxPlatform::steam_library_paths() const {
   if (steam_root.empty())
     return {};
 
-  std::vector<std::filesystem::path> paths;
-  auto lib_folders = steam_root / "steamapps" / "libraryfolders.vdf";
-  if (std::filesystem::exists(lib_folders)) {
-    std::ifstream lf(lib_folders);
-    std::string line;
-    while (std::getline(lf, line)) {
-      auto val = vdf_value_for_key(line, "path");
-      if (!val.empty()) {
-        std::error_code ec;
-        if (std::filesystem::is_directory(val, ec) && !ec)
-          paths.emplace_back(val);
-      }
-    }
-  }
-  if (paths.empty()) {
-    paths.push_back(steam_root);
-  }
-  return paths;
+  return steam_metadata::libraries(steam_root);
 }
 
 std::filesystem::path
@@ -1412,6 +1400,26 @@ std::string LinuxPlatform::current_protocol_handler(ProtocolHandler protocol) co
 
 // --- Free-function forms (see platform.h) ---
 
+std::unique_ptr<Platform> make_platform() {
+  return std::make_unique<LinuxPlatform>();
+}
+
+bool supports_fakeroot() {
+  return true;
+}
+
+std::vector<std::filesystem::path> executable_fallback_roots() {
+  return {};
+}
+
+std::filesystem::path epic_manifest_dir() {
+  return {};
+}
+
+std::filesystem::path gog_install(const std::string &) {
+  return {};
+}
+
 std::string platform_id() {
   return LinuxPlatform().platform_name();
 }
@@ -2094,6 +2102,71 @@ void unload_shared_library(void *handle) noexcept {
 const char *dlerror_message() {
   const char *msg = ::dlerror();
   return msg ? msg : "";
+}
+
+int wait_process_exit(std::int64_t pid) {
+  if (pid <= 0)
+    return -1;
+  int status;
+  pid_t result;
+  do {
+    result = ::waitpid(static_cast<pid_t>(pid), &status, 0);
+  } while (result < 0 && errno == EINTR);
+  return result > 0 ? status : -1;
+}
+
+int process_exit_code(int status, bool include_signal) {
+  if (status < 0)
+    return -1;
+  if (WIFEXITED(status))
+    return WEXITSTATUS(status);
+  return include_signal && WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1;
+}
+
+bool process_alive(std::int64_t pid) {
+  return pid > 0 && (::kill(static_cast<pid_t>(pid), 0) == 0 || errno == EPERM);
+}
+
+std::error_code terminate_process_group(std::int64_t pgid, bool force) {
+  if (pgid <= 1 || pgid > INT32_MAX)
+    return std::make_error_code(std::errc::invalid_argument);
+  if (::kill(-static_cast<pid_t>(pgid), force ? SIGKILL : SIGTERM) == 0)
+    return {};
+  return {errno, std::generic_category()};
+}
+
+std::vector<ProcessInfo>
+process_snapshot(const std::optional<std::vector<std::int64_t>> &members) {
+  std::vector<ProcessInfo> result;
+  auto read_stat = [&](const std::filesystem::path &dir) {
+    std::ifstream file(dir / "stat");
+    std::string line;
+    if (!std::getline(file, line))
+      return;
+    const auto start = line.find('(');
+    const auto end = line.rfind(')');
+    if (start == std::string::npos || end == std::string::npos || end <= start)
+      return;
+    ProcessInfo info{};
+    if (!(std::istringstream(line.substr(0, start)) >> info.pid) ||
+        !(std::istringstream(line.substr(end + 1)) >> info.state >> info.ppid))
+      return;
+    info.name = line.substr(start + 1, end - start - 1);
+    result.push_back(std::move(info));
+  };
+  if (members) {
+    for (auto pid : *members)
+      read_stat(std::filesystem::path("/proc") / std::to_string(pid));
+  } else {
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it("/proc", ec), end;
+         !ec && it != end; it.increment(ec)) {
+      if (it->path().filename().string().find_first_not_of("0123456789") ==
+          std::string::npos)
+        read_stat(it->path());
+    }
+  }
+  return result;
 }
 
 bool poll_process_exit(std::int64_t pid, int &status) {

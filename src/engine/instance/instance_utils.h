@@ -19,6 +19,10 @@ class Platform;
 
 namespace engine {
 
+// Resolve the instance edition before consulting the cross-store game catalog.
+[[nodiscard]] uint32_t instance_steam_appid(const Instance::Info &info,
+                                            const GameKnowledge *knowledge);
+
 // Defaults to the instances subdirectory of application_data_dir().
 [[nodiscard]] std::filesystem::path default_instances_dir();
 
@@ -197,12 +201,21 @@ struct LaunchPrepRequest {
   // under the instance profiles override, defaulting to the persisted selection.
   std::filesystem::path profile_dir;
   std::string profile_name;
+  std::string argument_error;
 };
 
 // THE launch-argument splitter (GUI, CLI and the executables-entry lookup all
 // call it). POSIX word rules without expansion: '...' literal; inside "..." only
 // \" and \\ are escapes, so Windows paths keep their backslashes; quoted parts
 // may abut plain text; "" is an empty argument. Empty input -> empty vector.
+// Tokens are literal argv values. No shell expansion or Steam %command% wrapper.
+// The checked form reports unmatched delimiters before deployment.
+struct LaunchArguments {
+  std::vector<std::string> values;
+  std::string error;
+};
+[[nodiscard]] LaunchArguments parse_launch_arguments(const std::string &args);
+// Compatibility API for vector-only callers. Logs malformed input.
 [[nodiscard]] std::vector<std::string> split_launch_arguments(const std::string &args);
 
 // Working-directory resolver (Qt-free mirror of the GUI resolve_start_in in
@@ -217,16 +230,12 @@ struct ExecutableLaunchConfig {
   std::vector<std::string> args;
   std::vector<std::string> environment;
   std::filesystem::path cwd;
+  std::string argument_error;
 };
 
-// GUI parity lookup (MO2 getByBinary): the first executables entry whose
-// game-relative path matches the launched binary (case-insensitive via a
-// UTF-8-aware lowercase fold matching QString::toLower for the ASCII and
-// Latin-1 ranges, symlink-canonicalized, first match wins). Args are split,
-// cwd is resolved against game_dir, env is forwarded verbatim. No match (or
-// no file) yields found=false with empty fields; legacy plain-string entries
-// carry no config and are skipped (also found=false, same empty request as
-// no match - zero behavioral delta).
+// Match the logical game-relative filename first, then a unique folded
+// spelling. Resolve parent directories for containment, never the leaf link.
+// A legacy string has no settings. Lookup does not authorize the launch.
 [[nodiscard]] ExecutableLaunchConfig
 lookup_executable_launch_config(const std::filesystem::path &instance_root,
                                 const std::filesystem::path &game_dir,
@@ -255,6 +264,7 @@ struct DeployConfig {
   // kOriginalFilesDirName); empty when a caller opts out of backup/restore.
   std::filesystem::path backup_root;
   bool conflict_reversed = false;
+  std::string error;  // Nonempty means deployment must not proceed.
 
   // Effective deploy root for direct/symlink strategies: the override when
   // set, else game_dir. The single resolution point every deploy consumer
@@ -266,8 +276,8 @@ struct DeployConfig {
 
 // Gather the DeployConfig for a direct-symlink deploy of an instance's enabled
 // mods into its game dir. Honors the same knowledge keys and GMM_CASE_SENSITIVE
-// override as prepare_launch_params, so a UI-initiated re-deploy or removal
-// behaves exactly like the launch-time deploy.
+// override as prepare_launch_params. Unset uses game knowledge, exactly "1"
+// enables case sensitivity and any other set value disables it.
 [[nodiscard]] DeployConfig deploy_config_for(const std::filesystem::path &instance_root,
                                              const std::filesystem::path &game_dir,
                                              const GameKnowledge &knowledge,

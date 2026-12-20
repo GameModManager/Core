@@ -76,16 +76,6 @@
 #include "engine/keyring/qtkeychain_keyring.h"
 #endif
 
-#if defined(GMM_PLATFORM_LINUX)
-#include "platform/linux/linux_platform.h"
-#elif defined(GMM_PLATFORM_WINDOWS)
-#include "platform/windows/windows_platform.h"
-#elif defined(GMM_PLATFORM_MACOS)
-#include "platform/macos/macos_platform.h"
-#else
-#error "no GMM_PLATFORM_* token: add the new OS arm to app/core.cpp"
-#endif
-
 namespace fs = std::filesystem;
 
 namespace {
@@ -374,15 +364,7 @@ Application::Application(int &argc, char **argv)
                                   " started");
 
   // Platform services (Steam/Proton discovery, prefix resolution, user dirs).
-#if defined(GMM_PLATFORM_LINUX)
-  platform_ = std::make_unique<engine::LinuxPlatform>();
-#elif defined(GMM_PLATFORM_WINDOWS)
-  platform_ = std::make_unique<engine::WindowsPlatform>();
-#elif defined(GMM_PLATFORM_MACOS)
-  platform_ = std::make_unique<engine::MacOSPlatform>();
-#else
-#error "no GMM_PLATFORM_* token: add the new OS arm to app/core.cpp"
-#endif
+  platform_ = engine::make_platform();
 
   // Apply app settings that affect startup behavior.
   auto &settings              = Settings::instance();
@@ -682,24 +664,12 @@ int Application::run() {
 
     const bool is_windows_exe = engine::is_windows_executable(exec_path);
 
-    // Look up steam_appid from plugin game knowledge
-    uint32_t steam_appid = inst.info().steam_appid;
-    if (steam_appid == 0) {
-      auto id_str =
-          plugin_loader_->knowledge().get(inst.info().game_id, "steam_appid", "");
-      if (!id_str.empty()) {
-        try {
-          steam_appid = std::stoul(id_str);
-        } catch (...) {
-        }
-      }
-    }
-
     cli::HeadlessLauncher::Config cfg;
     cfg.executable     = exec_path;
     cfg.game_dir       = inst.info().game_dir;
     cfg.instance_root  = inst.info().root;
-    cfg.steam_appid    = steam_appid;
+    cfg.steam_appid =
+        engine::instance_steam_appid(inst.info(), &plugin_loader_->knowledge());
     cfg.is_windows_exe = is_windows_exe;
     cfg.knowledge      = &plugin_loader_->knowledge();
     cfg.game_id        = inst.info().game_id;
@@ -709,7 +679,12 @@ int Application::run() {
     // the Config and win over the instance.toml executables entry per field
     // (see cli::build_launch_request).
     if (args.has_launch_args) {
-      cfg.args     = engine::split_launch_arguments(args.launch_args.toStdString());
+      auto parsed = engine::parse_launch_arguments(args.launch_args.toStdString());
+      if (!parsed.error.empty()) {
+        engine::Logger::instance().error("Invalid --args: " + parsed.error);
+        return 1;
+      }
+      cfg.args     = std::move(parsed.values);
       cfg.args_set = true;
     }
     if (args.has_launch_env) {

@@ -1,6 +1,3 @@
-cli/headless_launcher.cpp	include:sys/wait.h	1
-cli/headless_launcher.cpp	include:unistd.h	1
-cli/headless_launcher.cpp	osbranch	4
 engine/deploy/launch/launcher.cpp	include:dirent.h	1
 engine/deploy/launch/launcher.cpp	include:sys/prctl.h	1
 engine/deploy/launch/launcher.cpp	include:sys/wait.h	1
@@ -51,12 +48,6 @@ engine/util/process_utils.h	include:poll.h	1
 engine/util/process_utils.h	include:sys/wait.h	1
 engine/util/process_utils.h	include:unistd.h	1
 engine/util/process_utils.h	osbranch	3
-ui/controllers/launch_controller.cpp	include:dirent.h	1
-ui/controllers/launch_controller.cpp	include:sys/types.h	1
-ui/controllers/launch_controller.cpp	include:sys/wait.h	1
-ui/controllers/launch_controller.cpp	osbranch	3
-ui/controllers/launch_controller.cpp	pathlit:/Applications	1
-ui/controllers/launch_controller.cpp	pathlit:/proc/	1
 ui/widgets/debug_window.cpp	include:unistd.h	1
 ui/widgets/debug_window.cpp	osbranch	7
 ui/widgets/debug_window.cpp	pathlit:/proc/	16
