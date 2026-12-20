@@ -48,6 +48,12 @@ add_test(NAME platform_abstraction_test
         --src ${PROJECT_SOURCE_DIR}/src
         --baseline ${CMAKE_CURRENT_SOURCE_DIR}/platform_abstraction_baseline.txt)
 
+# ModStore guard: only ui/controllers/mod_store.cpp may call ModList::remove_mod.
+add_test(NAME mod_store_scan_test
+    COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/mod_store_scan.py
+        --src ${PROJECT_SOURCE_DIR}/src)
+
 # ---------------------------------------------------------------------------
 # Platform contract: pure virtual coverage + OS-arm completeness
 # ---------------------------------------------------------------------------
