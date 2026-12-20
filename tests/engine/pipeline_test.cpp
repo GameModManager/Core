@@ -1,4 +1,6 @@
 #include "engine/pipeline/pipeline.h"
+#include "engine/backup/backup_service.h"
+#include "platform/platform.h"
 #include "engine/mod/fomod/fomod_view_model.h"
 #include "engine/mod/filetree/staging_layout.h"
 #include "engine/game/registry/game_features/game_feature_registry.h"
@@ -117,10 +119,13 @@ public:
   bool execute(Mod &mod, PipelineContext &ctx) override {
     REQUIRE(std::filesystem::create_directory(staging_));
     ctx.extraction_scratch = staging_;
-    std::ofstream(staging_ / "f.txt") << "x";
-    ModFile f;
-    f.relative_path = staging_.string();
-    mod.files.push_back(f);
+    const auto payload = staging_ / "payload";
+    REQUIRE(std::filesystem::create_directory(payload));
+    ctx.scratch_matches = pin_directory(staging_);
+    ctx.payload_matches = pin_directory(payload);
+    REQUIRE(ctx.owns_payload());
+    std::ofstream(payload / "f.txt") << "x";
+    REQUIRE(mod.files.size() == 1);
     if (cancel_)
       ctx.canceled = true;
     return false;
@@ -512,7 +517,7 @@ TEST_CASE("pipeline", "[engine]") {
     auto mods = env.root / "mods";
     std::filesystem::create_directories(mods);
 
-    // InstallStage removes the staging dir per install - fresh one each.
+    // Each standalone install borrows its own input tree.
     auto make_mod = [&](const std::string &tag, const std::string &version,
                         const std::string &archive) {
       auto staging = env.root / ("staging_" + tag);
@@ -559,15 +564,14 @@ TEST_CASE("pipeline", "[engine]") {
 
   // InstallStage overwrite query flow: when the target mod folder already
   // exists, overwrite_query_cb decides Merge/Replace/Rename/Cancel instead
-  // of the silent-replace default.
+  // of relying on a verified headless update.
   {
     TempDir env;
     auto staging = env.root / "staging";
     auto mods    = env.root / "mods";
     std::filesystem::create_directories(mods);
 
-    // InstallStage deletes the staging dir after each install, so every
-    // test recreates it.
+    // Reset the borrowed input between cases.
     auto reset_staging = [&] {
       std::error_code ec;
       std::filesystem::remove_all(staging, ec);
@@ -591,7 +595,7 @@ TEST_CASE("pipeline", "[engine]") {
       return stage.execute(mod, ctx);
     };
 
-    // (a) no callback -> silent replace
+    // (a) A headless update needs matching provider, mod and game.
     {
       reset_staging();
       auto dir = mods / "My Mod";
@@ -599,8 +603,35 @@ TEST_CASE("pipeline", "[engine]") {
       std::ofstream(dir / "old.txt") << "old";
       PipelineContext ctx;
       ctx.mods_dir = mods;
-      Mod mod      = make_mod(staging);
+      Mod mod = make_mod(staging);
+      mod.download_source_type = "nexus";
+      mod.download_source_id = "1234";
+      mod.download_nxm.nexus_domain = "skyrimspecialedition";
+      REQUIRE_FALSE(install(mod, ctx));
+      REQUIRE_FALSE(ctx.error_message.empty());
+      REQUIRE_FALSE(ctx.canceled);
+      REQUIRE(ctx.installed_mod_folder.empty());
+      REQUIRE(mod.state == ModState::Extracted);
+      REQUIRE(std::filesystem::exists(dir / "old.txt"));
+      REQUIRE_FALSE(std::filesystem::exists(dir / "b.txt"));
+      REQUIRE(std::filesystem::exists(staging / "b.txt"));
+
+      auto meta = ModMeta::from_default("My Mod", "nexus", "1234", "old.zip", "0.9");
+      meta.set("Nexusmods", "gameDomain", "skyrim");
+      REQUIRE(meta.save_file(dir / "meta.ini"));
+      PipelineContext mismatch;
+      mismatch.mods_dir = mods;
+      REQUIRE_FALSE(install(mod, mismatch));
+      REQUIRE_FALSE(mismatch.error_message.empty());
+      REQUIRE(std::filesystem::exists(dir / "old.txt"));
+      REQUIRE_FALSE(std::filesystem::exists(dir / "b.txt"));
+
+      meta.set("Nexusmods", "gameDomain", mod.download_nxm.nexus_domain);
+      REQUIRE(meta.save_file(dir / "meta.ini"));
+      ctx.error_message.clear();
       REQUIRE(install(mod, ctx));
+      REQUIRE(ctx.replaced_archive == "old.zip");
+      REQUIRE(std::filesystem::exists(staging / "b.txt"));
       REQUIRE(mod.state == ModState::Installed);
       REQUIRE(!std::filesystem::exists(dir / "old.txt"));
       REQUIRE(std::filesystem::exists(dir / "b.txt"));
@@ -659,9 +690,25 @@ TEST_CASE("pipeline", "[engine]") {
       };
       Mod mod = make_mod(staging);
       REQUIRE(install(mod, ctx));
-      auto backup = mods / "My Mod_backup";
-      REQUIRE(std::filesystem::exists(backup / "old.txt"));
+      REQUIRE_FALSE(std::filesystem::exists(mods / "My Mod_backup"));
+      const auto backups = backup::list_install_backups(mods, "My Mod");
+      REQUIRE(backups.size() == 1);
+      const auto &selected = backups.front();
+      const auto root = std::filesystem::canonical(env.root) / "mods.backups";
+      REQUIRE(selected.path == root / "My Mod_backup");
+      REQUIRE(selected.still_current());
+      std::ifstream saved(selected.path / "old.txt");
+      std::string bytes;
+      REQUIRE(static_cast<bool>(std::getline(saved, bytes)));
+      REQUIRE(bytes == "old");
+      saved.close();
+      REQUIRE(std::filesystem::exists(dir / "b.txt"));
       REQUIRE(!std::filesystem::exists(dir / "old.txt"));
+      const auto restored = backup::restore_mod_backup(mods, selected.path, "My Mod");
+      REQUIRE(restored.ok);
+      REQUIRE(std::filesystem::exists(dir / "old.txt"));
+      REQUIRE_FALSE(selected.still_current());
+      REQUIRE(backup::list_install_backups(mods, "My Mod").empty());
       std::printf("PASS: install overwrite — replace keeps a backup\n");
     }
 
@@ -1067,9 +1114,8 @@ TEST_CASE("pipeline", "[engine]") {
 
     // (c) FOMOD installs skip the name dialog entirely
     {
-      // The install in (b) cleaned up the staging dir - recreate it.
-      std::filesystem::create_directories(staging);
-      std::ofstream(staging / "a.txt") << "a";
+      // The earlier standalone install must leave its borrowed input intact.
+      REQUIRE(std::filesystem::is_regular_file(staging / "a.txt"));
       PipelineContext ctx;
       ctx.mods_dir       = mods;
       ctx.fomod_detected = true;

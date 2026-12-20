@@ -207,4 +207,17 @@ private:
       sections_;
 };
 
+// An external mod can have a legacy game-folder record. Read it only as a
+// fallback. New records belong to the instance, outside the legacy meta/ sweep.
+struct ManagerMetadata {
+  std::filesystem::path source;
+  std::filesystem::path target;
+  static ManagerMetadata resolve(const std::filesystem::path &mods_dir,
+                                 const std::filesystem::path &instance_root,
+                                 const std::string &folder,
+                                 const std::filesystem::path &content_dir);
+  bool read(ModMeta &meta, std::string *original = nullptr) const;
+  bool save(const ModMeta &meta) const;
+};
+
 }  // namespace engine

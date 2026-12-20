@@ -1,4 +1,5 @@
 #include "engine/pipeline/install_stage.h"
+#include "engine/backup/backup_service.h"
 #include "engine/game/detect/mod_scanner.h"
 #include "engine/instance/instance.h"
 #include "engine/log/logger.h"
@@ -97,7 +98,7 @@ namespace Source {
   // must never silently pick a winner based on directory iteration order.
   using MergePaths = std::map<std::string, std::filesystem::path>;
 
-  static bool index_merge_paths(const std::filesystem::path &root, MergePaths &paths) {
+  static bool check_tree(const std::filesystem::path &root, MergePaths *paths = nullptr) {
     namespace fs = std::filesystem;
     std::error_code ec;
     for (auto it = fs::recursive_directory_iterator(root, ec);
@@ -105,20 +106,22 @@ namespace Source {
       const auto status = it->symlink_status(ec);
       if (ec || (!fs::is_regular_file(status) && !fs::is_directory(status)))
         return false;
-      const auto relative = it->path().lexically_relative(root);
-      if (!paths.emplace(toLower(path_to_utf8(relative)), it->path()).second)
-        return false;
+      if (paths) {
+        const auto relative = it->path().lexically_relative(root);
+        if (!paths->emplace(toLower(path_to_utf8(relative)), it->path()).second)
+          return false;
+      }
     }
     return !ec;
   }
 
   static bool copy_recursive(const std::filesystem::path &src,
                              const std::filesystem::path &dst,
-                             const std::function<void(int percent)> &on_progress = {},
+                             const std::function<bool(int percent)> &on_progress = {},
                              bool fold_merge = false) {
     std::error_code ec;
-    std::filesystem::create_directories(dst, ec);
-    if (ec)
+    // Every caller has already reserved its output exclusively.
+    if (!std::filesystem::is_directory(std::filesystem::symlink_status(dst, ec)) || ec)
       return false;
 
     // A borrowed source can be an ancestor of the proposed destination.
@@ -128,7 +131,7 @@ namespace Source {
 
     namespace fs = std::filesystem;
     MergePaths paths;
-    if (fold_merge && !index_merge_paths(dst, paths))
+    if (fold_merge && !check_tree(dst, &paths))
       return false;
     std::set<std::string> incoming;
     std::vector<std::pair<fs::path, fs::path>> files;
@@ -163,8 +166,25 @@ namespace Source {
     }
     if (ec)
       return false;
+    // A progress callback can replace a nested directory while the root
+    // remains pinned. Do not follow a new link on the next copy.
+    auto safe_file = [&](const fs::path &root, const fs::path &file, bool allow_missing) {
+      auto parent = root;
+      const auto relative = file.lexically_relative(root);
+      for (const auto &part : relative.parent_path()) {
+        parent /= part;
+        if (!fs::is_directory(fs::symlink_status(parent, ec)) || ec)
+          return false;
+      }
+      const auto status = fs::symlink_status(file, ec);
+      return (!ec && fs::is_regular_file(status)) ||
+             (allow_missing && status.type() == fs::file_type::not_found &&
+              (!ec || ec == std::errc::no_such_file_or_directory));
+    };
     size_t done = 0;
     for (const auto &[source, target] : files) {
+      if (done && (!safe_file(src, source, false) || !safe_file(dst, target, true)))
+        return false;
       if (!fs::copy_file(source, target, fs::copy_options::overwrite_existing, ec))
         return false;
       const auto time = fs::last_write_time(source, ec);
@@ -172,8 +192,8 @@ namespace Source {
         fs::last_write_time(target, time, ec);
       if (ec)
         return false;
-      if (on_progress)
-        on_progress(static_cast<int>(++done * 100 / files.size()));
+      if (on_progress && !on_progress(static_cast<int>(++done * 100 / files.size())))
+        return false;
     }
     return true;
   }
@@ -269,29 +289,62 @@ namespace Source {
     return false;
   }
 
-  // Keep copies beside the canonical mods root, never among deployable mods.
-  // Reserve each name exclusively, including when a dangling link occupies it.
-  static std::filesystem::path reserve_backup(const std::filesystem::path &dir) {
+  // Reserve only a staging name. Even a crash or a failed cleanup leaves
+  // nothing the restore picker can mistake for a published backup.
+  static std::filesystem::path reserve_backup(const std::filesystem::path &dir,
+                                               std::filesystem::path &published,
+                                               DirectoryMatch &matches_root) {
     namespace fs = std::filesystem;
     std::error_code ec;
-    auto root = fs::canonical(dir.parent_path(), ec);
-    if (ec || root == root.root_path())
+    const auto root = backup::install_backup_root(dir.parent_path());
+    if (root.empty())
       return {};
-    root += ".backups";
     fs::create_directory(root, ec);
-    if (ec || !fs::is_directory(fs::symlink_status(root, ec)) || ec)
+    if (ec || !(matches_root = pin_directory(root)))
       return {};
     for (size_t i = 0;; ++i) {
-      auto candidate = root / dir.filename();
-      candidate += "_backup" + (i ? std::to_string(i) : "");
-      if (fs::create_directory(candidate, ec))
-        return candidate;
+      published = root / dir.filename();
+      published += "_backup" + (i ? std::to_string(i) : "");
+      const auto status = fs::symlink_status(published, ec);
+      if (ec && ec != std::errc::no_such_file_or_directory)
+        return {};
+      if (status.type() != fs::file_type::not_found)
+        continue;
+      const auto staging = root / (".gmm_install_" +
+                                   std::to_string(fs::hash_value(published.filename())));
+      if (!matches_root(root))
+        return {};
+      if (fs::create_directory(staging, ec))
+        return staging;
       if (ec && ec != std::errc::file_exists)
         return {};
     }
   }
 
+  // Directory timestamps and access modes can differ on the copy. Compare
+  // every relative path and file digest (directories have an empty digest).
+  static bool backup_complete(const std::filesystem::path &dir,
+                              const DirectoryMatch &matches,
+                              const TreeEvidence &approved) {
+    const auto copy = inspect_tree(dir, matches);
+    return copy && std::equal(copy->begin(), copy->end(), approved.begin(), approved.end(),
+                              [](const auto &a, const auto &b) {
+                                return a.first == b.first &&
+                                       std::get<2>(a.second) == std::get<2>(b.second);
+                              });
+  }
+
   bool InstallationManager::execute(Mod &mod, PipelineContext &ctx) {
+    // A standalone stage may register one disposable tree without an enclosing
+    // reservation. Bind cleanup to that tree before any callback can replace it.
+    if (!ctx.extraction_scratch.empty() && !ctx.scratch_matches && !ctx.payload_matches) {
+      ctx.payload_matches = pin_directory(ctx.extraction_scratch);
+      if (!ctx.payload_matches) {
+        ctx.error_message = "cannot verify the staging directory";
+        ctx.extraction_scratch.clear();
+        return false;
+      }
+    }
     // Honor cancellation before preparing the installation.
     if (ctx.should_abort && ctx.should_abort()) {
       ctx.canceled = true;
@@ -332,6 +385,14 @@ namespace Source {
       return false;
     }
 
+    const auto matches_input = ctx.payload_matches ? ctx.payload_matches
+                                                   : pin_directory(staging_dir);
+    auto input_intact = [&] {
+      if (ctx.scratch_matches)
+        return staging_dir == ctx.extraction_scratch / "payload" && ctx.owns_payload();
+      return matches_input && matches_input(staging_dir);
+    };
+
     // Non-FOMOD installs get a name-confirmation step (MO2's
     // SimpleInstallDialog): the UI pre-fills its best guess (typically the Nexus
     // display name) and offers the archive filename in a dropdown. FOMOD archives
@@ -365,7 +426,7 @@ namespace Source {
     }
 
     folder_name = sanitize_mod_folder(folder_name);
-    if (folder_name.empty() || is_mod_scratch(folder_name)) {
+    if (folder_name.empty() || is_install_scratch(folder_name)) {
       Logger::instance().error("InstallStage: mod folder name is unsafe");
       ctx.error_message =
           "the mod name is empty or unsafe, so it cannot be used as a folder name";
@@ -466,9 +527,6 @@ namespace Source {
     auto capture_replaced_state = [&](const std::filesystem::path &folder) {
       const auto &old_meta          = replaced_meta;
       replaced_categories           = old_meta.get("General", "category");
-      const std::string old_archive = old_meta.get("General", "installationfile");
-      if (!old_archive.empty())
-        ctx.replaced_archive = old_archive;
       // The same read carries the mod's place in the list. meta.ini dies
       // with the folder, and nothing below re-derives either key, so without
       // this the reinstalled mod loses its load-order position and drops out
@@ -520,7 +578,7 @@ namespace Source {
 
       if (decision.action == OverwriteAction::Rename) {
         decision.new_name = sanitize_mod_folder(decision.new_name);
-        if (decision.new_name.empty() || is_mod_scratch(decision.new_name)) {
+        if (decision.new_name.empty() || is_install_scratch(decision.new_name)) {
           Logger::instance().error(
               "InstallStage: rename produced an unsafe folder name");
           ctx.error_message = "the new mod name is empty or unsafe, "
@@ -535,7 +593,7 @@ namespace Source {
 
       // A plain rename can proceed even when the original is unreadable.
       if ((decision.backup || decision.action != OverwriteAction::Rename) &&
-          (!approved || (!headless && !unchanged(dest_dir)))) {
+          (!approved || !(headless ? matches_destination(dest_dir) : unchanged(dest_dir)))) {
         ctx.error_message = "cannot safely inspect the existing mod folder " + folder_name;
         return false;
       }
@@ -568,21 +626,35 @@ namespace Source {
       }
 
       if (decision.backup) {
-        auto backup_dir = reserve_backup(dest_dir);
+        std::filesystem::path published;
+        DirectoryMatch matches_root;
+        const auto backup_dir = reserve_backup(dest_dir, published, matches_root);
         if (backup_dir.empty()) {
           ctx.error_message = "could not reserve a backup folder for " + folder_name;
           return false;
         }
+        const auto matches_backup = pin_directory(backup_dir);
         Logger::instance().debug("InstallStage: backing up " + path_to_utf8(dest_dir) +
-                                 " to " + path_to_utf8(backup_dir));
-        if (!copy_recursive(dest_dir, backup_dir)) {
+                                 " to " + path_to_utf8(published));
+        const auto owns_backup = [&] {
+          return matches_root(backup_dir.parent_path()) && matches_backup &&
+                 matches_backup(backup_dir);
+        };
+        if (!owns_backup() || !matches_destination(dest_dir) ||
+            !copy_recursive(dest_dir, backup_dir) || !owns_backup() ||
+            !backup_complete(backup_dir, matches_backup, *approved) ||
+            !unchanged(dest_dir) || !owns_backup() ||
+            rename_no_replace(backup_dir, published)) {
           Logger::instance().error("InstallStage: failed to create backup " +
                                    path_to_utf8(backup_dir));
           ctx.error_message = "could not back up the existing mod folder " +
                               path_to_utf8(dest_dir) + " to " + path_to_utf8(backup_dir) +
                               " - the existing install was left untouched";
           std::error_code cleanup_ec;
-          std::filesystem::remove_all(backup_dir, cleanup_ec);
+          if (owns_backup())
+            std::filesystem::remove_all(backup_dir, cleanup_ec);
+          else
+            cleanup_ec = std::make_error_code(std::errc::state_not_recoverable);
           if (cleanup_ec)
             ctx.error_message += " (backup cleanup failed: " + cleanup_ec.message() + ")";
           return false;
@@ -621,7 +693,11 @@ namespace Source {
       ctx.error_message = "cannot create the mods directory: " + ec.message();
       return false;
     }
-    if (ctx.scratch_matches && !ctx.owns_payload()) {
+    if (!fresh_install && !matches_destination(dest_dir)) {
+      ctx.error_message = "the existing mod folder changed during installation";
+      return false;
+    }
+    if (!input_intact()) {
       ctx.error_message = "the staging directory changed during installation";
       return false;
     }
@@ -657,20 +733,36 @@ namespace Source {
       return false;
     }
     const std::string install_status = "Installing to " + folder_name + "…";
+    std::function<bool(int)> progress;
+    if (ctx.on_stage_progress) {
+      progress = [&](int percent) {
+        ctx.on_stage_progress(percent, install_status);
+        return cleanup.matches(candidate) && input_intact();
+      };
+    }
     if ((merge && !copy_recursive(dest_dir, candidate)) ||
-        (!moved && !copy_recursive(staging_dir, candidate, [&](int percent) {
-          if (ctx.on_stage_progress)
-            ctx.on_stage_progress(percent, install_status);
-        }, merge && !ctx.case_sensitive))) {
+        (!moved && !copy_recursive(staging_dir, candidate, progress,
+                                   merge && !ctx.case_sensitive))) {
       ctx.error_message = "could not stage the files for " + folder_name;
       return false;
     }
 
     // A rename uses the final folder's verdict. Without a profile entry,
     // preserve the existing marker (including a disabled Replace).
+    const auto enabled = !ctx.disable_mechanism.empty() && ctx.profile_enabled
+                             ? ctx.profile_enabled(folder_name)
+                             : std::nullopt;
+    if (ctx.should_abort && ctx.should_abort()) {
+      ctx.canceled = true;
+      return false;
+    }
+    // A moved payload bypassed copy traversal. Callbacks may also have
+    // introduced links inside a still-owned directory.
+    if (!cleanup.matches(candidate) || !check_tree(candidate)) {
+      ctx.error_message = "staging changed during installation";
+      return false;
+    }
     if (!ctx.disable_mechanism.empty()) {
-      const auto enabled = ctx.profile_enabled ? ctx.profile_enabled(folder_name)
-                                               : std::nullopt;
       if (enabled || replaced_disabled) {
         namespace fs = std::filesystem;
         const fs::path name(ctx.disable_mechanism);
@@ -712,6 +804,7 @@ namespace Source {
     if (!ModMeta::write_game_metadata(candidate, ctx.metadata_file, display_name,
                                       mod.version, nexus_mod_id, mod.archive_filename)) {
       ctx.error_message = "could not write game metadata for " + folder_name;
+      Logger::instance().warn(ctx.error_message);
       return false;
     }
 
@@ -969,7 +1062,9 @@ namespace Source {
       return false;
     }
     auto restore = [&] {
-      if (rename_no_replace(old_dir, dest_dir))
+      if (!matches_destination(old_dir))
+        ctx.error_message += ". Cannot verify original at " + path_to_utf8(old_dir);
+      else if (rename_no_replace(old_dir, dest_dir))
         ctx.error_message += ". Original retained at " + path_to_utf8(old_dir);
     };
     // Check what we actually parked, including changes made during preparation.
@@ -991,7 +1086,16 @@ namespace Source {
       return false;
     }
     cleanup.path.clear();
-    if (!fresh_install && !unchanged(old_dir)) {
+    // Rechecking a large parked tree can take time. Confirm the installed
+    // directory still belongs to us before retiring the original.
+    const bool retire_original = !fresh_install && unchanged(old_dir);
+    if (!cleanup.matches(dest_dir)) {
+      ctx.error_message = "the activated mod folder changed during installation";
+      if (!fresh_install)
+        restore();
+      return false;
+    }
+    if (!fresh_install && !retire_original) {
       Logger::instance().warn("InstallStage: changed or unreadable original retained at " +
                               path_to_utf8(old_dir));
     } else if (!fresh_install) {
@@ -1000,6 +1104,7 @@ namespace Source {
         Logger::instance().warn("InstallStage: could not remove " +
                                 path_to_utf8(old_dir) + ": " + ec.message());
     }
+    ctx.replaced_archive = replaced_meta.get("General", "installationfile");
     ctx.installed_mod_folder = folder_name;
     mod.id    = folder_name;
     mod.state = ModState::Installed;

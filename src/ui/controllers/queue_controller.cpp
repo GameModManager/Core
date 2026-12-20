@@ -18,11 +18,18 @@ QueueController::QueueController(MainWindow *w, QObject *parent)
     : QObject(parent), w_(w) {}
 
 void QueueController::flush_pending_changes() {
+  if (!w_->mod_model_)
+    return;
+  // Save final mod order (priorities may have changed via drag-drop while game
+  // ran)
+  auto saved_pid           = w_->running_process_pid_;
+  w_->running_process_pid_ = -1;  // bypass game-running guard in sync_priorities
+  w_->mod_list_->sync_priorities_now();
+  w_->running_process_pid_ = saved_pid;
+
   if (w_->pending_changes_.empty())
     return;
   if (!w_->knowledge_ || w_->current_game_id_.empty() || w_->current_game_dir_.empty())
-    return;
-  if (!w_->mod_model_)
     return;
 
   engine::Logger::instance().debug("Flushing " +
@@ -75,13 +82,6 @@ void QueueController::flush_pending_changes() {
                                               {"enabled", pt.enabled ? "1" : "0"},
                                           }));
   }
-
-  // Save final mod order (priorities may have changed via drag-drop while game
-  // ran)
-  auto saved_pid           = w_->running_process_pid_;
-  w_->running_process_pid_ = -1;  // bypass game-running guard in sync_priorities
-  w_->mod_list_->sync_priorities_now();
-  w_->running_process_pid_ = saved_pid;
 
   w_->pending_changes_.clear();
   if (w_->pending_queue_label_)
