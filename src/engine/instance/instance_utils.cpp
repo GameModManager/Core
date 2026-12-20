@@ -638,6 +638,7 @@ DeployConfig deploy_config_for(const fs::path &instance_root, const fs::path &ga
     cfg.deploy_prefix.clear();
   cfg.disable_mechanism = disable_mechanism_for(knowledge, game_id);
   cfg.case_sensitive    = knowledge.get(game_id, "case_sensitive", "true") != "false";
+  cfg.conflict_reversed = knowledge.get(game_id, "conflict_order_reversed", "") == "true";
   if (const char *cs = std::getenv("GMM_CASE_SENSITIVE"); cs)
     cfg.case_sensitive = (std::string(cs) == "1");
   cfg.ledger_file = instance_root / ".gmm_deploy_ledger";
@@ -1094,7 +1095,7 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
     deployed = deploy_all_enabled_mods_parallel(
         deploy_cfg.mods_dir, staging_dir, deploy_cfg.deploy_prefix,
         deploy_cfg.deploy_include_mod_id, deploy_cfg.disable_mechanism,
-        deploy_cfg.case_sensitive, 0, progress);
+        deploy_cfg.case_sensitive, 0, progress, deploy_cfg.conflict_reversed);
     if (!deployed) {
       Logger::instance().warn("Some mods failed to deploy to staging");
       params.launch_blocked = true;
@@ -1118,6 +1119,7 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
     cfg.deploy_include_mod_id = deploy_cfg.deploy_include_mod_id;
     cfg.disable_mechanism     = deploy_cfg.disable_mechanism;
     cfg.case_sensitive        = deploy_cfg.case_sensitive;
+    cfg.conflict_reversed     = deploy_cfg.conflict_reversed;
     cfg.ledger_file           = deploy_cfg.ledger_file;
     cfg.backup_root           = deploy_cfg.backup_root;
     Deploy::Direct strategy(std::move(cfg));
@@ -1142,7 +1144,7 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
         deploy_cfg.mods_dir, deploy_cfg.deploy_target(), deploy_cfg.deploy_prefix,
         deploy_cfg.deploy_include_mod_id, deploy_cfg.disable_mechanism,
         deploy_cfg.case_sensitive, deploy_cfg.ledger_file, deploy_cfg.backup_root, 0,
-        progress);
+        progress, deploy_cfg.conflict_reversed);
     if (!deployed) {
       Logger::instance().warn("Some mods failed to deploy into game_dir");
       params.launch_blocked = true;

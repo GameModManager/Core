@@ -8,6 +8,18 @@
 
 namespace engine {
 
+// Ranked mods precede unranked ones in either game order. Folder names
+// break ties independently of enumeration order in both scans and deployment.
+inline bool conflict_priority_wins(int candidate, const std::string &candidate_folder,
+                                   int incumbent, const std::string &incumbent_folder,
+                                   bool reversed) {
+  if ((candidate < 0) != (incumbent < 0))
+    return candidate >= 0;
+  if (candidate >= 0 && candidate != incumbent)
+    return reversed ? candidate < incumbent : candidate > incumbent;
+  return candidate_folder < incumbent_folder;
+}
+
 using PathRegistry =
     std::unordered_map<std::string, std::vector<std::pair<std::string, int>>>;
 

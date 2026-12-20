@@ -13,21 +13,14 @@ bool Symlink::deploy(const std::filesystem::path &source,
   const std::filesystem::path merged =
       case_sensitive_ ? target : engine::resolve_deploy_target_ci(target);
 
-  // Replace an existing symlink or regular file at the target. A real
-  // DIRECTORY is never removed here (the old remove_all() would delete a whole
-  // game/user folder because a mod ships a file with the same name); the caller
-  // backs up originals first, and a directory in the way is a conflict.
-  const auto st = std::filesystem::symlink_status(merged, ec);
-  if (std::filesystem::is_directory(st))
+  // Per-file callers have no ownership proof. Only the ledger-aware deploy
+  // may displace a target. Even a dangling link occupies the destination.
+  if (std::filesystem::symlink_status(merged, ec).type() !=
+      std::filesystem::file_type::not_found)
     return false;
-  if (std::filesystem::exists(st)) {
-    std::filesystem::remove(merged, ec);
-    if (ec)
-      return false;
-  }
-
-  // Create parent directories
   std::filesystem::create_directories(merged.parent_path(), ec);
+  if (ec)
+    return false;
 
   // Executables and scripts must be REAL files, not symlinks: they resolve
   // siblings relative to their own location, and a symlink resolves through
@@ -35,7 +28,7 @@ bool Symlink::deploy(const std::filesystem::path &source,
   // the mod folder). Same contract as OverlayFsDeploy.
   if (engine::is_executable_binary(source)) {
     std::filesystem::copy_file(source, merged,
-                               std::filesystem::copy_options::overwrite_existing, ec);
+                               std::filesystem::copy_options::none, ec);
     if (ec)
       return false;
     std::error_code perm_ec;

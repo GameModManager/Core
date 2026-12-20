@@ -250,6 +250,7 @@ struct DeployConfig {
   // Where originals displaced by the deploy are parked (<game_dir>/
   // kOriginalFilesDirName); empty when a caller opts out of backup/restore.
   std::filesystem::path backup_root;
+  bool conflict_reversed = false;
 
   // Effective deploy root for direct/symlink strategies: the override when
   // set, else game_dir. The single resolution point every deploy consumer

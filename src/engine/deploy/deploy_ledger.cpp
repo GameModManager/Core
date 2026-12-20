@@ -7,7 +7,6 @@
 #include <sstream>
 #include <vector>
 
-
 namespace engine {
 namespace fs = std::filesystem;
 
@@ -66,14 +65,37 @@ namespace {
 
 DeployLedger DeployLedger::load(const fs::path &file) {
   DeployLedger ledger;
-  std::ifstream in(file);
+  std::error_code ec;
+  const auto status = fs::symlink_status(file, ec);
+  if (status.type() == fs::file_type::not_found &&
+      (!ec || ec == std::errc::no_such_file_or_directory))
+    return ledger;
+
+  // Reject ambiguous paths, including dangling links, before opening the file.
+  ledger.read_failed_ = true;
+  if (ec || !fs::is_regular_file(status))
+    return ledger;
+  const auto expected = fs::file_size(file, ec);
+  if (ec)
+    return ledger;
+  std::ifstream in(file, std::ios::binary);
+  if (!in)
+    return ledger;
+  std::uintmax_t bytes = 0;
   std::string line;
   bool v2 = false;
   bool first = true;
   while (std::getline(in, line)) {
+    // Some file buffers report a short read as EOF. Count delimiters too,
+    // allowing a final line without a newline.
+    bytes += line.size() + (in.eof() ? 0 : 1);
+    if (!in.eof() && !line.empty() && line.back() == '\r')
+      line.pop_back();
     if (first) {
       first = false;
       if (line.rfind(kHeader, 0) == 0) {
+        if (line != std::string(kHeader) + "\t2")
+          return ledger;
         v2 = true;
         continue;
       }
@@ -81,8 +103,11 @@ DeployLedger DeployLedger::load(const fs::path &file) {
     if (line.empty())
       continue;
     const auto parts = split_tabs(line);
-    if (parts.size() < 2)
-      continue;
+    if (parts.size() < 2 || parts[0].empty() || line.find('\0') != std::string::npos) {
+      ledger.entries.clear();
+      return ledger;
+    }
+    const fs::path target(v2 ? unescape(parts[0]) : parts[0]);
     LedgerEntry e;
     if (v2) {
       e.source = fs::path(unescape(parts[1]));
@@ -98,17 +123,24 @@ DeployLedger DeployLedger::load(const fs::path &file) {
           e.kind = LedgerEntry::Kind::Unknown;
         }
       }
-      ledger.entries.emplace(fs::path(unescape(parts[0])), std::move(e));
     } else {
       // v1: "<target>\t<source>", unescaped (the source may contain tabs).
       e.source = fs::path(line.substr(line.find('\t') + 1));
-      ledger.entries.emplace(fs::path(parts[0]), std::move(e));
+    }
+    if (e.source.empty() || !ledger.entries.emplace(target, std::move(e)).second) {
+      ledger.entries.clear();
+      return ledger;
     }
   }
+  ledger.read_failed_ = in.bad() || !in.eof() || bytes != expected;
+  if (ledger.read_failed_)
+    ledger.entries.clear();
   return ledger;
 }
 
 bool DeployLedger::save(const fs::path &file) const {
+  if (read_failed_)
+    return false;
   std::ostringstream out;
   out << kHeader << '\t' << 2 << '\n';
   for (const auto &[target, e] : entries) {
@@ -116,7 +148,7 @@ bool DeployLedger::save(const fs::path &file) const {
         << static_cast<char>(e.kind) << '\t' << e.size << '\t' << e.mtime << '\n';
   }
   // The one atomic-replace writer (temp + fsync + rename + dir fsync).
-  return profile::safe_write_file(file, out.str());
+  return out && profile::safe_write_file(file, out.str());
 }
 
 LedgerEntry DeployLedger::describe(const fs::path &target, const fs::path &source) {
@@ -131,7 +163,8 @@ LedgerEntry DeployLedger::describe(const fs::path &target, const fs::path &sourc
   } else if (fs::is_regular_file(st)) {
     e.kind  = LedgerEntry::Kind::Copy;
     e.size  = fs::file_size(target, ec);
-    e.mtime = mtime_ticks(target, ec);
+    if (!ec)
+      e.mtime = mtime_ticks(target, ec);
     if (ec)
       e.kind = LedgerEntry::Kind::Unknown;
   }
@@ -141,34 +174,33 @@ LedgerEntry DeployLedger::describe(const fs::path &target, const fs::path &sourc
 TargetState DeployLedger::state_of(const fs::path &target, const LedgerEntry &e) {
   std::error_code ec;
   const auto st = fs::symlink_status(target, ec);
-  if (ec || st.type() == fs::file_type::not_found)
+  if (e.source.empty())
+    return TargetState::Changed;
+  if (ec && ec != std::errc::no_such_file_or_directory)
+    return TargetState::Changed;  // Cannot verify ownership or absence.
+  if (st.type() == fs::file_type::not_found)
     return TargetState::Missing;
+  if (ec)
+    return TargetState::Changed;
 
   if (fs::is_symlink(st)) {
     // A Copy entry whose target became a symlink is not what we made.
     if (e.kind == LedgerEntry::Kind::Copy)
       return TargetState::Changed;
-    if (e.source.empty())
-      return TargetState::Ours;  // legacy entry without a source
     const auto actual = fs::read_symlink(target, ec);
-    return !ec && actual.lexically_normal() == e.source.lexically_normal()
+    return !ec && actual.native() == e.source.native()
                ? TargetState::Ours
                : TargetState::Changed;
   }
 
-  if (fs::is_directory(st))
-    return TargetState::Changed;  // never ours: the deploy only creates files
-
-  if (e.kind == LedgerEntry::Kind::Link)
-    return TargetState::Changed;  // a real file replaced our symlink
-  if (e.kind == LedgerEntry::Kind::Copy) {
-    const auto size = fs::file_size(target, ec);
-    if (ec || size != e.size)
-      return TargetState::Changed;
-    const auto m = mtime_ticks(target, ec);
-    return !ec && m == e.mtime ? TargetState::Ours : TargetState::Changed;
-  }
-  return TargetState::Ours;  // legacy entry: kind unknown, behave as before
+  // Legacy real files have no recorded fingerprint to prove ownership.
+  if (!fs::is_regular_file(st) || e.kind != LedgerEntry::Kind::Copy)
+    return TargetState::Changed;
+  const auto size = fs::file_size(target, ec);
+  if (ec || size != e.size)
+    return TargetState::Changed;
+  const auto m = mtime_ticks(target, ec);
+  return !ec && m == e.mtime ? TargetState::Ours : TargetState::Changed;
 }
 
 std::map<fs::path, fs::path> DeployLedger::sources() const {
