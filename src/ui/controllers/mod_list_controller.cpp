@@ -41,6 +41,7 @@
 #include <QThreadPool>
 #include <QVBoxLayout>
 #include <algorithm>
+#include <limits>
 #include <fstream>
 #include <iterator>
 #include <nlohmann/json.hpp>
@@ -347,8 +348,7 @@ ModListController::ModListController(MainWindow *w, QObject *parent)
         foreign_mods.push_back(m.id.toStdString());
     }
     w_->active_profile_->refresh_mod_status(known_mods, foreign_mods);
-    for (const auto &pm : w_->active_profile_->mods())
-      w_->mod_model_->set_mod_enabled(QString::fromStdString(pm.mod_id), pm.enabled);
+    load_mods_from_game();
     update_mod_count_label();
   });
 }
@@ -945,19 +945,8 @@ void ModListController::switch_profile(const QString &profile) {
   }
 
   engine::profile::ProfileSwitchCallbacks callbacks;
-  // Re-scan the mods directory and rebuild the mod list (MO2's
-  // refreshDirectoryStructure). The scan reads the mods dir; the new
-  // profile's modlist.txt state is restored by the switcher into the
-  // engine Profile before this callback runs, and on_mod_scan_finished
-  // applies it to the UI model via apply_profile_mod_states().
-  callbacks.refresh_directory_structure = [this]() {
-    load_mods_from_game();
-  };
-  // Reload the Plugins tab from the new profile's plugin files (MO2's
-  // refreshLists). refresh_plugins_tab() applies load_profile itself.
-  callbacks.refresh_plugin_list = [this]() {
-    refresh_plugins_tab();
-  };
+  // Start the scan after adopting the profile. Plugin discovery follows the
+  // scan so it sees the same enabled rows as deployment.
   // The Archives tab is not yet wired to profile data; the switcher skips
   // empty callbacks.
   callbacks.refresh_bsa_list = {};
@@ -979,50 +968,14 @@ void ModListController::switch_profile(const QString &profile) {
   if (!result.changed)
     return;
 
-  // Adopt the new profile's engine model (modlist.txt state already restored
-  // by the switcher). The scan launched by the refresh callback lands after
-  // this, so on_mod_scan_finished applies the new profile's state.
   w_->set_active_profile(std::move(result.profile));
-
-  // Delayed disable capability: queue the FULL desired state of the new
-  // profile so the next Run reconciles the on-disk sentinels with the profile.
-  // Idempotent (writing an existing sentinel / removing an absent one is a
-  // no-op) and self-healing - it also satisfies the "multiple profile swaps
-  // accumulate the final state" criterion without a delta against the old
-  // on-disk state. The full state supersedes any earlier queued toggles.
-  if (w_->knowledge_ && !w_->current_game_id_.empty() &&
-      engine::delayed_disable_for(*w_->knowledge_, w_->current_game_id_)) {
-    w_->deferred_disable_queue_.clear();
-    for (const auto &pm : w_->active_profile_->mods()) {
-      // content_dir so the sentinel lands on the real source. The scan for the
-      // new profile lands after this, so a row that is not in the model yet
-      // contributes an empty content_dir and resolve_mod_folder falls back to
-      // the instance folder - the same as before (Workspace-8tqw).
-      QString content_dir;
-      for (const auto &m : w_->mod_model_->mods()) {
-        if (m.id == QString::fromStdString(pm.mod_id)) {
-          content_dir = m.content_dir;
-          break;
-        }
-      }
-      w_->deferred_disable_queue_.push_back(
-          {pm.mod_id, pm.enabled, content_dir.toStdString()});
-    }
-    engine::Logger::instance().debug(
-        "Delayed disable: queued full profile state for '" +
-        w_->active_profile_->name() + "' (" +
-        std::to_string(w_->deferred_disable_queue_.size()) + " mods)");
-  } else {
-    // Every other game: the deploy reads only the on-disk sentinel, so the
-    // incoming profile's enabled state is written through to it NOW. Deferred
-    // games above instead reconcile the same full state at the next Run.
-    apply_profile_deploy_state();
-  }
+  w_->deferred_disable_queue_.clear();
 
   // Use the canonical profile name (the actual directory name the switcher
   // resolved case-insensitively) so the selector and the active-profile
   // guard agree.
   w_->current_profile_name_ = w_->active_profile_->name();
+  load_mods_from_game();
   {
     engine::Instance inst = engine::Instance::from_root(w_->current_instance_root_);
     if (inst.read_toml()) {
@@ -1042,115 +995,68 @@ void ModListController::switch_profile(const QString &profile) {
   }
 }
 
-// Materialise the active profile's enabled state onto the on-disk disable
-// sentinel, which is the only thing the deploy reads (deploy_utils.cpp:389).
-//
-// MO2 has a single source of truth: there is no per-mod sentinel at all, and
-// the deploy is handed the profile's active mods directly -
-// `m_DirectoryRefresher->setMods(m_CurrentProfile->getActiveMods(), ...)`
-// (organizercore.cpp:1604 in refreshDirectoryStructure, :1468 on activation),
-// filtered to `m_ModStatus[index].m_Enabled` (profile.cpp:602-614). GMM keeps
-// the sentinel, so the profile has to be pushed onto it or the two disagree and
-// the profile switch is decorative: apply_profile_mod_states() applies the
-// profile to the model only (its model handlers early-return while loading_ is
-// set), then re-applies the stale sentinel over the top, so the sentinel always
-// wins.
-//
-// A mod the profile does not list is DISABLED, not left to whatever the disk
-// says. That is MO2's rule and only MO2's: Profile::ModStatus defaults to
-// m_Enabled(false) (profile.h:379) and refreshModStatus hands an unlisted mod a
-// priority without ever setting m_Enabled (profile.cpp:508-548), so
-// getActiveMods() never returns it and it never deploys. refresh_mod_status()
-// now reproduces that default, so every entry in the loop below carries an
-// opinion the profile can stand behind and there is nothing left to skip.
-//
-// Foreign (game-native) mods are excluded. Not for parity - MO2 has no foreign
-// mods to compare against - but because our own profile cannot hold their
-// state at all: do_write_modlist() emits every foreign entry as '*', never '+'
-// or '-', and ModList::set_mod_enabled() returns early for a game-native row,
-// so a user cannot express an enable/disable opinion about one from the row.
-// Writing a sentinel for it here would set state the profile cannot remember
-// and the user cannot undo from the row.
-//
-// Deliberately NOT scoped by "the outgoing profile already agreed": that state
-// came from modlist.txt, never from the sentinel this is meant to converge, and
-// the sentinel is written by paths that have nothing to do with the profile
-// (install, the user's own toggle). A mod left disabled on disk while two
-// profiles both list it enabled would then never converge, and the deploy would
-// keep omitting a mod the active profile says is on.
-//
-// Install and switch therefore do not fight: install carries the sentinel
-// across an overwrite and never recomputes it from anything else, so a
-// sentinel written here survives an install and still matches the profile.
+// Publish a complete view in one step. Missing mirror sources and other
+// scan-time exclusions are reflected in the model before this runs.
+void ModListController::publish_profile_order() {
+  if (!w_->active_profile_)
+    return;
+  engine::profile::ActiveModOrder order;
+  order.reversed = w_->mod_model_->is_conflict_order_reversed();
+  std::vector<std::string> ids;
+  for (const auto &row : w_->mod_model_->mods()) {
+    if (row.is_separator || row.is_overwrite || row.is_merged)
+      continue;
+    const auto id = row.id.toStdString();
+    if (!row.is_game_native)
+      ids.push_back(id);
+    if (row.enabled)
+      order.enabled.emplace(id, row.priority);
+  }
+  w_->active_profile_->set_visible_order(ids);
+  w_->active_profile_->publish_order(w_->mods_dir_path(), std::move(order));
+}
+
 void ModListController::apply_profile_deploy_state() {
-  if (!w_->knowledge_ || w_->current_game_id_.empty() || w_->current_game_dir_.empty())
+  if (!w_->active_profile_ || !w_->knowledge_ || w_->current_game_id_.empty() ||
+      w_->running_process_pid_ > 0)
     return;
-  const auto mods_subpath =
-      w_->knowledge_->get(w_->current_game_id_, "mods_subpath", "");
-  if (mods_subpath.empty())
-    return;
-
-  int applied = 0, converged = 0;
-  for (const auto &pm : w_->active_profile_->mods()) {
-    if (pm.foreign)
+  const auto &knowledge = *w_->knowledge_;
+  const auto &game = w_->current_game_id_;
+  const bool delayed = engine::delayed_disable_for(knowledge, game);
+  if (delayed)
+    w_->deferred_disable_queue_.clear();
+  std::unordered_set<std::string> managed;
+  for (const auto &pm : w_->active_profile_->mods())
+    if (!pm.foreign)
+      managed.insert(pm.mod_id);
+  for (const auto &row : w_->mod_model_->mods()) {
+    const auto id = row.id.toStdString();
+    if (row.is_separator || row.is_game_native || row.is_overwrite || row.is_merged ||
+        !managed.count(id))
       continue;
-    // Same content_dir lookup as the deferred queue: a row the scan has not
-    // rebuilt yet contributes an empty content_dir and resolve_mod_folder
-    // falls back to the instance folder.
-    QString content_dir;
-    for (const auto &m : w_->mod_model_->mods()) {
-      if (m.id == QString::fromStdString(pm.mod_id)) {
-        content_dir = m.content_dir;
-        break;
-      }
-    }
-    const auto mod_folder =
-        w_->resolve_mod_folder(pm.mod_id, mods_subpath, content_dir.toStdString());
-
-    // Cheap guard, read against the SENTINEL and not against the profile: one
-    // stat instead of one write per mod. enable_mod/disable_mod write
-    // unconditionally (create_empty_file is O_CREAT|O_TRUNC, so it rewrites a
-    // sentinel that already agrees), and on a full list that is hundreds of
-    // writes per switch spent converging state that was already right.
-    //
-    // Reading the sentinel rather than the outgoing profile is what makes the
-    // guard safe. Disagreement between the profile and the sentinel is exactly
-    // the condition that triggers the write, so a mod the profile turns on but
-    // the disk has off is written every single time - the case a guard keyed on
-    // the outgoing modlist.txt would silently skip.
-    if (engine::ModScanner::mod_enabled_on_disk(*w_->knowledge_, w_->current_game_id_,
-                                                mod_folder) == pm.enabled) {
-      ++converged;
-      continue;
-    }
-
+    const auto folder = row.content_dir.isEmpty()
+                            ? w_->mods_dir_path() / id
+                            : std::filesystem::path(row.content_dir.toStdString());
+    std::error_code ec;
     std::string reason;
-    const bool ok =
-        pm.enabled
-            ? engine::ModScanner::enable_mod(*w_->knowledge_, w_->current_game_id_,
-                                             mod_folder, &reason)
-            : engine::ModScanner::disable_mod(*w_->knowledge_, w_->current_game_id_,
-                                              mod_folder, &reason);
-    if (ok || reason.empty()) {
-      ++applied;
+    if (!folder.is_absolute() || !std::filesystem::is_directory(folder, ec)) {
+      reason = "mod directory unavailable: " + folder.string();
+    } else if (delayed) {
+      if (knowledge.get(game, "mods_subpath", "").empty())
+        reason = "cannot defer marker change without mods_subpath";
+      else
+        w_->deferred_disable_queue_.push_back({id, row.enabled, folder.string()});
     } else {
-      // The row reads the sentinel back after apply_profile_mod_states(), so
-      // the mod deploys as the previous profile had it. Flag the row rather
-      // than let the switch read as having worked.
-      engine::Logger::instance().warn(
-          "Profile switch: " + reason + " for '" + pm.mod_id +
-          "' - the deploy set still holds the previous profile's state");
-      w_->mod_model_->set_toggle_error(
-          QString::fromStdString(pm.mod_id),
-          ui::toggle_badge_reason(
-              engine::game_native_disable_for(*w_->knowledge_, w_->current_game_id_),
-              reason));
+      if (row.enabled)
+        (void)engine::ModScanner::enable_mod(knowledge, game, folder, &reason);
+      else
+        (void)engine::ModScanner::disable_mod(knowledge, game, folder, &reason);
+    }
+    if (!reason.empty()) {
+      engine::Logger::instance().warn("Profile marker for " + id + ": " + reason);
+      w_->mod_model_->set_toggle_error(row.id, QString::fromStdString(reason));
     }
   }
-  engine::Logger::instance().debug("Profile switch: wrote " + std::to_string(applied) +
-                                   " sentinel(s), " + std::to_string(converged) +
-                                   " already matched, for '" +
-                                   w_->active_profile_->name() + "'");
 }
 
 void ModListController::update_status_bar_for_game() {
@@ -1208,20 +1114,32 @@ void ModListController::set_mod_version(const QString &mod_id, const QString &ve
 void ModListController::sync_mod_enable_state(const QString &mod_id, bool enabled) {
   if (w_->loading_)
     return;
-  if (!w_->knowledge_ || w_->current_game_id_.empty() || w_->current_game_dir_.empty())
+  if (!w_->knowledge_ || w_->current_game_id_.empty() || w_->mods_dir_path().empty())
     return;
 
   // Separators don't have enable/disable on disk. Same pass captures the
   // row's content_dir: the sentinel has to be written next to the real
   // source, not into the instance stub/backup (Workspace-8tqw).
   QString row_content_dir;
+  bool found = false;
   for (const auto &m : w_->mod_model_->mods()) {
     if (m.id != mod_id)
       continue;
-    if (m.is_separator)
+    if (m.is_separator || m.is_game_native || m.is_overwrite || m.is_merged)
       return;
     row_content_dir = m.content_dir;
+    found = true;
     break;
+  }
+
+  if (!found)
+    return;
+  const auto folder = row_content_dir.isEmpty()
+                          ? w_->mods_dir_path() / mod_id.toStdString()
+                          : std::filesystem::path(row_content_dir.toStdString());
+  if (w_->active_profile_) {
+    w_->active_profile_->set_mod_enabled(mod_id.toStdString(), enabled);
+    publish_profile_order();
   }
 
   // Game is running - queue the change instead of writing to disk
@@ -1232,7 +1150,8 @@ void ModListController::sync_mod_enable_state(const QString &mod_id, bool enable
                                return pt.mod_id == mod_id;
                              });
     w_->pending_changes_.erase(it, w_->pending_changes_.end());
-    w_->pending_changes_.push_back({mod_id, enabled, row_content_dir});
+    w_->pending_changes_.push_back(
+        {mod_id, enabled, QString::fromStdString(folder.string())});
     w_->queue_->update_queue_label();
     engine::Logger::instance().debug(
         "Queued toggle for " + mod_id.toStdString() + " -> " +
@@ -1248,6 +1167,10 @@ void ModListController::sync_mod_enable_state(const QString &mod_id, bool enable
   // worker starts. The profile modlist.txt is still updated now - it is the
   // per-profile source of truth; the on-disk sentinel is reconciled at launch.
   if (engine::delayed_disable_for(*w_->knowledge_, w_->current_game_id_)) {
+    if (w_->knowledge_->get(w_->current_game_id_, "mods_subpath", "").empty()) {
+      w_->mod_model_->set_toggle_error(mod_id, tr("Cannot defer marker change without mods_subpath."));
+      return;
+    }
     auto it = std::remove_if(w_->deferred_disable_queue_.begin(),
                              w_->deferred_disable_queue_.end(),
                              [&](const DeferredDisable &dd) {
@@ -1255,18 +1178,7 @@ void ModListController::sync_mod_enable_state(const QString &mod_id, bool enable
                              });
     w_->deferred_disable_queue_.erase(it, w_->deferred_disable_queue_.end());
     w_->deferred_disable_queue_.push_back(
-        {mod_id.toStdString(), enabled, row_content_dir.toStdString()});
-
-    // Persist the toggle to the active profile's modlist.txt (the per-profile
-    // source of truth for enabled state).
-    if (w_->active_profile_) {
-      w_->active_profile_->set_mod_enabled(mod_id.toStdString(), enabled);
-    }
-
-    engine::Logger::instance().debug(
-        "Delayed disable: queued toggle for " + mod_id.toStdString() + " -> " +
-        (enabled ? "enabled" : "disabled") + " (" +
-        std::to_string(w_->deferred_disable_queue_.size()) + " deferred)");
+        {mod_id.toStdString(), enabled, folder.string()});
 
     // P1.3 event bus: mirror MO2 onModStateChanged. Fires on the UI thread
     // after the profile state change; a plugin handler must not block.
@@ -1278,59 +1190,17 @@ void ModListController::sync_mod_enable_state(const QString &mod_id, bool enable
     return;
   }
 
-  auto mods_subpath = w_->knowledge_->get(w_->current_game_id_, "mods_subpath", "");
-  if (mods_subpath.empty())
-    return;
-
-  auto mod_folder = w_->resolve_mod_folder(mod_id.toStdString(), mods_subpath,
-                                           row_content_dir.toStdString());
-
-  if (enabled) {
-    // enable_mod reports false when the sentinel was already absent, which is
-    // the state the toggle asked for, not a failure - it leaves the reason
-    // empty, and an empty reason clears the badge.
-    std::string reason;
-    if (!engine::ModScanner::enable_mod(*w_->knowledge_, w_->current_game_id_,
-                                        mod_folder, &reason)) {
-      if (reason.empty())
-        engine::Logger::instance().debug("Toggle: '" + mod_id.toStdString() +
-                                         "' had no sentinel to remove in " +
-                                         mod_folder.string());
-      else
-        engine::Logger::instance().warn("Toggle: " + reason);
-    }
-  } else {
-    std::string reason;
-    if (!engine::ModScanner::disable_mod(*w_->knowledge_, w_->current_game_id_,
-                                         mod_folder, &reason)) {
-      // A sentinel that fails to write leaves the row reading disabled while
-      // the mod stays active on disk - a toggle that silently did nothing. For a
-      // game that reads its own sentinel out of the mod folder (Isaac) that is
-      // a lie the user would otherwise act on, so the row is flagged with the
-      // reason rather than the result being dropped. A game with no declared
-      // mechanism only consults the sentinel at deploy time, so there is
-      // nothing for the row to contradict - the log keeps the reason, the row
-      // does not claim one.
-      engine::Logger::instance().warn(
-          "Toggle: " +
-          (reason.empty() ? std::string("could not write the sentinel") : reason) +
-          " for '" + mod_id.toStdString() + "' - the mod is still active on disk");
-      w_->mod_model_->set_toggle_error(
-          mod_id, ui::toggle_badge_reason(engine::game_native_disable_for(
-                                              *w_->knowledge_, w_->current_game_id_),
-                                          reason));
-    } else {
-      w_->mod_model_->set_toggle_error(mod_id, QString());
-    }
-  }
-
-  // Persist the toggle to the active profile's modlist.txt (the per-profile
-  // source of truth for enabled state; the disable.it write above is the
-  // on-disk deploy mechanism). Without this, modlist.txt never records the
-  // toggle and every profile shares the same global state.
-  if (w_->active_profile_) {
-    w_->active_profile_->set_mod_enabled(mod_id.toStdString(), enabled);
-  }
+  std::error_code ec;
+  std::string reason;
+  if (!folder.is_absolute() || !std::filesystem::is_directory(folder, ec))
+    reason = "mod directory unavailable: " + folder.string();
+  else if (enabled)
+    (void)engine::ModScanner::enable_mod(*w_->knowledge_, w_->current_game_id_, folder, &reason);
+  else
+    (void)engine::ModScanner::disable_mod(*w_->knowledge_, w_->current_game_id_, folder, &reason);
+  if (!reason.empty())
+    engine::Logger::instance().warn("Toggle: " + reason);
+  w_->mod_model_->set_toggle_error(mod_id, QString::fromStdString(reason));
 
   // P1.3 event bus: mirror MO2 onModStateChanged. Fires on the UI thread
   // after the on-disk state change; a plugin handler must not block.
@@ -1395,6 +1265,7 @@ struct ModListController::PriorityJob {
 void ModListController::sync_priorities() {
   if (w_->loading_)
     return;
+  publish_profile_order();
   if (!priority_timer_) {
     priority_timer_ = new QTimer(this);
     priority_timer_->setSingleShot(true);
@@ -1646,8 +1517,7 @@ void ModListController::load_mods_from_game() {
   // converges it with the mods dir; toggles persist through it. On a
   // profile switch the switcher replaces active_profile_ with the new
   // profile before the scan lands, so this guard only fires on first load
-  // / instance switch (the name still matches during the switch's refresh
-  // callback, which runs before current_profile_name_ is updated).
+  // / instance switch.
   // Workspace-gzbs: compare the full profile directory, not just the name -
   // two instances may each own a same-named profile in different dirs, and
   // a name-only check keeps the stale instance's ProfileManager (whose
@@ -1669,6 +1539,14 @@ void ModListController::load_mods_from_game() {
   auto conflict_reversed =
       w_->knowledge_->get(w_->current_game_id_, "conflict_order_reversed", "");
   w_->mod_model_->set_conflict_order_reversed(conflict_reversed == "true");
+  if (w_->active_profile_) {
+    engine::profile::ActiveModOrder order;
+    order.reversed = conflict_reversed == "true";
+    for (const auto &pm : w_->active_profile_->mods())
+      if (pm.enabled)
+        order.enabled.emplace(pm.mod_id, pm.priority);
+    w_->active_profile_->publish_order(w_->mods_dir_path(), std::move(order));
+  }
 
   // Any in-flight scan belongs to an older state (a refresh supersedes the
   // previous refresh; set_game_info bumps on instance switches too): bump
@@ -1727,7 +1605,8 @@ void ModListController::launch_plugin_db_preload() {
   w_->preload_pending_      = false;
   w_->preloaded_plugin_db_.reset();
 
-  if (!w_->knowledge_ || w_->current_game_id_.empty() || w_->current_game_dir_.empty())
+  if (w_->active_profile_ || !w_->knowledge_ || w_->current_game_id_.empty() ||
+      w_->current_game_dir_.empty())
     return;
   const auto game_native =
       engine::native_plugins_csv(*w_->knowledge_, w_->current_game_id_);
@@ -2058,51 +1937,23 @@ void ModListController::on_mod_scan_finished(ui::ModScanResult result,
   // the worker thread as part of the scan; w_ only reads sidecars.)
   load_meta_for_mods();
 
-  // Mirror/backup source-missing handling (Workspace-0pi5): the row stays
-  // but its checkbox is turned off, so the vanished source contributes
-  // nothing (conflict scan only feeds enabled rows) and the Flags badge +
-  // tooltip point at the surviving backup. The disable sentinel is written
-  // into the backup folder so the deploy (which reads disk, not UI state)
-  // skips it too - the user re-enables to use the backup files. Runs while
-  // w_->loading_ is true so no model-change handler fires from here.
-  {
-    const std::string disable_file =
-        (w_->knowledge_ && !w_->current_game_id_.empty())
-            ? engine::disable_mechanism_for(*w_->knowledge_, w_->current_game_id_)
-            : std::string();
-    const auto mods_dir = w_->mods_dir_path();
-    for (const auto &mod : scanned) {
-      if (!mod.is_mirrored || !mod.mirror_source_missing)
-        continue;
-      const auto id = QString::fromStdString(mod.folder_name);
-      w_->mod_model_->set_mod_enabled(id, false);
-      if (!disable_file.empty() && !mods_dir.empty()) {
-        const auto backup = mods_dir / mod.folder_name;
-        std::error_code ec;
-        if (std::filesystem::is_directory(backup, ec) &&
-            !std::filesystem::exists(backup / disable_file, ec)) {
-          std::error_code write_ec;
-          if (!engine::create_empty_file(backup / disable_file, write_ec)) {
-            // The row is unchecked on the strength of this sentinel, so a
-            // refused write leaves a disabled-looking mod that still deploys.
-            // The reason is named instead of logged bare, and the row is
-            // flagged so the discrepancy is visible in the list.
-            const std::string reason = "could not write " + disable_file + " into " +
-                                       (backup / disable_file).string() + ": " +
-                                       write_ec.message();
-            engine::Logger::instance().warn("on_mod_scan_finished: " + reason +
-                                            " (source-missing mirror '" +
-                                            mod.folder_name + "')");
-            // Flagged only where the sentinel is the game's own marker.
-            w_->mod_model_->set_toggle_error(
-                id, ui::toggle_badge_reason(engine::game_native_disable_for(
-                                                *w_->knowledge_, w_->current_game_id_),
-                                            reason));
-          }
-        }
-      }
+  // A missing mirror source must suppress the backup in both the conflict
+  // request and deployment. Reconcile its marker with the other rows below.
+  for (const auto &mod : scanned) {
+    if (!mod.is_mirrored || !mod.mirror_source_missing)
+      continue;
+    const auto id = QString::fromStdString(mod.folder_name);
+    w_->mod_model_->set_mod_enabled(id, false);
+    if (!w_->active_profile_) {
+      std::string reason;
+      const auto backup = w_->mods_dir_path() / mod.folder_name;
+      if (!engine::ModScanner::disable_mod(*w_->knowledge_, w_->current_game_id_,
+                                           backup, &reason))
+        w_->mod_model_->set_toggle_error(id, QString::fromStdString(reason));
     }
   }
+
+  apply_profile_deploy_state();
 
   // Read persisted priority from meta.ini for ALL entries (including
   // separators, Overwrite). Mods without a persisted priority (e.g. freshly
@@ -2234,28 +2085,6 @@ void ModListController::apply_profile_mod_states() {
   // triggered from here.
   for (const auto &pm : w_->active_profile_->mods()) {
     w_->mod_model_->set_mod_enabled(QString::fromStdString(pm.mod_id), pm.enabled);
-  }
-
-  // Re-apply the on-disk disable.it marker: the profile is the per-profile
-  // source of truth, but the global disable sentinel always wins. Without
-  // this, a new instance (empty profile) would show all mods enabled even
-  // if they have a disable.it file.  Check both the instance mods dir and
-  // the game's native mods dir (e.g. Isaac workshop mods live in
-  // game_dir/mods/, not <instance>/mods/).
-  const std::string disable_file =
-      engine::disable_mechanism_for(*w_->knowledge_, w_->current_game_id_);
-  if (!disable_file.empty()) {
-    const auto inst_mods = w_->mods_dir_path();
-    const auto game_mods = w_->current_game_mods_dir();
-    for (const auto &pm : w_->active_profile_->mods()) {
-      std::error_code ec;
-      const bool disabled =
-          std::filesystem::exists(inst_mods / pm.mod_id / disable_file, ec) ||
-          std::filesystem::exists(game_mods / pm.mod_id / disable_file, ec);
-      if (disabled) {
-        w_->mod_model_->set_mod_enabled(QString::fromStdString(pm.mod_id), false);
-      }
-    }
   }
 }
 
@@ -3004,23 +2833,25 @@ ui::ConflictScanRequest ModListController::build_conflict_scan_request() {
   request.scan_dirs_csv =
       w_->knowledge_->get(w_->current_game_id_, "conflict_scan_dirs", "");
 
-  // Collect mod info - only enabled mods affect the game
+  // Pin pseudo-mods above all ranked entries. Negative priorities mean
+  // unranked, so reserve the first two ranks in reversed games.
+  const auto active = engine::profile::ActiveModOrder::for_directory(w_->mods_dir_path());
   for (const auto &mod : w_->mod_model_->mods()) {
     if (mod.is_separator)
       continue;
-    if (!mod.enabled && !mod.is_overwrite && !mod.is_merged)
-      continue;
-    if (mod.is_overwrite) {
-      request.mod_infos.emplace_back(mod.id.toStdString(),
-                                     request.conflict_reversed ? -1 : 999999);
-      continue;
-    }
-    if (mod.is_merged) {
-      request.mod_infos.emplace_back(mod.id.toStdString(),
-                                     request.conflict_reversed ? 0 : 999998);
+    const auto id = mod.id.toStdString();
+    if (mod.is_overwrite || mod.is_merged) {
+      const int offset = mod.is_overwrite ? 0 : 1;
+      request.mod_infos.emplace_back(
+          id, request.conflict_reversed ? offset : std::numeric_limits<int>::max() - offset);
       continue;
     }
-    request.mod_infos.emplace_back(mod.id.toStdString(), mod.priority);
+    if (active ? !active->enabled.count(id) : !mod.enabled)
+      continue;
+    int rank = active ? active->enabled.at(id) : mod.priority;
+    if (request.conflict_reversed && rank >= 0)
+      rank = std::min(rank, std::numeric_limits<int>::max() - 2) + 2;
+    request.mod_infos.emplace_back(id, rank);
   }
 
   request.invalidate = std::move(w_->conflict_invalidate_pending_);
@@ -3081,8 +2912,15 @@ void ModListController::apply_conflict_results(const ui::ConflictScanResult &res
 
   // "Redundant" mods: every file they provide is won by a higher-priority
   // owner, so nothing the mod provides actually takes effect.
-  const auto &registry         = result.registry;
-  const bool conflict_reversed = result.conflict_reversed;
+  auto &registry = w_->last_conflict_registry_;
+  registry = result.registry;
+  // Data and conflict detail views also consume this order directly.
+  for (auto &[path, owners] : registry) {
+    std::sort(owners.begin(), owners.end(), [&](const auto &a, const auto &b) {
+      return engine::conflict_priority_wins(a.second, a.first, b.second, b.first,
+                                            result.conflict_reversed);
+    });
+  }
   std::unordered_set<std::string> owns_files;
   std::unordered_set<std::string> wins_a_file;
   for (const auto &[path, owners] : registry) {
@@ -3090,15 +2928,7 @@ void ModListController::apply_conflict_results(const ui::ConflictScanResult &res
       continue;
     for (const auto &[owner, _] : owners)
       owns_files.insert(owner);
-    const auto &winner = conflict_reversed
-                             ? *std::min_element(owners.begin(), owners.end(),
-                                                 [](const auto &a, const auto &b) {
-                                                   return a.second < b.second;
-                                                 })
-                             : *std::max_element(owners.begin(), owners.end(),
-                                                 [](const auto &a, const auto &b) {
-                                                   return a.second < b.second;
-                                                 });
+    const auto &winner = owners.front();
     wins_a_file.insert(winner.first);
   }
   for (const auto &mod : w_->mod_model_->mods()) {
@@ -3122,16 +2952,7 @@ void ModListController::apply_conflict_results(const ui::ConflictScanResult &res
   for (const auto &[path, owners] : registry) {
     if (owners.size() <= 1)
       continue;
-    auto winner_it     = conflict_reversed
-                             ? std::min_element(owners.begin(), owners.end(),
-                                                [](const auto &a, const auto &b) {
-                                              return a.second < b.second;
-                                                })
-                             : std::max_element(owners.begin(), owners.end(),
-                                                [](const auto &a, const auto &b) {
-                                              return a.second < b.second;
-                                                });
-    const auto &winner = *winner_it;
+    const auto &winner = owners.front();
     auto wq            = QString::fromStdString(winner.first);
     for (const auto &[loser_name, _] : owners) {
       if (loser_name == winner.first)
@@ -3142,7 +2963,6 @@ void ModListController::apply_conflict_results(const ui::ConflictScanResult &res
     }
   }
   w_->mod_model_->set_conflict_pairs(pairs);
-  w_->last_conflict_registry_ = result.registry;
 }
 
 void ModListController::reload_open_modinfo_dialog() {
@@ -3222,18 +3042,17 @@ void ModListController::on_data_open(const QString &file_path) {
 
 void ModListController::on_data_execute(const QString &file_path, bool is_windows_exe,
                                         const QString &vfs_path) {
-  // Every execute goes through the standard overlay-launch chain (the same
-  // one the game and toolbar shortcuts use): it deploys enabled mods into
-  // .gmm_staging and launches inside the overlay, so the tool sees the
-  // merged view of every installed mod (MO2's plain Execute). The launchable
-  // target is the merged Data-relative path; legacy absolute entries fall
-  // back to their physical path, which the overlay also resolves.
+  // The launch chain deploys via direct symlinks or an overlay, according
+  // to the game. Both resolve Data-relative targets under the game root.
   QString target = file_path;
-  if (!vfs_path.isEmpty() && !w_->current_game_dir_.empty()) {
-    target = QString::fromStdString(
-        (std::filesystem::weakly_canonical(w_->current_game_dir_) /
-         vfs_path.toStdString())
-            .string());
+  if (!vfs_path.isEmpty()) {
+    std::error_code ec;
+    const auto root = std::filesystem::canonical(w_->current_game_dir_, ec);
+    if (ec || !std::filesystem::is_directory(root, ec)) {
+      QMessageBox::warning(w_, tr("Execute"), tr("Cannot access the game directory."));
+      return;
+    }
+    target = QString::fromStdString((root / vfs_path.toStdString()).string());
   }
   (void)is_windows_exe;  // launch_with_executable derives it from the extension
   // A file registered as an executable launches with its full configured
@@ -3677,11 +3496,13 @@ void ModListController::refresh_plugins_tab(bool write_back) {
     return;
   }
 
+  // Profile membership is finalized after the scan (including missing
+  // mirrors). A preload started before that point may have stale owners.
   // T6: when the concurrently-preloaded DB (launch_plugin_db_preload) is
   // ready, adopt it and skip the synchronous disk read entirely. Otherwise
   // fall back to it - and drop the pending preload so a late-landing result
   // can't clobber the fresher synchronous read.
-  bool adopted = adopt_preloaded_plugin_db();
+  bool adopted = !w_->active_profile_ && adopt_preloaded_plugin_db();
   if (!adopted && w_->preload_pending_) {
     w_->preload_pending_ = false;
     w_->preloaded_plugin_db_.reset();
@@ -5037,7 +4858,9 @@ void ModListController::load_order() {
                            return key(b) > key(a);
                          return a.is_game_native;
                        }
-                       return key(a) < key(b);
+                       if (key(a) != key(b))
+                         return key(a) < key(b);
+                       return a.id.toStdString() < b.id.toStdString();
                      });
     bool needs_sort = false;
     for (int i = 0; i < mods.size(); ++i) {
@@ -5058,6 +4881,34 @@ void ModListController::load_order() {
         apply_fold(copy);
         w_->mod_model_->set_folded(i, copy.folded);
       }
+    }
+  }
+
+  // Reorder only managed slots. Pinned rows, native rows and separators
+  // keep their placement, and absent profile entries keep their file slots.
+  if (w_->active_profile_) {
+    auto rows = w_->mod_model_->mods();
+    QHash<QString, ModEntry> managed;
+    for (const auto &row : rows)
+      if (!row.is_separator && !row.is_game_native && !row.is_overwrite && !row.is_merged)
+        managed.insert(row.id, row);
+    auto slot = rows.begin();
+    for (const auto &pm : w_->active_profile_->mods()) {
+      auto entry = managed.constFind(QString::fromStdString(pm.mod_id));
+      if (entry == managed.constEnd())
+        continue;
+      while (slot != rows.end() && !managed.contains(slot->id))
+        ++slot;
+      if (slot == rows.end())
+        break;
+      *slot++ = entry.value();
+    }
+    if (slot != rows.end() && std::any_of(slot, rows.end(), [&](const ModEntry &row) {
+          return managed.contains(row.id);
+        })) {
+      engine::Logger::instance().warn("Profile order incomplete after scan");
+    } else {
+      w_->mod_model_->reset_with_order(rows);
     }
   }
 

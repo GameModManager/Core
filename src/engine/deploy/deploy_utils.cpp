@@ -11,6 +11,7 @@
 #include "engine/mod/filetree/dir_file_tree.h"
 #include "engine/mod/meta/mod_meta.h"
 #include "engine/mod/meta/priority_store.h"
+#include "engine/profile/profile.h"
 #include "platform/platform.h"
 
 #include <algorithm>
@@ -659,6 +660,7 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
   // --- Phase 0: snapshot enabled mods (one listing + one sentinel stat +
   //     one meta.ini read per mod; cheap, single-threaded). ---------------
   std::vector<ModSnapshot> mods;
+  const auto active = profile::ActiveModOrder::for_directory(mods_dir);
   const auto stored_priorities = PriorityStore::load(mods_dir);
   for (const auto &entry : std::filesystem::directory_iterator(mods_dir, ec)) {
     if (ec)
@@ -673,11 +675,11 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
     if (folder == "Overwrite" || folder == "MERGED" || folder == ".merged")
       continue;
 
-    // Check disable sentinel
+    // The marker is a compatibility fallback for callers without a profile.
     try {
-      bool enabled = disable_mechanism.empty() ||
-                     !std::filesystem::exists(entry.path() / disable_mechanism);
-      if (!enabled)
+      if (active ? !active->enabled.count(folder)
+                 : !disable_mechanism.empty() &&
+                       std::filesystem::exists(entry.path() / disable_mechanism))
         continue;
     } catch (const std::filesystem::filesystem_error &ex) {
       Logger::instance().warn(
@@ -690,7 +692,7 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
     // staging root - the game root - instead of the data dir. A leading
     // Data/ folder inside such a mod lands in Data/ naturally.
     bool root_override = false;
-    int priority       = stored_priorities.get(folder, -1);
+    int priority = active ? active->enabled.at(folder) : stored_priorities.get(folder, -1);
     {
       std::error_code meta_ec;
       auto meta_ini = entry.path() / "meta.ini";
@@ -698,7 +700,7 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
         try {
           engine::ModMeta meta = engine::ModMeta::load_file(meta_ini);
           root_override        = meta.get("General", "rootOverride") == "1";
-          if (priority < 0)
+          if (!active && priority < 0)
             priority = meta.priority();
           // Hybrid games (Isaac-style, deploy_include_mod_id): mods deploy
           // into mods/<ModName>/, so a rootOverride flag would scatter a
@@ -727,10 +729,11 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
   }
 
   // Visit winners first so both target matching modes keep the first source.
-  std::sort(mods.begin(), mods.end(), [conflict_reversed](const ModSnapshot &a,
-                                                          const ModSnapshot &b) {
+  const bool reversed = active ? active->reversed : conflict_reversed;
+  std::sort(mods.begin(), mods.end(), [reversed](const ModSnapshot &a,
+                                                 const ModSnapshot &b) {
     return conflict_priority_wins(a.priority, a.folder, b.priority, b.folder,
-                                  conflict_reversed);
+                                  reversed);
   });
 
   // --- Phase A: walk every enabled mod's tree in parallel, collecting

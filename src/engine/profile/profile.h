@@ -4,7 +4,9 @@
 
 #include <chrono>
 #include <filesystem>
+#include <memory>
 #include <mutex>
+#include <unordered_map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -22,6 +24,35 @@ struct ModListEntry {
   bool enabled = true;   // '+' enabled / '-' disabled
   bool foreign = false;  // '*' unmanaged (DLC etc.), never written as +/- toggle
   int priority = 0;
+};
+
+// A worker takes one immutable snapshot for its whole directory walk. The
+// active manager owns the publication, so closing a profile drops the binding
+// even while a worker is finishing a previous scan. Non-UI callers without
+// a binding retain the legacy on-disk inputs.
+struct ActiveModOrder {
+  bool reversed = false;
+  std::unordered_map<std::string, int> enabled;
+
+  static std::shared_ptr<const ActiveModOrder> for_directory(
+      const std::filesystem::path &dir) {
+    std::lock_guard lock(mutex_);
+    auto it = bindings_.find(dir.lexically_normal());
+    if (it == bindings_.end())
+      return {};
+    auto binding = it->second.lock();
+    if (!binding) {
+      bindings_.erase(it);
+      return {};
+    }
+    return *binding;
+  }
+
+private:
+  friend class ProfileManager;
+  using Binding = std::shared_ptr<const ActiveModOrder>;
+  inline static std::mutex mutex_;
+  inline static std::unordered_map<std::filesystem::path, std::weak_ptr<Binding>> bindings_;
 };
 
 // One locked plugin priority entry (lockedorder.txt, "name|priority").
@@ -184,6 +215,10 @@ public:
   // modlist.txt write. Returns true when the priority changed.
   bool set_mod_priority(const std::string &mod_id, int new_priority);
 
+  // Preserve missing and unmanaged entries in their original slots.
+  void set_visible_order(const std::vector<std::string> &ids);
+  void publish_order(const std::filesystem::path &dir, ActiveModOrder order);
+
   // Schedule a delayed modlist.txt write (~5s, debounced).
   void write_modlist();
   // Flush a pending modlist.txt write immediately.
@@ -243,6 +278,9 @@ private:
 
   // Ordered INI model of settings.ini (see IniSection above).
   std::vector<IniSection> ini_;
+
+  // Publication lifetime is tied to this profile, independent of file writes.
+  std::shared_ptr<ActiveModOrder::Binding> published_;
 
   // Mod list state - protected by mods_mutex_ (UI thread mutates,
   // DelayedFileWriter thread reads).

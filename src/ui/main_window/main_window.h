@@ -564,11 +564,10 @@ private:
                                            const std::string &content_dir_str) const {
     // If the mod has an explicit content_dir (external mods: Isaac
     // game_dir/mods/), use it directly. The content_dir IS the mod folder.
-    if (!content_dir_str.empty()) {
-      auto content = std::filesystem::path(content_dir_str);
-      if (std::filesystem::exists(content))
-        return content;
-    }
+    // A vanished external source must fail at its own path. Falling back
+    // would mutate an unrelated instance stub or backup during queue flush.
+    if (!content_dir_str.empty())
+      return std::filesystem::path(content_dir_str);
     auto folder = mods_dir_path() / mod_id;
     if (std::filesystem::exists(folder))
       return folder;
