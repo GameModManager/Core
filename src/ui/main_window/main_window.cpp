@@ -1,4 +1,5 @@
 #include "ui/main_window/main_window.h"
+#include "ui/main_window/source_update_worker.h"
 
 #include <QApplication>
 #include <QCloseEvent>
@@ -682,6 +683,9 @@ void MainWindow::closeEvent(QCloseEvent *event) {
     quitting_ = false;
     return;
   }
+
+  if (source_update_thread_)
+    source_update_thread_->cancel();
 
   downloads_->save_download_manifest();
   settings_->save_app_state();
