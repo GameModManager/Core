@@ -115,9 +115,12 @@ GraphqlResult Client::query(const std::string &root, const std::string &query_te
       result.error = "request failed: " + resp.error;
       return result;
     }
-    if (resp.http_code == 401 || resp.http_code == 403) {
-      result.error =
-          "API key rejected by Nexus (HTTP " + std::to_string(resp.http_code) + ")";
+    if (resp.http_code == 401) {
+      result.error = "API key rejected by Nexus (HTTP 401)";
+      return result;
+    }
+    if (resp.http_code == 403) {
+      result.error = "Access denied by Nexus (HTTP 403)";
       return result;
     }
     if (resp.http_code == 429) {

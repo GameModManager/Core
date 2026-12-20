@@ -178,14 +178,15 @@ bool Provider::fetch(const Mod &mod, PipelineContext &ctx,
   // an exact pin costs no extra request.
   const std::string policy = nxm.update_policy.empty() ? "exact" : nxm.update_policy;
   int64_t file_id          = nxm.file_id;
-  if (file_id <= 0 && policy == "exact") {
+  const bool allows_fallback = allows_file_selection(policy);
+  if (file_id <= 0 && !allows_fallback) {
     // An exact pin with no pin at all is a pack that cannot be honoured; say so
     // instead of quietly installing whatever happens to be newest.
     Logger::instance().error("[NexusProvider] Invalid file_id: " +
                              std::to_string(nxm.file_id));
     return false;
   }
-  if (policy != "exact") {
+  if (allows_fallback) {
     const FileList list    = fetch_file_list(nxm.nexus_domain, mod.download_source_id);
     const long long picked = select_file_id(policy, nxm.file_id, list);
     if (picked <= 0) {

@@ -8,6 +8,8 @@ Registry &Registry::instance() {
 }
 
 void Registry::register_provider(std::unique_ptr<Interface> provider) {
+  if (!provider || provider_for(provider->source_type()))
+    return;
   providers_.push_back(std::move(provider));
 }
 

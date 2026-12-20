@@ -1811,18 +1811,21 @@ void ModListController::check_mod_updates(bool force) {
   const QString domain = current_nexus_domain();
   if (domain.isEmpty()) {
     request.skipped.push_back("Nexus: this game is not registered with Nexus Mods");
-  } else if (!engine::Source::Nexus::Auth::instance().has_api_key()) {
-    request.skipped.push_back("Nexus: no API key is configured - add one in "
-                              "Settings > Nexus");
   } else {
-    // Read the key ONCE here and hand the worker a copy. The worker never
-    // reaches the keyring, and the string exists off the GUI thread only
-    // inside this request snapshot.
+    // A browser session cannot authenticate the API sweep. Snapshot the
+    // actual credential once, including the case where the keyring read fails.
     ui::SourceUpdateEntry nexus;
     nexus.source_type = "nexus";
-    nexus.credential  = engine::Source::Nexus::Auth::instance().get_api_key();
-    request.entries.push_back(std::move(nexus));
-    request.game_domain = domain.toStdString();
+    auto &auth = engine::Source::Nexus::Auth::instance();
+    if (auth.has_api_key())
+      nexus.credential = auth.get_api_key();
+    if (nexus.credential.empty()) {
+      request.skipped.push_back("Nexus: no API key available - a web session alone "
+                                "cannot check updates. See Settings > Nexus");
+    } else {
+      request.entries.push_back(std::move(nexus));
+      request.game_domain = domain.toStdString();
+    }
   }
 
   // Every other registered provider that can answer joins the sweep. The
@@ -1898,18 +1901,6 @@ void ModListController::on_source_update_finished(ui::SourceUpdateResult result,
     checked += static_cast<int>(outcome.report.total);
   }
 
-  if (failures > 0) {
-    QString message = first_bad;
-    if (failures > 1)
-      message += tr(" (+%1 more source(s) failed)").arg(failures - 1);
-    bar->set_update_notice(message, true);
-    return;
-  }
-  if (!first_partial.isEmpty()) {
-    bar->set_update_notice(first_partial, true);
-    return;
-  }
-
   // Skip notes: sources that could not be asked. They never stand alone as an
   // error - the sweep may still have checked other sources successfully.
   QString notes;
@@ -1919,18 +1910,32 @@ void ModListController::on_source_update_finished(ui::SourceUpdateResult result,
     notes += QString::fromStdString(note);
   }
 
-  if (updates > 0) {
-    QString message = tr("%n mod(s) have an update available", nullptr, updates);
+  const auto show_result = [&](QString message, bool warning) {
     if (!notes.isEmpty())
       message += tr(" (") + notes + tr(")");
-    bar->set_update_notice(message, false);
+    bar->set_update_notice(message, warning);
+  };
+
+  if (failures > 0) {
+    QString message = first_bad;
+    if (failures > 1)
+      message += tr(" (+%1 more source(s) failed)").arg(failures - 1);
+    show_result(message, true);
+    return;
+  }
+  if (!first_partial.isEmpty()) {
+    show_result(first_partial, true);
+    return;
+  }
+
+  if (updates > 0) {
+    QString message = tr("%n mod(s) have an update available", nullptr, updates);
+    show_result(message, false);
     return;
   }
   if (checked > 0) {
     QString message = tr("All %1 mods are up to date").arg(QString::number(checked));
-    if (!notes.isEmpty())
-      message += tr(" (") + notes + tr(")");
-    bar->set_update_notice(message, false);
+    show_result(message, false);
     return;
   }
   // Nothing checked anywhere: the skip notes are the whole answer.

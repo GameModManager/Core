@@ -141,6 +141,9 @@ public:
   [[nodiscard]] static std::string
   db_game_for(const std::string &gmm_game_id, const GameKnowledge *knowledge = nullptr);
 
+  // Snapshot plugin tags once at startup, before polling workers start.
+  void configure_games(const GameKnowledge &knowledge);
+
   // Pure compare (no I/O). See class header for the truth table.
   [[nodiscard]] static bool has_update(const ModUpdateIndex &index,
                                        std::int64_t file_id,
@@ -256,6 +259,7 @@ protected:
                            const std::string &body, const std::string &etag,
                            bool from_cache);
 
+  GameKnowledge game_tags_;
   mutable std::mutex mu_;
   std::unordered_map<std::string, GameState> states_;
 };

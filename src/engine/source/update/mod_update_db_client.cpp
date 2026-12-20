@@ -199,19 +199,38 @@ std::string ModUpdateDbClient::db_game_for(const std::string &gmm_game_id,
                                            const GameKnowledge *knowledge) {
   if (gmm_game_id.empty())
     return {};
+  if (gmm_game_id == "." || gmm_game_id.find("..") != std::string::npos ||
+      gmm_game_id.find_first_of("/\\:") != std::string::npos ||
+      gmm_game_id.find('\0') != std::string::npos)
+    return {};
   // Plugin override first - cheap, no I/O, takes precedence over the
   // engine default (lets a plugin remap a game to a new DB tag without
   // shipping engine changes).
   if (knowledge != nullptr) {
     const std::string override = knowledge->get(gmm_game_id, kDbGameKey, "");
-    if (!override.empty())
+    if (!override.empty()) {
+      // A tag is one URL and cache path component.
+      if (override.find_first_not_of(
+              "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.") !=
+          std::string::npos)
+        return {};
       return override;
+    }
   }
   const auto &m = default_db_game_map();
   auto it       = m.find(gmm_game_id);
   if (it != m.end())
     return it->second;
   return {};
+}
+
+void ModUpdateDbClient::configure_games(const GameKnowledge &knowledge) {
+  game_tags_.clear();
+  for (const auto &id : knowledge.registered_games()) {
+    const auto tag = knowledge.get(id, kDbGameKey);
+    if (!tag.empty())
+      game_tags_.set(id, kDbGameKey, tag);
+  }
 }
 
 bool ModUpdateDbClient::has_update(const ModUpdateIndex &index, std::int64_t file_id,
@@ -433,13 +452,16 @@ PollResult ModUpdateDbClient::fetch_index(const std::string &gmm_game_id) {
     res.last_error = "empty game_id";
     return res;
   }
-  const std::string db_game = db_game_for(gmm_game_id, nullptr);
+  const std::string db_game = db_game_for(gmm_game_id, &game_tags_);
   if (db_game.empty()) {
     res.last_error = "no DB game mapping for " + gmm_game_id;
     return res;
   }
 
-  const auto dir = cache_dir_for(gmm_game_id);
+  // Never reuse another mapping's ETag or stale index after a remap.
+  auto dir = cache_dir_for(gmm_game_id);
+  if (db_game != db_game_for(gmm_game_id))
+    dir /= "tag-" + db_game;
   // Use the on-disk etag (last successful fetch) as If-None-Match. The
   // in-memory copy is the same string for the duration of a session,
   // but the on-disk copy survives restarts.
@@ -508,7 +530,7 @@ ModUpdateDbClient::fetch_shard_record(const std::string &gmm_game_id,
   ModUpdateShardRecord out;
   if (gmm_game_id.empty() || file_id <= 0)
     return out;
-  const std::string db_game = db_game_for(gmm_game_id, nullptr);
+  const std::string db_game = db_game_for(gmm_game_id, &game_tags_);
   if (db_game.empty())
     return out;
   return fetch_shard_record_impl(db_game, file_id);

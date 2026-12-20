@@ -42,6 +42,7 @@
 #include "engine/source/nexus/provider.h"
 #include "engine/source/registry.h"
 #include "engine/source/steam/provider.h"
+#include "engine/source/update/mod_update_db_client.h"
 #include "engine/theme/theme_manager.h"
 #include "engine/source/loverslab/auth.h"
 #include "engine/source/nexus/auth.h"
@@ -456,21 +457,22 @@ int Application::run() {
 
   const auto &args = command_line_.args();
 
+  // Both the standalone pack wizard and MainWindow can start download workers.
+  // Finish registration before either UI (or the CLI catalog) sees the registry.
+  auto &registry = engine::Source::Registry::instance();
+  registry.register_provider(std::make_unique<engine::Source::Nexus::Provider>());
+  registry.register_provider(std::make_unique<engine::Source::LoversLab::Provider>());
+  registry.register_provider(std::make_unique<engine::Source::ModPub::Provider>());
+  registry.register_provider(std::make_unique<engine::Source::Steam::Provider>(
+      data_dir() + "/workshop_cache.db",
+      Settings::instance().workshop_rate_limit_per_hour()));
+  engine::update::ModUpdateDbClient::instance().configure_games(
+      plugin_loader_->knowledge());
+
   // --list-games: a pure query. Answer from what is already loaded and exit,
   // before the single-instance guard, before instance scanning and before any
   // URL handling - nothing below it can add a game the catalog cannot see.
   if (args.list_games) {
-    auto &registry = engine::Source::Registry::instance();
-    registry.register_provider(std::make_unique<engine::Source::Nexus::Provider>());
-    registry.register_provider(std::make_unique<engine::Source::LoversLab::Provider>());
-    registry.register_provider(std::make_unique<engine::Source::ModPub::Provider>());
-    // The Workshop db path is never opened here - Provider's constructor only
-    // records it and ensure_client() is the first thing to touch the file -
-    // but the path is still passed so this stays the same call the GUI makes
-    // in DownloadsController rather than a query-only variant of it.
-    registry.register_provider(std::make_unique<engine::Source::Steam::Provider>(
-        data_dir() + "/workshop_cache.db"));
-
     engine::ManagedGames managed_games(fs::path(data_dir()) / "managed_games.json");
     managed_games.load();
     fprintf(stdout, "%s\n",

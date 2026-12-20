@@ -78,7 +78,6 @@ namespace {
   // never the same as an empty answer.
   struct HttpReply {
     bool ok        = false;
-    bool refused   = false;  // 429 / 403: the key is out of budget
     long http_code = 0;
     std::string body;
   };
@@ -97,10 +96,6 @@ namespace {
     if (resp_headers.size() > 20)  // sanity check - don't parse empty/trivial
       Account::parse_rate_limits(resp_headers);
 
-    if (reply.http_code == 429 || reply.http_code == 403) {
-      reply.refused = true;
-      return reply;
-    }
     reply.ok = transport && reply.http_code == 200;
     return reply;
   }
@@ -109,8 +104,12 @@ namespace {
   // failure path in the sweep funnels through here, so no mod can fail without
   // a name and a reason attached to it.
   std::string describe(const HttpReply &r) {
-    if (r.refused)
-      return "Nexus refused the request (API budget exhausted)";
+    if (r.http_code == 401)
+      return "API key rejected by Nexus (HTTP 401)";
+    if (r.http_code == 403)
+      return "Access denied by Nexus (HTTP 403)";
+    if (r.http_code == 429)
+      return "Rate limited by Nexus (HTTP 429)";
     if (r.http_code == 0)
       return "the request never reached Nexus";
     return "Nexus answered HTTP " + std::to_string(r.http_code);
@@ -691,18 +690,10 @@ Report run(const std::string &nexus_domain, const std::string &api_key,
                 api_key);
   ++report.requests;
 
-  if (reply.refused) {
-    report.rate_limited = true;
-    report.message =
-        "Nexus refused the update check: API request limit reached. Whether "
-        "updates exist is unknown.";
-    Logger::instance().warn("[NexusUpdateCheck] " + report.message);
-    return report;
-  }
   if (!reply.ok) {
-    report.message = "Nexus update check failed (HTTP " +
-                     std::to_string(reply.http_code) +
-                     "). Whether updates exist is unknown.";
+    report.rate_limited = reply.http_code == 429;
+    report.message = "Nexus update check failed: " + describe(reply) +
+                     ". Whether updates exist is unknown.";
     Logger::instance().warn("[NexusUpdateCheck] " + report.message);
     return report;
   }
@@ -747,7 +738,7 @@ Report run(const std::string &nexus_domain, const std::string &api_key,
     if (!files.ok) {
       // Leave that mod's meta alone, lastnexusquery unbumped: the next sweep
       // retries it. Counting it as current would be the one lie that matters.
-      if (files.refused)
+      if (files.http_code == 429)
         report.rate_limited = true;
       unanswerable(mod, describe(files));
       continue;
