@@ -1,6 +1,7 @@
 #include "path_resolver.h"
 
 #include "platform/platform.h"
+#include "engine/log/logger.h"
 
 #include <algorithm>
 #include <cctype>
@@ -24,11 +25,11 @@ namespace {
     return p;
   }
 
-  // True when any path component is ".." (a directory-escape attempt).
+  // Reject parent traversal and embedded drive roots before joining components.
   [[nodiscard]] bool has_parent_escape(std::string_view rel) {
     const std::filesystem::path p(rel);
     return std::any_of(p.begin(), p.end(), [](const std::filesystem::path &part) {
-      return part == "..";
+      return part == ".." || part.has_root_path();
     });
   }
 
@@ -38,11 +39,125 @@ struct PathResolver::Impl {
   std::filesystem::path root;
   NameCompare cmp = NameCompare::CaseInsensitive;
 
-  // Cache: directory CI-key -> on-disk entry names. Populated lazily as
-  // resolve()/list() walk the tree (IndexedBackend only). On Windows
-  // resolution is lexical and leaves this cache empty.
-  mutable std::unordered_map<std::string, std::vector<std::string>> dir_index;
-  mutable std::shared_mutex index_mu;
+  // Keep the physical spelling in the key: Meshes and meshes can coexist.
+  struct Listing {
+    std::filesystem::file_time_type modified;
+    std::unordered_map<std::string, std::vector<std::string>> names;
+  };
+  std::unordered_map<std::filesystem::path, std::shared_ptr<const Listing>> dir_index;
+  std::shared_mutex index_mu;
+
+  std::string key(const std::string &name) const {
+    return cmp == NameCompare::CaseInsensitive ? to_lower(name) : name;
+  }
+
+  std::shared_ptr<const Listing> listing(const std::filesystem::path &dir, std::error_code &ec) {
+    auto modified = std::filesystem::last_write_time(dir, ec);
+    if (ec)
+      return {};
+    {
+      std::shared_lock lock(index_mu);
+      auto it = dir_index.find(dir);
+      if (it != dir_index.end() && it->second->modified == modified)
+        return it->second;
+    }
+
+    std::unique_lock lock(index_mu);
+    modified = std::filesystem::last_write_time(dir, ec);
+    if (ec)
+      return {};
+    auto cached = dir_index.find(dir);
+    if (cached != dir_index.end() && cached->second->modified == modified)
+      return cached->second;
+
+    auto result = std::make_shared<Listing>();
+    result->modified = modified;
+    for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end;
+         it.increment(ec)) {
+      const auto name = it->path().filename().string();
+      result->names[key(name)].push_back(name);
+    }
+    if (ec)
+      return {};
+    for (auto &[_, names] : result->names)
+      std::sort(names.begin(), names.end());
+    if (std::filesystem::last_write_time(dir, ec) == modified && !ec)
+      dir_index[dir] = result;
+    return result;
+  }
+
+  // Depth-first, exact spelling first. For creation keep the longest existing
+  // directory prefix only after exhausting all possible complete matches.
+  std::optional<std::filesystem::path> walk(const std::filesystem::path &rel,
+                                             bool createDirs, std::error_code &error) {
+    // An alternate spelling may succeed. Report lookup errors only on exhaustion.
+    std::error_code first_error;
+    auto remember = [&](std::error_code ec) {
+      if (ec && ec != std::errc::no_such_file_or_directory && !first_error)
+        first_error = ec;
+    };
+    std::vector<std::string> parts;
+    for (const auto &part : rel)
+      if (!part.empty() && part != ".")
+        parts.push_back(part.string());
+
+    using Candidate = std::pair<std::filesystem::path, size_t>;
+    std::vector<Candidate> pending{{root, 0}};
+    Candidate best{root, 0};
+    while (!pending.empty()) {
+      auto [dir, depth] = std::move(pending.back());
+      pending.pop_back();
+      std::error_code ec;
+      if (depth && (createDirs || depth < parts.size()) &&
+          !std::filesystem::is_directory(dir, ec)) {
+        remember(ec);
+        continue;
+      }
+      if (depth == parts.size()) {
+        if (!depth || std::filesystem::exists(dir, ec))
+          return dir;
+        remember(ec);
+        continue;
+      }
+      if (createDirs && depth > best.second)
+        best = {dir, depth};
+      const auto entries = listing(dir, ec);
+      if (!entries)
+        remember(ec);
+      const auto &part = parts[depth];
+      const auto folded = key(part);
+      if (!entries || !entries->names.contains(folded)) {
+        // Native case folding can cover characters outside to_lower's range.
+        if (cmp == NameCompare::CaseInsensitive &&
+            filesystem_is_case_insensitive(dir) &&
+            std::filesystem::exists(dir / part, ec))
+          pending.emplace_back(dir / part, depth + 1);
+        remember(ec);
+        continue;
+      }
+      const auto &names = entries->names.at(folded);
+      bool exact = false;
+      for (auto it = names.rbegin(); it != names.rend(); ++it) {
+        if (*it == part)
+          exact = true;
+        else
+          pending.emplace_back(dir / *it, depth + 1);
+      }
+      if (exact)
+        pending.emplace_back(dir / part, depth + 1);
+      else if (names.size() > 1)
+        Logger::instance().warn("Ambiguous case-insensitive path " +
+                                (dir / part).string() + ": trying " +
+                                names.front() + " first");
+    }
+    if (!createDirs) {
+      error = first_error;
+      return std::nullopt;
+    }
+    for (auto i = best.second; i < parts.size(); ++i)
+      best.first /= parts[i];
+    return best.first;
+  }
 };
 
 PathResolver::PathResolver(std::filesystem::path root, NameCompare cmp)
@@ -76,65 +191,11 @@ std::string PathResolver::normalize(std::string_view game_rel) const {
 // Walk `rel` (already separator-normalized, non-absolute, no "..") to its real
 // on-disk absolute path, matching each component case-insensitively against the
 // tree and caching every directory scanned. Returns nullopt when a component is
-// not found. On Windows this is a lexical normalize + exists() with no scan.
+// not found.
 std::optional<std::filesystem::path>
-PathResolver::walk_to_absolute(PathResolver::Impl &self, const std::string &rel) {
-#ifdef _WIN32
-  std::error_code ec;
-  const auto candidate = (self.root / std::filesystem::path(rel)).lexically_normal();
-  if (!std::filesystem::exists(candidate, ec)) {
-    return std::nullopt;
-  }
-  return candidate;
-#else
-  // Writes the cache, so a unique lock for the whole walk. Reads (resolve/
-  // exists/list/normalize) that only consult the cache use shared_lock; the
-  // cache-populating walk is the one write path and is internally serialized.
-  std::unique_lock<std::shared_mutex> lock(self.index_mu);
-
-  std::filesystem::path cur = self.root;
-  std::string rel_acc;  // original-cased accumulation, for stable cache keys
-  for (const auto &part : std::filesystem::path(rel)) {
-    std::string comp = part.string();
-    if (comp.empty() || comp == ".") {
-      continue;
-    }
-    const std::string dir_key = [&] {
-      std::string k = normalize_separators(rel_acc);
-      if (self.cmp == NameCompare::CaseInsensitive) {
-        k = to_lower(std::move(k));
-      }
-      return k;
-    }();
-
-    std::error_code ec;
-    std::vector<std::string> entries;
-    bool found = false;
-    std::filesystem::path match;
-    const bool ci = self.cmp == NameCompare::CaseInsensitive;
-    for (const auto &e : std::filesystem::directory_iterator(cur, ec)) {
-      if (ec) {
-        break;
-      }
-      const std::string name = e.path().filename().string();
-      entries.push_back(name);
-      if (!found && (name == comp || (ci && to_lower(name) == to_lower(comp)))) {
-        match = e.path();
-        found = true;
-      }
-    }
-    self.dir_index[dir_key] = std::move(entries);
-    if (!found) {
-      return std::nullopt;
-    }
-    cur = match;
-    if (!rel_acc.empty()) {
-      rel_acc += '/';
-    }
-    rel_acc += comp;
-  }
-  return cur;
-#endif
+PathResolver::walk_to_absolute(PathResolver::Impl &self, const std::string &rel,
+                               std::error_code &ec) {
+  return self.walk(rel, false, ec);
 }
 
 // Walk `rel` (already separator-normalized, non-absolute, no "..") to the
@@ -143,55 +204,11 @@ PathResolver::walk_to_absolute(PathResolver::Impl &self, const std::string &rel)
 // scanned. Unlike walk_to_absolute, a component that does not exist on disk is
 // kept at its requested spelling (the caller will create it) instead of
 // failing, and the final filename component is never matched. Returns the
-// resolved directory absolute path. Windows needs no directory scan.
+// resolved directory absolute path.
 std::filesystem::path PathResolver::walk_to_dir(PathResolver::Impl &self,
                                                 const std::string &rel) {
-#ifdef _WIN32
-  return (self.root / std::filesystem::path(rel)).lexically_normal().parent_path();
-#else
-  std::unique_lock<std::shared_mutex> lock(self.index_mu);
-
-  std::filesystem::path cur = self.root;
-  std::string rel_acc;  // original-cased accumulation, for stable cache keys
-  const auto relp = std::filesystem::path(rel);
-  std::vector<std::string> comps;
-  for (const auto &part : relp)
-    comps.push_back(part.string());
-  const size_t n = comps.size();
-  for (size_t i = 0; i + 1 < n; ++i) {  // every component but the final filename
-    std::string comp = comps[i];
-    if (comp.empty() || comp == ".")
-      continue;
-    const std::string dir_key = [&] {
-      std::string k = normalize_separators(rel_acc);
-      if (self.cmp == NameCompare::CaseInsensitive)
-        k = to_lower(std::move(k));
-      return k;
-    }();
-
-    std::error_code ec;
-    std::vector<std::string> entries;
-    bool found = false;
-    std::filesystem::path match;
-    const bool ci = self.cmp == NameCompare::CaseInsensitive;
-    for (const auto &e : std::filesystem::directory_iterator(cur, ec)) {
-      if (ec)
-        break;
-      const std::string name = e.path().filename().string();
-      entries.push_back(name);
-      if (!found && (name == comp || (ci && to_lower(name) == to_lower(comp)))) {
-        match = e.path();
-        found = true;
-      }
-    }
-    self.dir_index[dir_key] = std::move(entries);
-    cur                     = found ? match : (cur / comp);
-    if (!rel_acc.empty())
-      rel_acc += '/';
-    rel_acc += comp;
-  }
-  return cur;
-#endif
+  std::error_code ec;
+  return *self.walk(std::filesystem::path(rel).parent_path(), true, ec);
 }
 
 std::filesystem::path PathResolver::resolve_dir(std::string_view game_rel) const {
@@ -199,7 +216,7 @@ std::filesystem::path PathResolver::resolve_dir(std::string_view game_rel) const
   if (rel.empty())
     return impl_->root;
   const std::filesystem::path relp(rel);
-  if (relp.is_absolute())
+  if (relp.has_root_path())
     return impl_->root;
   if (has_parent_escape(rel))
     return impl_->root;
@@ -207,18 +224,25 @@ std::filesystem::path PathResolver::resolve_dir(std::string_view game_rel) const
 }
 
 std::optional<GameFile> PathResolver::resolve(std::string_view game_rel) const {
+  std::error_code ec;
+  return resolve(game_rel, ec);
+}
+
+std::optional<GameFile> PathResolver::resolve(std::string_view game_rel,
+                                              std::error_code &ec) const {
+  ec.clear();
   const std::string rel = normalize_separators(std::string(game_rel));
   if (rel.empty()) {
     return std::nullopt;
   }
   const std::filesystem::path relp(rel);
-  if (relp.is_absolute()) {
+  if (relp.has_root_path()) {
     return std::nullopt;
   }
   if (has_parent_escape(rel)) {
     return std::nullopt;
   }
-  const auto abs = PathResolver::walk_to_absolute(*impl_, rel);
+  const auto abs = PathResolver::walk_to_absolute(*impl_, rel, ec);
   if (!abs) {
     return std::nullopt;
   }
@@ -231,20 +255,21 @@ bool PathResolver::exists(std::string_view game_rel) const {
     return false;
   }
   const std::filesystem::path relp(rel);
-  if (relp.is_absolute()) {
+  if (relp.has_root_path()) {
     return false;
   }
   if (has_parent_escape(rel)) {
     return false;
   }
-  return PathResolver::walk_to_absolute(*impl_, rel).has_value();
+  std::error_code ec;
+  return PathResolver::walk_to_absolute(*impl_, rel, ec).has_value();
 }
 
 std::vector<GameFile> PathResolver::list(std::string_view dir_rel) const {
   const std::string rel = normalize_separators(std::string(dir_rel));
   if (!rel.empty()) {
     const std::filesystem::path relp(rel);
-    if (relp.is_absolute()) {
+    if (relp.has_root_path()) {
       return {};
     }
     if (has_parent_escape(rel)) {
@@ -252,48 +277,42 @@ std::vector<GameFile> PathResolver::list(std::string_view dir_rel) const {
     }
   }
 
-  const auto abs_dir = PathResolver::walk_to_absolute(*impl_, rel);
+  std::error_code walk_ec;
+  const auto abs_dir = PathResolver::walk_to_absolute(*impl_, rel, walk_ec);
   if (!abs_dir) {
     return {};
   }
 
-  const std::string dir_key = normalize(dir_rel);
   std::vector<GameFile> out;
-  {
-    std::shared_lock<std::shared_mutex> lock(impl_->index_mu);
-    const auto it = impl_->dir_index.find(dir_key);
-    if (it == impl_->dir_index.end()) {
-      // Not cached (e.g. listing the root, which walk_to_absolute returns
-      // without scanning). Fall back to a direct scan; correctness over
-      // caching here.
-      lock.unlock();
-      std::error_code ec;
-      for (const auto &e : std::filesystem::directory_iterator(*abs_dir, ec)) {
-        if (ec) {
-          break;
-        }
-        const std::string name      = e.path().filename().string();
-        const std::string entry_rel = rel.empty() ? name : (rel + "/" + name);
-        out.emplace_back(GameFile{e.path(), normalize(entry_rel), entry_rel});
+  if (const auto entries = impl_->listing(*abs_dir, walk_ec)) {
+    for (const auto &[_, names] : entries->names) {
+      for (const auto &name : names) {
+        const auto entry_rel = rel.empty() ? name : rel + "/" + name;
+        out.emplace_back(GameFile{*abs_dir / name, normalize(entry_rel), entry_rel});
       }
-      return out;
-    }
-    for (const auto &name : it->second) {
-      const std::string entry_rel = rel.empty() ? name : (rel + "/" + name);
-      out.emplace_back(GameFile{*abs_dir / name, normalize(entry_rel), entry_rel});
     }
   }
   return out;
 }
 
 void PathResolver::invalidate(std::string_view game_rel) {
-  const std::string p = normalize_separators(std::string(game_rel));
-  std::unique_lock<std::shared_mutex> lock(impl_->index_mu);
-  impl_->dir_index.erase(normalize(p));
-  const std::filesystem::path pp(p);
-  if (pp.has_parent_path()) {
-    impl_->dir_index.erase(normalize(pp.parent_path().generic_string()));
-  }
+  auto rel = std::filesystem::path(normalize(game_rel)).lexically_normal();
+  if (!rel.empty() && !rel.has_filename())
+    rel = rel.parent_path();
+  if (rel == ".")
+    rel.clear();
+  const auto target = rel.generic_string();
+  const auto prefix = target + "/";
+  const auto parent = rel.parent_path().generic_string();
+  std::unique_lock lock(impl_->index_mu);
+  std::erase_if(impl_->dir_index, [&](const auto &entry) {
+    if (entry.first == impl_->root)
+      return parent.empty() || rel.empty();
+    const auto key =
+        normalize(entry.first.lexically_relative(impl_->root).generic_string());
+    return rel.empty() || key == parent || key == target ||
+           key.starts_with(prefix);
+  });
 }
 
 void PathResolver::invalidate_all() {

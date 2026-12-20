@@ -6,6 +6,7 @@
 #include <QVector>
 
 #include <filesystem>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -87,11 +88,11 @@ private:
   bool game_dir_valid() const;
 
   engine::PluginLoader *loader_ = nullptr;
+  std::map<std::filesystem::path, std::string> detected_stores_;
   std::vector<GameEntry> installed_entries_;
   std::vector<GameEntry> available_entries_;
 
   GameEntry chosen_game_;
-  bool chosen_ok_ = false;
 
   QLineEdit *name_edit_                  = nullptr;
   QLabel *name_error_                    = nullptr;

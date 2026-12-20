@@ -281,6 +281,8 @@ bool PreviewWidget::try_load_anm2(const QString &path) {
     canvas.fill(Qt::transparent);
     QPainter painter(&canvas);
     for (const auto &layer : first_frame.layers) {
+      if (!valid_rgba_layer(layer.width, layer.height, layer.rgba_pixels.size()))
+        continue;
       QImage sprite(layer.rgba_pixels.data(), layer.width, layer.height,
                     QImage::Format_RGBA8888);
       painter.drawImage(QPoint(static_cast<int>(layer.x), static_cast<int>(layer.y)),
@@ -307,6 +309,8 @@ bool PreviewWidget::try_load_anm2(const QString &path) {
     canvas.fill(Qt::transparent);
     QPainter painter(&canvas);
     for (const auto &layer : frame.layers) {
+      if (!valid_rgba_layer(layer.width, layer.height, layer.rgba_pixels.size()))
+        continue;
       QImage sprite(layer.rgba_pixels.data(), layer.width, layer.height,
                     QImage::Format_RGBA8888);
       painter.drawImage(QPoint(static_cast<int>(layer.x), static_cast<int>(layer.y)),

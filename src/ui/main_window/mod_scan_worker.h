@@ -45,6 +45,7 @@ struct ModScanRequest {
 
 struct ModScanResult {
   std::vector<engine::ScannedMod> scanned;
+  std::string error;  // Nonempty means the entire snapshot was rejected.
 };
 
 // Runs the mods-dir scan (ModScanner::scan/scan_dir), the game-native plugin

@@ -15,7 +15,6 @@ bool send_request(QLocalSocket &socket, const QByteArray &request);
 
 namespace desktop_ipc {
 QString url_socket_path();
-bool listen(QLocalServer &server, const QString &path);
 }  // namespace desktop_ipc
 
 // Ensures only one instance of the application runs at a time.
@@ -35,6 +34,9 @@ public:
   // must probe and exit fast, not stall startup.
   bool tryAcquire(int staleLockTimeoutMs = 0);
   [[nodiscard]] bool hasLockError() const;
+
+  // GUI thread only. The singleton owner closes this listener before unlocking.
+  static bool listenForUrls(QLocalServer &server);
 
   // Request the running instance to bring its window to the front.
   // Only meaningful when tryAcquire() returned false.

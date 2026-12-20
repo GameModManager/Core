@@ -68,7 +68,7 @@ NxmIpcServer::~NxmIpcServer() {
 }
 
 bool NxmIpcServer::startListening() {
-  if (!desktop_ipc::listen(impl_->server, desktop_ipc::url_socket_path())) {
+  if (!MultiProcess::listenForUrls(impl_->server)) {
     Logger::instance().warn("Failed to start IPC server (socket in use?): " +
                             impl_->server.errorString().toStdString());
     return false;

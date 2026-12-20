@@ -1,4 +1,6 @@
 #include "engine/pipeline/pipeline.h"
+#include "engine/backup/backup_service.h"
+#include "platform/platform.h"
 #include "engine/mod/fomod/fomod_view_model.h"
 #include "engine/mod/filetree/staging_layout.h"
 #include "engine/game/registry/game_features/game_feature_registry.h"
@@ -109,17 +111,21 @@ auto accept_high_res = [](const std::shared_ptr<FomodViewModel> &,
   return d;
 };
 
-// A stage that fails (or cancels) after recording a directory staging entry in
-// mod.files. Pipeline::run must remove it so a failed/canceled install never
-// leaves the extract <archive>_tmp dir behind.
+// Add owned scratch alongside a borrowed input before failing or canceling.
 class StagingFailStage final : public Stage {
 public:
   StagingFailStage(std::filesystem::path staging, bool cancel)
       : staging_(std::move(staging)), cancel_(cancel) {}
   bool execute(Mod &mod, PipelineContext &ctx) override {
-    ModFile f;
-    f.relative_path = staging_.string();
-    mod.files.push_back(f);
+    REQUIRE(std::filesystem::create_directory(staging_));
+    ctx.extraction_scratch = staging_;
+    const auto payload = staging_ / "payload";
+    REQUIRE(std::filesystem::create_directory(payload));
+    ctx.scratch_matches = pin_directory(staging_);
+    ctx.payload_matches = pin_directory(payload);
+    REQUIRE(ctx.owns_payload());
+    std::ofstream(payload / "f.txt") << "x";
+    REQUIRE(mod.files.size() == 1);
     if (cancel_)
       ctx.canceled = true;
     return false;
@@ -511,7 +517,7 @@ TEST_CASE("pipeline", "[engine]") {
     auto mods = env.root / "mods";
     std::filesystem::create_directories(mods);
 
-    // InstallStage removes the staging dir per install - fresh one each.
+    // Each standalone install borrows its own input tree.
     auto make_mod = [&](const std::string &tag, const std::string &version,
                         const std::string &archive) {
       auto staging = env.root / ("staging_" + tag);
@@ -558,15 +564,14 @@ TEST_CASE("pipeline", "[engine]") {
 
   // InstallStage overwrite query flow: when the target mod folder already
   // exists, overwrite_query_cb decides Merge/Replace/Rename/Cancel instead
-  // of the silent-replace default.
+  // of relying on a verified headless update.
   {
     TempDir env;
     auto staging = env.root / "staging";
     auto mods    = env.root / "mods";
     std::filesystem::create_directories(mods);
 
-    // InstallStage deletes the staging dir after each install, so every
-    // test recreates it.
+    // Reset the borrowed input between cases.
     auto reset_staging = [&] {
       std::error_code ec;
       std::filesystem::remove_all(staging, ec);
@@ -590,7 +595,7 @@ TEST_CASE("pipeline", "[engine]") {
       return stage.execute(mod, ctx);
     };
 
-    // (a) no callback -> silent replace
+    // (a) A headless update needs matching provider, mod and game.
     {
       reset_staging();
       auto dir = mods / "My Mod";
@@ -598,8 +603,35 @@ TEST_CASE("pipeline", "[engine]") {
       std::ofstream(dir / "old.txt") << "old";
       PipelineContext ctx;
       ctx.mods_dir = mods;
-      Mod mod      = make_mod(staging);
+      Mod mod = make_mod(staging);
+      mod.download_source_type = "nexus";
+      mod.download_source_id = "1234";
+      mod.download_nxm.nexus_domain = "skyrimspecialedition";
+      REQUIRE_FALSE(install(mod, ctx));
+      REQUIRE_FALSE(ctx.error_message.empty());
+      REQUIRE_FALSE(ctx.canceled);
+      REQUIRE(ctx.installed_mod_folder.empty());
+      REQUIRE(mod.state == ModState::Extracted);
+      REQUIRE(std::filesystem::exists(dir / "old.txt"));
+      REQUIRE_FALSE(std::filesystem::exists(dir / "b.txt"));
+      REQUIRE(std::filesystem::exists(staging / "b.txt"));
+
+      auto meta = ModMeta::from_default("My Mod", "nexus", "1234", "old.zip", "0.9");
+      meta.set("Nexusmods", "gameDomain", "skyrim");
+      REQUIRE(meta.save_file(dir / "meta.ini"));
+      PipelineContext mismatch;
+      mismatch.mods_dir = mods;
+      REQUIRE_FALSE(install(mod, mismatch));
+      REQUIRE_FALSE(mismatch.error_message.empty());
+      REQUIRE(std::filesystem::exists(dir / "old.txt"));
+      REQUIRE_FALSE(std::filesystem::exists(dir / "b.txt"));
+
+      meta.set("Nexusmods", "gameDomain", mod.download_nxm.nexus_domain);
+      REQUIRE(meta.save_file(dir / "meta.ini"));
+      ctx.error_message.clear();
       REQUIRE(install(mod, ctx));
+      REQUIRE(ctx.replaced_archive == "old.zip");
+      REQUIRE(std::filesystem::exists(staging / "b.txt"));
       REQUIRE(mod.state == ModState::Installed);
       REQUIRE(!std::filesystem::exists(dir / "old.txt"));
       REQUIRE(std::filesystem::exists(dir / "b.txt"));
@@ -658,9 +690,25 @@ TEST_CASE("pipeline", "[engine]") {
       };
       Mod mod = make_mod(staging);
       REQUIRE(install(mod, ctx));
-      auto backup = mods / "My Mod_backup";
-      REQUIRE(std::filesystem::exists(backup / "old.txt"));
+      REQUIRE_FALSE(std::filesystem::exists(mods / "My Mod_backup"));
+      const auto backups = backup::list_install_backups(mods, "My Mod");
+      REQUIRE(backups.size() == 1);
+      const auto &selected = backups.front();
+      const auto root = std::filesystem::canonical(env.root) / "mods.backups";
+      REQUIRE(selected.path == root / "My Mod_backup");
+      REQUIRE(selected.still_current());
+      std::ifstream saved(selected.path / "old.txt");
+      std::string bytes;
+      REQUIRE(static_cast<bool>(std::getline(saved, bytes)));
+      REQUIRE(bytes == "old");
+      saved.close();
+      REQUIRE(std::filesystem::exists(dir / "b.txt"));
       REQUIRE(!std::filesystem::exists(dir / "old.txt"));
+      const auto restored = backup::restore_mod_backup(mods, selected.path, "My Mod");
+      REQUIRE(restored.ok);
+      REQUIRE(std::filesystem::exists(dir / "old.txt"));
+      REQUIRE_FALSE(selected.still_current());
+      REQUIRE(backup::list_install_backups(mods, "My Mod").empty());
       std::printf("PASS: install overwrite — replace keeps a backup\n");
     }
 
@@ -864,6 +912,12 @@ TEST_CASE("pipeline", "[engine]") {
           "PASS: normalize merges a lone Data+readme top layer into the root\n");
     }
 
+    const auto read_bytes = [](const std::filesystem::path &path) {
+      std::ifstream file(path, std::ios::binary);
+      return std::string(std::istreambuf_iterator<char>(file),
+                         std::istreambuf_iterator<char>());
+    };
+
     // (d2) Data merged up into a root that already has the same folder under
     // another casing: both trees survive (this used to rename-fail with
     // ENOTEMPTY and then delete the unmoved rest of Data/).
@@ -878,12 +932,48 @@ TEST_CASE("pipeline", "[engine]") {
       std::ofstream(root / "Data" / "meshes" / "m.nif") << "m";
       std::ofstream(root / "readme.txt") << "readme";
       auto r = normalize_staging_root(root, "Data");
+      REQUIRE(r.merged_data_dir);
       REQUIRE_FALSE(r.incomplete);
-      REQUIRE(std::filesystem::exists(root / "textures" / "a.dds"));
-      REQUIRE(std::filesystem::exists(root / "textures" / "b.dds"));
+      REQUIRE(read_bytes(root / "textures" / "a.dds") == "a");
+      REQUIRE(read_bytes(root / "textures" / "b.dds") == "b");
       REQUIRE(std::filesystem::exists(root / "meshes" / "m.nif"));
       REQUIRE(!std::filesystem::exists(root / "Data"));
       std::printf("PASS: normalize merges Data/ into same-named folders without loss\n");
+    }
+
+    // (d3) A file collision must stop the merge without replacing either file.
+    {
+      TempDir env;
+      auto root = env.root / "staging";
+      auto existing = root / "textures" / "a.dds";
+      auto incoming = root / "Data" / "Textures" / "a.dds";
+      std::filesystem::create_directories(existing.parent_path());
+      std::filesystem::create_directories(incoming.parent_path());
+      std::ofstream(existing) << "original";
+      std::ofstream(incoming) << "incoming";
+      std::ofstream(root / "readme.txt") << "readme";
+      auto r = normalize_staging_root(root, "Data");
+      REQUIRE(r.merged_data_dir);
+      REQUIRE(r.incomplete);
+      REQUIRE(r.needs_review);
+      REQUIRE(read_bytes(existing) == "original");
+      REQUIRE(read_bytes(incoming) == "incoming");
+    }
+
+    // (d4) A valid root with no overlapping folder stays intact.
+    {
+      TempDir env;
+      auto root = env.root / "staging";
+      std::filesystem::create_directories(root / "textures");
+      std::filesystem::create_directories(root / "Data" / "meshes");
+      std::ofstream(root / "textures" / "a.dds") << "a";
+      std::ofstream(root / "Data" / "meshes" / "m.nif") << "m";
+      std::ofstream(root / "readme.txt") << "readme";
+      auto r = normalize_staging_root(root, "Data");
+      REQUIRE_FALSE(r.merged_data_dir);
+      REQUIRE_FALSE(r.incomplete);
+      REQUIRE(read_bytes(root / "textures" / "a.dds") == "a");
+      REQUIRE(read_bytes(root / "Data" / "meshes" / "m.nif") == "m");
     }
 
     // (e) FOMOD archives are never reshaped
@@ -892,11 +982,15 @@ TEST_CASE("pipeline", "[engine]") {
       auto root = env.root / "staging";
       std::filesystem::create_directories(root / "fomod");
       std::filesystem::create_directories(root / "meshes");
+      std::filesystem::create_directories(root / "Data" / "Meshes");
+      std::ofstream(root / "Data" / "Meshes" / "optional.nif") << "optional";
+      std::ofstream(root / "readme.txt") << "readme";
       std::ofstream(root / "fomod" / "ModuleConfig.xml") << "<config/>";
       std::ofstream(root / "fomod" / "Info.xml") << "<info/>";
       std::ofstream(root / "meshes" / "m.nif") << "x";
       auto r = normalize_staging_root(root, "Data");
       REQUIRE((r.fomod && !r.simple && !r.merged_data_dir));
+      REQUIRE(read_bytes(root / "Data" / "Meshes" / "optional.nif") == "optional");
       REQUIRE(std::filesystem::exists(root / "fomod" / "ModuleConfig.xml"));
       REQUIRE(std::filesystem::exists(root / "meshes" / "m.nif"));
       std::printf("PASS: normalize leaves FOMOD archives untouched\n");
@@ -1020,9 +1114,8 @@ TEST_CASE("pipeline", "[engine]") {
 
     // (c) FOMOD installs skip the name dialog entirely
     {
-      // The install in (b) cleaned up the staging dir - recreate it.
-      std::filesystem::create_directories(staging);
-      std::ofstream(staging / "a.txt") << "a";
+      // The earlier standalone install must leave its borrowed input intact.
+      REQUIRE(std::filesystem::is_regular_file(staging / "a.txt"));
       PipelineContext ctx;
       ctx.mods_dir       = mods;
       ctx.fomod_detected = true;
@@ -1042,13 +1135,13 @@ TEST_CASE("pipeline", "[engine]") {
     }
   }
 
-  // Pipeline::run: a canceled or failed stage reports Canceled vs Failed
-  // distinctly and cleans up the extract staging dir (<archive>_tmp leak).
+  // Only explicitly owned scratch is disposable, even with a _tmp input.
   for (bool cancel : {false, true}) {
     TempDir tmp;
-    auto staging = tmp.root / "arch_tmp";
-    std::filesystem::create_directories(staging);
-    std::ofstream(staging / "f.txt") << "x";
+    auto borrowed = tmp.root / "arch_tmp";
+    auto staging = tmp.root / "scratch";
+    std::filesystem::create_directory(borrowed);
+    std::ofstream(borrowed / "keep.txt") << "original";
 
     Pipeline pipeline;
     PipelineContext ctx;
@@ -1058,11 +1151,37 @@ TEST_CASE("pipeline", "[engine]") {
     Mod mod;
     mod.id      = "cleanup";
     mod.state   = ModState::Downloaded;
+    mod.files.emplace_back().relative_path = borrowed.string();
     auto result = pipeline.run(mod);
     REQUIRE(result == (cancel ? PipelineResult::Canceled : PipelineResult::Failed));
     REQUIRE(!std::filesystem::exists(staging));
+    REQUIRE(pipeline.ctx().extraction_scratch.empty());
+    std::ifstream input(borrowed / "keep.txt");
+    std::string contents;
+    std::getline(input, contents);
+    REQUIRE(contents == "original");
     std::printf("PASS: pipeline_test — run %s cleans up staging dir\n",
                 cancel ? "cancel" : "failure");
+  }
+
+  // A recorded download may have been replaced by a directory.
+  {
+    TempDir tmp;
+    auto archive = tmp.root / "mod.zip";
+    std::filesystem::create_directory(archive);
+    std::ofstream(archive / "keep.txt") << "original";
+    Pipeline pipeline;
+    pipeline.add_stage(std::make_unique<ExtractStage>());
+    Mod mod;
+    mod.state = ModState::Downloaded;
+    mod.files.emplace_back().relative_path = archive.string();
+    REQUIRE(pipeline.run(mod) == PipelineResult::Failed);
+    REQUIRE(mod.state == ModState::Downloaded);
+    REQUIRE(pipeline.ctx().error_message.find("not a regular file") != std::string::npos);
+    std::ifstream input(archive / "keep.txt");
+    std::string contents;
+    std::getline(input, contents);
+    REQUIRE(contents == "original");
   }
 
   // FetchStage on_download_meta: as soon as the provider resolves the

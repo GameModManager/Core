@@ -4,26 +4,33 @@
 #include "ui/controllers/settings_controller.h"
 #include "ui/fomod/fomod_wizard_dialog.h"
 #include "ui/install/install_name_dialog.h"
+#include "ui/install/layout_dialog.h"
 #include "ui/overwrite/query_overwrite_dialog.h"
 #include "ui/widgets/task_dialog.h"
 #include "ui/widgets/mod_list_model.h"
 
-#include <QAbstractButton>
+#include <QCheckBox>
 #include <QCoreApplication>
 #include <QCryptographicHash>
-#include <QElapsedTimer>
-#include <QEventLoop>
+#include <QDateTime>
+#include <QScopeGuard>
+#include <QScopedValueRollback>
 #include <QFile>
+#include <QInputDialog>
 #include <QMessageBox>
+#include <QPointer>
 #include <QPushButton>
 #include <QThread>
 #include <QTimer>
+#include <QUrl>
+#include <charconv>
 #include <cstdint>
 #include <cstring>
-#include <fstream>
-#include <iterator>
+#include <limits>
 #include <memory>
 #include <optional>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "engine/events/event_bus.h"
@@ -45,14 +52,11 @@
 #include "engine/source/loverslab/auth.h"
 #include "engine/source/nexus/auth.h"
 #include "engine/source/loverslab/provider.h"
-#include "engine/source/modpub/provider.h"
-#include "engine/source/nexus/provider.h"
 #include "engine/source/nexus/update_check.h"
 #include "engine/source/managed_games.h"
 #include "engine/source/interface.h"
 #include "engine/source/registry.h"
 #include "engine/uri/router.h"
-#include "engine/source/steam/provider.h"
 #include "ui/install/install_progress_dialog.h"
 #include "ui/main_window/main_window.h"
 #include "ui/network/network_options_bridge.h"
@@ -68,6 +72,49 @@ namespace ui {
 
 namespace {
 
+  bool valid_direct_url(const QUrl &url) {
+    return url.isValid() && url.scheme() == QStringLiteral("https") &&
+           !url.host().isEmpty() && url.userInfo().isEmpty();
+  }
+
+  // Controllers can disappear during a game switch. Keep coalescing across
+  // windows and join only at application shutdown, outside any cache lock.
+  class PostInstallChecks final : public QObject {
+  public:
+    explicit PostInstallChecks(QCoreApplication *app) : QObject(app) {
+      connect(app, &QCoreApplication::aboutToQuit, this, &PostInstallChecks::drain);
+    }
+
+    ~PostInstallChecks() override { drain(); }
+
+    void start(const std::string &game) {
+      if (stopping_ || active_.count(game))
+        return;
+      engine::Logger::instance().debug(
+          "[Flow] update check: fetching the update index for game='" + game + "'");
+      auto *worker = QThread::create(
+          [game, client = engine::update::ModUpdateDbClient::shared_instance()] {
+            (void)client->fetch_index(game);
+          });
+      worker->setParent(this);
+      active_.emplace(game, worker);
+      connect(worker, &QThread::finished, this, [this, game] { active_.erase(game); });
+      connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+      worker->start();
+    }
+
+  private:
+    void drain() {
+      stopping_ = true;
+      // fetch_index is synchronous and needs no UI callback to finish.
+      for (const auto &entry : active_)
+        entry.second->wait();
+    }
+
+    bool stopping_ = false;
+    std::unordered_map<std::string, QThread *> active_;
+  };
+
   // FNV-1a 64-bit. std::hash<std::string> is implementation-defined and (on
   // libstdc++) randomized per-process via SipHash, so manifest keys derived
   // from it change between runs and break resume / produce duplicates on a
@@ -81,12 +128,80 @@ namespace {
     return h;
   }
 
+  // Nexus Provider::query_info reads QtKeychain via a blocking GUI call.
+  // Shutdown joins these workers on the GUI thread, so use the same source
+  // lookup with the key captured before dispatch.
+  engine::Source::DownloadInfoResult query_nexus_info(
+      const engine::Source::DownloadInfoQuery &query, const std::string &api_key) {
+    namespace Update = engine::Source::Nexus::UpdateCheck;
+    using Result = engine::Source::DownloadInfoResult;
+    Result result;
+    if (query.domain.empty() || query.md5_hex.empty() || api_key.empty())
+      return result;
+
+    Update::Md5Candidate match;
+    switch (Update::query_file_by_md5(query.domain, api_key, query.md5_hex,
+                                      query.archive_name, match)) {
+    case Update::Md5QueryOutcome::Matched:
+      result.outcome = Result::Outcome::Matched;
+      result.mod_id  = match.mod_id;
+      result.file_id = match.file_id;
+      result.name    = match.name;
+      result.version = match.version;
+      result.domain  = query.domain;
+      break;
+    case Update::Md5QueryOutcome::NotFound:
+      result.outcome = Result::Outcome::NotFound;
+      break;
+    case Update::Md5QueryOutcome::Ambiguous:
+      result.outcome = Result::Outcome::Ambiguous;
+      break;
+    case Update::Md5QueryOutcome::Unreachable:
+      result.outcome = Result::Outcome::Unreachable;
+      break;
+    }
+    return result;
+  }
+
 }  // namespace
 
 DownloadsController::DownloadsController(MainWindow *w, QObject *parent)
-    : QObject(parent), w_(w) {}
+    : QObject(parent), w_(w) {
+  restart_timeout_.setSingleShot(true);
+  connect(&restart_timeout_, &QTimer::timeout, this, [this]() {
+    restart_ready_ = {};
+    engine::Logger::instance().warn("[Downloads] Instance switch timed out");
+    w_->on_notification(tr("Instance switch cancelled"),
+                        tr("Some downloads or metadata lookups did not finish in time."));
+  });
+}
+
+DownloadsController::~DownloadsController() {
+  stop_metadata_jobs();
+}
+
+void DownloadsController::start_metadata_job(QThread *job) {
+  job->setParent(metadata_jobs_.get());
+  connect(job, &QThread::finished, job, &QObject::deleteLater);
+  job->start();
+}
+
+void DownloadsController::stop_metadata_jobs() {
+  if (!metadata_jobs_)
+    return;
+  const auto jobs = metadata_jobs_->findChildren<QThread *>();
+  for (auto *job : jobs)
+    job->requestInterruption();
+  for (auto *job : jobs)
+    job->wait();
+  // No worker can post again. Drop pending completions and any threads
+  // whose deferred deletion hasn't run yet, even without an event loop.
+  metadata_jobs_.reset();
+}
 
 void DownloadsController::setup_pipeline() {
+  if (w_->pipeline_thread_)
+    return;
   w_->pipeline_thread_ = new PipelineThread(w_);
   w_->pipeline_thread_->start();
   // Nexus downloads queue one-at-a-time per Settings (free Regular/Supporter
@@ -97,6 +212,14 @@ void DownloadsController::setup_pipeline() {
   // Push the network options once at startup so any startup-time fetch
   // (masterlists, update check, icon cache) sees the current Settings.
   engine::network::push_settings_to_network();
+
+  connect(w_->pipeline_thread_->worker(), &PipelineWorker::download_auth_rejected, this,
+          [this](const std::string &id, const std::string &reason) {
+            if (stopping_)
+              return;
+            ui::report_error(tr("Nexus download failed (%1)").arg(QString::fromStdString(id)),
+                             w_, QString::fromStdString(reason));
+          });
 
   // Download finished (download-only, MO2 model): the row becomes Complete
   // with a real file path; installation is a separate user-triggered step.
@@ -139,7 +262,7 @@ void DownloadsController::setup_pipeline() {
           }
         }
         // Persist download state
-        save_download_manifest();
+        finish_transfer(id);
       });
 
   // Download metadata resolved by the provider right before the bytes flow:
@@ -173,6 +296,8 @@ void DownloadsController::setup_pipeline() {
   // Cancel never reach here, so they leave the row alone.
   connect(w_->pipeline_thread_->worker(), &PipelineWorker::mod_replaced, this,
           [this](const std::string &archive_filename) {
+            if (!w_->install_matches_instance())
+              return;
             auto *dt = w_->right_panel_->downloads_tab();
             if (!dt)
               return;
@@ -190,46 +315,51 @@ void DownloadsController::setup_pipeline() {
       w_->pipeline_thread_->worker(), &PipelineWorker::install_complete, this,
       [this](const std::string &mod_id, bool success, const std::string &error_message,
              const std::string &installed_folder, const std::string &archive_filename) {
-        hide_install_progress();
-        w_->unlock_ui();
-        auto *dt = w_->right_panel_->downloads_tab();
-        if (dt) {
-          if (success) {
-            if (!w_->current_game_id_.empty() && !installed_folder.empty()) {
-              engine::Logger::instance().debug(
-                  "[Flow] install landed in the mod list: id='" + mod_id +
-                  "' folder='" + installed_folder + "' game='" + w_->current_game_id() +
-                  "'");
-              engine::Logger::instance().debug("Install finished for " + mod_id +
-                                               ", adding " + installed_folder);
-              w_->mod_list_->add_installed_mod(installed_folder);
-              // MO2 ModListView::onModInstalled (modlistview.cpp:465-478):
-              // scroll to the mod the install just wrote and select it.
-              // Navigation only, so it runs after the row is in the model.
-              w_->mod_list_->focus_installed_mod(installed_folder);
-              // P1.3 event bus: mirror MO2 onModInstalled. The bus
-              // handler runs synchronously here (install is UI-thread);
-              // a subscribed plugin must not block.
-              engine::EventBus::instance().dispatch(engine::events::kModInstalled,
-                                                    engine::json_obj({
-                                                        {"mod", installed_folder},
-                                                        {"name", installed_folder},
-                                                    }));
-              check_mod_updates_after_install();
-              record_installed_version(installed_folder);
-            }
-            // The archive is the fallback lookup: a reinstall arrives with
-            // the mod folder as mod_id, which is not a row's key.
-            dt->mark_installed(mod_id, archive_filename);
+        {
+          QScopedValueRollback<bool> handling(handling_instance_work_, true);
+          hide_install_progress();
+          const bool same_instance = w_->install_matches_instance();
+          const auto origin = w_->install_instance_root_.value_or(w_->current_instance_root_);
+          w_->install_instance_root_.reset();
+          w_->install_game_id_.clear();
+          w_->unlock_ui();
+          w_->install_pending_ = false;
+          if (success && !same_instance) {
+            QMessageBox::warning(w_, tr("Installation finished"),
+                                 tr("Reopen the original instance to refresh its mods: %1")
+                                     .arg(QString::fromStdString(origin.string())));
+            return;
           }
-          // Install failure is NOT a download failure: the row keeps its
-          // download state (Complete, retryable Install button), so the
-          // reason is reported below instead of marking the download
-          // Failed. The reason was already logged to the console by the
-          // pipeline worker / extract stage - only shown once.
+          if (success && !w_->mod_list_->sync_installed_mod(installed_folder)) {
+            if (QMessageBox::question(
+                    w_, tr("Mod list out of date"),
+                    tr("The installer finished, but the output folder could not be "
+                       "scanned (%1). Reload the mod list from disk?")
+                        .arg(QString::fromStdString(installed_folder))) == QMessageBox::Yes &&
+                w_->current_instance_root_ == origin)
+              w_->mod_list_->load_mods_from_game();
+            return;
+          }
+          if (success) {
+            w_->mod_list_->focus_installed_mod(installed_folder);
+            // A reinstall uses the mod folder as its id. Fall back to the archive.
+            if (auto *dt = w_->right_panel_->downloads_tab())
+              dt->mark_installed(mod_id, archive_filename);
+            save_download_manifest();
+            check_mod_updates_after_install();
+            engine::EventBus::instance().dispatch(engine::events::kModInstalled,
+                                                  engine::json_obj({
+                                                      {"mod", installed_folder},
+                                                      {"name", installed_folder},
+                                                  }));
+          }
         }
-        // Persist download state
-        save_download_manifest();
+        // A credential read may dispatch a switch or close. Persist and
+        // notify first, and leave no rollback guard alive across that read.
+        if (success) {
+          record_installed_version(installed_folder);
+          return;
+        }
 
         // A failed install is otherwise completely silent: the progress
         // popup is gone and the row is unchanged, so a corrupt download, a
@@ -238,7 +368,7 @@ void DownloadsController::setup_pipeline() {
         // A modal is the right weight here - only one install runs at a
         // time (the UI is locked for its duration), the progress popup has
         // just been torn down, and a row or status line would be missed.
-        if (!success) {
+        if (!stopping_) {
           const QString reason = QString::fromStdString(error_message);
           ui::report_error(tr("Installation failed"), w_,
                            reason.isEmpty()
@@ -253,8 +383,11 @@ void DownloadsController::setup_pipeline() {
   connect(w_->pipeline_thread_->worker(), &PipelineWorker::install_canceled, this,
           [this](const std::string &) {
             hide_install_progress();
+            w_->install_instance_root_.reset();
+            w_->install_game_id_.clear();
             w_->unlock_ui();
             save_download_manifest();
+            w_->install_pending_ = false;
           });
 
   // Forward install-stage progress (extract/copy) to the install progress
@@ -266,11 +399,15 @@ void DownloadsController::setup_pipeline() {
   connect(w_->pipeline_thread_->worker(), &PipelineWorker::paused, this,
           [this](const std::string &id) {
             auto *dt = w_->right_panel_->downloads_tab();
+            // Shutdown also aborts transfers. Leave interrupted rows in
+            // Downloading so restore marks them failed, as the dialog says.
+            if (stopping_)
+              return;
             if (dt)
               dt->mark_paused(id);
             engine::EventBus::instance().dispatch(engine::events::kDownloadPaused,
                                                   engine::json_obj({{"id", id}}));
-            save_download_manifest();
+            finish_transfer(id);
           });
 
   // A download was cancelled mid-fetch (partial file dropped, no resume).
@@ -279,7 +416,7 @@ void DownloadsController::setup_pipeline() {
             auto *dt = w_->right_panel_->downloads_tab();
             if (dt)
               dt->mark_cancelled(id);
-            save_download_manifest();
+            finish_transfer(id);
           });
 
   // Forward download progress to the DownloadsTab
@@ -289,29 +426,6 @@ void DownloadsController::setup_pipeline() {
             if (dt)
               dt->update_progress(mod_id, dl, total, speed);
           });
-
-  // Register built-in source providers
-  engine::Source::Registry::instance().register_provider(
-      std::make_unique<engine::Source::Nexus::Provider>());
-  engine::Source::Registry::instance().register_provider(
-      std::make_unique<engine::Source::LoversLab::Provider>());
-  // modl:// is a URI handler, not a source, so its transport is NOT
-  // registered here. A modl link from mod.pub attributes to ModPub below;
-  // any other host names no source and the mod stays "manual", and
-  // FetchStage hands the already-resolved URL to the transport directly.
-  // ModPub is metadata-only (mod.pub has no public download API; the
-  // companion modl:// protocol is the actual download path). The
-  // provider is registered so the SourceTab / AddSourceDialog can
-  // attribute a mod to "modpub" and the metadata panel can scrape the
-  // page (single-source rule fqf5: modpub is its own source, never
-  // folded into nexus).
-  engine::Source::Registry::instance().register_provider(
-      std::make_unique<engine::Source::ModPub::Provider>());
-
-  engine::Source::Registry::instance().register_provider(
-      std::make_unique<engine::Source::Steam::Provider>(
-          engine::workshop_cache_path(),
-          Settings::instance().workshop_rate_limit_per_hour()));
 }
 
 void DownloadsController::setup_nxm_ipc() {
@@ -340,66 +454,84 @@ void DownloadsController::setup_nxm_ipc() {
 }
 
 bool DownloadsController::confirm_close() {
-  // Closing cancels in-flight downloads. Warn first unless the user told us
-  // to never ask again ("Don't Ask" persists the preference). MO2 asks the
-  // same question (mainwindow.cpp canExit); here Ok/Quit/Don't Ask all
-  // proceed with the close, Cancel aborts it.
-  auto *dt = w_->right_panel_ ? w_->right_panel_->downloads_tab() : nullptr;
-  if (dt && dt->has_active_download() &&
-      Settings::instance().confirm_close_with_downloads()) {
-    QMessageBox box(w_);
-    box.setWindowTitle(tr("Active Downloads"));
-    box.setIcon(QMessageBox::Warning);
-    box.setText(tr("You have active downloads in progress.\n"
-                   "Closing the application will cancel them."));
-    auto *ok_btn       = box.addButton(tr("Ok"), QMessageBox::AcceptRole);
-    auto *quit_btn     = box.addButton(tr("Quit"), QMessageBox::AcceptRole);
-    auto *dont_ask_btn = box.addButton(tr("Don't Ask"), QMessageBox::AcceptRole);
-    auto *cancel_btn   = box.addButton(tr("Cancel"), QMessageBox::RejectRole);
-    box.setDefaultButton(cancel_btn);
-    box.exec();
+  // Paused rows still guard directory rescans, but quitting does not
+  // interrupt them. Only warn for transfers that are actually in flight.
+  if (active_downloads_.empty() ||
+      !Settings::instance().confirm_close_with_downloads())
+    return true;
 
-    QAbstractButton *clicked = box.clickedButton();
-    if (clicked == cancel_btn) {
-      return false;
-    }
-    if (clicked == dont_ask_btn) {
-      Settings::instance().set_confirm_close_with_downloads(false);
-    }
-    // Ok / Quit / Don't Ask all fall through to the close.
+  QMessageBox box(w_);
+  box.setWindowTitle(tr("Active Downloads"));
+  box.setIcon(QMessageBox::Warning);
+  box.setText(tr("Quitting will interrupt active downloads. Interrupted downloads "
+                 "will be listed as failed. Paused downloads with a saved link "
+                 "can be resumed."));
+  auto *dont_ask = new QCheckBox(tr("Don't ask again"), &box);
+  box.setCheckBox(dont_ask);
+  auto *quit = box.addButton(tr("Quit"), QMessageBox::AcceptRole);
+  auto *cancel = box.addButton(QMessageBox::Cancel);
+  box.setDefaultButton(cancel);
+  box.setEscapeButton(cancel);
+  box.exec();
+  if (box.clickedButton() != quit)
+    return false;
+  if (dont_ask->isChecked())
+    Settings::instance().set_confirm_close_with_downloads(false);
+  return true;
+}
+
+bool DownloadsController::pause_active_for_restart(std::function<bool()> ready) {
+  if (restart_pending() || stopping_ || w_->install_pending_)
+    return false;
+  // Retry a failed pause save even if the transfer has already stopped.
+  auto *tab = w_->right_panel_->downloads_tab();
+  if (active_downloads_.empty() && tab && tab->has_active_download() &&
+      !save_download_manifest()) {
+    w_->on_notification(tr("Instance switch cancelled"),
+                        tr("Could not save paused downloads. Check the download folder "
+                           "and retry."));
+    return false;
+  }
+  if (active_downloads_.empty() && !pending_lookups_)
+    return ready();
+
+  auto *worker = w_->pipeline_worker();
+  if (!worker && !active_downloads_.empty())
+    return false;
+  restart_ready_ = std::move(ready);
+  restart_timeout_.start(10000);
+  for (const auto &id : active_downloads_) {
+    QMetaObject::invokeMethod(worker, [worker, id] { worker->pause_download(id); },
+                              Qt::QueuedConnection);
   }
   return true;
 }
 
-bool DownloadsController::pause_active_for_restart() {
-  auto *dt = w_->right_panel_ ? w_->right_panel_->downloads_tab() : nullptr;
-  if (!dt || dt->downloading_ids().empty())
-    return true;
-  dt->pause_downloading();
-  // The pauses are cooperative: pause_requested hops to the pipeline worker
-  // (QueuedConnection), the transfer loop notices and emits paused(id), and
-  // mark_paused flips the row. Pump the event loop until every row has landed
-  // in Paused, bounded - a worker that never answers means the switch is
-  // refused, never that the downloads are silently cancelled.
-  QElapsedTimer deadline;
-  deadline.start();
-  while (!dt->downloading_ids().empty() && deadline.elapsed() < 10000)
-    QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
-  if (!dt->downloading_ids().empty()) {
-    engine::Logger::instance().warn(
-        "[Downloads] Instance switch refused: a download did not pause in "
-        "time");
-    return false;
+void DownloadsController::finish_transfer(const std::string &id) {
+  const bool saved = save_download_manifest();
+  active_downloads_.erase(id);
+  if (!saved) {
+    const bool switching = restart_pending();
+    restart_timeout_.stop();
+    restart_ready_ = {};
+    w_->on_notification(switching ? tr("Instance switch cancelled") : tr("Downloads"),
+                        tr("Could not save download information. Check the download folder "
+                           "and retry."));
+    return;
   }
-  // Persist the paused rows now: the meta carries the identity a resume
-  // after the relaunch rebuilds the link from.
-  save_download_manifest();
-  return true;
+  check_restart_ready();
+}
+
+void DownloadsController::check_restart_ready() {
+  if (!restart_pending() || !active_downloads_.empty() || pending_lookups_)
+    return;
+  restart_timeout_.stop();
+  auto ready = std::exchange(restart_ready_, {});
+  ready();
 }
 
 bool DownloadsController::resume_link_rebuildable(const ui::DownloadMeta &meta) {
-  // Same rule the restore path applies (DownloadsTab::deserialize): a Nexus
-  // row with domain + mod id + file id, or any row carrying its direct URL.
+  // Check for the required fields before parsing the Nexus ID below.
   const bool nexus =
       !meta.parent_mod_id.empty() && meta.file_id > 0 && !meta.nexus_domain.empty();
   return nexus || !meta.direct_url.empty();
@@ -417,43 +549,46 @@ void DownloadsController::restore_resume_links() {
       continue;
     if (!resume_link_rebuildable(meta))
       continue;
-    if (!meta.parent_mod_id.empty() && meta.file_id > 0 && !meta.nexus_domain.empty() &&
-        meta.parent_mod_id.find_first_not_of("0123456789") == std::string::npos) {
+    const auto &id = meta.parent_mod_id;
+    const auto *end = id.data() + id.size();
+    int64_t mod_id = 0;
+    const auto parsed = std::from_chars(id.data(), end, mod_id);
+    if (parsed.ec == std::errc{} && parsed.ptr == end && mod_id > 0 &&
+        meta.file_id > 0 && !meta.nexus_domain.empty()) {
       // A rebuilt Nexus link carries no download key: resuming it needs the
       // API key, and the resume path below says so when there is none.
       engine::Uri::NxmLink link;
       link.nexus_domain       = meta.nexus_domain;
-      link.mod_id             = std::stoll(meta.parent_mod_id);
+      link.mod_id             = mod_id;
       link.file_id            = meta.file_id;
-      w_->nxm_links_[meta.id] = link;
-      continue;
+      if (link.valid()) {
+        w_->nxm_links_[meta.id] = link;
+        resume_download_dirs_[meta.id] = w_->downloads_dir_path();
+        continue;
+      }
     }
+    if (meta.direct_url.empty())
+      continue;
     if (meta.source == "LoversLab") {
       w_->url_downloads_[meta.id] = meta.direct_url;
     } else {
       // modl:// rows (ModPub and Manual): the direct URL is the transport,
-      // and the worker is handed the current game id at resume time anyway.
+      // and the restored link belongs to the active instance.
       engine::Uri::ModlLink link;
       link.game_id             = w_->current_game_id_;
       link.direct_url          = meta.direct_url;
       w_->modl_links_[meta.id] = link;
+      resume_download_dirs_[meta.id] = w_->downloads_dir_path();
     }
   }
 }
 
-void DownloadsController::save_download_manifest() {
+bool DownloadsController::save_download_manifest() {
   auto *dt = w_->right_panel_->downloads_tab();
   if (!dt)
-    return;
-  auto downloads_dir = w_->downloads_dir_path();
-  if (downloads_dir.empty())
-    return;
-  // One "<archive>.meta" beside each archive, MO2's per-file state
-  // (downloadmanager.cpp:1771-1799). Reached from discrete events (a
-  // download finishing, a row installing, a row being hidden or removed), not
-  // from progress ticks, so rewriting every row's meta here is cheap enough
-  // not to be worth tracking which single row changed.
-  write_download_metas(dt->to_metas(), downloads_dir);
+    return false;
+  const auto downloads_dir = w_->downloads_dir_path();
+  return !downloads_dir.empty() && dt->save_changed_metas(downloads_dir, stopping_);
 }
 
 void DownloadsController::load_download_manifest() {
@@ -465,28 +600,36 @@ void DownloadsController::load_download_manifest() {
     return;
 
   const auto legacy = w_->legacy_download_manifest_path();
-  if (!legacy.empty() && std::filesystem::exists(legacy)) {
-    // MIGRATION from the single .download_manifest.json to per-file metas.
-    // The legacy entries are restored through the SAME per-item path the metas
-    // use, then migrate_download_state() writes one meta per row and removes
-    // the legacy manifest only if every write landed.
-    std::ifstream in(legacy);
-    std::string json;
-    if (in)
-      json.assign((std::istreambuf_iterator<char>(in)),
-                  std::istreambuf_iterator<char>());
-    if (!json.empty())
-      dt->deserialize(json, downloads_dir);
-
-    migrate_download_state(dt->to_metas(), downloads_dir, legacy);
-    return;
+  std::error_code ec;
+  const bool has_legacy = !legacy.empty() && std::filesystem::exists(legacy, ec);
+  // A retained manifest can predate later installs, hides and new downloads.
+  // Restore those first, even if the legacy file cannot be read.
+  const auto metas = read_download_metas(downloads_dir, !has_legacy && !ec);
+  if (!metas.empty()) {
+    dt->deserialize(metas_to_manifest_json(metas, downloads_dir), downloads_dir);
+    dt->remember_restored_metas(downloads_dir);
   }
 
-  // Normal path: the metas are the state.
-  auto metas = read_download_metas(downloads_dir);
-  if (metas.empty())
+  if (ec) {
+    engine::Logger::instance().warn("downloads: could not check legacy manifest");
     return;
-  dt->deserialize(metas_to_manifest_json(metas, downloads_dir), downloads_dir);
+  }
+  if (has_legacy) {
+    QFile file(QString::fromStdString(legacy.string()));
+    if (std::filesystem::is_regular_file(std::filesystem::symlink_status(legacy, ec)) &&
+        !ec && file.open(QIODevice::ReadOnly)) {
+      const auto size = file.size();
+      const auto json = file.readAll();
+      const bool complete = file.error() == QFileDevice::NoError &&
+                            json.size() == size && file.size() == size;
+      file.close();
+      if (complete && dt->migrate_legacy_manifest(json, downloads_dir, legacy)) {
+        dt->remember_restored_metas(downloads_dir);
+        return;
+      }
+    }
+    engine::Logger::instance().warn("downloads: legacy manifest migration incomplete");
+  }
 }
 
 void DownloadsController::wire_downloads_tab() {
@@ -505,24 +648,35 @@ void DownloadsController::wire_downloads_tab() {
   restore_resume_links();
   dt->set_downloads_dir(w_->downloads_dir_path());
 
+  // Finish the drop before opening a wizard that can replace the tab.
+  connect(dt, &DownloadsTab::packs_dropped, this,
+          [this, origin = w_->current_instance_root_](const QStringList &packs) {
+            if (origin != w_->current_instance_root_)
+              return;
+            for (const auto &pack : packs)
+              w_->settings_->import_modpack(pack);
+          }, Qt::QueuedConnection);
   connect(dt, &DownloadsTab::install_requested, this,
           [this](const std::string &mod_id, const std::filesystem::path &fp,
                  const std::string &source_type, const std::string &source_id,
                  int file_id, const std::string &display_name,
                  const std::string &page_url) {
-            if (!w_->pipeline_thread_)
+            auto *worker = w_->pipeline_worker();
+            if (!worker || w_->install_pending_ || w_->install_instance_root_ ||
+                restart_pending())
               return;
             // Lock the interface for the duration of the install so the user
             // can't race it (re-trigger, edit the mod list, quit mid-copy).
             // Released by install_complete / install_canceled. OutputRequired
             // because the install's output is what completes it - MO2
             // overrides the lock_gui setting for exactly this case.
+            w_->install_pending_ = true;
             w_->lock_ui(LockReason::OutputRequired);
             QMetaObject::invokeMethod(
-                w_->pipeline_thread_->worker(),
-                [this, mod_id, fp, source_type, source_id, file_id, display_name,
+                worker,
+                [worker, mod_id, fp, source_type, source_id, file_id, display_name,
                  page_url]() {
-                  w_->pipeline_thread_->worker()->install_mod(
+                  worker->install_mod(
                       mod_id, fp.string(), source_type, source_id, file_id,
                       display_name, page_url);
                 },
@@ -531,34 +685,54 @@ void DownloadsController::wire_downloads_tab() {
   connect(dt, &DownloadsTab::loverslab_url_entered, this,
           &DownloadsController::start_loverslab_download);
   connect(dt, &DownloadsTab::pause_requested, this, [this](const std::string &id) {
-    if (!w_->pipeline_thread_)
+    auto *worker = w_->pipeline_worker();
+    if (!worker)
       return;
     QMetaObject::invokeMethod(
-        w_->pipeline_thread_->worker(),
-        [this, id]() {
-          w_->pipeline_thread_->worker()->pause_download(id);
+        worker,
+        [worker, id]() {
+          worker->pause_download(id);
         },
         Qt::QueuedConnection);
   });
   connect(dt, &DownloadsTab::cancel_requested, this, [this](const std::string &id) {
-    if (!w_->pipeline_thread_)
+    auto *worker = w_->pipeline_worker();
+    if (!worker)
       return;
     QMetaObject::invokeMethod(
-        w_->pipeline_thread_->worker(),
-        [this, id]() {
-          w_->pipeline_thread_->worker()->cancel_download(id);
+        worker,
+        [worker, id]() {
+          worker->cancel_download(id);
         },
         Qt::QueuedConnection);
   });
-  connect(dt, &DownloadsTab::resume_requested, this, [this](const std::string &id) {
-    if (!w_->pipeline_thread_)
+  connect(dt, &DownloadsTab::resume_requested, this, [this](std::string id) {
+    if (stopping_ || restart_pending())
       return;
-    // Resolve the source link BEFORE flipping the state. The link maps are
-    // in-memory only (cleared on instance switch, never restored by
-    // deserialize), so a row restored from the manifest has no link. Marking
-    // first would strand it in a fake Downloading state: nothing gets queued,
-    // the context menu then offers Pause instead of Resume, and
-    // has_active_download() wedges scan_downloads_dir() for the session.
+    // A Nexus resume re-requests a signed CDN URL: the one the first attempt got
+    // is either expired or single-use, so the bytes cannot simply be
+    // continued without credentials. A still-valid download key in the link
+    // is a credential of its own; without one, an API key is required
+    // (MO2 wraps resume in loggedInAction, downloadstab.cpp:112). Resuming
+    // without either would burn the retry budget and fail with a 403 the user
+    // has no way to act on, so refuse first and say what to do.
+    bool has_key = false;
+    if (w_->nxm_links_.contains(id) && w_->nxm_links_.at(id).key.empty()) {
+      // QtKeychain can dispatch a switch, shutdown or row removal. Resolve
+      // all links and the worker only after the nested event loop returns.
+      const auto generation = w_->settings_->instance_generation();
+      QPointer<DownloadsController> self(this);
+      has_key = engine::Source::Nexus::Auth::instance().has_api_key();
+      if (!self || stopping_ || restart_pending() ||
+          generation != w_->settings_->instance_generation())
+        return;
+    }
+    auto *worker = w_->pipeline_worker();
+    if (!worker)
+      return;
+    QScopedValueRollback<bool> handling(handling_instance_work_, true);
+    // Resolve the links again after any nested keychain events. A removed
+    // row must not be put back into Downloading without a transfer.
     auto it_nxm  = w_->nxm_links_.find(id);
     auto it_modl = w_->modl_links_.find(id);
     auto it_url  = w_->url_downloads_.find(id);
@@ -575,49 +749,70 @@ void DownloadsController::wire_downloads_tab() {
                              "the mod page."));
       return;
     }
-    // A Nexus resume re-requests a signed CDN URL: the one the first attempt got
-    // is either expired or single-use, so the bytes cannot simply be
-    // continued without credentials. A still-valid download key in the link
-    // is a credential of its own; without one, an API key is required
-    // (MO2 wraps resume in loggedInAction, downloadstab.cpp:112). Resuming
-    // without either would burn the retry budget and fail with a 403 the user
-    // has no way to act on, so refuse first and say what to do.
-    if (it_nxm != w_->nxm_links_.end() && it_nxm->second.key.empty() &&
-        !engine::Source::Nexus::Auth::instance().has_api_key()) {
-      engine::Logger::instance().warn(
-          "[Downloads] Resume refused for '" + id +
-          "': the Nexus link has no download key and no API key is configured");
-      w_->on_notification(tr("Cannot resume"),
-                          tr("Resuming this download from Nexus needs an API "
-                             "key. Add one under Settings > Sources, then "
-                             "resume again."));
-      return;
+    if (it_nxm != w_->nxm_links_.end()) {
+      const auto &domain = it_nxm->second.nexus_domain;
+      std::string game;
+      if (w_->managed_games_)
+        game = w_->managed_games_->game_id_for_domain(domain);
+      if (game.empty() && w_->plugin_loader_ &&
+          w_->plugin_loader_->nexus_domain_for(w_->current_game_id_) == domain)
+        game = w_->current_game_id_;
+      if (game.empty() || game != w_->current_game_id_) {
+        w_->on_notification(tr("Cannot resume"),
+                            tr("This Nexus link does not match the active game."));
+        return;
+      }
+      const auto error = nexus_auth_error(it_nxm->second, has_key);
+      if (!error.isEmpty()) {
+        w_->on_notification(tr("Cannot resume"), error);
+        return;
+      }
     }
 
+    const auto downloads_dir = w_->downloads_dir_path();
+    if (downloads_dir.empty()) {
+      w_->on_notification(tr("Downloads"), tr("No download folder is configured."));
+      return;
+    }
     auto *dtab = w_->right_panel_->downloads_tab();
+    if (it_nxm == w_->nxm_links_.end() && it_modl != w_->modl_links_.end()) {
+      if (!valid_direct_url(QUrl(QString::fromStdString(it_modl->second.direct_url),
+                                 QUrl::StrictMode))) {
+        w_->on_notification(tr("Cannot resume"), tr("Invalid HTTPS download link."));
+        return;
+      }
+    }
+    if (it_nxm != w_->nxm_links_.end() || it_modl != w_->modl_links_.end()) {
+      const auto dir = resume_download_dirs_.find(id);
+      if (dir == resume_download_dirs_.end() || dir->second.empty() ||
+          dir->second != downloads_dir) {
+        w_->on_notification(tr("Cannot resume"), tr("The download folder has changed."));
+        return;
+      }
+    }
+    if (dtab && dtab->blocks_refetch(id))
+      return;
+    if (!active_downloads_.insert(id).second)
+      return;
     if (dtab)
       dtab->mark_downloading(id);
+    auto reservation = dtab ? dtab->download_reservation(id) : nullptr;
     auto mods_dir = w_->mods_dir_path().string();
     // Nexus downloads resume with their original NXM link...
     if (it_nxm != w_->nxm_links_.end()) {
-      auto link = it_nxm->second;
       QMetaObject::invokeMethod(
-          w_->pipeline_thread_->worker(),
-          [this, id, link, mods_dir]() {
-            w_->pipeline_thread_->worker()->download_mod(id, link, w_->current_game_id_,
-                                                         mods_dir);
+          worker,
+          [worker, id, link = it_nxm->second, mods_dir, downloads_dir, reservation]() {
+            worker->download_mod_to(id, link, mods_dir, downloads_dir, reservation);
           },
           Qt::QueuedConnection);
       return;
     }
-    // ...modl:// downloads resume with their original link.
     if (it_modl != w_->modl_links_.end()) {
-      auto link = it_modl->second;
       QMetaObject::invokeMethod(
-          w_->pipeline_thread_->worker(),
-          [this, id, link, mods_dir]() {
-            w_->pipeline_thread_->worker()->download_modl(
-                id, link, w_->current_game_id_, mods_dir);
+          worker,
+          [worker, id, link = it_modl->second, mods_dir, downloads_dir, reservation]() {
+            worker->download_modl_to(id, link, mods_dir, downloads_dir, reservation);
           },
           Qt::QueuedConnection);
       return;
@@ -626,10 +821,9 @@ void DownloadsController::wire_downloads_tab() {
     if (it_url != w_->url_downloads_.end()) {
       auto url = it_url->second;
       QMetaObject::invokeMethod(
-          w_->pipeline_thread_->worker(),
-          [this, id, url, mods_dir]() {
-            w_->pipeline_thread_->worker()->download_mod_url(
-                id, url, w_->current_game_id_, mods_dir);
+          worker,
+          [worker, id, url, mods_dir, downloads_dir, reservation]() {
+            worker->download_mod_url_to(id, url, mods_dir, downloads_dir, reservation);
           },
           Qt::QueuedConnection);
     }
@@ -639,6 +833,7 @@ void DownloadsController::wire_downloads_tab() {
   connect(dt, &DownloadsTab::entry_removed, this, [this](const std::string &id) {
     w_->nxm_links_.erase(id);
     w_->modl_links_.erase(id);
+    resume_download_dirs_.erase(id);
     w_->url_downloads_.erase(id);
     engine::EventBus::instance().dispatch(engine::events::kDownloadRemoved,
                                           engine::json_obj({{"id", id}}));
@@ -831,15 +1026,33 @@ void DownloadsController::on_save_fix_missing_requested(int row) {
   on_saves_refresh_requested();
 }
 
+// The metadata owner drops queued completions during teardown. Count a
+// lookup until the GUI has applied its result so a restart waits for writes.
+void DownloadsController::start_lookup(std::function<ApplyLookup()> lookup) {
+  ++pending_lookups_;
+  auto apply = std::make_shared<ApplyLookup>();
+  auto *thread = QThread::create([apply, lookup = std::move(lookup)] {
+    *apply = lookup();
+  });
+  connect(thread, &QThread::finished, metadata_jobs_.get(), [this, apply] {
+    QPointer<DownloadsController> self(this);
+    if (*apply)
+      (*apply)();
+    if (!self)
+      return;
+    --pending_lookups_;
+    check_restart_ready();
+  });
+  start_metadata_job(thread);
+}
+
 void DownloadsController::query_download_info(const std::string &id,
                                               const std::filesystem::path &file_path,
                                               const std::string &source_type,
                                               const std::string &page_url,
                                               const std::string &domain) {
-  // The panel only names the source; the answer comes from the source
-  // layer's query_info() - which source client runs, what it matches on
-  // (content hash, stored page URL) and what it refuses to guess about is
-  // the provider's business, not this panel's.
+  if (stopping_ || restart_pending())
+    return;
   auto *provider = engine::Source::Registry::instance().provider_for(source_type);
   if (!provider || id.empty() || file_path.empty() ||
       !std::filesystem::exists(file_path))
@@ -857,7 +1070,22 @@ void DownloadsController::query_download_info(const std::string &id,
   // above. The row is updated on the GUI thread when the answer lands.
   // The provider pointer is stable: the registry owns its providers for the
   // process lifetime and nothing unregisters them.
-  QThread::create([this, id, file_path, provider, source_type, page_url, game_domain] {
+  if (!metadata_jobs_)
+    return;
+  const auto generation = w_->instance_generation_;
+  const auto settings_generation = w_->settings_->instance_generation();
+  QPointer<DownloadsController> self(this);
+  std::string api_key;
+  if (source_type == "nexus")
+    api_key = engine::Source::Nexus::Auth::instance().get_api_key();
+  // QtKeychain can run a nested event loop during the read.
+  if (!self || !metadata_jobs_ || stopping_ || restart_pending() ||
+      generation != w_->instance_generation_ ||
+      settings_generation != w_->settings_->instance_generation())
+    return;
+  start_lookup([this, generation, origin = w_->current_instance_root_, id,
+                file_path, provider, source_type, page_url, game_domain,
+                api_key]() -> ApplyLookup {
     // MO2 hashes in 10 MiB steps behind a progress dialog
     // (downloadmanager.cpp:1206-1230); the step size only matters for its
     // progress bar, so a plain chunked read does the same job without one.
@@ -866,19 +1094,25 @@ void DownloadsController::query_download_info(const std::string &id,
     if (!file.open(QIODevice::ReadOnly)) {
       engine::Logger::instance().warn("[Downloads] Query Info: cannot open '" +
                                       file_path.string() + "'");
-      return;
+      return {};
     }
     constexpr qint64 kChunk = 10 * 1024 * 1024;
-    while (!file.atEnd())
+    while (!file.atEnd()) {
+      if (QThread::currentThread()->isInterruptionRequested())
+        return {};
       hash.addData(file.read(kChunk));
+    }
     file.close();
+    if (QThread::currentThread()->isInterruptionRequested())
+      return {};
 
     engine::Source::DownloadInfoQuery query;
     query.page_url     = page_url;
     query.md5_hex      = hash.result().toHex().toStdString();
     query.archive_name = file_path.filename().string();
     query.domain       = game_domain;
-    const auto result  = provider->query_info(query);
+    const auto result = source_type == "nexus" ? query_nexus_info(query, api_key)
+                                               : provider->query_info(query);
     engine::Logger::instance().debug(
         "[Downloads] Query Info for '" + id + "' via " + source_type +
         ": outcome=" + std::to_string(static_cast<int>(result.outcome)) +
@@ -887,55 +1121,54 @@ void DownloadsController::query_download_info(const std::string &id,
                    " file_id=" + std::to_string(result.file_id)
              : ""));
     const std::string source_display = provider->display_name();
-    QMetaObject::invokeMethod(
-        w_,
-        [this, id, source_type, source_display, result] {
-          auto *tab = w_->right_panel_->downloads_tab();
-          if (!tab)
-            return;
-          using Outcome = engine::Source::DownloadInfoResult::Outcome;
-          switch (result.outcome) {
-          case Outcome::Matched: {
-            tab->apply_query_info(id, source_type, result);
-            save_download_manifest();
-            const std::string label = result.name.empty() ? id : result.name;
-            w_->on_notification(tr("Metadata updated"),
-                                tr("%1 is now identified on %2.")
-                                    .arg(QString::fromStdString(label),
-                                         QString::fromStdString(source_display)));
-            break;
-          }
-          case Outcome::NotFound:
-            w_->on_notification(
-                tr("No match found"),
-                tr("No file on the source matches this download's contents. "
-                   "It may have been renamed or removed."));
-            break;
-          case Outcome::Ambiguous:
-            // The no-guess rule: several files match and none of the
-            // tie-breakers separates them. Writing a guess would put wrong
-            // metadata on the row permanently, so nothing is written.
-            w_->on_notification(
-                tr("Match is ambiguous"),
-                tr("This download matches several files on the source and "
-                   "no single one could be identified. Nothing was changed."));
-            break;
-          case Outcome::Unreachable:
-            w_->on_notification(tr("Source unreachable"),
-                                tr("The request failed. Try again later."));
-            break;
-          case Outcome::Unsupported:
-            // The source cannot answer for what this row carries (e.g. no
-            // game domain is known to ask in). Nothing is written.
-            w_->on_notification(
-                tr("Cannot query info"),
-                tr("This download's source cannot identify it from what the "
-                   "row carries."));
-            break;
-          }
-        },
-        Qt::QueuedConnection);
-  })->start();
+    return [this, generation, origin, id, source_type, source_display, result] {
+      if (generation != w_->instance_generation_ || origin != w_->current_instance_root_)
+        return;
+      auto *tab = w_->right_panel_->downloads_tab();
+      if (!tab)
+        return;
+      using Outcome = engine::Source::DownloadInfoResult::Outcome;
+      switch (result.outcome) {
+      case Outcome::Matched: {
+        tab->apply_query_info(id, source_type, result);
+        save_download_manifest();
+        const std::string label = result.name.empty() ? id : result.name;
+        w_->on_notification(tr("Metadata updated"),
+                            tr("%1 is now identified on %2.")
+                                .arg(QString::fromStdString(label),
+                                     QString::fromStdString(source_display)));
+        break;
+      }
+      case Outcome::NotFound:
+        w_->on_notification(
+            tr("No match found"),
+            tr("No file on the source matches this download's contents. "
+               "It may have been renamed or removed."));
+        break;
+      case Outcome::Ambiguous:
+        // The no-guess rule: several files match and none of the
+        // tie-breakers separates them. Writing a guess would put wrong
+        // metadata on the row permanently, so nothing is written.
+        w_->on_notification(
+            tr("Match is ambiguous"),
+            tr("This download matches several files on the source and "
+               "no single one could be identified. Nothing was changed."));
+        break;
+      case Outcome::Unreachable:
+        w_->on_notification(tr("Source unreachable"),
+                            tr("The request failed. Try again later."));
+        break;
+      case Outcome::Unsupported:
+        // The source cannot answer for what this row carries (e.g. no
+        // game domain is known to ask in). Nothing is written.
+        w_->on_notification(
+            tr("Cannot query info"),
+            tr("This download's source cannot identify it from what the "
+               "row carries."));
+        break;
+      }
+    };
+  });
 }
 
 void DownloadsController::update_install_progress(const std::string &mod_id,
@@ -943,7 +1176,7 @@ void DownloadsController::update_install_progress(const std::string &mod_id,
                                                   const std::string &status) {
   // An interactive prompt (FOMOD wizard, overwrite, ...) is open: updates
   // queued before it appeared must not re-show the popup over it.
-  if (install_prompt_depth_.load() > 0)
+  if (stopping_ || prompt_open_)
     return;
   // A new install resets the popup (title, bar) and (re)arms the deferred
   // show. Subsequent updates for the same install just refresh it.
@@ -951,8 +1184,17 @@ void DownloadsController::update_install_progress(const std::string &mod_id,
     w_->active_install_progress_id_ = mod_id;
     if (!w_->install_progress_dialog_) {
       w_->install_progress_dialog_ = new ui::InstallProgressDialog(w_);
+      connect(w_->install_progress_dialog_, &InstallProgressDialog::cancel_requested,
+              this, [this]() {
+                if (auto *worker = w_->pipeline_worker())
+                  worker->request_install_cancel();
+              });
+      connect(w_->pipeline_worker(), &PipelineWorker::install_cancel_closed, this,
+              [this]() { w_->install_progress_dialog_->set_cancel_enabled(false); });
     }
     w_->install_progress_dialog_->begin(tr("Installing…"));
+    w_->install_progress_dialog_->set_cancel_enabled(
+        w_->pipeline_worker() && w_->pipeline_worker()->can_cancel_install());
     if (!w_->install_progress_show_timer_) {
       w_->install_progress_show_timer_ = new QTimer(w_);
       w_->install_progress_show_timer_->setSingleShot(true);
@@ -977,16 +1219,35 @@ void DownloadsController::update_install_progress(const std::string &mod_id,
   }
 }
 
-void DownloadsController::hide_install_progress() {
-  if (QThread::currentThread() != thread()) {
-    QMetaObject::invokeMethod(
-        this,
-        [this]() {
-          hide_install_progress();
-        },
-        Qt::BlockingQueuedConnection);
-    return;
+bool DownloadsController::cancel_install_prompts() {
+  stopping_ = true;
+  restart_timeout_.stop();
+  restart_ready_ = {};
+  hide_install_progress();
+  if (!prompt_open_)
+    return true;
+
+  // A tray quit can arrive inside exec(). Reject nested dialogs too, then
+  // let run_install_prompt retry close once its worker callback can return.
+  for (auto *dialog : w_->findChildren<QDialog *>(QString(), Qt::FindDirectChildrenOnly)) {
+    if (!dialog->isVisible() || !dialog->isModal())
+      continue;
+    if (qobject_cast<FomodWizardDialog *>(dialog) ||
+        qobject_cast<QueryOverwriteDialog *>(dialog) ||
+        qobject_cast<InstallNameDialog *>(dialog) ||
+        qobject_cast<LayoutDialog *>(dialog) || qobject_cast<QInputDialog *>(dialog)) {
+      for (auto *child : dialog->findChildren<QDialog *>()) {
+        if (child->isVisible())
+          child->reject();
+      }
+      dialog->reject();
+      break;
+    }
   }
+  return false;
+}
+
+void DownloadsController::hide_install_progress() {
   w_->active_install_progress_id_.clear();
   if (w_->install_progress_show_timer_)
     w_->install_progress_show_timer_->stop();
@@ -994,11 +1255,35 @@ void DownloadsController::hide_install_progress() {
     w_->install_progress_dialog_->hide();
 }
 
-void DownloadsController::handle_nxm_download(const engine::Uri::NxmLink &link) {
+QString DownloadsController::nexus_auth_error(const engine::Uri::NxmLink &link,
+                                              bool has_api_key) {
+  // The provider uses the API key alone only when there is no signed key.
+  if (link.key.empty()) {
+    if (!has_api_key) {
+      engine::Logger::instance().warn("[NXM-Download] No download key or API key");
+      return tr("This Nexus link has no download key. Get a new link from the "
+                "mod page or add a Nexus API key under Settings > Sources.");
+    }
+    engine::Logger::instance().debug("[NXM-Download] Using Nexus API key fallback");
+    return {};
+  }
+
+  if (link.expire > 0 && link.expire <= QDateTime::currentSecsSinceEpoch()) {
+    engine::Logger::instance().warn("[NXM-Download] Signed download link expired");
+    return tr("This Nexus download link has expired. Get a new link from the "
+              "mod page.");
+  }
+  return {};
+}
+
+void DownloadsController::handle_nxm_download(const engine::Uri::NxmLink &request) {
+  const auto link = request;
+  if (stopping_ || restart_pending())
+    return;
   engine::Logger::instance().debug("[NXM-Download] handle_nxm_download called");
   if (!link.valid()) {
     engine::Logger::instance().warn(
-        "[NXM-Download] Invalid NXM link received (empty nexus_domain)");
+        "[NXM-Download] Invalid NXM link received");
     return;
   }
 
@@ -1007,26 +1292,17 @@ void DownloadsController::handle_nxm_download(const engine::Uri::NxmLink &link) 
       " mod_id=" + std::to_string(link.mod_id) +
       " file_id=" + std::to_string(link.file_id));
 
-  // A link with no file id is not a file download. The router only requires a
-  // domain, so a malformed link parses "successfully" with mod_id and file_id
-  // both 0 - and would then queue a "Mod #0 - file 0" row that can only ever
-  // fail. Say so instead. (MO2 stops here too, with a dialog.)
-  //
-  // A COLLECTION link also names no file, but it is not malformed: the parser
-  // has already told the two apart (is_collection), and a collection is a list
-  // of mods for one game rather than a download at all. It is routed to the
-  // collection flow once the domain below resolves to a game.
-  if (link.file_id <= 0 && !link.is_collection) {
-    engine::Logger::instance().warn(
-        "[NXM-Download] Rejected a link with no file id for domain '" +
-        link.nexus_domain + "'");
+  if (!link.is_collection && (link.mod_id <= 0 || link.file_id <= 0 ||
+                              link.file_id > std::numeric_limits<int>::max())) {
+    engine::Logger::instance().warn("[NXM-Download] Missing mod or file id");
     QMessageBox::information(w_, tr("NXM Download"),
                              tr("That Nexus link does not point at a single file.\n\n"
                                 "Download each file from the mod page instead."));
     return;
   }
 
-  // Find which game_id owns this nexus_domain via managed games
+  // The parser checks syntax only. Managed domains take precedence, then
+  // loaded plugins can identify a game for the instance chooser.
   std::string matched_game_id;
   if (w_->managed_games_) {
     matched_game_id = w_->managed_games_->game_id_for_domain(link.nexus_domain);
@@ -1068,6 +1344,17 @@ void DownloadsController::handle_nxm_download(const engine::Uri::NxmLink &link) 
     return;
   }
 
+  const auto expired = [&] {
+    if (!link.expire || link.expire > QDateTime::currentSecsSinceEpoch())
+      return false;
+    QMessageBox::information(
+        w_, tr("NXM Download"),
+        tr("This link has expired. Request a new download on Nexus Mods."));
+    return true;
+  };
+  if (expired())
+    return;
+
   // A collection link names a list of mods for the link's game, not a file, so
   // there is no download row to queue and no file id to key one by. It goes to
   // the collection flow, which asks where the mods should go first. This is
@@ -1080,57 +1367,83 @@ void DownloadsController::handle_nxm_download(const engine::Uri::NxmLink &link) 
         (link.collection_revision > 0
              ? "revision " + std::to_string(link.collection_revision)
              : std::string("latest revision")));
+    const auto request = matched_game_id + ":collection:" + link.collection_id +
+                         ":" + std::to_string(link.collection_revision);
+    if (!choosing_instance_.insert(request).second)
+      return;
+    QPointer<DownloadsController> owner(this);
+    const auto clear = qScopeGuard([&] {
+      if (owner)
+        owner->choosing_instance_.erase(request);
+    });
     w_->settings_->handle_collection_link(link, matched_game_id);
     return;
   }
 
-  // Is this game managed by us?
-  bool is_managed =
-      w_->managed_games_ && w_->managed_games_->is_managed(matched_game_id);
-  engine::Logger::instance().debug("[NXM-Download] Game '" + matched_game_id +
-                                   "' managed: " + (is_managed ? "yes" : "no"));
+  if (!w_->managed_games_)
+    return;
 
-  if (!is_managed) {
-    engine::Logger::instance().warn("[NXM-Download] Game not managed: " +
-                                    matched_game_id);
-    QMessageBox::information(
-        w_, tr("NXM Download"),
-        tr("This mod is for %1, but GameModManager is not managing this "
-           "game.\n\n"
-           "Open the game's instance first to register it, then try the link "
-           "again.")
-            .arg(QString::fromStdString(
-                w_->plugin_loader_->display_name_for(matched_game_id))));
+  // A modal chooser runs a nested event loop. Suppress another delivery of
+  // this file while it is open, but let other files queue independently.
+  if (matched_game_id != w_->current_game_id_ ||
+      !w_->managed_games_->is_managed(matched_game_id)) {
+    const auto request = matched_game_id + ":" + std::to_string(link.mod_id) +
+                         ":" + std::to_string(link.file_id);
+    if (!choosing_instance_.insert(request).second)
+      return;
+    QPointer<DownloadsController> owner(this);
+    const auto clear = qScopeGuard([&] {
+      if (owner)
+        owner->choosing_instance_.erase(request);
+    });
+    if (!w_->settings_->choose_download_instance(matched_game_id, link) || !owner ||
+        w_->current_game_id_ != matched_game_id || expired())
+      return;
+  }
+  // set_game_info asks for Nexus registration on startup and live switches.
+  // Declining that prompt must also decline the pending download.
+  if (!w_->managed_games_->is_managed(matched_game_id))
+    return;
+
+  // QtKeychain can pump GUI events. Validate the instance again before
+  // resolving the destination, tab or worker. Signed links need no lookup.
+  const auto generation = w_->settings_->instance_generation();
+  QPointer<DownloadsController> self(this);
+  const bool has_key =
+      link.key.empty() && engine::Source::Nexus::Auth::instance().has_api_key();
+  if (!self || stopping_ || restart_pending() ||
+      generation != w_->settings_->instance_generation() || expired())
+    return;
+  const auto error = nexus_auth_error(link, has_key);
+  if (!error.isEmpty()) {
+    QMessageBox::information(w_, tr("NXM Download"), error);
     return;
   }
 
-  // Game is managed - but is the active instance the right one?
-  if (matched_game_id != w_->current_game_id_) {
-    engine::Logger::instance().warn(
-        "[NXM-Download] Active instance mismatch: expected " + matched_game_id +
-        ", current " + w_->current_game_id_);
-    QMessageBox::information(
-        w_, tr("NXM Download"),
-        tr("This mod is for %1, but the active instance is %2.\n"
-           "Switch to the correct instance first.")
-            .arg(QString::fromStdString(
-                w_->plugin_loader_->display_name_for(matched_game_id)))
-            .arg(QString::fromStdString(w_->current_game_name_)));
+  const auto downloads_dir = w_->downloads_dir_path();
+  if (downloads_dir.empty()) {
+    w_->on_notification(tr("Downloads"), tr("No download folder is configured."));
     return;
   }
-
+  auto *worker = w_->pipeline_worker();
+  if (!worker)
+    return;
   // Route to the active instance - start download via pipeline worker
   engine::Logger::instance().debug(
       "[NXM-Download] Starting download for game: " + w_->current_game_name_ +
       " (mod_id=" + std::to_string(link.mod_id) +
       ", file_id=" + std::to_string(link.file_id) + ")");
 
+  QScopedValueRollback<bool> handling(handling_instance_work_, true);
   // Show in DownloadsTab immediately. The entry key is "<mod_id>-<file_id>"
   // so Main and Optional files of the same mod page stay separate entries.
   const auto mod_id  = std::to_string(link.mod_id);
   const auto file_id = std::to_string(link.file_id);
   const auto key     = mod_id + "-" + file_id;
 
+  // A removed row may still own a transfer until its terminal signal.
+  if (active_downloads_.contains(key))
+    return;
   auto *dt = w_->right_panel_->ensure_downloads_tab();
   // Did this call make the row, or did one already exist?
   //
@@ -1154,63 +1467,55 @@ void DownloadsController::handle_nxm_download(const engine::Uri::NxmLink &link) 
                                      (added_row ? "Added" : "Reused") +
                                      " download entry in DownloadsTab: " + key);
 
-    // A queued download has no archive on disk yet, so Query Info (which
-    // hashes the bytes) cannot answer. Resolve the human-readable file name
-    // from the mod/file ids the NXM link already carries and replace the
-    // placeholder while the row waits. Cached per session in the lookup.
-    const std::string api_key = engine::Source::Nexus::Auth::instance().get_api_key();
-    if (!api_key.empty()) {
-      QThread::create([this, key, domain = link.nexus_domain, mod_id,
-                       file_id = link.file_id, api_key] {
-        const std::string name = engine::Source::Nexus::UpdateCheck::lookup_file_name(
-            domain, mod_id, api_key, file_id);
-        if (name.empty())
-          return;
-        QMetaObject::invokeMethod(
-            w_,
-            [this, key, name] {
-              auto *tab =
-                  w_->right_panel_ ? w_->right_panel_->downloads_tab() : nullptr;
-              if (!tab)
-                return;
-              tab->rename_download(key, name);
-              save_download_manifest();
-            },
-            Qt::QueuedConnection);
-      })->start();
+    if (!added_row) {
+      if (dt->blocks_refetch(key))
+        return;
+      // Legacy row IDs and fallback archive names are both numeric pairs.
+      // Never reuse another domain's partial file in a shared folder.
+      const auto existing = w_->nxm_links_.find(key);
+      bool conflict = existing != w_->nxm_links_.end() &&
+                      existing->second.nexus_domain != link.nexus_domain;
+      if (existing == w_->nxm_links_.end()) {
+        for (const auto &meta : dt->to_metas()) {
+          if (meta.id == key) {
+            conflict = (!meta.nexus_domain.empty() && meta.nexus_domain != link.nexus_domain) ||
+                       (!meta.partial_file.empty() &&
+                        (meta.nexus_domain != link.nexus_domain ||
+                         meta.parent_mod_id != mod_id || meta.file_id != link.file_id));
+            break;
+          }
+        }
+      }
+      if (conflict) {
+        w_->on_notification(tr("NXM Download"),
+                            tr("Another Nexus game uses this file ID in the download "
+                               "folder. Choose a separate folder for this instance."));
+        return;
+      }
     }
+    // FetchStage resolves both names in one authenticated file request
+    // and emits download_meta before transferring the archive.
   } else {
     engine::Logger::instance().warn(
         "[NXM-Download] DownloadsTab not available, cannot add entry");
   }
 
-  // Surface the download: bring the window to front and switch to the
-  // Downloads tab so the user sees the new entry start.
-  if (w_->isMinimized()) {
-    w_->showNormal();
-  }
-  w_->raise();
-  w_->activateWindow();
-  w_->right_panel_->show_downloads_tab();
+  if (!active_downloads_.insert(key).second)
+    return;
+  if (w_->isActiveWindow() && !w_->isMinimized())
+    w_->right_panel_->show_downloads_tab();
 
   // Keep the NXM link so a paused download can be resumed later.
   w_->nxm_links_[key] = link;
+  resume_download_dirs_[key] = downloads_dir;
 
-  // The same link can arrive again - a re-clicked browser button, a second
-  // browser window, a duplicated handler registration. Only then does the row
-  // already exist, and only then is blocks_refetch the right question. See
-  // DownloadsTab::blocks_refetch for what a second transfer costs.
-  if (dt && !added_row && dt->blocks_refetch(key)) {
-    engine::Logger::instance().debug("[NXM-Download] '" + key +
-                                     "' is already queued or on disk; not re-fetching");
-    return;
-  }
   // Re-assert Downloading. On a fresh row that only rebuilds the progress bar
   // add_download just made; on a Failed or Paused one it is the retry path -
   // update_progress ignores a row that is not Downloading, so without this the
   // bar never moves.
   if (dt)
     dt->mark_downloading(key);
+  auto reservation = dt ? dt->download_reservation(key) : nullptr;
 
   // Build paths for the pipeline context
   auto mods_dir = w_->mods_dir_path();
@@ -1219,20 +1524,14 @@ void DownloadsController::handle_nxm_download(const engine::Uri::NxmLink &link) 
 
   // Invoke the pipeline worker asynchronously (download only - install is a
   // separate user-triggered step)
-  if (!w_->pipeline_thread_) {
-    engine::Logger::instance().error(
-        "[NXM-Download] pipeline_thread_ is null! Cannot start download.");
-    return;
-  }
   engine::Logger::instance().debug(
       "[NXM-Download] Invoking download_mod on pipeline worker");
   QMetaObject::invokeMethod(
-      w_->pipeline_thread_->worker(),
-      [this, key, link, mods_dir]() {
+      worker,
+      [worker, key, link, mods_dir, downloads_dir, reservation]() {
         engine::Logger::instance().debug(
             "[NXM-Download] Lambda executing on worker thread, calling download_mod");
-        w_->pipeline_thread_->worker()->download_mod(key, link, w_->current_game_id_,
-                                                     mods_dir.string());
+        worker->download_mod_to(key, link, mods_dir.string(), downloads_dir, reservation);
       },
       Qt::QueuedConnection);
 
@@ -1240,7 +1539,10 @@ void DownloadsController::handle_nxm_download(const engine::Uri::NxmLink &link) 
                                    " file " + file_id);
 }
 
-void DownloadsController::handle_modl_download(const engine::Uri::ModlLink &link) {
+void DownloadsController::handle_modl_download(const engine::Uri::ModlLink &request) {
+  const auto link = request;
+  if (stopping_ || restart_pending())
+    return;
   if (!link.valid()) {
     engine::Logger::instance().warn("Invalid modl link received");
     return;
@@ -1282,6 +1584,49 @@ void DownloadsController::handle_modl_download(const engine::Uri::ModlLink &link
     return;
   }
 
+  const QUrl url(QString::fromStdString(link.direct_url), QUrl::StrictMode);
+  if (!valid_direct_url(url)) {
+    QMessageBox::warning(w_, tr("Modl Download"), tr("Invalid HTTPS download link."));
+    return;
+  }
+
+  const auto game_id       = w_->current_game_id_;
+  const auto instance_root = w_->current_instance_root_;
+  const auto downloads_dir = w_->downloads_dir_path();
+  const auto mods_dir      = w_->mods_dir_path();
+  if (game_id.empty() || downloads_dir.empty() || !w_->pipeline_thread_) {
+    QMessageBox::warning(w_, tr("Modl Download"),
+                         tr("Open a game instance before downloading."));
+    return;
+  }
+
+  // Show only the origin. Signed links can carry secrets in the path or query.
+  QMessageBox confirm(w_);
+  confirm.setWindowTitle(tr("Modl Download"));
+  confirm.setIcon(QMessageBox::Question);
+  confirm.setTextFormat(Qt::PlainText);
+  confirm.setText(tr("Download a file from %1?\n\nGame: %2\nSave to: %3")
+                      .arg(url.toString(QUrl::RemoveUserInfo | QUrl::RemovePath |
+                                        QUrl::RemoveQuery | QUrl::RemoveFragment |
+                                        QUrl::FullyEncoded),
+                           QString::fromStdString(w_->current_game_name_),
+                           QString::fromStdString(downloads_dir.string())));
+  confirm.setStandardButtons(QMessageBox::Yes | QMessageBox::Cancel);
+  confirm.setDefaultButton(QMessageBox::Cancel);
+  const auto generation = w_->settings_->instance_generation();
+  QPointer<DownloadsController> self(this);
+  if (confirm.exec() != QMessageBox::Yes || !self || stopping_ || restart_pending() ||
+      generation != w_->settings_->instance_generation())
+    return;
+
+  // The modal event loop may have changed the active instance or its paths.
+  auto *worker = w_->pipeline_worker();
+  if (!worker || game_id != w_->current_game_id_ ||
+      instance_root != w_->current_instance_root_ ||
+      downloads_dir != w_->downloads_dir_path() || mods_dir != w_->mods_dir_path())
+    return;
+
+  QScopedValueRollback<bool> handling(handling_instance_work_, true);
   // Entry key: hash the direct URL to keep map keys free of '/' (and
   // idempotent across re-clicks of the same modl link). Use a process-
   // stable hash so the manifest key survives a restart - resume would
@@ -1307,6 +1652,9 @@ void DownloadsController::handle_modl_download(const engine::Uri::ModlLink &link
     page_url     = link.direct_url;
   }
 
+  // A removed row may still own a transfer until its terminal signal.
+  if (active_downloads_.contains(key))
+    return;
   auto *dt = w_->right_panel_->ensure_downloads_tab();
   // Same contract as the NXM path: only a row that already existed can be a
   // transfer in flight. add_download() puts a new row in Downloading, which
@@ -1315,47 +1663,46 @@ void DownloadsController::handle_modl_download(const engine::Uri::ModlLink &link
   const bool added_row =
       dt && dt->add_download(key, row_name, source_label, {}, {}, 0, {}, page_url);
 
-  // Surface the download: bring the window to front and switch to the
-  // Downloads tab so the user sees the new entry start.
-  if (w_->isMinimized()) {
-    w_->showNormal();
+  // Same repeat-link guard as the NXM path: an entry that is already fetching
+  // or already on disk must not be fetched a second time. A row this call just
+  // added is neither - it has no worker and no bytes yet.
+  if (dt && !added_row && dt->blocks_refetch(key, link.direct_url)) {
+    engine::Logger::instance().debug("[modl] '" + key +
+                                     "' is already queued or on disk; not re-fetching");
+    return;
   }
-  w_->raise();
-  w_->activateWindow();
-  w_->right_panel_->show_downloads_tab();
+
+  if (!active_downloads_.insert(key).second)
+    return;
+  if (w_->isActiveWindow() && !w_->isMinimized())
+    w_->right_panel_->show_downloads_tab();
 
   // Keep the modl link so a paused download can be resumed later.
   w_->modl_links_[key] = link;
+  resume_download_dirs_[key] = downloads_dir;
   // Persist the direct URL on the row: the in-memory link map does not
   // survive a restart, and this is what makes the row resumable after one.
   if (dt)
     dt->note_direct_url(key, link.direct_url);
 
-  // Same repeat-link guard as the NXM path: an entry that is already fetching
-  // or already on disk must not be fetched a second time. A row this call just
-  // added is neither - it has no worker and no bytes yet.
-  if (dt && !added_row && dt->blocks_refetch(key)) {
-    engine::Logger::instance().debug("[modl] '" + key +
-                                     "' is already queued or on disk; not re-fetching");
-    return;
-  }
   if (dt)
     dt->mark_downloading(key);
-
-  auto mods_dir = w_->mods_dir_path();
+  auto reservation = dt ? dt->download_reservation(key) : nullptr;
 
   QMetaObject::invokeMethod(
-      w_->pipeline_thread_->worker(),
-      [this, key, link, mods_dir]() {
-        w_->pipeline_thread_->worker()->download_modl(key, link, w_->current_game_id_,
-                                                      mods_dir.string());
+      worker,
+      [worker, key, link, mods_dir, downloads_dir, reservation]() {
+        worker->download_modl_to(key, link, mods_dir.string(), downloads_dir, reservation);
       },
       Qt::QueuedConnection);
 
   engine::Logger::instance().debug("modl download queued: " + key);
 }
 
-void DownloadsController::start_loverslab_download(const std::string &url) {
+void DownloadsController::start_loverslab_download(const std::string &request) {
+  const auto url = request;
+  if (stopping_ || restart_pending())
+    return;
   if (!engine::Source::LoversLab::Provider::is_loverslab_url(url)) {
     QMessageBox::warning(
         w_, tr("Download from URL"),
@@ -1365,7 +1712,16 @@ void DownloadsController::start_loverslab_download(const std::string &url) {
     return;
   }
 
-  if (!engine::Source::LoversLab::Auth::instance().has_cookie()) {
+  const auto generation = w_->settings_->instance_generation();
+  QPointer<DownloadsController> self(this);
+  const bool has_cookie = engine::Source::LoversLab::Auth::instance().has_cookie();
+  if (!self || stopping_ || restart_pending() ||
+      generation != w_->settings_->instance_generation())
+    return;
+  auto *worker = w_->pipeline_worker();
+  if (!worker)
+    return;
+  if (!has_cookie) {
     QMessageBox::information(
         w_, tr("Download from URL"),
         tr("No LoversLab session cookie is configured.\n\n"
@@ -1375,12 +1731,18 @@ void DownloadsController::start_loverslab_download(const std::string &url) {
     return;
   }
 
+  QScopedValueRollback<bool> handling(handling_instance_work_, true);
   // Redact the CSRF token in logs - it is a session-bound secret. The shared
   // redactor replaces the csrfKey=-only scrub this line used before and also
   // covers any other sensitive parameter the URL may carry.
   const std::string log_url = engine::network::redaction::redact_url(url);
   engine::Logger::instance().debug("LoversLab download: " + log_url);
 
+  const auto downloads_dir = w_->downloads_dir_path();
+  if (downloads_dir.empty()) {
+    w_->on_notification(tr("Downloads"), tr("No download folder is configured."));
+    return;
+  }
   // Entry key is the file id when the URL carries one, else a stable hash
   // (keeps map keys and archive-name fallbacks free of '/' characters).
   // Use a process-stable hash so a paused LoversLab download can be resumed
@@ -1389,6 +1751,9 @@ void DownloadsController::start_loverslab_download(const std::string &url) {
   const std::string key =
       file_id.empty() ? "ll-" + std::to_string(stable_hash64(url)) : file_id;
 
+  // A removed row may still own a transfer until its terminal signal.
+  if (active_downloads_.contains(key))
+    return;
   auto *dt = w_->right_panel_->ensure_downloads_tab();
   // Same contract as the NXM path: only a row that already existed can be a
   // transfer in flight. add_download() puts a new row in Downloading, which
@@ -1401,14 +1766,19 @@ void DownloadsController::start_loverslab_download(const std::string &url) {
           "LoversLab", {}, {}, 0, {},
           engine::Source::LoversLab::Provider::mod_page_url(url));
 
-  // Surface the download: bring the window to front and switch to the
-  // Downloads tab so the user sees the new entry start.
-  if (w_->isMinimized()) {
-    w_->showNormal();
+  // Same repeat-link guard as the NXM path: an entry that is already fetching
+  // or already on disk must not be fetched a second time. A row this call just
+  // added is neither - it has no worker and no bytes yet.
+  if (dt && !added_row && dt->blocks_refetch(key, url)) {
+    engine::Logger::instance().debug("[LoversLab] '" + key +
+                                     "' is already queued or on disk; not re-fetching");
+    return;
   }
-  w_->raise();
-  w_->activateWindow();
-  w_->right_panel_->show_downloads_tab();
+
+  if (!active_downloads_.insert(key).second)
+    return;
+  if (w_->isActiveWindow() && !w_->isMinimized())
+    w_->right_panel_->show_downloads_tab();
 
   // Keep the URL so a paused download can be resumed later.
   w_->url_downloads_[key] = url;
@@ -1417,25 +1787,17 @@ void DownloadsController::start_loverslab_download(const std::string &url) {
   if (dt)
     dt->note_direct_url(key, url);
 
-  // Same repeat-link guard as the NXM path: an entry that is already fetching
-  // or already on disk must not be fetched a second time. A row this call just
-  // added is neither - it has no worker and no bytes yet.
-  if (dt && !added_row && dt->blocks_refetch(key)) {
-    engine::Logger::instance().debug("[LoversLab] '" + key +
-                                     "' is already queued or on disk; not re-fetching");
-    return;
-  }
   if (dt)
     dt->mark_downloading(key);
+  auto reservation = dt ? dt->download_reservation(key) : nullptr;
 
   // Build paths for the pipeline context
   auto mods_dir = w_->mods_dir_path();
 
   QMetaObject::invokeMethod(
-      w_->pipeline_thread_->worker(),
-      [this, key, url, mods_dir]() {
-        w_->pipeline_thread_->worker()->download_mod_url(key, url, w_->current_game_id_,
-                                                         mods_dir.string());
+      worker,
+      [worker, key, url, mods_dir, downloads_dir, reservation]() {
+        worker->download_mod_url_to(key, url, mods_dir.string(), downloads_dir, reservation);
       },
       Qt::QueuedConnection);
 
@@ -1453,13 +1815,13 @@ void DownloadsController::check_mod_updates_after_install() {
   if (!Settings::instance().check_update_after_mod_install())
     return;
   const std::string game = w_ ? w_->current_game_id() : std::string();
-  if (game.empty())
+  auto *app = QCoreApplication::instance();
+  if (game.empty() || !app || QCoreApplication::closingDown())
     return;
-  engine::Logger::instance().debug(
-      "[Flow] update check: fetching the update index for game='" + game + "'");
-  QThread::create([game] {
-    engine::update::ModUpdateDbClient::instance().fetch_index(game);
-  })->start();
+  static QPointer<PostInstallChecks> checks;
+  if (!checks)
+    checks = new PostInstallChecks(app);
+  checks->start(game);
 }
 
 // Make the update-available symbol agree with the version that was just
@@ -1488,6 +1850,14 @@ void DownloadsController::reconcile_update_symbol(ui::MainWindow *w,
                                                   const std::filesystem::path &mods_dir,
                                                   const std::string &folder_name,
                                                   engine::ModMeta &meta) {
+  reconcile_update_symbol_impl(w, mods_dir, folder_name, meta, true);
+}
+
+void DownloadsController::reconcile_update_symbol_impl(ui::MainWindow *w,
+                                                  const std::filesystem::path &mods_dir,
+                                                  const std::string &folder_name,
+                                                  engine::ModMeta &meta,
+                                                  bool refresh_model) {
   if (!w || folder_name.empty())
     return;
   const std::string installed_version = meta.get("General", "version");
@@ -1513,6 +1883,8 @@ void DownloadsController::reconcile_update_symbol(ui::MainWindow *w,
       "[Flow] update check: cleared the update symbol for '" + folder_name +
       "' - installed version '" + installed_version +
       "' is the newest known, so the sweep's verdict no longer holds");
+  if (!refresh_model)
+    return;
   w->mod_model_->set_update_state(
       QString::fromStdString(folder_name), false, QString::fromStdString(newest),
       QString::fromStdString(
@@ -1526,6 +1898,7 @@ void DownloadsController::record_installed_version(const std::string &folder_nam
   if (game.empty())
     return;
 
+  const auto generation = w_->instance_generation_;
   const std::filesystem::path mods_dir = w_->mods_dir_path();
   auto meta                            = engine::ModMeta::load(mods_dir, folder_name);
   // Before EVERY gate below, including the API key one. The reconcile compares
@@ -1539,7 +1912,15 @@ void DownloadsController::record_installed_version(const std::string &folder_nam
   // exactly what can make the badge stale.
   reconcile_update_symbol(w_, mods_dir, folder_name, meta);
 
+  if (stopping_ || restart_pending())
+    return;
+  const auto settings_generation = w_->settings_->instance_generation();
+  QPointer<DownloadsController> self(this);
   const std::string api_key = engine::Source::Nexus::Auth::instance().get_api_key();
+  if (!self || !metadata_jobs_ || stopping_ || restart_pending() ||
+      generation != w_->instance_generation_ ||
+      settings_generation != w_->settings_->instance_generation())
+    return;
   if (api_key.empty()) {
     engine::Logger::instance().debug("[Flow] installed version: folder='" +
                                      folder_name +
@@ -1574,25 +1955,43 @@ void DownloadsController::record_installed_version(const std::string &folder_nam
 
   // The request is a blocking network call, so it never runs on the GUI thread
   // the install just unblocked; the write and the row refresh hop back onto it.
-  QThread::create([this, game, api_key, mod_id, file_id, folder_name, mods_dir] {
+  start_lookup([this, generation, origin = w_->current_instance_root_, game, api_key,
+                mod_id, file_id, folder_name, mods_dir, file_id_text]() -> ApplyLookup {
     const std::string version =
         engine::Source::Nexus::UpdateCheck::lookup_installed_version(game, mod_id,
                                                                      api_key, file_id);
     if (version.empty())
-      return;
-    QMetaObject::invokeMethod(
-        w_,
-        [this, version, folder_name, mods_dir] {
-          apply_installed_version(w_, mods_dir, folder_name, version);
-        },
-        Qt::QueuedConnection);
-  })->start();
+      return {};
+    return [this, generation, origin, version, folder_name, mods_dir, mod_id,
+            file_id_text] {
+      if (origin != w_->current_instance_root_)
+        return;
+      // A reinstall or manual edit can supersede the lookup even in
+      // the original instance. Never recreate or overwrite that metadata.
+      const auto current = engine::ModMeta::load(mods_dir, folder_name);
+      if (current.get("Nexusmods", "modid") != mod_id ||
+          current.get("Nexusmods", "fileid") != file_id_text ||
+          !current.get("General", "version").empty())
+        return;
+      apply_installed_version_impl(w_, mods_dir, folder_name, version,
+                                   generation == w_->instance_generation_ &&
+                                       mods_dir == w_->mods_dir_path());
+    };
+  });
 }
 
 void DownloadsController::apply_installed_version(ui::MainWindow *w,
                                                   const std::filesystem::path &mods_dir,
                                                   const std::string &folder_name,
                                                   const std::string &version) {
+  apply_installed_version_impl(w, mods_dir, folder_name, version, true);
+}
+
+void DownloadsController::apply_installed_version_impl(ui::MainWindow *w,
+                                                  const std::filesystem::path &mods_dir,
+                                                  const std::string &folder_name,
+                                                  const std::string &version,
+                                                  bool refresh_model) {
   if (!w || folder_name.empty() || version.empty())
     return;
   auto meta = engine::ModMeta::load(mods_dir, folder_name);
@@ -1604,14 +2003,15 @@ void DownloadsController::apply_installed_version(ui::MainWindow *w,
   }
   engine::Logger::instance().debug("Install recorded version " + version + " for " +
                                    folder_name);
-  w->mod_list_->set_mod_version(QString::fromStdString(folder_name),
-                                QString::fromStdString(version));
+  if (refresh_model)
+    w->mod_list_->set_mod_version(QString::fromStdString(folder_name),
+                                  QString::fromStdString(version));
   // The version Nexus just answered with can be the newest one - which is
   // exactly when the badge the last sweep left has to go with it. This is the
   // user's own log line: "Install recorded version 1.0.2", with the row still
   // wearing the orange symbol for 1.0.2. `meta` already carries the version
   // just written, so the reconcile sees the post-install state.
-  reconcile_update_symbol(w, mods_dir, folder_name, meta);
+  reconcile_update_symbol_impl(w, mods_dir, folder_name, meta, refresh_model);
 }
 
 }  // namespace ui

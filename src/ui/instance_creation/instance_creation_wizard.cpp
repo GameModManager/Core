@@ -3,7 +3,13 @@
 #include <QComboBox>
 #include <QCheckBox>
 #include <QDialogButtonBox>
+#include <QDir>
+#include <QFile>
 #include <QFileDialog>
+#include <QFileInfo>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QMap>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
@@ -13,11 +19,15 @@
 #include <QFormLayout>
 #include <QSplitter>
 #include <QStackedWidget>
+#include <QStandardPaths>
 #include <QVBoxLayout>
+
+#include <algorithm>
 
 #include "engine/game/detect/game_detector.h"
 #include "engine/instance/instance_utils.h"
 #include "engine/plugin_host/plugin_loader.h"
+#include "platform/platform.h"
 #include "ui/game_selection/game_card.h"
 #include "ui/game_selection/game_selection_widget.h"
 #include "ui/settings/settings.h"
@@ -26,14 +36,65 @@
 namespace ui {
 
 namespace {
-  std::vector<GameEntry> build_installed(engine::PluginLoader *loader) {
+  QJsonObject read_metadata(const QString &path) {
+    QFile file(path);
+    if (!QFileInfo(path).isFile() || !file.open(QIODevice::ReadOnly))
+      return {};
+    return QJsonDocument::fromJson(file.readAll()).object();
+  }
+
+  // Match catalog identifiers only. Launcher display names are not unique.
+  QMap<QString, QString> epic_installs() {
+    QMap<QString, QString> paths;
+    auto add = [&](const QString &id, const QString &path) {
+      if (!id.isEmpty() && QDir::isAbsolutePath(path) && QFileInfo(path).isDir() &&
+          !paths.contains(id))
+        paths.insert(id, path);
+    };
+    const auto manifests = engine::epic_manifest_dir();
+    if (!manifests.empty()) {
+      QDir dir(QFileInfo(manifests).filePath());
+      for (const auto &name : dir.entryList({"*.item"}, QDir::Files)) {
+        const auto item = read_metadata(dir.filePath(name));
+        if (!item["bIsIncompleteInstall"].toBool() && !item["bIsDLC"].toBool())
+          add(item["CatalogNamespace"].toString(), item["InstallLocation"].toString());
+      }
+    }
+    // Legendary's local inventory, including Heroic's private copy.
+    QStringList configs{QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation),
+                        QDir::homePath() + "/.config"};
+    configs.removeDuplicates();
+    for (const auto &config : configs) {
+      if (!QDir::isAbsolutePath(config))
+        continue;
+      for (const auto &dir : {config + "/legendary",
+                              config + "/heroic/legendaryConfig/legendary"}) {
+        const auto items = read_metadata(dir + "/installed.json");
+        for (const auto &value : items) {
+          const auto item = value.toObject();
+          if (!item["is_dlc"].toBool())
+            add(item["namespace"].toString(), item["install_path"].toString());
+        }
+      }
+    }
+    return paths;
+  }
+
+  std::vector<GameEntry> build_installed(
+      engine::PluginLoader *loader,
+      std::map<std::filesystem::path, std::string> &stores) {
     std::vector<GameEntry> out;
     if (!loader)
       return out;
     std::vector<std::pair<uint32_t, std::pair<std::string, std::string>>> specs;
-    for (const auto &p : loader->game_plugins()) {
-      if (p.steam_appid > 0)
-        specs.push_back({p.steam_appid, {p.game_id, p.game_display_name}});
+    const auto plugins = loader->game_plugins();
+    for (const auto &p : plugins) {
+      auto ids = loader->game_lists(p.game_id).steam_appids;
+      if (ids.empty())
+        ids.push_back(p.steam_appid);
+      for (const auto id : ids)
+        if (id > 0)
+          specs.push_back({id, {p.game_id, p.game_display_name}});
     }
     auto installed = engine::GameDetector::detect_steam_games_multi(specs);
     for (const auto &g : installed) {
@@ -43,7 +104,30 @@ namespace {
       e.steam_appid  = g.steam_appid;
       e.installed    = true;
       e.install_path = g.install_path;
+      stores[g.install_path] = "Steam";
       out.push_back(e);
+    }
+    QMap<QString, QString> epic;
+    if (std::any_of(plugins.begin(), plugins.end(), [](const auto &p) {
+          return !p.epic_namespace.empty();
+        }))
+      epic = epic_installs();
+    for (const auto &p : plugins) {
+      if (std::any_of(out.begin(), out.end(), [&](const auto &entry) {
+            return entry.game_id == p.game_id;
+          }))
+        continue;
+      auto path = engine::gog_install(p.gog_id);
+      const auto store = path.empty() ? "Epic" : "GOG";
+      if (path.empty() && !p.epic_namespace.empty()) {
+        const auto found = epic.constFind(QString::fromStdString(p.epic_namespace));
+        if (found != epic.cend())
+          path = QFileInfo(found.value()).filesystemFilePath();
+      }
+      if (!path.empty()) {
+        stores[path] = store;
+        out.push_back({p.game_id, p.game_display_name, 0, true, path});
+      }
     }
     return out;
   }
@@ -86,12 +170,17 @@ InstanceCreationWizard::InstanceCreationWizard(engine::PluginLoader *loader,
   resize(760, 520);
   setMinimumSize(640, 420);
 
-  installed_entries_ = build_installed(loader_);
+  installed_entries_ = build_installed(loader_, detected_stores_);
   available_entries_ = build_available(loader_, installed_entries_);
 
-  if (preselected)
+  if (preselected) {
     chosen_game_ = *preselected;
-  else if (!installed_entries_.empty())
+    if (!preselected->installed && preselected->install_path.empty()) {
+      for (const auto &entry : installed_entries_)
+        if (entry.game_id == preselected->game_id)
+          chosen_game_ = entry;
+    }
+  } else if (!installed_entries_.empty())
     chosen_game_ = installed_entries_.front();
   else if (!available_entries_.empty())
     chosen_game_ = available_entries_.front();
@@ -207,14 +296,13 @@ void InstanceCreationWizard::on_next() {
                                 : std::string{};
     if (variant_combo_ && options_.game_variant.empty())
       options_.game_variant = variant_combo_->currentText().toStdString();
-    // If "none" selected, clear.
     // Name
     QString name = name_edit_ ? name_edit_->text().trimmed() : QString();
     if (name.isEmpty()) {
       QMessageBox::warning(this, tr("Error"), tr("Instance name is required."));
       return;
     }
-    std::string sanitized = engine::sanitize_directory_name(name.toStdString());
+    std::string sanitized = engine::instance_folder_name(name.toStdString());
     if (sanitized.empty()) {
       QMessageBox::warning(this, tr("Error"), tr("Invalid instance name."));
       return;
@@ -234,7 +322,7 @@ void InstanceCreationWizard::on_next() {
         // validate via plugin loader if available
         if (loader_ && !chosen_game_.game_id.empty()) {
           if (!loader_->validate_game_dir(chosen_game_.game_id,
-                                          std::filesystem::path(gd.toStdString()))) {
+                                          QFileInfo(gd).filesystemFilePath())) {
             QMessageBox::warning(this, tr("Error"), tr("Invalid game directory."));
             return;
           }
@@ -250,19 +338,19 @@ void InstanceCreationWizard::on_next() {
     options_.profile_seed.archive_invalidation =
         archive_invalidation_check_ ? archive_invalidation_check_->isChecked() : true;
     // Paths overrides
-    if (mods_dir_edit_ && !mods_dir_edit_->text().trimmed().isEmpty())
+    if (mods_dir_edit_)
       options_.mods_dir =
           std::filesystem::path(mods_dir_edit_->text().trimmed().toStdString());
-    if (downloads_dir_edit_ && !downloads_dir_edit_->text().trimmed().isEmpty())
+    if (downloads_dir_edit_)
       options_.downloads_dir =
           std::filesystem::path(downloads_dir_edit_->text().trimmed().toStdString());
-    if (cache_dir_edit_ && !cache_dir_edit_->text().trimmed().isEmpty())
+    if (cache_dir_edit_)
       options_.cache_dir =
           std::filesystem::path(cache_dir_edit_->text().trimmed().toStdString());
-    if (profiles_dir_edit_ && !profiles_dir_edit_->text().trimmed().isEmpty())
+    if (profiles_dir_edit_)
       options_.profiles_dir =
           std::filesystem::path(profiles_dir_edit_->text().trimmed().toStdString());
-    if (overwrite_dir_edit_ && !overwrite_dir_edit_->text().trimmed().isEmpty())
+    if (overwrite_dir_edit_)
       options_.overwrite_dir =
           std::filesystem::path(overwrite_dir_edit_->text().trimmed().toStdString());
 
@@ -273,24 +361,21 @@ void InstanceCreationWizard::on_next() {
     dg.steam_appid = chosen_game_.steam_appid;
     if (game_dir_edit_ && !game_dir_edit_->text().trimmed().isEmpty())
       dg.install_path =
-          std::filesystem::path(game_dir_edit_->text().trimmed().toStdString());
+          QFileInfo(game_dir_edit_->text().trimmed()).filesystemFilePath();
     else
       dg.install_path = chosen_game_.install_path;
+
+    if (options_.game_variant.empty() && dg.install_path == chosen_game_.install_path) {
+      const auto store = detected_stores_.find(dg.install_path);
+      if (store != detected_stores_.end())
+        options_.game_variant = store->second;
+    }
 
     std::filesystem::path instances_dir = instance_parent_dir_.empty()
                                               ? engine::default_instances_dir()
                                               : instance_parent_dir_;
-    // validate picked dir exists or creatable
+    // The engine validates all overrides before creating the parent.
     std::error_code ec;
-    if (!std::filesystem::exists(instances_dir, ec)) {
-      // try create
-      std::filesystem::create_directories(instances_dir, ec);
-      if (ec) {
-        QMessageBox::warning(this, tr("Error"),
-                             tr("Instance parent directory cannot be created."));
-        return;
-      }
-    }
     // final root must not already exist
     std::filesystem::path final_root = instances_dir / sanitized;
     if (std::filesystem::exists(final_root / "instance.toml", ec)) {
@@ -406,6 +491,16 @@ void InstanceCreationWizard::on_page_entered(int index) {
                                 QString::fromStdString(v.variant_id));
       }
     }
+    const auto store = detected_stores_.find(chosen_game_.install_path);
+    if (store != detected_stores_.end() && variant_combo_->count() > 0) {
+      const auto id = QString::fromStdString(store->second);
+      int row = variant_combo_->findData(id, Qt::UserRole, Qt::MatchFixedString);
+      if (row < 0) {
+        row = variant_combo_->count();
+        variant_combo_->addItem(id, id);
+      }
+      variant_combo_->setCurrentIndex(row);
+    }
     if (variant_combo_->count() == 0) {
       // skip page
       steps_[index].skipped = true;
@@ -421,7 +516,7 @@ void InstanceCreationWizard::on_page_entered(int index) {
   }
   if (index == PageConfirm && confirm_label_) {
     QString name          = name_edit_ ? name_edit_->text().trimmed() : QString();
-    std::string sanitized = engine::sanitize_directory_name(name.toStdString());
+    std::string sanitized = engine::instance_folder_name(name.toStdString());
     if (sanitized.empty())
       sanitized = "New Instance";
     std::filesystem::path parent = instance_parent_dir_.empty()
@@ -437,7 +532,7 @@ void InstanceCreationWizard::on_page_entered(int index) {
   }
   if (index == PagePaths && instance_location_edit_) {
     QString name          = name_edit_ ? name_edit_->text().trimmed() : QString();
-    std::string sanitized = engine::sanitize_directory_name(name.toStdString());
+    std::string sanitized = engine::instance_folder_name(name.toStdString());
     if (sanitized.empty())
       sanitized = "New Instance";
     std::filesystem::path parent = instance_parent_dir_.empty()
@@ -477,9 +572,9 @@ QString InstanceCreationWizard::name_validation_message() const {
     }
     return tr("Name cannot contain: %1").arg(chars);
   }
-  std::string sanitized = engine::sanitize_directory_name(text.toStdString());
+  std::string sanitized = engine::instance_folder_name(text.toStdString());
   if (sanitized.empty())
-    return tr("Name cannot be empty.");
+    return tr("Invalid instance name.");
   auto existing = engine::scan_instances();
   if (std::find(existing.begin(), existing.end(), sanitized) != existing.end())
     return tr("An instance named \"%1\" already exists.")
@@ -501,7 +596,7 @@ bool InstanceCreationWizard::game_dir_valid() const {
   // For not-installed, require valid
   if (loader_ && !chosen_game_.game_id.empty()) {
     return loader_->validate_game_dir(chosen_game_.game_id,
-                                      std::filesystem::path(text.toStdString()));
+                                      QFileInfo(text).filesystemFilePath());
   }
   return true;
 }
@@ -523,24 +618,19 @@ QWidget *InstanceCreationWizard::build_game_page() {
     item->setIcon(ui::GameSelectionWidget::resolve_icon_public(e));
   }
   layout->addWidget(list, 1);
-  connect(list, &QListWidget::itemClicked, this, [this, list](QListWidgetItem *item) {
-    QString gid = item->data(Qt::UserRole).toString();
-    // find entry
-    for (const auto &e : installed_entries_)
-      if (QString::fromStdString(e.game_id) == gid) {
-        chosen_game_ = e;
-        chosen_ok_   = true;
-        break;
-      }
-    if (!chosen_ok_) {
-      for (const auto &e : available_entries_)
-        if (QString::fromStdString(e.game_id) == gid) {
-          chosen_game_ = e;
-          chosen_ok_   = true;
-          break;
-        }
-    }
-    // rebuild steps for variants
+  connect(list, &QListWidget::itemClicked, this,
+          [this, list, choices = QMap<QString, QString>{}](QListWidgetItem *item) mutable {
+    const auto row = static_cast<std::size_t>(list->row(item));
+    const auto &entry = row < installed_entries_.size()
+                            ? installed_entries_[row]
+                            : available_entries_[row - installed_entries_.size()];
+    if (entry.game_id == chosen_game_.game_id)
+      return;
+    choices.insert(QString::fromStdString(chosen_game_.game_id), game_dir_edit_->text());
+    chosen_game_ = entry;
+    variant_combo_->clear();
+    game_dir_edit_->setText(choices.value(item->data(Qt::UserRole).toString(),
+                                          QFileInfo(entry.install_path).filePath()));
     build_steps();
   });
   return page;
@@ -618,7 +708,7 @@ QWidget *InstanceCreationWizard::build_paths_page() {
       if (!instance_location_edit_)
         return;
       QString name          = name_edit_->text().trimmed();
-      std::string sanitized = engine::sanitize_directory_name(name.toStdString());
+      std::string sanitized = engine::instance_folder_name(name.toStdString());
       if (sanitized.empty())
         sanitized = "New Instance";
       std::filesystem::path parent = instance_parent_dir_.empty()
@@ -632,8 +722,8 @@ QWidget *InstanceCreationWizard::build_paths_page() {
   layout->addWidget(new QLabel(tr("Game directory:"), page));
   auto *gd_row   = new QHBoxLayout();
   game_dir_edit_ = new QLineEdit(page);
-  if (chosen_game_.installed)
-    game_dir_edit_->setText(QString::fromStdString(chosen_game_.install_path.string()));
+  if (!chosen_game_.install_path.empty())
+    game_dir_edit_->setText(QFileInfo(chosen_game_.install_path).filePath());
   gd_row->addWidget(game_dir_edit_, 1);
   auto *browse = new QPushButton(tr("Browse..."), page);
   gd_row->addWidget(browse);
@@ -674,7 +764,7 @@ QWidget *InstanceCreationWizard::build_paths_page() {
       }
       // update preview
       QString name          = name_edit_ ? name_edit_->text().trimmed() : QString();
-      std::string sanitized = engine::sanitize_directory_name(name.toStdString());
+      std::string sanitized = engine::instance_folder_name(name.toStdString());
       if (sanitized.empty())
         sanitized = "New Instance";
       std::filesystem::path parent = instance_parent_dir_.empty()

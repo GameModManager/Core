@@ -2,14 +2,18 @@
 
 #include "engine/instance/toml_utils.h"
 #include "engine/log/logger.h"
+#include "engine/profile/safe_write_file.h"
 #include "engine/util/fs_utils.h"
 #include "engine/deploy/core.h"
+#include "engine/deploy/deploy_ledger.h"
 #include "engine/deploy/deploy_utils.h"
 #include "engine/deploy/direct.h"
 #include "engine/deploy/launch/launcher.h"
 #include "engine/game/registry/game_features/game_feature_registry.h"
 #include "engine/game/registry/game_knowledge.h"
 #include "engine/game/saves/local_saves.h"
+#include "engine/game/esp/plugin_database.h"
+#include "engine/profile/profile.h"
 #include "platform/platform.h"
 
 #include <algorithm>
@@ -17,6 +21,9 @@
 #include <cstdlib>
 #include <cwctype>
 #include <fstream>
+#include <mutex>
+#include <random>
+#include <stdexcept>
 #include <unordered_set>
 #include <utility>
 
@@ -26,12 +33,26 @@ namespace engine {
 
 namespace {
   fs::path instances_dir_override_;
+  constexpr size_t kMaxFolderBytes = 255;
+
+  std::string numbered_folder(const std::string &base, size_t number) {
+    const auto suffix = " " + std::to_string(number);
+    auto end = kMaxFolderBytes - suffix.size();
+    while (end && end < base.size() &&
+           (static_cast<unsigned char>(base[end]) & 0xc0) == 0x80)
+      --end;
+    return base.substr(0, end) + suffix;
+  }
 }  // namespace
+
+std::string instance_folder_name(const std::string &display_name) {
+  return Instance::to_instance_name(sanitize_directory_name(display_name));
+}
 
 fs::path default_instances_dir() {
   if (!instances_dir_override_.empty())
     return instances_dir_override_;
-  return safe_home_dir() / ".local/share/GameModManager/instances";
+  return application_data_dir() / "instances";
 }
 
 void set_instances_dir_override(const fs::path &dir) {
@@ -39,7 +60,7 @@ void set_instances_dir_override(const fs::path &dir) {
 }
 
 fs::path last_instance_file_path() {
-  return safe_home_dir() / ".local/share/GameModManager/last_instance";
+  return application_data_dir() / "last_instance";
 }
 
 std::string read_last_instance() {
@@ -51,9 +72,14 @@ std::string read_last_instance() {
 }
 
 void write_last_instance(const std::string &name) {
-  std::ofstream f(last_instance_file_path());
-  if (f)
-    f << name << "\n";
+  const auto file = last_instance_file_path();
+  std::error_code ec;
+  const auto status = fs::symlink_status(file, ec);
+  if ((status.type() != fs::file_type::not_found &&
+       (ec || !fs::is_regular_file(status))) ||
+      name.find_first_of("\r\n\0", 0, 3) != std::string::npos ||
+      !profile::safe_write_file(file, name + "\n"))
+    Logger::instance().warn("Failed to save last instance");
 }
 
 std::vector<std::string> scan_instances() {
@@ -61,99 +87,137 @@ std::vector<std::string> scan_instances() {
   std::unordered_set<std::string> seen;
   std::error_code ec;
   for (const auto &root : instance_roots()) {
-    if (!fs::is_directory(root, ec))
-      continue;
-    for (const auto &entry : fs::directory_iterator(root, ec)) {
-      if (!entry.is_directory())
+    for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+      if (!it->is_directory(ec) ||
+          !fs::is_regular_file(it->path() / "instance.toml", ec))
         continue;
-      auto toml = entry.path() / "instance.toml";
-      if (fs::exists(toml)) {
-        const std::string name = entry.path().filename().string();
-        if (seen.insert(name).second)
-          result.push_back(name);
-      }
+      const std::string name = it->path().filename().string();
+      if (seen.insert(name).second)
+        result.push_back(name);
     }
   }
   return result;
 }
 
+namespace {
+  std::string trimmed_text(const std::string &text) {
+    auto notspace = [](unsigned char c) { return !std::isspace(c); };
+    auto first = std::find_if(text.begin(), text.end(), notspace);
+    auto last  = std::find_if(text.rbegin(), text.rend(), notspace).base();
+    return first < last ? std::string(first, last) : std::string{};
+  }
+
+  fs::path root_key(const fs::path &path) {
+    std::error_code ec;
+    auto key = fs::weakly_canonical(path, ec);
+    return ec ? path : key;
+  }
+
+  fs::path roots_file() {
+    return default_instances_dir().parent_path() / "instance_roots.txt";
+  }
+
+  // Keep the original lines for updates, including temporarily offline roots.
+  // Never publish a partial read as the new registry.
+  bool load_roots(std::vector<fs::path> &roots, std::string *original = nullptr) {
+    std::unordered_set<fs::path> seen;
+    auto add = [&](const fs::path &path) {
+      if (!path.empty() && seen.insert(root_key(path)).second)
+        roots.push_back(path);
+    };
+    add(default_instances_dir());
+
+    const auto file = roots_file();
+    std::error_code ec;
+    const auto status = fs::symlink_status(file, ec);
+    if (status.type() == fs::file_type::not_found)
+      return true;
+    if (ec || (original && fs::is_symlink(status)) || !fs::is_regular_file(file, ec))
+      return false;
+    const auto size = fs::file_size(file, ec);
+    if (ec)
+      return false;
+    std::ifstream in(file, std::ios::binary);
+    std::string line;
+    while (std::getline(in, line)) {
+      if (original) {
+        original->append(line);
+        if (!in.eof())
+          original->push_back('\n');
+      }
+      if (line.find('\0') == std::string::npos)
+        add(trimmed_text(line));
+    }
+    return in.eof() && !in.bad() && (!original || original->size() == size);
+  }
+}  // namespace
+
 std::vector<fs::path> instance_roots() {
   std::vector<fs::path> roots;
-  std::unordered_set<std::string> seen;
-  auto add = [&](const fs::path &p) {
-    if (p.empty())
-      return;
-    std::error_code ec;
-    const std::string key = fs::weakly_canonical(p, ec).string();
-    const std::string k   = ec ? p.string() : key;
-    if (seen.insert(k).second)
-      roots.push_back(p);
-  };
-  add(default_instances_dir());
-
-  // Persisted extra roots.
-  const fs::path file = default_instances_dir().parent_path() / "instance_roots.txt";
-  std::ifstream in(file);
-  std::string line;
-  while (std::getline(in, line)) {
-    // trim
-    auto notspace = [](unsigned char c) {
-      return !std::isspace(c);
-    };
-    line.erase(line.begin(), std::find_if(line.begin(), line.end(), notspace));
-    line.erase(std::find_if(line.rbegin(), line.rend(), notspace).base(), line.end());
-    if (!line.empty())
-      add(fs::path(line));
-  }
+  load_roots(roots);
   return roots;
 }
 
 void register_instance_root(const fs::path &root) {
-  if (root.empty())
+  const auto line = root.string();
+  if (line.empty() || line.find_first_of("\r\n\0", 0, 3) != std::string::npos ||
+      trimmed_text(line) != line)
     return;
-  if (root == default_instances_dir())
+  const auto key = root_key(root);
+  if (key == root_key(default_instances_dir()))
     return;
-  // check existing
-  for (const auto &r : instance_roots())
-    if (r == root)
+
+  static std::mutex registry_mutex;
+  std::lock_guard lock(registry_mutex);
+  std::vector<fs::path> roots;
+  std::string contents;
+  if (!load_roots(roots, &contents)) {
+    Logger::instance().warn("Cannot safely update instance roots");
+    return;
+  }
+  for (const auto &existing : roots)
+    if (root_key(existing) == key)
       return;
-  const fs::path dir = default_instances_dir().parent_path();
-  std::error_code ec;
-  fs::create_directories(dir, ec);
-  const fs::path file = dir / "instance_roots.txt";
-  std::ofstream out(file, std::ios::app);
-  if (out)
-    out << root.string() << "\n";
+  if (!contents.empty() && contents.back() != '\n')
+    contents.push_back('\n');
+  if (!profile::safe_write_file(roots_file(), contents + line + "\n"))
+    Logger::instance().warn("Failed to register instance root");
 }
 
 bool is_allowed_instance_root(const fs::path &root) {
   if (root.empty())
     return false;
-  for (const auto &r : instance_roots())
-    if (r == root || root == r / root.filename())  // instance root's parent
+  std::error_code ec;
+  const auto key = fs::weakly_canonical(root, ec);
+  if (ec)
+    return false;
+  for (const auto &registered : instance_roots()) {
+    const auto allowed = fs::weakly_canonical(registered, ec);
+    if (!ec && (key == allowed || key.parent_path() == allowed))
       return true;
-  // root is an instance root (parent/name); check its parent
-  for (const auto &r : instance_roots())
-    if (root.parent_path() == r)
-      return true;
+  }
   return false;
 }
 
 fs::path resolve_instance_path(const std::string &name_or_path) {
-  if (name_or_path.empty())
+  if (name_or_path.empty() || name_or_path.find('\0') != std::string::npos)
     return {};
 
+  std::error_code ec;
   fs::path p(name_or_path);
   if (p.is_absolute()) {
-    if (fs::exists(p / "instance.toml"))
+    if (fs::is_regular_file(p / "instance.toml", ec))
       return p;
     return {};
   }
 
+  // Relative lookups are folder names, never paths through another root.
+  if (p.has_parent_path() || p.has_root_name() || p == "." || p == "..")
+    return {};
   // Search all instance roots.
   for (const auto &root : instance_roots()) {
     auto resolved = root / name_or_path;
-    if (fs::exists(resolved / "instance.toml"))
+    if (fs::is_regular_file(resolved / "instance.toml", ec))
       return resolved;
   }
   return {};
@@ -166,12 +230,14 @@ std::string unique_instance_name(const std::string &display_name,
     base = "New Instance";
   const auto taken = [&](const std::string &name) {
     std::error_code ec;
-    return fs::exists(instances_root / name, ec);
+    // Stop suggesting suffixes on lookup errors. Creation separately
+    // requires a confirmed missing entry.
+    return fs::exists(fs::symlink_status(instances_root / name, ec));
   };
   if (!taken(base))
     return base;
-  for (int i = 2;; ++i) {
-    const std::string candidate = base + " " + std::to_string(i);
+  for (size_t i = 2;; ++i) {
+    const auto candidate = numbered_folder(base, i);
     if (!taken(candidate))
       return candidate;
   }
@@ -213,7 +279,8 @@ bool delete_instance(const std::string &name, bool permanent) {
   if (!is_allowed_instance_root(root))
     return false;
   std::error_code ec;
-  if (!fs::is_regular_file(root / "instance.toml", ec))
+  if (!fs::is_directory(fs::symlink_status(root, ec)) ||
+      !fs::is_regular_file(root / "instance.toml", ec))
     return false;
   return remove_path(root, permanent);
 }
@@ -259,15 +326,7 @@ bool rename_instance_display_name(const std::string &name,
                                   const std::string &new_display_name) {
   if (!is_bare_instance_name(name))
     return false;
-  std::string trimmed = new_display_name;
-  // trim
-  auto notspace = [](unsigned char c) {
-    return !std::isspace(c);
-  };
-  trimmed.erase(trimmed.begin(),
-                std::find_if(trimmed.begin(), trimmed.end(), notspace));
-  trimmed.erase(std::find_if(trimmed.rbegin(), trimmed.rend(), notspace).base(),
-                trimmed.end());
+  const auto trimmed = trimmed_text(new_display_name);
   if (trimmed.empty())
     return false;
   const fs::path root = resolve_instance_path(name);
@@ -285,193 +344,256 @@ bool rename_instance_display_name(const std::string &name,
 
 Instance clone_instance(const std::string &source_name,
                         const std::string &new_display_name) {
-  if (!is_bare_instance_name(source_name))
-    return Instance::portable({});
-  std::string trimmed = new_display_name;
-  auto notspace       = [](unsigned char c) {
-    return !std::isspace(c);
+  return clone_instance(source_name, new_display_name, {}, nullptr);
+}
+
+Instance clone_instance(const std::string &source_name,
+                        const std::string &new_display_name,
+                        const std::function<bool()> &cancelled, std::string *error) {
+  if (error)
+    error->clear();
+  fs::path destination, scratch;
+  std::vector<std::pair<fs::path, fs::perms>> directories;
+  struct Cancelled {};
+  const auto check_cancelled = [&] {
+    if (cancelled && cancelled())
+      throw Cancelled{};
   };
-  trimmed.erase(trimmed.begin(),
-                std::find_if(trimmed.begin(), trimmed.end(), notspace));
-  trimmed.erase(std::find_if(trimmed.rbegin(), trimmed.rend(), notspace).base(),
-                trimmed.end());
-  if (trimmed.empty())
-    return Instance::portable({});
-  const std::string folder = sanitize_directory_name(trimmed);
-  if (folder.empty())
-    return Instance::portable({});
-  const fs::path src_root = resolve_instance_path(source_name);
-  if (src_root.empty())
-    return Instance::portable({});
-  const fs::path instances_root = src_root.parent_path();
-  const fs::path dst_root       = instances_root / folder;
+  try {
+    if (!is_bare_instance_name(source_name))
+      throw std::runtime_error("Invalid source instance.");
+    const auto trimmed = trimmed_text(new_display_name);
+    const auto folder = instance_folder_name(trimmed);
+    if (!is_bare_instance_name(folder) || trimmed.find('\0') != std::string::npos)
+      throw std::runtime_error("Invalid destination name.");
+    const auto source = resolve_instance_path(source_name);
+    if (source.empty())
+      throw std::runtime_error("Cannot resolve source instance.");
+    const auto root_status = fs::symlink_status(source);
+    if (!fs::is_directory(root_status))
+      throw std::runtime_error("Expected a regular instance directory.");
+    const auto metadata_status = fs::symlink_status(source / "instance.toml");
+    if (!fs::is_regular_file(metadata_status))
+      throw std::runtime_error("Expected a regular instance directory and instance.toml.");
+    destination = source.parent_path() / folder;
+    auto table = parse_instance_toml(source / "instance.toml");
+    if (!table)
+      throw std::runtime_error("Cannot read source instance.toml.");
+    table->insert_or_assign("name", trimmed);
+    for (auto key : {"mods_dir", "downloads_dir", "cache_dir", "profiles_dir",
+                     "overwrite_dir", "plugins_txt_path"})
+      table->erase(key);
+
+    // Nest the payload one level below discovery. An interrupted copy
+    // leaves the requested name free until publication.
+    if (!resolve_instance_path(folder).empty() ||
+        fs::exists(fs::symlink_status(destination)))
+      throw std::runtime_error("Destination already exists.");
+    const auto wrapper =
+        source.parent_path() / (".clone-" + std::to_string(std::random_device{}()));
+    if (!create_private_directory(wrapper))
+      throw std::runtime_error("Cannot reserve clone staging directory.");
+    scratch = wrapper;
+    const auto stage = scratch / "payload";
+    if (!fs::create_directory(stage))
+      throw std::runtime_error("Cannot create clone payload.");
+    directories.emplace_back(stage, root_status.permissions());
+    auto inst = Instance::from_root(stage);
+    if (!profile::safe_write_file(stage / "instance.toml",
+                                  serialize_instance_toml(*table)))
+      throw std::runtime_error("Cannot write cloned instance.toml.");
+    invalidate_instance_toml_cache(stage / "instance.toml");
+    if (!inst.read_toml())
+      throw std::runtime_error("Cannot read cloned instance.toml.");
+    invalidate_instance_toml_cache(stage / "instance.toml");
+    // Create defaults before copying links so directory creation can never
+    // follow a link back into the original instance or an external folder.
+    if (!inst.create_directories())
+      throw std::runtime_error("Cannot create default instance directories.");
+
+    // Copy access bits without granting setuid/setgid on newly owned files.
+    constexpr auto access = fs::perms::owner_all | fs::perms::group_all |
+                            fs::perms::others_all;
+    fs::permissions(stage / "instance.toml", metadata_status.permissions() & access);
+    std::error_code ec;
+    auto available = fs::space(stage, ec).available;
+    for (const auto &entry : fs::recursive_directory_iterator(source)) {
+      check_cancelled();
+      const auto relative = entry.path().lexically_relative(source);
+      if (relative == "instance.toml")
+        continue;
+      const auto target = stage / relative;
+      const auto status = entry.symlink_status();
+      if (fs::is_symlink(status)) {
+        fs::copy_symlink(entry.path(), target);
+      } else if (fs::is_directory(status)) {
+        fs::create_directory(target);
+        directories.emplace_back(target, status.permissions());
+      } else if (fs::is_regular_file(status)) {
+        const auto size = entry.file_size();
+        if (!ec && size > available)
+          throw std::runtime_error("Insufficient space to duplicate instance.");
+        if (!ec)
+          available -= size;
+        fs::copy_file(entry.path(), target);
+        fs::permissions(target, status.permissions() & access);
+      } else {
+        throw std::runtime_error("Unsupported file in instance: " + relative.string());
+      }
+    }
+    // Apply read-only modes after populating the tree, children first.
+    for (auto it = directories.rbegin(); it != directories.rend(); ++it) {
+      check_cancelled();
+      fs::permissions(it->first, it->second & (access | fs::perms::sticky_bit));
+    }
+    check_cancelled();
+
+    // Publish the complete tree in one operation. A concurrent clone or
+    // existing directory must never be replaced, even if it is empty.
+    inst.info().root = destination;
+    invalidate_instance_toml_cache(destination / "instance.toml");
+    if (auto failure = rename_no_replace(stage, destination))
+      throw std::system_error(failure, "Cannot publish the duplicate instance");
+    fs::remove(scratch, ec);
+    if (ec)
+      Logger::instance().warn("Cannot remove clone staging directory: " +
+                              scratch.string());
+    return inst;
+  } catch (const Cancelled &) {
+    // Roll back silently unless cleanup itself fails.
+  } catch (const std::exception &ex) {
+    if (error)
+      *error = ex.what();
+  }
+
   std::error_code ec;
-  if (!fs::is_regular_file(src_root / "instance.toml", ec))
-    return Instance::portable({});
-  if (fs::exists(dst_root, ec))
-    return Instance::portable({});
-  // copy recursively
-  fs::copy(src_root, dst_root,
-           fs::copy_options::recursive | fs::copy_options::copy_symlinks, ec);
-  if (ec)
-    return Instance::portable({});
-  // rewrite display name + clear external overrides
-  Instance inst = Instance::from_root(dst_root);
-  if (!inst.read_toml())
-    return Instance::portable({});
-  inst.info().display_name = trimmed;
-  inst.set_path_override(InstanceKind::Mods, {});
-  inst.set_path_override(InstanceKind::Downloads, {});
-  inst.set_path_override(InstanceKind::Cache, {});
-  inst.set_path_override(InstanceKind::Profiles, {});
-  inst.set_path_override(InstanceKind::Overwrite, {});
-  // Clear stored override keys (write_toml erases empty fields).
-  // Ensure fields empty:
-  inst.info().mods_dir.clear();
-  inst.info().downloads_dir.clear();
-  inst.info().cache_dir.clear();
-  inst.info().profiles_dir.clear();
-  inst.info().overwrite_dir.clear();
-  if (!inst.create_directories())
-    return Instance::portable({});
-  if (!inst.write_toml())
-    return Instance::portable({});
-  return inst;
+  const auto report_cleanup = [&](const fs::path &path) {
+    if (ec && error)
+      *error += " Could not clean up " + path.string() + ": " + ec.message();
+  };
+  if (!scratch.empty() && fs::is_directory(fs::symlink_status(scratch, ec))) {
+    // A failed publication may leave read-only parents. Restore access only
+    // inside our private payload, in traversal order, without following links.
+    for (const auto &[path, mode] : directories) {
+      if ((mode & fs::perms::owner_all) != fs::perms::owner_all &&
+          fs::is_directory(fs::symlink_status(path, ec)))
+        fs::permissions(path, fs::perms::owner_all,
+                        fs::perm_options::add | fs::perm_options::nofollow, ec);
+    }
+    fs::remove_all(scratch, ec);
+    report_cleanup(scratch);
+  }
+  return Instance::portable({});
 }
 
 Instance create_instance_for_game(const DetectedGame &game,
                                   const fs::path &instances_root,
                                   const std::string &display_name) {
-  // Workspace-4fu: user-chosen names are sanitized with spaces preserved;
-  // empty or dot-only custom names are refused.
-  // Workspace-l6w: explicit names are refused when an instance.toml already
-  // exists at the target path (no auto-disambiguation for user-chosen names).
-  const std::string sanitized = sanitize_directory_name(display_name);
-  if (sanitized.empty()) {
-    Logger::instance().error("create_instance_for_game: empty instance name for game=" +
-                             game.game_id);
-    return Instance::portable({});
-  }
-  // Refuse if an instance already exists at this exact path.
-  if (fs::exists(instances_root / sanitized / "instance.toml")) {
-    Logger::instance().warn("create_instance_for_game: instance already exists: " +
-                            sanitized);
-    return Instance::portable({});
-  }
-  Instance inst = Instance::installed(sanitized, instances_root);
-
-  inst.info().game_id      = game.game_id;
-  inst.info().display_name = display_name;
-  inst.info().game_dir     = game.install_path;
-  inst.info().steam_appid  = game.steam_appid;
-
-  if (!inst.create_directories()) {
-    Logger::instance().error("Failed to create instance directories for " + sanitized);
-    return Instance::portable({});
-  }
-  if (!inst.write_toml()) {
-    Logger::instance().error("Failed to write instance.toml for " + sanitized);
-    return Instance::portable({});
-  }
-
-  register_instance_root(instances_root);
-  Logger::instance().debug("Instance created: " + sanitized + " (game=" + game.game_id +
-                           ") at " + inst.info().root.string());
-  return inst;
+  return create_instance_for_game(game, instances_root, display_name, {});
 }
+
+namespace {
+  Instance create_reserved_instance(const DetectedGame &game,
+                                    const fs::path &instances_root,
+                                    const std::string &display_name,
+                                    const InstanceCreationOptions &options,
+                                    bool auto_number) {
+    fs::path effective_root = instances_root;
+    if (!options.instance_root.empty())
+      effective_root = options.instance_root;
+    else if (!options.parent_dir.empty())
+      effective_root = options.parent_dir;
+
+    const auto trimmed = trimmed_text(display_name);
+    const auto base    = instance_folder_name(trimmed);
+    if (effective_root.empty() || base.empty() || base.size() > kMaxFolderBytes ||
+        trimmed.find('\0') != std::string::npos)
+      return Instance::portable({});
+
+    std::string sanitized = base;
+    Instance inst = Instance::installed(sanitized, effective_root);
+
+    inst.info().game_id      = game.game_id;
+    inst.info().display_name = trimmed;
+    inst.info().game_dir     = game.install_path;
+    inst.info().steam_appid  = game.steam_appid;
+    inst.info().game_variant = options.game_variant;
+    inst.info().steam_appid  = instance_steam_appid(inst.info(), nullptr);
+
+    // Per-folder overrides (empty = default).
+    if (!options.mods_dir.empty())
+      inst.set_path_override(InstanceKind::Mods, options.mods_dir);
+    if (!options.downloads_dir.empty())
+      inst.set_path_override(InstanceKind::Downloads, options.downloads_dir);
+    if (!options.cache_dir.empty())
+      inst.set_path_override(InstanceKind::Cache, options.cache_dir);
+    if (!options.profiles_dir.empty())
+      inst.set_path_override(InstanceKind::Profiles, options.profiles_dir);
+    if (!options.overwrite_dir.empty())
+      inst.set_path_override(InstanceKind::Overwrite, options.overwrite_dir);
+
+    // Validate overrides before reserving any part of the destination.
+    if (!inst.resolved_paths() || (!auto_number && !resolve_instance_path(base).empty()))
+      return Instance::portable({});
+
+    std::error_code ec;
+    fs::create_directories(effective_root, ec);
+    if (ec)
+      return Instance::portable({});
+
+    // Only the creator of the leaf may initialize it. Never reuse or clean up
+    // an existing directory, even when it has no instance.toml yet.
+    for (size_t suffix = 2; !fs::create_directory(effective_root / sanitized, ec);
+         ++suffix) {
+      if (!auto_number || (ec && ec != std::errc::file_exists))
+        return Instance::portable({});
+      sanitized = numbered_folder(base, suffix);
+      inst.info().root = effective_root / sanitized;
+    }
+
+    if (!inst.create_directories()) {
+      Logger::instance().error("Failed to create instance directories for " + sanitized);
+      return Instance::portable({});
+    }
+    if (!inst.write_toml()) {
+      Logger::instance().error("Failed to write instance.toml for " + sanitized);
+      return Instance::portable({});
+    }
+
+    register_instance_root(effective_root);
+    Logger::instance().debug("Instance created: " + sanitized + " (game=" + game.game_id +
+                             ") at " + inst.info().root.string());
+    return inst;
+  }
+}  // namespace
 
 Instance create_instance_for_game(const DetectedGame &game,
                                   const fs::path &instances_root,
                                   const std::string &display_name,
                                   const InstanceCreationOptions &options) {
-  fs::path effective_root = instances_root;
-  if (!options.instance_root.empty())
-    effective_root = options.instance_root;
-  else if (!options.parent_dir.empty())
-    effective_root = options.parent_dir;
-
-  const std::string sanitized = sanitize_directory_name(display_name);
-  if (sanitized.empty()) {
-    Logger::instance().error("create_instance_for_game: empty instance name for game=" +
-                             game.game_id);
-    return Instance::portable({});
-  }
-  if (fs::exists(effective_root / sanitized / "instance.toml")) {
-    Logger::instance().warn("create_instance_for_game: instance already exists: " +
-                            sanitized);
-    return Instance::portable({});
-  }
-  Instance inst = Instance::installed(sanitized, effective_root);
-
-  inst.info().game_id      = game.game_id;
-  inst.info().display_name = display_name;
-  inst.info().game_dir     = game.install_path;
-  inst.info().steam_appid  = game.steam_appid;
-  inst.info().game_variant = options.game_variant;
-
-  // Per-folder overrides (empty = default).
-  if (!options.mods_dir.empty())
-    inst.set_path_override(InstanceKind::Mods, options.mods_dir);
-  if (!options.downloads_dir.empty())
-    inst.set_path_override(InstanceKind::Downloads, options.downloads_dir);
-  if (!options.cache_dir.empty())
-    inst.set_path_override(InstanceKind::Cache, options.cache_dir);
-  if (!options.profiles_dir.empty())
-    inst.set_path_override(InstanceKind::Profiles, options.profiles_dir);
-  if (!options.overwrite_dir.empty())
-    inst.set_path_override(InstanceKind::Overwrite, options.overwrite_dir);
-
-  if (!inst.create_directories()) {
-    Logger::instance().error("Failed to create instance directories for " + sanitized);
-    return Instance::portable({});
-  }
-  if (!inst.write_toml()) {
-    Logger::instance().error("Failed to write instance.toml for " + sanitized);
-    return Instance::portable({});
-  }
-
-  register_instance_root(effective_root);
-  Logger::instance().debug("Instance created: " + sanitized + " (game=" + game.game_id +
-                           ") at " + inst.info().root.string());
-  return inst;
+  return create_reserved_instance(game, instances_root, display_name, options, false);
 }
 
 Instance create_instance_for_game(const DetectedGame &game,
                                   const fs::path &instances_root) {
-  // Legacy path: derive the folder name from the game name, keeping
-  // to_instance_name's space->underscore folding. Auto-disambiguates with
-  // " 2", " 3", etc. when the name is taken (unlike the explicit-name
-  // overload which refuses duplicates).
-  const std::string display_name =
+  const auto name =
       Instance::to_instance_name(game.name.empty() ? game.game_id : game.name);
-  const std::string sanitized = sanitize_directory_name(display_name);
-  if (sanitized.empty()) {
-    Logger::instance().error("create_instance_for_game: empty instance name for game=" +
-                             game.game_id);
-    return Instance::portable({});
-  }
-  const std::string inst_name = unique_instance_name(sanitized, instances_root);
-  Instance inst               = Instance::installed(inst_name, instances_root);
-
-  inst.info().game_id      = game.game_id;
-  inst.info().display_name = display_name;
-  inst.info().game_dir     = game.install_path;
-  inst.info().steam_appid  = game.steam_appid;
-
-  if (!inst.create_directories()) {
-    Logger::instance().error("Failed to create instance directories for " + inst_name);
-    return Instance::portable({});
-  }
-  if (!inst.write_toml()) {
-    Logger::instance().error("Failed to write instance.toml for " + inst_name);
-    return Instance::portable({});
-  }
-
-  register_instance_root(instances_root);
-  Logger::instance().debug("Instance created: " + inst_name + " (game=" + game.game_id +
-                           ") at " + inst.info().root.string());
-  return inst;
+  return create_reserved_instance(game, instances_root, name, {}, true);
 }
+
+namespace {
+  // A missing file permits defaults. A dangling link, inaccessible path or
+  // damaged file must never silently select different deploy directories.
+  std::string instance_read_error(const Instance &inst) {
+    std::error_code ec;
+    const auto status = fs::symlink_status(inst.toml_path(), ec);
+    if (status.type() == fs::file_type::not_found &&
+        (!ec || ec == std::errc::no_such_file_or_directory))
+      return {};
+    return "instance.toml could not be read (" + inst.toml_path().string() +
+           "). Fix or restore the file, then launch again.";
+  }
+}  // namespace
 
 DeployConfig deploy_config_for(const fs::path &instance_root, const fs::path &game_dir,
                                const GameKnowledge &knowledge,
@@ -483,8 +605,14 @@ DeployConfig deploy_config_for(const fs::path &instance_root, const fs::path &ga
   // previous instance_root/"mods" ignored a configured override entirely,
   // which broke any instance whose mods directory is not the default.
   Instance inst = Instance::from_root(instance_root);
-  if (!instance_root.empty())
-    inst.read_toml();
+  cfg.ledger_file = instance_root / ".gmm_deploy_ledger";
+  if (!instance_root.empty() && !inst.read_toml()) {
+    cfg.error = instance_read_error(inst);
+    if (!cfg.error.empty()) {
+      Logger::instance().error(cfg.error);
+      return cfg;
+    }
+  }
   cfg.mods_dir = inst.path_for(InstanceKind::Mods);
   cfg.game_dir = game_dir;
   // Deploy-target override (Workspace-6up): instance.toml "game_mods_dir"
@@ -533,15 +661,97 @@ DeployConfig deploy_config_for(const fs::path &instance_root, const fs::path &ga
     cfg.deploy_prefix.clear();
   cfg.disable_mechanism = disable_mechanism_for(knowledge, game_id);
   cfg.case_sensitive    = knowledge.get(game_id, "case_sensitive", "true") != "false";
+  cfg.conflict_reversed = knowledge.get(game_id, "conflict_order_reversed", "") == "true";
   if (const char *cs = std::getenv("GMM_CASE_SENSITIVE"); cs)
     cfg.case_sensitive = (std::string(cs) == "1");
-  cfg.ledger_file = instance_root / ".gmm_deploy_ledger";
   // Empty game_dir -> empty backup_root (documented "caller opts out"):
   // "" / kOriginalFilesDirName would be a CWD-relative path that engine
   // file ops would happily create (Workspace-wk8).
   if (!game_dir.empty())
     cfg.backup_root = game_dir / kOriginalFilesDirName;
   return cfg;
+}
+
+bool retarget_deployed_mod(const DeployConfig &config, const fs::path &old_path,
+                           const fs::path &new_path) {
+  std::error_code ec;
+  const auto status = fs::symlink_status(config.ledger_file, ec);
+  if (status.type() == fs::file_type::not_found)
+    return true;
+  if (ec || !fs::is_regular_file(status))
+    return false;
+  auto ledger = DeployLedger::load(config.ledger_file);
+  // The ledger reader tolerates partial input. Never save a truncated map
+  // over records skipped because of an I/O error or an invalid line.
+  std::ifstream input(config.ledger_file);
+  std::string line;
+  std::size_t records = 0;
+  bool first = true;
+  while (std::getline(input, line)) {
+    if (!line.empty() && !(first && line == "#gmm-ledger\t2"))
+      ++records;
+    first = false;
+  }
+  if (input.bad() || !input.eof() || records != ledger.entries.size())
+    return false;
+  input.close();
+
+  bool changed = false, complete = true;
+  for (auto &[target, entry] : ledger.entries) {
+    const auto relative = entry.source.lexically_normal().lexically_relative(old_path);
+    if (relative.empty() || *relative.begin() == "..")
+      continue;
+    // Targets containing the old mod id are moved by the next full deploy.
+    // Keep existing links usable in the meantime, without touching winners
+    // belonging to other mods or replacing files changed outside the manager.
+    if (config.deploy_include_mod_id)
+      complete = false;
+    const auto source = new_path / relative;
+    if (config.deploy_target().empty() || !fs::is_regular_file(source, ec) ||
+        DeployLedger::state_of(target, entry) != TargetState::Ours) {
+      complete = false;
+      continue;
+    }
+    const auto root = fs::canonical(config.deploy_target(), ec);
+    if (ec) {
+      complete = false;
+      continue;
+    }
+    const auto parent = fs::canonical(target.parent_path(), ec);
+    const auto within = parent.lexically_relative(root);
+    if (ec || within.empty() || *within.begin() == "..") {
+      complete = false;
+      continue;
+    }
+    const auto type = fs::symlink_status(target, ec);
+    if (ec || (!fs::is_symlink(type) && entry.kind != LedgerEntry::Kind::Copy)) {
+      complete = false;
+      continue;
+    }
+    if (fs::is_symlink(type)) {
+      const auto parked = target.parent_path() / (target.filename().string() + ".gmm-rename");
+      if (rename_no_replace(target, parked)) {
+        complete = false;
+        continue;
+      }
+      if (DeployLedger::state_of(parked, entry) == TargetState::Ours)
+        fs::create_symlink(source, target, ec);
+      else
+        ec = std::make_error_code(std::errc::state_not_recoverable);
+      if (ec) {
+        if (rename_no_replace(parked, target))
+          Logger::instance().error("Recover deployed link from " + parked.string());
+        complete = false;
+        continue;
+      }
+      if (DeployLedger::state_of(parked, entry) != TargetState::Ours ||
+          !fs::remove(parked, ec))
+        complete = false;
+    }
+    entry.source = source;
+    changed = true;
+  }
+  return (!changed || ledger.save(config.ledger_file)) && complete;
 }
 
 std::string effective_deploy_strategy(const fs::path &instance_root,
@@ -572,7 +782,7 @@ LaunchParams prepare_launch_params(const std::filesystem::path &instance_root,
   return prepare_launch_params(req);
 }
 
-std::vector<std::string> split_launch_arguments(const std::string &args) {
+LaunchArguments parse_launch_arguments(const std::string &args) {
   // POSIX shell word rules, minus expansion: whitespace separates words;
   // '...' is literal; inside "..." only \" and \\ are escapes and every other
   // backslash is kept, so Windows paths ("C:\Games\Mods\x") survive intact;
@@ -597,8 +807,9 @@ std::vector<std::string> split_launch_arguments(const std::string &args) {
       ++i;
       while (i < n && args[i] != '\'')
         token += args[i++];
-      if (i < n)
-        ++i;
+      if (i == n)
+        return {{}, "Unmatched single quote in launch arguments."};
+      ++i;
     } else if (c == '"') {
       in_token = true;
       ++i;
@@ -607,8 +818,9 @@ std::vector<std::string> split_launch_arguments(const std::string &args) {
           ++i;
         token += args[i++];
       }
-      if (i < n)
-        ++i;
+      if (i == n)
+        return {{}, "Unmatched double quote in launch arguments."};
+      ++i;
     } else if (c == '\\' && i + 1 < n &&
                (std::isspace(static_cast<unsigned char>(args[i + 1])) ||
                 args[i + 1] == '"' || args[i + 1] == '\'')) {
@@ -623,7 +835,14 @@ std::vector<std::string> split_launch_arguments(const std::string &args) {
   }
   if (in_token)
     out.push_back(std::move(token));
-  return out;
+  return {std::move(out), {}};
+}
+
+std::vector<std::string> split_launch_arguments(const std::string &args) {
+  auto parsed = parse_launch_arguments(args);
+  if (!parsed.error.empty())
+    Logger::instance().error(parsed.error);
+  return std::move(parsed.values);
 }
 
 fs::path resolve_launch_cwd(const fs::path &game_dir, const std::string &start_in) {
@@ -714,6 +933,23 @@ namespace {
   }
 }  // namespace
 
+uint32_t instance_steam_appid(const Instance::Info &info,
+                              const GameKnowledge *knowledge) {
+  const auto variant = utf8_lower(info.game_variant);
+  if (variant == "epic" || variant == "gog")
+    return 0;
+  if (info.steam_appid || !knowledge || (!variant.empty() && variant != "steam"))
+    return info.steam_appid;
+  const auto id = knowledge->get(info.game_id, "steam_appid", "");
+  if (id.empty())
+    return 0;
+  try {
+    return static_cast<uint32_t>(std::stoul(id));
+  } catch (...) {
+    return 0;
+  }
+}
+
 ExecutableLaunchConfig lookup_executable_launch_config(const fs::path &instance_root,
                                                        const fs::path &game_dir,
                                                        const fs::path &executable) {
@@ -721,21 +957,20 @@ ExecutableLaunchConfig lookup_executable_launch_config(const fs::path &instance_
   if (instance_root.empty() || game_dir.empty() || executable.empty())
     return none;
 
-  // Canonicalize both spellings first (game_dir commonly goes through the
-  // ~/.steam symlink, so a raw comparison would dead-end), then match as a
-  // game-relative path. Paths escaping the game dir ("..") never match.
+  // The CLI joins --exe to the canonical game directory. A deployed
+  // executable can itself be a link into a mod outside that directory.
   std::error_code ec;
-  auto canon_base     = fs::weakly_canonical(game_dir, ec);
-  const fs::path base = (ec || canon_base.empty()) ? game_dir : canon_base;
-  auto canon_full     = fs::weakly_canonical(executable, ec);
-  if (ec || canon_full.empty())
-    canon_full = executable;
-  auto rel = fs::relative(canon_full, base, ec);
-  if (ec || rel.empty())
+  const auto base = fs::weakly_canonical(game_dir, ec);
+  if (ec || base.empty() || !executable.has_filename())
     return none;
-  if (rel.begin() != rel.end() && rel.begin()->string() == "..")
+  const auto parent = fs::weakly_canonical(executable.parent_path(), ec);
+  if (ec || executable.filename() == "." || executable.filename() == "..")
     return none;
-  const std::string rel_lower = utf8_lower(rel.generic_string());
+  const auto rel = (parent / executable.filename()).lexically_relative(base);
+  if (rel.empty() || *rel.begin() == "..")
+    return none;
+  const auto logical = rel.generic_string();
+  const auto folded = utf8_lower(logical);
 
   auto tbl = parse_instance_toml(instance_root / "instance.toml");
   if (!tbl)
@@ -743,28 +978,43 @@ ExecutableLaunchConfig lookup_executable_launch_config(const fs::path &instance_
   auto arr = (*tbl)["executables"].as_array();
   if (!arr)
     return none;
+  const toml::table *entry = nullptr;
+  size_t matches = 0;
   for (const auto &elem : *arr) {
-    auto entry = elem.as_table();
-    if (!entry)
-      continue;  // legacy plain-string entries carry no config
-    auto path_value = (*entry)["path"].value<std::string>();
-    if (!path_value || utf8_lower(*path_value) != rel_lower)
+    const auto *candidate = elem.as_table();
+    const auto path = candidate ? (*candidate)["path"].value<std::string>()
+                                : elem.value<std::string>();
+    if (!path)
       continue;
-    ExecutableLaunchConfig found;
-    found.found = true;
-    if (auto args_value = (*entry)["args"].value<std::string>())
-      found.args = split_launch_arguments(*args_value);
-    if (auto *env_arr = (*entry)["env"].as_array()) {
-      for (const auto &v : *env_arr) {
-        if (auto s = v.value<std::string>())
-          found.environment.push_back(*s);
-      }
+    if (*path == logical) {
+      entry = candidate;
+      matches = 1;
+      break;
     }
-    if (auto cwd_value = (*entry)["cwd"].value<std::string>())
-      found.cwd = resolve_launch_cwd(game_dir, *cwd_value);
-    return found;
+    if (utf8_lower(*path) == folded) {
+      entry = candidate;
+      ++matches;
+    }
   }
-  return none;
+  if (!entry || matches != 1)
+    return none;
+
+  ExecutableLaunchConfig found;
+  found.found = true;
+  if (auto args = (*entry)["args"].value<std::string>()) {
+    auto parsed = parse_launch_arguments(*args);
+    found.args = std::move(parsed.values);
+    found.argument_error = std::move(parsed.error);
+  }
+  if (auto *env = (*entry)["env"].as_array()) {
+    for (const auto &v : *env) {
+      if (auto value = v.value<std::string>())
+        found.environment.push_back(*value);
+    }
+  }
+  if (auto cwd = (*entry)["cwd"].value<std::string>())
+    found.cwd = resolve_launch_cwd(game_dir, *cwd);
+  return found;
 }
 
 namespace {
@@ -793,6 +1043,7 @@ std::string deploy_failure_details() {
 LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
                                    const DeployProgressFn &progress) {
   LaunchParams params;
+  params.instance_root  = req.instance_root;
   params.executable     = req.executable;
   params.game_dir       = req.game_dir;
   params.steam_appid    = req.steam_appid;
@@ -806,15 +1057,12 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
   // instance.toml so every launch path (GUI + CLI) honors the selection.
   Instance inst = Instance::from_root(req.instance_root);
   const bool toml_read = inst.read_toml();
-  std::error_code toml_ec;
-  if (!toml_read && fs::exists(inst.toml_path(), toml_ec)) {
-    // The file is there but unreadable/damaged. Launching anyway silently drops
-    // the instance's Proton runner and environment, i.e. runs a different
-    // configuration than the one the user chose.
-    params.launch_blocked      = true;
-    params.launch_block_reason = "instance.toml could not be read (" +
-                                 inst.toml_path().string() +
-                                 "). Fix or restore the file, then launch again.";
+  if (!toml_read)
+    params.launch_block_reason = instance_read_error(inst);
+  if (!req.argument_error.empty())
+    params.launch_block_reason = req.argument_error;
+  if (!params.launch_block_reason.empty()) {
+    params.launch_blocked = true;
     Logger::instance().error("prepare_launch_params: " + params.launch_block_reason);
     return params;
   }
@@ -881,11 +1129,75 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
     return params;
   }
 
+  const auto &override_path = inst.info().plugins_txt_path;
+  if (override_path.empty() &&
+      !req.knowledge.get(req.game_id, "localappdata_folder", "").empty() &&
+      PluginDb::Database::resolve_plugins_txt_target(
+          req.knowledge, req.game_id, req.steam_appid, req.platform, {}).empty()) {
+    params.launch_blocked = true;
+    params.launch_block_reason =
+        "Cannot locate Plugins.txt. Check the Steam AppID and initialize the Proton "
+        "prefix by running the game once through Steam, then retry launch to sync "
+        "plugins. Alternatively, configure an explicit Plugins.txt path.";
+    return params;
+  }
+
+  LocalSavesConfig saves;
+  if (req.is_windows_exe) {
+    auto dir = req.profile_dir;
+    bool enabled = req.local_saves_enabled;
+    if (dir.empty()) {
+      auto name = req.profile_name.empty() ? inst.info().active_profile : req.profile_name;
+      if (name.empty())
+        name = PluginDb::Database::kDefaultProfile;
+      if (!profile::is_valid_profile_name(name) || fs::path(name).has_root_path()) {
+        params.launch_blocked = true;
+        params.launch_block_reason = "Invalid launch profile name.";
+        return params;
+      }
+      dir = inst.path_for(InstanceKind::Profiles) / name;
+      const profile::ProfileManager selected(dir);
+      if (!selected.settings_readable()) {
+        params.launch_blocked = true;
+        params.launch_block_reason = "Cannot read profile settings: " + dir.string();
+        return params;
+      }
+      enabled = enabled || selected.local_saves();
+    }
+    const auto feature =
+        Game::Features::Registry::instance().resolve_feature<LocalSavegamesFeature>(
+            req.game_id);
+    if (enabled && (!use_overlay || !feature || !req.platform)) {
+      params.launch_blocked = true;
+      params.launch_block_reason =
+          "Local saves require OverlayFS and a supported game. Select OverlayFS "
+          "or disable local saves for this profile.";
+      return params;
+    }
+    if (feature && req.platform) {
+      const auto mygames =
+          resolve_mygames_dir(req.game_id, req.knowledge, req.platform, true);
+      saves = resolve_profile_saves(mygames, dir, feature->ini_file(), enabled);
+      if (enabled && (!saves.enabled || !fs::is_directory(dir, ec))) {
+        params.launch_blocked = true;
+        params.launch_block_reason =
+            "Cannot locate the selected profile or game INI for local saves.";
+        return params;
+      }
+    }
+  }
+
   // Deploy parameters are gathered once via deploy_config_for so the
   // launch-time deploy and the UI's "Deploy management" actions use the exact
   // same values (knowledge keys + GMM_CASE_SENSITIVE override included).
   const DeployConfig deploy_cfg =
       deploy_config_for(req.instance_root, req.game_dir, req.knowledge, req.game_id);
+
+  if (!deploy_cfg.error.empty()) {
+    params.launch_blocked = true;
+    params.launch_block_reason = deploy_cfg.error;
+    return params;
+  }
 
   // The engine deploy is synchronous: it returns only once the deploy tree
   // is fully populated, so every launch path chains launch on this return
@@ -907,7 +1219,7 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
     deployed = deploy_all_enabled_mods_parallel(
         deploy_cfg.mods_dir, staging_dir, deploy_cfg.deploy_prefix,
         deploy_cfg.deploy_include_mod_id, deploy_cfg.disable_mechanism,
-        deploy_cfg.case_sensitive, 0, progress);
+        deploy_cfg.case_sensitive, 0, progress, deploy_cfg.conflict_reversed);
     if (!deployed) {
       Logger::instance().warn("Some mods failed to deploy to staging");
       params.launch_blocked = true;
@@ -931,6 +1243,7 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
     cfg.deploy_include_mod_id = deploy_cfg.deploy_include_mod_id;
     cfg.disable_mechanism     = deploy_cfg.disable_mechanism;
     cfg.case_sensitive        = deploy_cfg.case_sensitive;
+    cfg.conflict_reversed     = deploy_cfg.conflict_reversed;
     cfg.ledger_file           = deploy_cfg.ledger_file;
     cfg.backup_root           = deploy_cfg.backup_root;
     Deploy::Direct strategy(std::move(cfg));
@@ -955,7 +1268,7 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
         deploy_cfg.mods_dir, deploy_cfg.deploy_target(), deploy_cfg.deploy_prefix,
         deploy_cfg.deploy_include_mod_id, deploy_cfg.disable_mechanism,
         deploy_cfg.case_sensitive, deploy_cfg.ledger_file, deploy_cfg.backup_root, 0,
-        progress);
+        progress, deploy_cfg.conflict_reversed);
     if (!deployed) {
       Logger::instance().warn("Some mods failed to deploy into game_dir");
       params.launch_blocked = true;
@@ -967,51 +1280,64 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
                              deploy_cfg.deploy_target().string());
   }
 
-  // Per-profile local saves (P4): when enabled for a Windows game with a
-  // registered local_savegames feature, rewrite the game INI to save under
-  // __MO_Saves and install the profile-saves bind mount into the launch
-  // namespace. Reuses MO2's GamebryoLocalSavegames prepareProfile semantics
-  // (backup/restore via savepath.ini), so the game keeps isolated saves per
-  // instance profile.
-  //
-  // Only applies when the overlay launcher is in use (a bind mount needs the
-  // mount namespace) and we can resolve the game's My Games folder from the
-  // platform + a registered feature. Otherwise this is a silent no-op.
-  if (use_overlay && req.local_saves_enabled && req.is_windows_exe && req.platform) {
-    params.bind_mount_source = std::filesystem::path();
-    params.bind_mount_target = std::filesystem::path();
-    const auto feature =
-        Game::Features::Registry::instance().resolve_feature<LocalSavegamesFeature>(
-            req.game_id);
-    const std::string ini_file = feature ? feature->ini_file() : std::string();
-    // Single My Games resolver: Proton games land inside the prefix,
-    // native games under the host Documents dir. Empty = unresolvable.
-    const auto mygames = resolve_mygames_dir(req.game_id, req.knowledge, req.platform,
-                                             req.is_windows_exe);
-    if (feature && !ini_file.empty() && !mygames.empty()) {
-      // mygames resolution + ini name come from the knowledge hooks rather
-      // than the plugin's per-instance registers; use the feature's
-      // ini_file. The saves subpath is where the game reads/writes saves
-      // under My Games - currently only the platform Documents dir is
-      // needed for the mount path.
-      auto cfg =
-          resolve_local_saves(mygames, req.instance_root, "Default", ini_file, true);
-      const bool applied = apply_local_saves(cfg);
-      (void)applied;
-      auto m                   = local_saves_mount(cfg);
-      params.bind_mount_source = m.first;
-      params.bind_mount_target = m.second;
-      if (!m.first.empty())
-        Logger::instance().debug("Launch: local saves bind " + m.first.string() +
-                                 " -> " + m.second.string());
-    } else {
-      Logger::instance().debug(
-          "Launch: local saves requested but no local_savegames feature, "
-          "ini_file or resolvable My Games dir for " +
-          req.game_id);
+  if (!params.launch_blocked && !saves.ini_path.empty()) {
+    std::string recovery;
+    if (prepare_local_saves(saves, req.instance_root, recovery) == LocalSavesResult::Error) {
+      params.launch_blocked = true;
+      params.launch_block_reason = "Could not prepare save directories or update " +
+                                   saves.ini_path.string() + " for profile " +
+                                   saves.profile_saves_dir.parent_path().string();
+      if (!recovery.empty())
+        params.launch_block_reason = recovery;
+      return params;
     }
+    // Even an unchanged INI needs a fresh bind in this launch namespace.
+    const auto mount = local_saves_mount(saves);
+    params.bind_mount_source = mount.first;
+    params.bind_mount_target = mount.second;
   }
 
+  if (params.launch_blocked || !req.plugin_settings)
+    return params;
+
+  const auto folder = req.knowledge.get(req.game_id, "localappdata_folder", "");
+  auto target = inst.info().plugins_txt_path;
+  if (target.empty() && folder.empty())
+    return params;
+
+  if (req.is_windows_exe && req.platform)
+    params.compat_data =
+        req.platform->launch_proton_prefix(req.steam_appid, params.environment);
+  if (params.compat_data && req.platform) {
+    if (target.empty() && params.compat_data->is_absolute()) {
+      const auto base = req.platform->local_appdata_for_prefix(*params.compat_data);
+      if (!base.empty())
+        target = base / folder / "Plugins.txt";
+    }
+  } else {
+    target = PluginDb::Database::resolve_plugins_txt_target(
+        req.knowledge, req.game_id, req.steam_appid, req.platform, target);
+  }
+  if (target.empty()) {
+    params.launch_blocked = true;
+    params.launch_block_reason = "Cannot locate Plugins.txt for " + req.game_id +
+        ". Check the game's local application data directory or set "
+        "plugins_txt_path in instance.toml.";
+    return params;
+  }
+
+  auto order = std::make_shared<PluginDb::LaunchOrder>();
+  order->target = target;
+  order->game_id = req.game_id;
+  order->profile = req.plugin_profile.empty() ? inst.info().active_profile
+                                              : req.plugin_profile;
+  if (order->profile.empty())
+    order->profile = PluginDb::Database::kDefaultProfile;
+  if (!order->prepare(inst, req.game_dir, *req.plugin_settings,
+                      params.launch_block_reason))
+    params.launch_blocked = true;
+  else
+    params.plugin_order = std::move(order);
   return params;
 }
 

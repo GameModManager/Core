@@ -8,11 +8,14 @@
 #include <QLocalServer>
 #include <QLocalSocket>
 #include <QLockFile>
+#include <QPointer>
 #include <QStandardPaths>
 
 namespace engine {
 namespace {
 
+// Both GUI endpoints use the same profile directory and singleton lock.
+MultiProcess *instance_owner = nullptr;
 const QByteArray kFocusRequest("focus\n");
 
 }  // namespace
@@ -47,8 +50,8 @@ static QString focus_socket_path() {
   return QString::fromStdU16String(paths().focus.u16string());
 }
 
-bool listen(QLocalServer &server, const QString &path) {
-  if (path.isEmpty())
+static bool listen(QLocalServer &server, const QString &path, const QLockFile &lock) {
+  if (!lock.isLocked() || path.isEmpty())
     return false;
   const auto action = ipc_listen_action(path.toStdU16String());
   if (action == IpcListenAction::Reject)
@@ -107,7 +110,7 @@ class MultiProcess::Impl {
 public:
   QLockFile lock_file{desktop_ipc::directory() + "/gmm.lock"};
   QLocalServer focus_server;
-  bool locked = false;
+  QPointer<QLocalServer> url_server;
 };
 
 MultiProcess::MultiProcess(QObject *parent)
@@ -138,12 +141,17 @@ MultiProcess::MultiProcess(QObject *parent)
 }
 
 MultiProcess::~MultiProcess() {
+  if (instance_owner == this) {
+    instance_owner = nullptr;
+    if (impl_->url_server)
+      impl_->url_server->close();
+  }
   impl_->focus_server.close();
   // QLockFile releases the lock after the listener has closed.
 }
 
 bool MultiProcess::tryAcquire(int staleLockTimeoutMs) {
-  if (impl_->locked)
+  if (impl_->lock_file.isLocked())
     return true;
 
   if (desktop_ipc::directory().isEmpty())
@@ -161,9 +169,10 @@ bool MultiProcess::tryAcquire(int staleLockTimeoutMs) {
     return false;
   }
 
-  impl_->locked = true;
+  instance_owner = this;
 
-  if (!desktop_ipc::listen(impl_->focus_server, desktop_ipc::focus_socket_path())) {
+  if (!desktop_ipc::listen(impl_->focus_server, desktop_ipc::focus_socket_path(),
+                           impl_->lock_file)) {
     Logger::instance().error("MultiProcess: failed to start focus server: " +
                              impl_->focus_server.errorString().toStdString());
     // Even if the server fails, we still hold the lock - proceed
@@ -171,6 +180,18 @@ bool MultiProcess::tryAcquire(int staleLockTimeoutMs) {
   }
 
   Logger::instance().debug("MultiProcess: lock acquired, focus server started");
+  return true;
+}
+
+bool MultiProcess::listenForUrls(QLocalServer &server) {
+  if (!instance_owner)
+    return false;
+  auto &owner = *instance_owner->impl_;
+  if (owner.url_server && owner.url_server->isListening())
+    return owner.url_server == &server && owner.lock_file.isLocked();
+  if (!desktop_ipc::listen(server, desktop_ipc::url_socket_path(), owner.lock_file))
+    return false;
+  owner.url_server = &server;
   return true;
 }
 

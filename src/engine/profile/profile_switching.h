@@ -38,7 +38,7 @@ struct ProfileSaveState {
   // file are appended so the on-disk state matches the mods dir.
   std::vector<std::string> known_mods;
   std::vector<std::string> foreign_mods;
-  // Enabled archives (archives.txt). Always written (may be empty).
+  // Enabled archives. An empty list preserves an existing archives.txt.
   std::vector<std::string> archives;
   // Tweaked INI content (initweaks.ini). Written only when non-empty
   // (MO2's createTweakedIniFile "if needed").
@@ -59,10 +59,10 @@ struct ProfileSwitchCallbacks {
   std::function<void()> refresh_plugin_list;
   // Reload the Archives tab (BSA/BA2 list).
   std::function<void()> refresh_bsa_list;
-  // Toggle archive invalidation (game INI bInvalidateOlderFiles) per the
-  // new profile's AutomaticArchiveInvalidation setting (MO2's
-  // activateInvalidation / deactivateInvalidation).
+  // Notify the UI of the incoming preference after checked updates succeed.
   std::function<void(bool active)> set_archive_invalidation;
+  // Return an error to abort before publishing the incoming plugin order.
+  std::function<std::string(const ProfileManager &)> apply_archive_invalidation;
 };
 
 // Persist the current profile's state (MO2's saveCurrentProfile):
@@ -72,7 +72,7 @@ struct ProfileSwitchCallbacks {
 //   2. plugins.txt / loadorder.txt / lockedorder.txt via
 //      PluginDatabase::save_profile when `plugin_db` is set (the live plugin
 //      state is the source of truth; skipped when null).
-//   3. archives.txt (always written, may be empty).
+//   3. archives.txt (create if missing, replace only with supplied entries).
 //   4. initweaks.ini when state.tweaked_ini is non-empty.
 //   5. settings.ini.
 // Returns false with *error set on the first failure.
@@ -89,10 +89,8 @@ bool write_tweaked_ini(const std::filesystem::path &profile_dir,
 // Switch the active profile to `name` under profiles_dir (MO2's
 // OrganizerCore::setCurrentProfile). Handles the full transition:
 //
-//   1. No-op when `name` is already the current profile's name.
-//   2. Resolve the real profile directory (case-insensitive walk - the UI
-//      combo box walks directories on its own and may pass a differently
-//      cased name).
+//   1. Resolve exact spelling first, then a unique Unicode case-folded match.
+//   2. No-op if the resolved directory is already active. Check target reads.
 //   3. Save the current profile (when `current` is non-null) via
 //      save_current_profile with `current_state`.
 //   4. Construct the new Profile from its directory.
@@ -100,7 +98,7 @@ bool write_tweaked_ini(const std::filesystem::path &profile_dir,
 //      modlist.txt (refresh_mod_status - the "set profile on ModList" step;
 //      the UI rebuilds its ModList in refresh_directory_structure).
 //   6. Restore plugin state (plugins.txt / loadorder.txt / lockedorder.txt)
-//      via PluginDatabase::load_profile when `plugin_db` is set.
+//      via Database::load_profile_checked when `plugin_db` is set.
 //   7. Activate/deactivate archive invalidation per the new profile's
 //      AutomaticArchiveInvalidation setting.
 //   8. Refresh directory structure, plugin list and BSA list via the
