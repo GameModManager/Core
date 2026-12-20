@@ -852,18 +852,20 @@ scan_impl(const GameKnowledge &knowledge, const std::string &game_id,
     mods.push_back(std::move(*mod));
   });
 
-  // Sort: separators first (in insertion order), then by priority if available,
+  // Sort: separators first, then by priority if available,
   // else alphabetical
   std::sort(mods.begin(), mods.end(), [](const ScannedMod &a, const ScannedMod &b) {
     if (a.is_separator != b.is_separator)
       return a.is_separator;
     if (a.priority >= 0 && b.priority >= 0)
-      return a.priority < b.priority;
+      return a.priority != b.priority ? a.priority < b.priority
+                                      : a.folder_name < b.folder_name;
     if (a.priority >= 0)
       return true;  // has priority, comes before alphabetical
     if (b.priority >= 0)
       return false;
-    return a.display_name < b.display_name;
+    return a.display_name != b.display_name ? a.display_name < b.display_name
+                                            : a.folder_name < b.folder_name;
   });
 
   Logger::instance().debug("ModScanner: found " + std::to_string(mods.size()) +
@@ -934,6 +936,18 @@ bool ModScanner::disable_mod(const GameKnowledge &knowledge, const std::string &
   const auto sentinel = mod_folder / disable_file;
 
   std::error_code ec;
+  // A marker can already exist when a deferred queue is flushed. Never
+  // truncate an existing target (including one reached through a symlink).
+  const auto status = std::filesystem::symlink_status(sentinel, ec);
+  if (std::filesystem::is_regular_file(status))
+    return true;
+  if (status.type() != std::filesystem::file_type::not_found) {
+    if (error)
+      *error = "cannot safely write marker " + sentinel.string() +
+               (ec ? ": " + ec.message() : "");
+    return false;
+  }
+  ec.clear();
   if (create_empty_file(sentinel, ec))
     return true;
   if (error) {
@@ -950,6 +964,15 @@ bool ModScanner::enable_mod(const GameKnowledge &knowledge, const std::string &g
   const auto sentinel = mod_folder / disable_file;
 
   std::error_code ec;
+  const auto status = std::filesystem::symlink_status(sentinel, ec);
+  if (status.type() == std::filesystem::file_type::not_found)
+    return false;
+  if (!std::filesystem::is_regular_file(status)) {
+    if (error)
+      *error = "cannot safely remove marker " + sentinel.string() +
+               (ec ? ": " + ec.message() : "");
+    return false;
+  }
   if (std::filesystem::remove(sentinel, ec))
     return true;
   if (ec) {

@@ -9,6 +9,8 @@
 #include "engine/game/registry/game_knowledge.h"
 #include "engine/mod/meta/mod_meta.h"
 #include "engine/mod/meta/priority_store.h"
+#include "engine/index/conflict_engine.h"
+#include "engine/profile/profile.h"
 #include "engine/profile/safe_write_file.h"
 #include "engine/profile/profile_creation.h"
 #include "platform/platform.h"
@@ -157,13 +159,14 @@ bool Database::refresh(const std::filesystem::path &game_dir,
     }
   }
 
-  // Mod plugins, resolved by (descending mod priority, folder name) so the
+  // Mod plugins, resolved by active order and folder name so the
   // highest-priority mod wins a name conflict.
   struct ModFolder {
     std::string name;
     int priority = -1;
   };
   std::vector<ModFolder> folders;
+  const auto active = profile::ActiveModOrder::for_directory(mods_dir);
   const auto stored_priorities = PriorityStore::load(mods_dir);
   if (std::filesystem::is_directory(mods_dir, ec)) {
     for (const auto &entry : entries(mods_dir)) {
@@ -173,6 +176,12 @@ bool Database::refresh(const std::filesystem::path &game_dir,
       if (!entry.is_directory(ec)) {
         if (ec)
           discovered = false;
+        continue;
+      }
+      if (active) {
+        const auto rank = active->enabled.find(folder);
+        if (rank != active->enabled.end())
+          folders.push_back({folder, rank->second});
         continue;
       }
       if (!disable_mechanism.empty()) {
@@ -200,10 +209,10 @@ bool Database::refresh(const std::filesystem::path &game_dir,
             std::filesystem::file_type::not_found)
       discovered = false;
   }
-  std::sort(folders.begin(), folders.end(), [](const ModFolder &a, const ModFolder &b) {
-    if (a.priority != b.priority)
-      return a.priority > b.priority;
-    return a.name < b.name;
+  // The map below overwrites earlier providers, so visit the winner last.
+  std::sort(folders.begin(), folders.end(), [&](const ModFolder &a, const ModFolder &b) {
+    return conflict_priority_wins(b.priority, b.name, a.priority, a.name,
+                                  active && active->reversed);
   });
 
   std::map<std::string, GamePlugin> mod_plugins;

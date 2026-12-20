@@ -9,13 +9,6 @@ namespace engine {
 
 class GameKnowledge;
 
-// An interrupted activation can leave either side of the swap in Mods.
-// Discovery and deployment must agree even before the next install runs.
-inline bool is_mod_scratch(const std::string &folder) {
-  return folder.starts_with(".gmm_") || folder.ends_with(".gmm_new") ||
-         folder.ends_with(".gmm_old");
-}
-
 struct ScannedMod {
   std::string folder_name;   // directory name on disk
   std::string display_name;  // from metadata, normalized (no priority prefix)
@@ -123,12 +116,7 @@ public:
   // Read the disable sentinel for a mod: true when the sentinel is ABSENT,
   // i.e. the mod is enabled. One stat, no write.
   //
-  // This is the deploy's own test (deploy_utils.cpp:390), named, so a caller
-  // deciding whether a write is needed reads the same truth the deploy will
-  // read. enable_mod/disable_mod both write unconditionally - create_empty_file
-  // is O_CREAT|O_TRUNC, so it rewrites a sentinel that already says the right
-  // thing - and a caller converging a whole mod list has to pay that once per
-  // mod unless it asks this first.
+  // Reads the compatibility marker independently of profile membership.
   [[nodiscard]] static bool
   mod_enabled_on_disk(const GameKnowledge &knowledge, const std::string &game_id,
                       const std::filesystem::path &mod_folder);
