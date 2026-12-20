@@ -770,3 +770,52 @@ TEST_CASE("a mod backup takes the next free name and restores into its original"
 
   fs::remove_all(mods_dir);
 }
+
+TEST_CASE("mod restore preserves earlier recovery data and rolls back failed promotion",
+          "[engine][backup]") {
+  const auto mods = make_temp_dir("mod_restore");
+  const auto mod = mods / "SkyUI";
+  const auto occupied = mods / ".gmm_restore_0";
+  fs::create_directory(occupied);
+  write_text(occupied / "keep", "earlier recovery");
+  fs::create_directory(mod);
+  write_text(mod / "data", "current");
+
+  SECTION("staging the current mod moves the backup away from its original path") {
+    const auto nested = mod / "SkyUI_backup";
+    fs::create_directory(nested);
+    write_text(nested / "data", "saved");
+    const auto result = engine::backup::restore_mod_backup(mods, nested, "SkyUI");
+    CHECK_FALSE(result.ok);
+    CHECK_FALSE(result.error.empty());
+    CHECK(read_text(mod / "data") == "current");
+    CHECK(read_text(nested / "data") == "saved");
+  }
+
+  SECTION("a link to the current mod cannot replace it") {
+    const auto link = mods / "SkyUI_backup";
+    std::error_code ec;
+    fs::create_directory_symlink(mod, link, ec);
+    if (!ec) {
+      CHECK_FALSE(engine::backup::restore_mod_backup(mods, link, "SkyUI").ok);
+      CHECK(fs::is_symlink(link));
+      CHECK(read_text(mod / "data") == "current");
+    } else {
+      WARN("Cannot create directory symlink: " << ec.message());
+    }
+  }
+
+  SECTION("successful promotion consumes only the chosen backup") {
+    const auto backup = mods / "SkyUI_backup";
+    fs::create_directory(backup);
+    write_text(backup / "data", "saved");
+    const auto result = engine::backup::restore_mod_backup(mods, backup, "SkyUI");
+    CHECK(result.ok);
+    CHECK(read_text(mod / "data") == "saved");
+    CHECK_FALSE(fs::exists(backup));
+  }
+
+  CHECK(read_text(occupied / "keep") == "earlier recovery");
+  CHECK_FALSE(fs::exists(mods / ".gmm_restore_1"));
+  fs::remove_all(mods);
+}

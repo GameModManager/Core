@@ -274,10 +274,9 @@ generate_backup_name(const std::filesystem::path &mod_dir);
 // Rename the backup directory `backup_dir` back over the mod name it restores
 // into, inside `mods_dir`.
 //
-// When a mod of that name already exists it is REMOVED first (MO2 asks, the UI
-// asks here - this function does not), because a rename cannot overwrite a
-// non-empty directory. MO2 does exactly this order (shellDelete, then rename,
-// modlistviewactions.cpp:1330-1338) and each step reports its own failure.
+// The caller confirms overwrite. Stage an existing mod until the backup
+// takes its place. On failure, restore the original or report its recovery
+// path. A cleanup warning in error after a successful restore leaves ok true.
 [[nodiscard]] ModBackupResult
 restore_mod_backup(const std::filesystem::path &mods_dir,
                    const std::filesystem::path &backup_dir,

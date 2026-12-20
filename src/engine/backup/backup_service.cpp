@@ -567,29 +567,76 @@ std::string restored_mod_name(const std::string &backup_name) {
 ModBackupResult restore_mod_backup(const std::filesystem::path &mods_dir,
                                    const std::filesystem::path &backup_dir,
                                    const std::string &restored_name) {
+  namespace fs = std::filesystem;
   ModBackupResult result;
   std::error_code ec;
-  if (restored_name.empty()) {
+  const fs::path name(restored_name);
+  if (name.empty() || name != name.filename() || name == "." || name == "..") {
     result.error = "this is not a backup directory";
     return result;
   }
-  if (!std::filesystem::is_directory(backup_dir, ec)) {
-    result.error = "the backup folder no longer exists";
+  // A link to the current mod would become dangling when the old tree is
+  // removed. Only promote an actual directory.
+  if (!fs::is_directory(fs::symlink_status(backup_dir, ec))) {
+    result.error = "the backup is not an accessible directory";
     return result;
   }
-  const auto target = mods_dir / restored_name;
-  if (std::filesystem::is_directory(target, ec)) {
-    std::filesystem::remove_all(target, ec);
+  const auto target = mods_dir / name;
+  const auto status = fs::symlink_status(target, ec);
+  fs::path staging;
+  fs::path original;
+  if (status.type() != fs::file_type::not_found) {
+    if (!fs::is_directory(status)) {
+      result.error = "cannot replace \"" + target.string() + "\": " +
+                     (ec ? ec.message() : "not a directory");
+      return result;
+    }
+
+    // ModScanner skips .gmm_* directories. Claim a fresh one atomically,
+    // leaving any previous recovery directories untouched.
+    for (unsigned i = 0;; ++i) {
+      staging = mods_dir / (".gmm_restore_" + std::to_string(i));
+      if (fs::create_directory(staging, ec))
+        break;
+      if (ec && ec != std::errc::file_exists) {
+        result.error = "failed to create restore directory: " + ec.message();
+        return result;
+      }
+    }
+    original = staging / name;
+    ec = rename_no_replace(target, original);
     if (ec) {
-      result.error = "failed to remove mod \"" + restored_name + "\": " + ec.message();
+      result.error = "failed to stage mod \"" + restored_name + "\": " + ec.message();
+      // Never recursively clean up after an uncertain rename.
+      if (!fs::remove(staging, ec) && ec)
+        result.error += ". Check for the original at " + original.string();
       return result;
     }
   }
-  std::filesystem::rename(backup_dir, target, ec);
+
+  ec = rename_no_replace(backup_dir, target);
   if (ec) {
     result.error = "failed to rename \"" + backup_dir.string() + "\" to \"" +
                    target.string() + "\": " + ec.message();
+    if (!original.empty()) {
+      if (!rename_no_replace(original, target)) {
+        fs::remove(staging, ec);
+        return result;
+      }
+      result.error += ". Could not roll back. Recover the original from " +
+                      original.string();
+    }
     return result;
+  }
+
+  // The backup has been consumed. Cleanup failure cannot undo the restore.
+  if (!original.empty()) {
+    fs::remove_all(original, ec);
+    if (!ec)
+      fs::remove(staging, ec);
+    if (ec)
+      result.error = "restored, but failed to clean up " + staging.string() +
+                     ": " + ec.message();
   }
   result.ok   = true;
   result.path = target;
