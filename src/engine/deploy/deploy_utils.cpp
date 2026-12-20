@@ -12,6 +12,7 @@
 #include "engine/mod/meta/priority_store.h"
 #include "platform/platform.h"
 
+#include <cstdint>
 #include <ctime>
 #include <algorithm>
 #include <atomic>
@@ -170,12 +171,41 @@ namespace {
     static const std::string stamp = [] {
       const auto t = std::time(nullptr);
       char buf[32] = {};
-      std::tm tm{};
-      localtime_r(&t, &tm);
+      const auto tm = local_time(t);
       std::strftime(buf, sizeof(buf), "%Y%m%d-%H%M%S", &tm);
       return std::string(buf);
     }();
     return stamp;
+  }
+
+  bool duplicate_original(const std::filesystem::path &a, const std::filesystem::path &b) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!fs::is_regular_file(fs::symlink_status(a, ec)) || ec ||
+        !fs::is_regular_file(fs::symlink_status(b, ec)) || ec)
+      return false;
+    const auto size = fs::file_size(a, ec);
+    if (ec || fs::file_size(b, ec) != size || ec)
+      return false;
+    const auto mtime = fs::last_write_time(a, ec);
+    if (ec || fs::last_write_time(b, ec) != mtime || ec)
+      return false;
+
+    std::ifstream left(a, std::ios::binary), right(b, std::ios::binary);
+    if (!left || !right)
+      return false;
+    char x[16384], y[16384];
+    for (auto remaining = size; remaining > 0;) {
+      const auto n = std::min<std::uintmax_t>(remaining, sizeof(x));
+      const auto count = static_cast<std::streamsize>(n);
+      if (!left.read(x, count) || !right.read(y, count) || !std::equal(x, x + n, y))
+        return false;
+      remaining -= n;
+    }
+    return left.peek() == std::char_traits<char>::eof() && left.eof() && !left.bad() &&
+           right.peek() == std::char_traits<char>::eof() && right.eof() && !right.bad() &&
+           fs::last_write_time(a, ec) == mtime && !ec &&
+           fs::last_write_time(b, ec) == mtime && !ec;
   }
 
   // Failures of the last deploy; see deploy_utils.h.
@@ -204,46 +234,22 @@ namespace {
         *why = "the target is outside the game directory";
       return false;
     }
-    auto backup = backup_root / rel;
-    if (std::filesystem::exists(backup, ec) || ec) {
-      // An original is already parked here, yet a real file sits at the target
-      // again (interrupted restore, Steam re-creating a vanilla file, a lost
-      // ledger). Failing would block every launch until the user deletes the
-      // backup by hand, so decide by content: a same-size, same-mtime file is a
-      // duplicate of the parked original and can go; anything else is parked
-      // separately under _drift/<stamp>/ - nothing of the user's is destroyed.
-      std::error_code e1, e2, e3, e4;
-      const bool dup =
-          std::filesystem::is_regular_file(target, e1) &&
-          std::filesystem::is_regular_file(backup, e2) &&
-          std::filesystem::file_size(target, e3) == std::filesystem::file_size(backup, e4) &&
-          !e1 && !e2 && !e3 && !e4 &&
-          std::filesystem::last_write_time(target, e1) ==
-              std::filesystem::last_write_time(backup, e2) &&
-          !e1 && !e2;
-      if (dup) {
-        std::filesystem::remove(target, ec);
-        if (ec) {
-          if (why)
-            *why = "could not remove the duplicate of the parked original: " + ec.message();
-          return false;
-        }
-        parked = backup;
-        return true;
+    const auto original = backup_root / rel;
+    auto backup = original;
+    for (size_t attempt = 0;; ++attempt) {
+      std::filesystem::create_directories(backup.parent_path(), ec);
+      if (ec) {
+        if (why)
+          *why = "could not create the backup folder " + backup.parent_path().string() +
+                 ": " + ec.message();
+        return false;
       }
-      backup = backup_root / "_drift" / drift_stamp() / rel;
-      Logger::instance().warn("deploy: an original for " + target.string() +
-                              " is already parked; the current file is kept in " +
-                              backup.string());
+      ec = rename_no_replace(target, backup);
+      if (ec != std::errc::file_exists)
+        break;
+      const auto suffix = attempt == 0 ? std::string{} : "-" + std::to_string(attempt);
+      backup = backup_root / "_drift" / (drift_stamp() + suffix) / rel;
     }
-    std::filesystem::create_directories(backup.parent_path(), ec);
-    if (ec) {
-      if (why)
-        *why = "could not create the backup folder " + backup.parent_path().string() +
-               ": " + ec.message();
-      return false;
-    }
-    std::filesystem::rename(target, backup, ec);
     if (ec) {
       Logger::instance().error("deploy: failed to back up original " + target.string() +
                                " to " + backup.string() + ": " + ec.message());
@@ -252,7 +258,18 @@ namespace {
                ec.message();
       return false;
     }
+    // Compare after parking so a replacement at the live target cannot be
+    // removed by duplicate cleanup. Keep the actual path for rollback.
     parked = backup;
+    if (backup != original) {
+      if (duplicate_original(backup, original) && std::filesystem::remove(backup, ec)) {
+        parked = original;
+      } else {
+        Logger::instance().warn("deploy: an original for " + target.string() +
+                                " is already parked; the current file is kept in " +
+                                backup.string());
+      }
+    }
     return true;
   }
 
