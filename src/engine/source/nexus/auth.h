@@ -2,6 +2,7 @@
 
 #include "engine/keyring/keyring.h"
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -71,6 +72,7 @@ private:
 
   mutable std::unique_ptr<Keyring> keyring_;
   mutable FileKeyring fallback_;
+  mutable std::atomic<bool> fallback_warned_{false};
 };
 
 }  // namespace engine::Source::Nexus

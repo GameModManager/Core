@@ -64,16 +64,16 @@ bool Auth::has_api_key() const {
 
 std::string Auth::get_api_key() const {
   try {
-    // Test the injected backend, not effective_keyring(): the file fallback
-    // reports available() == true unconditionally, so checking the returned
-    // reference could never fire and the warning never reached the log.
-    if (!keyring_ || !keyring_->available()) {
+    Keyring &kr = effective_keyring();
+    // Warn once per outage, rearming when a lookup uses the OS keyring.
+    const bool using_fallback = &kr == &fallback_;
+    const bool warned =
+        fallback_warned_.exchange(using_fallback, std::memory_order_relaxed);
+    if (using_fallback && !warned) {
       Logger::instance().warn(
           "NexusAuth: no OS keyring; reading the API key from insecure file "
           "storage");
     }
-
-    Keyring &kr = effective_keyring();
 
     // One-time migration: the effective store holds no key yet, and a legacy
     // pre-keyring file exists -> move it into the store.
