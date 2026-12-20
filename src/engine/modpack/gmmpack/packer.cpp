@@ -855,7 +855,11 @@ std::vector<ModEntry> build_mod_entries(const InstanceSnapshot &snapshot,
           [&](auto &s) {
             using T = std::decay_t<decltype(s)>;
             if constexpr (std::is_same_v<T, ModSourceNexus>) {
-              s.file_size = id.file_size;
+              // Missing download metadata has no size constraint.
+              if (id.file_size > 0)
+                s.file_size = id.file_size;
+              else
+                s.file_size.reset();
               if (!id.sha256.empty())
                 s.sha256 = id.sha256;
               if (!id.version.empty())

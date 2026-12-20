@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -132,6 +133,12 @@ public:
                       const std::string &folder_name);
   bool save(const std::filesystem::path &mods_dir,
             const std::string &folder_name) const;
+
+  // Reload and merge under the same lock as save/save_file. Return false
+  // from merge to discard a stale result. No network or nested saves here.
+  static bool update_existing(const std::filesystem::path &mods_dir,
+                              const std::string &folder_name,
+                              const std::function<bool(ModMeta &)> &merge);
 
   // Load/save meta at an explicit .ini path (e.g. a mod's own meta.ini
   // inside the mod folder, or a legacy sidecar path).

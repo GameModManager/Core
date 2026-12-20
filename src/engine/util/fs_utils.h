@@ -12,6 +12,15 @@
 
 namespace engine {
 
+inline std::filesystem::path path_from_utf8(const std::string &text) {
+  return std::filesystem::path(std::u8string(text.begin(), text.end()));
+}
+
+inline std::string path_to_utf8(const std::filesystem::path &path) {
+  const auto text = path.u8string();
+  return {text.begin(), text.end()};
+}
+
 // ---------------------------------------------------------------------------
 // Game-root-relative -> mod-relative path bridge
 // ---------------------------------------------------------------------------
@@ -227,13 +236,16 @@ bool hide_file(const std::filesystem::path &path);
 // hidden. Returns true on success, false on failure.
 bool unhide_file(const std::filesystem::path &path);
 
-// Sanitize a directory name to be valid on disk (MO2's fixDirectoryName
-// equivalent): Windows-invalid characters (`: < > " ? * | /`, plus `\` on
-// Windows) and non-printable/control characters become '_'; leading dots and
-// trailing dots/spaces are stripped; reserved Windows device names
-// (con, prn, aux, nul, com1-9, lpt1-9) are prefixed with '_'.
-// Returns the sanitized name, or empty if nothing usable remains.
+// Preserve UTF-8 spelling regardless of locale. Replace Windows-invalid
+// characters, both separators and C0/DEL/C1 controls with underscores,
+// collapsing consecutive underscores. Strip leading dots and trailing dots
+// and spaces, and prefix reserved Windows device names with an underscore.
+// Return empty for malformed UTF-8 or if nothing usable remains.
 [[nodiscard]] std::string sanitize_directory_name(std::string name);
+
+// Install-only component budget. Archive filenames must keep their extension.
+[[nodiscard]] std::string sanitize_mod_folder(std::string name);
+[[nodiscard]] bool is_install_scratch(const std::string &name);
 
 // Remove a file or directory from disk.
 //
@@ -246,6 +258,10 @@ bool unhide_file(const std::filesystem::path &path);
 // This is the single canonical removal function: every mod / separator /
 // download removal in the app routes through it.
 bool remove_path(const std::filesystem::path &path, bool permanent = false);
+
+// As above, returning the parked original or trash path on incomplete cleanup.
+bool remove_path_with_recovery(const std::filesystem::path &path, bool permanent,
+                               std::filesystem::path &recovery);
 
 // Move a file or directory from source to dest.
 //

@@ -874,7 +874,7 @@ TEST_CASE("mod restore preserves earlier recovery data and rolls back failed pro
   fs::create_directory(mod);
   write_text(mod / "data", "current");
 
-  SECTION("staging the current mod moves the backup away from its original path") {
+  SECTION("a nested backup is rejected before moving the current mod") {
     const auto nested = mod / "SkyUI_backup";
     fs::create_directory(nested);
     write_text(nested / "data", "saved");
@@ -883,6 +883,24 @@ TEST_CASE("mod restore preserves earlier recovery data and rolls back failed pro
     CHECK_FALSE(result.error.empty());
     CHECK(read_text(mod / "data") == "current");
     CHECK(read_text(nested / "data") == "saved");
+  }
+
+  SECTION("a changed disable marker rolls back both moves after promotion") {
+    const auto backup = engine::backup::create_mod_backup(mod, "disabled");
+    REQUIRE(backup.ok);
+    REQUIRE(fs::is_regular_file(backup.path / "disabled"));
+    write_text(mod / "data", "newer");
+    const auto result = engine::backup::restore_mod_backup(
+        mods, backup.path, "SkyUI", "disabled", [&] {
+          write_text(backup.path / "disabled", "user marker");
+          return true;
+        });
+    CHECK_FALSE(result.ok);
+    CHECK(result.error.find("Failed to enable") != std::string::npos);
+    CHECK(read_text(mod / "data") == "newer");
+    CHECK_FALSE(fs::exists(mod / "disabled"));
+    CHECK(read_text(backup.path / "data") == "current");
+    CHECK(read_text(backup.path / "disabled") == "user marker");
   }
 
   SECTION("a link to the current mod cannot replace it") {

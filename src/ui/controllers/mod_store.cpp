@@ -105,7 +105,15 @@ ModStore::RemoveResult ModStore::remove(const QStringList &ids) {
         archive = meta.get("General", "installationfile");
     }
 
-    if (!absent_separator && !engine::remove_path(folder)) {
+    std::filesystem::path recovery;
+    if (!absent_separator && !engine::remove_path_with_recovery(folder, false, recovery)) {
+      if (!recovery.empty()) {
+        result.failed.append(
+            {id, QCoreApplication::translate(
+                     "ModStore", "Cleanup of \"%1\" was incomplete. Recover the folder from %2.")
+                     .arg(entry->name, QString::fromStdString(recovery.string()))});
+        continue;
+      }
       engine::Logger::instance().error("Failed to move mod folder to trash: " +
                                        folder.string());
       result.failed.append(
