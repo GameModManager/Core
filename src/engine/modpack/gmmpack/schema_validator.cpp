@@ -1,8 +1,16 @@
 #include "engine/modpack/gmmpack/schema_validator.h"
 
 #include <algorithm>
+#include <cmath>
+#include <iterator>
+#include <limits>
 #include <regex>
-#include <sstream>
+#include <set>
+#include <stdexcept>
+#include <string_view>
+
+#include <QByteArray>
+#include <QUrl>
 
 namespace engine::gmmpack {
 
@@ -10,8 +18,12 @@ namespace engine::gmmpack {
 // Helpers
 // ---------------------------------------------------------------------------
 
+static constexpr size_t max_errors = 1024;
+
 void SchemaValidator::add_error(Diagnostics &diag, const std::string &path,
                                 const std::string &message) {
+  if (diag.size() >= max_errors)
+    throw std::length_error("too many validation errors");
   diag.push_back({Diagnostic::Severity::Error, path, message});
 }
 
@@ -31,19 +43,182 @@ const nlohmann::json &SchemaValidator::resolve_ref(const nlohmann::json &ref,
   return null_json;
 }
 
+namespace {
+
+using Json = nlohmann::json;
+constexpr std::string_view slug = "^[a-z0-9]+(-[a-z0-9]+)*$";
+constexpr std::string_view version = R"(^1\.\d+\.\d+$)";
+constexpr std::string_view md5 = "^[a-f0-9]{32}$";
+constexpr std::string_view sha = "^[a-f0-9]{64}$";
+constexpr std::string_view tagged_sha = "^sha256:[a-f0-9]{64}$";
+
+bool matches_pattern(std::string_view s, std::string_view pattern) {
+  if (s.empty() || s.size() > 1024)
+    return false;
+  if (pattern == slug) {
+    bool need_word = true;
+    for (char c : s) {
+      if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))
+        need_word = false;
+      else if (c == '-' && !need_word)
+        need_word = true;
+      else
+        return false;
+    }
+    return !need_word;
+  }
+  if (pattern == version) {
+    if (!s.starts_with("1."))
+      return false;
+    s.remove_prefix(2);
+    const auto dot = s.find('.');
+    return dot != s.npos && dot != 0 && dot + 1 < s.size() &&
+           s.find_first_not_of("0123456789") == dot &&
+           s.find_first_not_of("0123456789", dot + 1) == s.npos;
+  }
+  if (pattern == tagged_sha) {
+    if (!s.starts_with("sha256:"))
+      return false;
+    s.remove_prefix(7);
+  }
+  return s.size() == (pattern == md5 ? 32u : 64u) &&
+         s.find_first_not_of("0123456789abcdef") == s.npos;
+}
+
+bool valid_uri(const std::string &s) {
+  if (s.size() > 8192 || std::any_of(s.begin(), s.end(), [](unsigned char c) {
+        return c <= 0x20 || c >= 0x7f;
+      }))
+    return false;
+  const auto url = QUrl::fromEncoded(QByteArray::fromStdString(s), QUrl::StrictMode);
+  return url.isValid() && !url.isRelative() &&
+         ((url.scheme() != QStringLiteral("http") && url.scheme() != QStringLiteral("https")) ||
+          !url.host().isEmpty());
+}
+
+// Bound even unconstrained subtrees before comparing composite JSON values.
+void check_size(const Json &j, size_t depth, size_t &remaining) {
+  if (depth > 64 || remaining == 0)
+    throw std::length_error("JSON depth or node limit exceeded");
+  --remaining;
+  if (j.is_structured()) {
+    for (const auto &child : j)
+      check_size(child, depth + 1, remaining);
+  } else if (j.is_number_float() && !std::isfinite(j.get<double>())) {
+    throw std::invalid_argument("non-finite JSON number");
+  }
+}
+
+bool valid_type(const Json &v) {
+  return v == "object" || v == "array" || v == "string" || v == "integer" ||
+         v == "number" || v == "boolean" || v == "null";
+}
+
+bool string_list(const Json &list, bool types) {
+  if (!list.is_array() || (types && list.empty()))
+    return false;
+  std::set<std::string_view> seen;
+  for (const auto &item : list) {
+    if (!item.is_string() || (types && !valid_type(item)) ||
+        !seen.insert(item.get_ref<const std::string &>()).second)
+      return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+// Check every branch, including unused definitions, before evaluating any
+// alternatives. Invalid rules must never count as a failed oneOf candidate.
+void SchemaValidator::check_schema(const Json &schema, const Json &root) {
+  if (!schema.is_object())
+    throw std::invalid_argument("expected schema object");
+  for (const auto &[key, rule] : schema.items()) {
+    bool valid = false;
+    if (key == "properties" || key == "$defs") {
+      valid = rule.is_object();
+      if (valid)
+        for (const auto &child : rule)
+          check_schema(child, root);
+    } else if (key == "additionalProperties" && rule.is_boolean()) {
+      valid = true;
+    } else if (key == "additionalProperties" || key == "items" || key == "if" ||
+               key == "then" || key == "else") {
+      check_schema(rule, root);
+      valid = true;
+    } else if (key == "oneOf" || key == "allOf" || key == "anyOf") {
+      valid = rule.is_array() && !rule.empty();
+      if (valid)
+        for (const auto &child : rule)
+          check_schema(child, root);
+    } else if (key == "$ref") {
+      valid = rule.is_string() && resolve_ref(rule, root).is_object();
+    } else if (key == "type") {
+      valid = valid_type(rule) || string_list(rule, true);
+    } else if (key == "required") {
+      valid = string_list(rule, false);
+    } else if (key == "enum") {
+      valid = rule.is_array() && !rule.empty();
+    } else if (key == "uniqueItems") {
+      valid = rule.is_boolean();
+    } else if (key == "minimum" || key == "maximum" || key == "exclusiveMinimum") {
+      valid = rule.is_number();
+    } else if (key == "minItems" || key == "maxItems" || key == "minLength" ||
+               key == "maxLength" || key == "minProperties" || key == "maxProperties") {
+      valid = rule.is_number() && rule.get<double>() >= 0 &&
+              rule.get<double>() < std::ldexp(1.0, std::numeric_limits<size_t>::digits) &&
+              std::trunc(rule.get<double>()) == rule.get<double>();
+    } else if (key == "pattern" && rule.is_string()) {
+      const auto &p = rule.get_ref<const std::string &>();
+      valid = p == slug || p == version || p == sha || p == tagged_sha || p == md5;
+    } else if (key == "format") {
+      valid = rule == "uuid" || rule == "uri" || rule == "date-time";
+    } else if (key == "$schema") {
+      valid = rule == "https://json-schema.org/draft/2020-12/schema";
+    } else if (key == "title" || key == "description" || key == "$id" ||
+               key == "$comment" || key == "contentEncoding") {
+      valid = rule.is_string();  // annotations, including draft 2020-12 contentEncoding
+    } else if (key == "const" || key == "default") {
+      valid = true;
+    }
+    if (!valid)
+      throw std::invalid_argument("unsupported or malformed schema rule: " + key);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Main validate entry points
 // ---------------------------------------------------------------------------
 
+void SchemaValidator::check_rules(const Json &schema) {
+  size_t nodes = 250000;
+  check_size(schema, 0, nodes);
+  check_schema(schema, schema);
+}
+
 Diagnostics SchemaValidator::validate(const nlohmann::json &value,
                                       const nlohmann::json &schema) {
-  return validate_impl(value, schema, schema, "");
+  return validate(value, schema, schema);
 }
 
 Diagnostics SchemaValidator::validate(const nlohmann::json &value,
                                       const nlohmann::json &schema,
                                       const nlohmann::json &root_schema) {
-  return validate_impl(value, schema, root_schema, "");
+  try {
+    size_t schema_nodes = 250000;
+    check_size(root_schema, 0, schema_nodes);
+    check_schema(root_schema, root_schema);
+    if (&schema != &root_schema) {
+      check_size(schema, 0, schema_nodes);
+      check_schema(schema, root_schema);
+    }
+    size_t nodes = 250000;
+    check_size(value, 0, nodes);
+    size_t evaluations = 1000000;
+    return validate_impl(value, schema, root_schema, "", 0, evaluations);
+  } catch (const std::exception &e) {
+    return {{Diagnostic::Severity::Error, "", e.what()}};
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -73,7 +248,8 @@ static std::string type_name(const nlohmann::json &v) {
 }
 
 static bool is_integer(const nlohmann::json &v) {
-  return v.is_number_integer();
+  return v.is_number_integer() ||
+         (v.is_number_float() && std::trunc(v.get<double>()) == v.get<double>());
 }
 
 static bool is_number(const nlohmann::json &v) {
@@ -111,62 +287,18 @@ static bool matches_type(const nlohmann::json &value,
   return true;  // no type constraint
 }
 
-// ---------------------------------------------------------------------------
-// Recursive validator
-// ---------------------------------------------------------------------------
-
-Diagnostics SchemaValidator::validate_impl(const nlohmann::json &value,
-                                           const nlohmann::json &schema,
-                                           const nlohmann::json &root_schema,
-                                           const std::string &path) {
-  Diagnostics diag;
-
-  if (schema.is_null() || schema.empty()) {
-    return diag;
-  }
-
-  // Resolve $ref
-  if (schema.contains("$ref")) {
-    const auto &resolved = resolve_ref(schema["$ref"], root_schema);
-    if (resolved.is_null()) {
-      add_error(diag, path, "unresolved $ref: " + schema["$ref"].get<std::string>());
-      return diag;
-    }
-    return validate_impl(value, resolved, root_schema, path);
-  }
-
-  // --- type ---
-  if (schema.contains("type")) {
-    if (!matches_type(value, schema["type"])) {
-      add_error(diag, path,
-                "expected type " + schema["type"].dump() + ", got " + type_name(value));
-      return diag;  // type mismatch, skip further checks
-    }
-  }
-
-  // --- const ---
-  if (schema.contains("const")) {
-    if (value != schema["const"]) {
-      add_error(diag, path,
-                "expected const " + schema["const"].dump() + ", got " + value.dump());
-    }
-    return diag;
-  }
-
-  // --- enum ---
+// Keep non-recursive checks and their temporaries off the recursive call stack.
+void SchemaValidator::check_constraints(const Json &value, const Json &schema,
+                                        const std::string &path, Diagnostics &diag) {
+  if (schema.contains("type") && !matches_type(value, schema["type"]))
+    add_error(diag, path,
+              "expected type " + schema["type"].dump() + ", got " + type_name(value));
+  if (schema.contains("const") && value != schema["const"])
+    add_error(diag, path, "value does not match const");
   if (schema.contains("enum")) {
-    bool found = false;
-    for (const auto &v : schema["enum"]) {
-      if (value == v) {
-        found = true;
-        break;
-      }
-    }
-    if (!found) {
-      add_error(diag, path,
-                "value " + value.dump() + " not in enum " + schema["enum"].dump());
-    }
-    return diag;
+    const auto &choices = schema["enum"];
+    if (std::find(choices.begin(), choices.end(), value) == choices.end())
+      add_error(diag, path, "value not in enum");
   }
 
   // --- object-specific ---
@@ -195,29 +327,6 @@ Diagnostics SchemaValidator::validate_impl(const nlohmann::json &value,
         }
       }
     }
-
-    // properties + additionalProperties
-    if (schema.contains("properties") || schema.contains("additionalProperties")) {
-      const auto &props = schema.contains("properties") ? schema["properties"]
-                                                        : nlohmann::json::object();
-      bool additional   = true;
-      if (schema.contains("additionalProperties")) {
-        if (schema["additionalProperties"].is_boolean()) {
-          additional = schema["additionalProperties"].get<bool>();
-        }
-      }
-
-      for (auto it = value.begin(); it != value.end(); ++it) {
-        std::string key = it.key();
-        if (props.contains(key)) {
-          auto child_diag = validate_impl(it.value(), props[key], root_schema,
-                                          path.empty() ? key : path + "." + key);
-          diag.insert(diag.end(), child_diag.begin(), child_diag.end());
-        } else if (!additional) {
-          add_error(diag, path, "unknown property: " + key);
-        }
-      }
-    }
   }
 
   // --- array-specific ---
@@ -237,55 +346,46 @@ Diagnostics SchemaValidator::validate_impl(const nlohmann::json &value,
       }
     }
     if (schema.contains("uniqueItems") && schema["uniqueItems"].get<bool>()) {
+      std::set<std::string_view> strings;
+      std::set<Json> others;
       for (size_t i = 0; i < value.size(); ++i) {
-        for (size_t j = i + 1; j < value.size(); ++j) {
-          if (value[i] == value[j]) {
-            add_error(diag, path,
-                      "duplicate items at index " + std::to_string(i) + " and " +
-                          std::to_string(j));
-            break;
-          }
+        const auto &item = value[i];
+        const bool inserted = item.is_string()
+            ? strings.insert(item.get_ref<const std::string &>()).second
+            : others.insert(item).second;
+        if (!inserted) {
+          add_error(diag, path, "duplicate items at index " + std::to_string(i));
+          break;
         }
-      }
-    }
-    // items validation
-    if (schema.contains("items")) {
-      for (size_t i = 0; i < value.size(); ++i) {
-        std::string child_path = path + "[" + std::to_string(i) + "]";
-        auto child_diag =
-            validate_impl(value[i], schema["items"], root_schema, child_path);
-        diag.insert(diag.end(), child_diag.begin(), child_diag.end());
       }
     }
   }
 
   // --- string-specific ---
   if (value.is_string()) {
-    std::string s = value.get<std::string>();
-    if (schema.contains("minLength")) {
-      if (s.size() < schema["minLength"].get<size_t>()) {
-        add_error(diag, path,
-                  "string too short: " + std::to_string(s.size()) + " < " +
-                      schema["minLength"].dump());
-      }
+    const auto &s = value.get_ref<const std::string &>();
+    if (schema.contains("minLength") || schema.contains("maxLength")) {
+      // Parsed JSON is UTF-8. Each non-continuation byte starts a code point.
+      const size_t length = std::count_if(s.begin(), s.end(), [](unsigned char c) {
+        return (c & 0xc0) != 0x80;
+      });
+      if (schema.contains("minLength") && length < schema["minLength"].get<size_t>())
+        add_error(diag, path, "string too short for minLength");
+      if (schema.contains("maxLength") && length > schema["maxLength"].get<size_t>())
+        add_error(diag, path, "string too long for maxLength");
     }
-    if (schema.contains("maxLength")) {
-      if (s.size() > schema["maxLength"].get<size_t>()) {
-        add_error(diag, path,
-                  "string too long: " + std::to_string(s.size()) + " > " +
-                      schema["maxLength"].dump());
-      }
+    // std::regex can recurse once per input character. Pack patterns only
+    // constrain identifiers, hashes and versions, never free-form content.
+    if ((schema.contains("pattern") ||
+         (schema.contains("format") && schema["format"] == "date-time")) &&
+        s.size() > 1024) {
+      add_error(diag, path, "pattern input length limit exceeded");
+      return;
     }
     if (schema.contains("pattern")) {
-      std::string pat = schema["pattern"].get<std::string>();
-      try {
-        std::regex re(pat);
-        if (!std::regex_match(s, re)) {
-          add_error(diag, path, "string does not match pattern: " + pat);
-        }
-      } catch (const std::regex_error &) {
-        add_error(diag, path, "invalid regex pattern: " + pat);
-      }
+      const auto &pattern = schema["pattern"].get_ref<const std::string &>();
+      if (!matches_pattern(s, pattern))
+        add_error(diag, path, "string does not match pattern: " + pattern);
     }
     if (schema.contains("format")) {
       std::string fmt = schema["format"].get<std::string>();
@@ -293,20 +393,18 @@ Diagnostics SchemaValidator::validate_impl(const nlohmann::json &value,
         // Basic UUID check: 8-4-4-4-12 hex
         static const std::regex uuid_re("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
                                         "[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$");
-        if (!std::regex_match(s, uuid_re)) {
+        if (s.size() != 36 || !std::regex_match(s, uuid_re)) {
           add_error(diag, path, "invalid UUID format");
         }
       } else if (fmt == "uri") {
-        // Basic URI check
-        if (s.empty() ||
-            (s.find("://") == std::string::npos && s.find(":") == std::string::npos)) {
+        if (!valid_uri(s)) {
           add_error(diag, path, "invalid URI format");
         }
       } else if (fmt == "date-time") {
         // Basic ISO 8601 check: YYYY-MM-DDTHH:MM:SS[.sss][Z|+HH:MM]
         static const std::regex dt_re("^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}"
                                       "(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})?$");
-        if (!std::regex_match(s, dt_re)) {
+        if (s.size() > 64 || !std::regex_match(s, dt_re)) {
           add_error(diag, path, "invalid date-time format");
         }
       }
@@ -316,95 +414,102 @@ Diagnostics SchemaValidator::validate_impl(const nlohmann::json &value,
   // --- number-specific ---
   if (is_number(value)) {
     if (schema.contains("minimum")) {
-      double min_val = schema["minimum"].get<double>();
-      if (value.get<double>() < min_val) {
+      if (value < schema["minimum"]) {
         add_error(diag, path,
                   "value " + value.dump() + " < minimum " + schema["minimum"].dump());
       }
     }
     if (schema.contains("maximum")) {
-      double max_val = schema["maximum"].get<double>();
-      if (value.get<double>() > max_val) {
+      if (value > schema["maximum"]) {
         add_error(diag, path,
                   "value " + value.dump() + " > maximum " + schema["maximum"].dump());
       }
     }
     if (schema.contains("exclusiveMinimum")) {
-      double min_val = schema["exclusiveMinimum"].get<double>();
-      if (value.get<double>() <= min_val) {
+      if (value <= schema["exclusiveMinimum"]) {
         add_error(diag, path,
                   "value " + value.dump() + " <= exclusiveMinimum " +
                       schema["exclusiveMinimum"].dump());
       }
     }
   }
+}
 
-  // --- oneOf ---
+// ---------------------------------------------------------------------------
+// Recursive validator
+// ---------------------------------------------------------------------------
+
+Diagnostics SchemaValidator::validate_impl(const nlohmann::json &value,
+                                           const nlohmann::json &schema,
+                                           const nlohmann::json &root_schema,
+                                           const std::string &path, size_t depth,
+                                           size_t &remaining) {
+  // Abort the entire validation, even inside oneOf, anyOf or if.
+  if (depth > 160 || remaining == 0)
+    throw std::length_error("schema evaluation depth or work limit exceeded");
+  --remaining;
+  Diagnostics diag;
+  auto evaluate = [&](const Json &child, const Json &rule, const std::string &where) {
+    return validate_impl(child, rule, root_schema, where, depth + 1, remaining);
+  };
+  auto append = [&](Diagnostics errors) {
+    if (diag.size() + errors.size() > max_errors)
+      throw std::length_error("too many validation errors");
+    diag.insert(diag.end(), std::make_move_iterator(errors.begin()),
+                std::make_move_iterator(errors.end()));
+  };
+
+  if (schema.contains("$ref"))
+    append(evaluate(value, resolve_ref(schema["$ref"], root_schema), path));
+
+  check_constraints(value, schema, path, diag);
+  if (value.is_object()) {
+    // properties + additionalProperties
+    if (schema.contains("properties") || schema.contains("additionalProperties")) {
+      const auto props = schema.find("properties");
+      const auto extra = schema.find("additionalProperties");
+      for (const auto &[key, child] : value.items()) {
+        const auto where = path.empty() ? key : path + "." + key;
+        if (props != schema.end() && props->contains(key))
+          append(evaluate(child, props->at(key), where));
+        else if (extra != schema.end()) {
+          if (extra->is_object())
+            append(evaluate(child, *extra, where));
+          else if (!extra->get<bool>())
+            add_error(diag, path, "unknown property: " + key);
+        }
+      }
+    }
+  }
+
+  if (value.is_array() && schema.contains("items")) {
+    for (size_t i = 0; i < value.size(); ++i)
+      append(evaluate(value[i], schema["items"], path + "[" + std::to_string(i) + "]"));
+  }
+
   if (schema.contains("oneOf")) {
-    int match_count = 0;
-    for (size_t i = 0; i < schema["oneOf"].size(); ++i) {
-      auto sub_diag   = validate_impl(value, schema["oneOf"][i], root_schema, path);
-      bool has_errors = false;
-      for (const auto &d : sub_diag) {
-        if (d.severity == Diagnostic::Severity::Error) {
-          has_errors = true;
-          break;
-        }
-      }
-      if (!has_errors)
-        match_count++;
-    }
-    if (match_count != 1) {
-      add_error(diag, path,
-                "oneOf: expected exactly 1 match, got " + std::to_string(match_count));
-    }
+    size_t matches = 0;
+    for (const auto &rule : schema["oneOf"])
+      if (evaluate(value, rule, path).empty())
+        ++matches;
+    if (matches != 1)
+      add_error(diag, path, "oneOf: expected exactly 1 match, got " + std::to_string(matches));
   }
-
-  // --- allOf ---
   if (schema.contains("allOf")) {
-    for (size_t i = 0; i < schema["allOf"].size(); ++i) {
-      auto sub_diag = validate_impl(value, schema["allOf"][i], root_schema, path);
-      diag.insert(diag.end(), sub_diag.begin(), sub_diag.end());
-    }
+    for (const auto &rule : schema["allOf"])
+      append(evaluate(value, rule, path));
   }
-
-  // --- anyOf ---
   if (schema.contains("anyOf")) {
-    int match_count = 0;
-    for (size_t i = 0; i < schema["anyOf"].size(); ++i) {
-      auto sub_diag   = validate_impl(value, schema["anyOf"][i], root_schema, path);
-      bool has_errors = false;
-      for (const auto &d : sub_diag) {
-        if (d.severity == Diagnostic::Severity::Error) {
-          has_errors = true;
-          break;
-        }
-      }
-      if (!has_errors)
-        match_count++;
-    }
-    if (match_count == 0) {
+    const auto &rules = schema["anyOf"];
+    if (std::none_of(rules.begin(), rules.end(), [&](const Json &rule) {
+          return evaluate(value, rule, path).empty();
+        }))
       add_error(diag, path, "anyOf: no match found");
-    }
   }
-
-  // --- if/then/else ---
   if (schema.contains("if")) {
-    auto if_diag   = validate_impl(value, schema["if"], root_schema, path);
-    bool if_passed = true;
-    for (const auto &d : if_diag) {
-      if (d.severity == Diagnostic::Severity::Error) {
-        if_passed = false;
-        break;
-      }
-    }
-    if (if_passed && schema.contains("then")) {
-      auto then_diag = validate_impl(value, schema["then"], root_schema, path);
-      diag.insert(diag.end(), then_diag.begin(), then_diag.end());
-    } else if (!if_passed && schema.contains("else")) {
-      auto else_diag = validate_impl(value, schema["else"], root_schema, path);
-      diag.insert(diag.end(), else_diag.begin(), else_diag.end());
-    }
+    const auto branch = evaluate(value, schema["if"], path).empty() ? "then" : "else";
+    if (schema.contains(branch))
+      append(evaluate(value, schema[branch], path));
   }
 
   return diag;

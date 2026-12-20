@@ -369,17 +369,22 @@ parse_ini_content(const std::string &content, std::string *error,
 
 std::optional<IniEditFile> parse_ini_edit_file(const std::string &json_text,
                                                std::string *error) {
+  try {
+    return parse_ini_document(nlohmann::json::parse(json_text), error);
+  } catch (const std::exception &e) {
+    if (error)
+      *error = std::string("invalid JSON: ") + e.what();
+    return std::nullopt;
+  }
+}
+
+std::optional<IniEditFile> parse_ini_document(const nlohmann::json &doc,
+                                              std::string *error) {
   auto fail = [&](const std::string &msg) -> std::optional<IniEditFile> {
     if (error)
       *error = msg;
     return std::nullopt;
   };
-  nlohmann::json doc;
-  try {
-    doc = nlohmann::json::parse(json_text);
-  } catch (const std::exception &e) {
-    return fail(std::string("invalid JSON: ") + e.what());
-  }
   if (!doc.is_object())
     return fail("root must be an object");
   if (!doc.contains("targetFile") || !doc["targetFile"].is_string())
@@ -388,8 +393,31 @@ std::optional<IniEditFile> parse_ini_edit_file(const std::string &json_text,
     return fail("missing array 'tweaks'");
   IniEditFile file;
   file.target_file = doc["targetFile"].get<std::string>();
-  if (trim(file.target_file).empty())
-    return fail("'targetFile' must not be empty");
+  // The exporter preserves mod-relative subdirectories. Check both separators
+  // on every host so Windows paths cannot bypass validation on Unix.
+  const auto target = norm_path(file.target_file);
+  if (trim(file.target_file) != file.target_file || !target.ends_with(".ini") ||
+      target.find_first_of(":*?\"<>|") != std::string::npos ||
+      std::any_of(target.begin(), target.end(), [](unsigned char c) { return c < 32; }))
+    return fail("'targetFile' must be a relative .ini path");
+  size_t start = 0;
+  for (;;) {
+    const auto end = target.find('/', start);
+    const auto part = target.substr(start, end - start);
+    if (part.empty() || part.back() == '.' || part.back() == ' ' ||
+        (end == std::string::npos && part == ".ini"))
+      return fail("invalid path component in 'targetFile'");
+    const auto stem = trim(part.substr(0, part.find('.')));
+    if (stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" ||
+        stem == "conin$" || stem == "conout$" ||
+        ((stem.starts_with("com") || stem.starts_with("lpt")) &&
+         ((stem.size() == 4 && stem.back() >= '0' && stem.back() <= '9') ||
+          stem.substr(3) == "¹" || stem.substr(3) == "²" || stem.substr(3) == "³")))
+      return fail("reserved device name in 'targetFile'");
+    if (end == std::string::npos)
+      break;
+    start = end + 1;
+  }
   std::map<std::string, size_t> seen_id;
   std::map<std::string, size_t> seen_name;
   size_t idx = 0;
