@@ -89,10 +89,8 @@ bool write_tweaked_ini(const std::filesystem::path &profile_dir,
 // Switch the active profile to `name` under profiles_dir (MO2's
 // OrganizerCore::setCurrentProfile). Handles the full transition:
 //
-//   1. No-op when `name` is already the current profile's name.
-//   2. Resolve the real profile directory (case-insensitive walk - the UI
-//      combo box walks directories on its own and may pass a differently
-//      cased name).
+//   1. Resolve exact spelling first, then a unique Unicode case-folded match.
+//   2. No-op if the resolved directory is already active. Check target reads.
 //   3. Save the current profile (when `current` is non-null) via
 //      save_current_profile with `current_state`.
 //   4. Construct the new Profile from its directory.
@@ -100,7 +98,7 @@ bool write_tweaked_ini(const std::filesystem::path &profile_dir,
 //      modlist.txt (refresh_mod_status - the "set profile on ModList" step;
 //      the UI rebuilds its ModList in refresh_directory_structure).
 //   6. Restore plugin state (plugins.txt / loadorder.txt / lockedorder.txt)
-//      via PluginDatabase::load_profile when `plugin_db` is set.
+//      via Database::load_profile_checked when `plugin_db` is set.
 //   7. Activate/deactivate archive invalidation per the new profile's
 //      AutomaticArchiveInvalidation setting.
 //   8. Refresh directory structure, plugin list and BSA list via the
