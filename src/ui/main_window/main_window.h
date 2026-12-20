@@ -358,6 +358,7 @@ private:
   std::string current_game_name_;
   std::string current_profile_name_ = "Default";
   std::filesystem::path current_game_dir_;
+  quint64 instance_generation_ = 0;
   std::filesystem::path current_instance_root_;
   bool loading_ = false;
   // The active profile's engine model (modlist.txt state). Owned by the

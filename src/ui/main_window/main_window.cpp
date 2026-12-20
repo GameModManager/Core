@@ -383,6 +383,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
 // SettingsController, LaunchController, ...) are destroyed here, where every
 // controller header is included (complete types are available).
 MainWindow::~MainWindow() {
+  downloads_->stop_metadata_jobs();
   // The EventBus is a process-wide singleton, so this subscription would
   // outlive the window and fire into freed memory if a game-finished event
   // landed during shutdown.
@@ -687,6 +688,7 @@ void MainWindow::closeEvent(QCloseEvent *event) {
   if (source_update_thread_)
     source_update_thread_->cancel();
 
+  downloads_->stop_metadata_jobs();
   downloads_->save_download_manifest();
   settings_->save_app_state();
 

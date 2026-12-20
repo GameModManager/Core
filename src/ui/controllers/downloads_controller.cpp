@@ -125,10 +125,68 @@ namespace {
     return h;
   }
 
+  // Nexus Provider::query_info reads QtKeychain via a blocking GUI call.
+  // Shutdown joins these workers on the GUI thread, so use the same source
+  // lookup with the key captured before dispatch.
+  engine::Source::DownloadInfoResult query_nexus_info(
+      const engine::Source::DownloadInfoQuery &query, const std::string &api_key) {
+    namespace Update = engine::Source::Nexus::UpdateCheck;
+    using Result = engine::Source::DownloadInfoResult;
+    Result result;
+    if (query.domain.empty() || query.md5_hex.empty() || api_key.empty())
+      return result;
+
+    Update::Md5Candidate match;
+    switch (Update::query_file_by_md5(query.domain, api_key, query.md5_hex,
+                                      query.archive_name, match)) {
+    case Update::Md5QueryOutcome::Matched:
+      result.outcome = Result::Outcome::Matched;
+      result.mod_id  = match.mod_id;
+      result.file_id = match.file_id;
+      result.name    = match.name;
+      result.version = match.version;
+      result.domain  = query.domain;
+      break;
+    case Update::Md5QueryOutcome::NotFound:
+      result.outcome = Result::Outcome::NotFound;
+      break;
+    case Update::Md5QueryOutcome::Ambiguous:
+      result.outcome = Result::Outcome::Ambiguous;
+      break;
+    case Update::Md5QueryOutcome::Unreachable:
+      result.outcome = Result::Outcome::Unreachable;
+      break;
+    }
+    return result;
+  }
+
 }  // namespace
 
 DownloadsController::DownloadsController(MainWindow *w, QObject *parent)
     : QObject(parent), w_(w) {}
+
+DownloadsController::~DownloadsController() {
+  stop_metadata_jobs();
+}
+
+void DownloadsController::start_metadata_job(QThread *job) {
+  job->setParent(metadata_jobs_.get());
+  connect(job, &QThread::finished, job, &QObject::deleteLater);
+  job->start();
+}
+
+void DownloadsController::stop_metadata_jobs() {
+  if (!metadata_jobs_)
+    return;
+  const auto jobs = metadata_jobs_->findChildren<QThread *>();
+  for (auto *job : jobs)
+    job->requestInterruption();
+  for (auto *job : jobs)
+    job->wait();
+  // No worker can post again. Drop pending completions and any threads
+  // whose deferred deletion hasn't run yet, even without an event loop.
+  metadata_jobs_.reset();
+}
 
 void DownloadsController::setup_pipeline() {
   w_->pipeline_thread_ = new PipelineThread(w_);
@@ -915,10 +973,6 @@ void DownloadsController::query_download_info(const std::string &id,
                                               const std::string &source_type,
                                               const std::string &page_url,
                                               const std::string &domain) {
-  // The panel only names the source; the answer comes from the source
-  // layer's query_info() - which source client runs, what it matches on
-  // (content hash, stored page URL) and what it refuses to guess about is
-  // the provider's business, not this panel's.
   auto *provider = engine::Source::Registry::instance().provider_for(source_type);
   if (!provider || id.empty() || file_path.empty() ||
       !std::filesystem::exists(file_path))
@@ -936,7 +990,18 @@ void DownloadsController::query_download_info(const std::string &id,
   // above. The row is updated on the GUI thread when the answer lands.
   // The provider pointer is stable: the registry owns its providers for the
   // process lifetime and nothing unregisters them.
-  QThread::create([this, id, file_path, provider, source_type, page_url, game_domain] {
+  if (!metadata_jobs_)
+    return;
+  const auto generation = w_->instance_generation_;
+  std::string api_key;
+  if (source_type == "nexus")
+    api_key = engine::Source::Nexus::Auth::instance().get_api_key();
+  // QtKeychain can run a nested event loop during the read.
+  if (!metadata_jobs_ || generation != w_->instance_generation_)
+    return;
+  start_metadata_job(QThread::create([this, context = metadata_jobs_.get(), generation,
+                                      id, file_path, provider, source_type, page_url,
+                                      game_domain, api_key] {
     // MO2 hashes in 10 MiB steps behind a progress dialog
     // (downloadmanager.cpp:1206-1230); the step size only matters for its
     // progress bar, so a plain chunked read does the same job without one.
@@ -948,16 +1013,22 @@ void DownloadsController::query_download_info(const std::string &id,
       return;
     }
     constexpr qint64 kChunk = 10 * 1024 * 1024;
-    while (!file.atEnd())
+    while (!file.atEnd()) {
+      if (QThread::currentThread()->isInterruptionRequested())
+        return;
       hash.addData(file.read(kChunk));
+    }
     file.close();
+    if (QThread::currentThread()->isInterruptionRequested())
+      return;
 
     engine::Source::DownloadInfoQuery query;
     query.page_url     = page_url;
     query.md5_hex      = hash.result().toHex().toStdString();
     query.archive_name = file_path.filename().string();
     query.domain       = game_domain;
-    const auto result  = provider->query_info(query);
+    const auto result = source_type == "nexus" ? query_nexus_info(query, api_key)
+                                               : provider->query_info(query);
     engine::Logger::instance().debug(
         "[Downloads] Query Info for '" + id + "' via " + source_type +
         ": outcome=" + std::to_string(static_cast<int>(result.outcome)) +
@@ -967,8 +1038,10 @@ void DownloadsController::query_download_info(const std::string &id,
              : ""));
     const std::string source_display = provider->display_name();
     QMetaObject::invokeMethod(
-        w_,
-        [this, id, source_type, source_display, result] {
+        context,
+        [this, generation, id, source_type, source_display, result] {
+          if (generation != w_->instance_generation_)
+            return;
           auto *tab = w_->right_panel_->downloads_tab();
           if (!tab)
             return;
@@ -1014,7 +1087,7 @@ void DownloadsController::query_download_info(const std::string &id,
           }
         },
         Qt::QueuedConnection);
-  })->start();
+  }));
 }
 
 void DownloadsController::update_install_progress(const std::string &mod_id,
@@ -1614,6 +1687,14 @@ void DownloadsController::reconcile_update_symbol(ui::MainWindow *w,
                                                   const std::filesystem::path &mods_dir,
                                                   const std::string &folder_name,
                                                   engine::ModMeta &meta) {
+  reconcile_update_symbol_impl(w, mods_dir, folder_name, meta, true);
+}
+
+void DownloadsController::reconcile_update_symbol_impl(ui::MainWindow *w,
+                                                  const std::filesystem::path &mods_dir,
+                                                  const std::string &folder_name,
+                                                  engine::ModMeta &meta,
+                                                  bool refresh_model) {
   if (!w || folder_name.empty())
     return;
   const std::string installed_version = meta.get("General", "version");
@@ -1639,6 +1720,8 @@ void DownloadsController::reconcile_update_symbol(ui::MainWindow *w,
       "[Flow] update check: cleared the update symbol for '" + folder_name +
       "' - installed version '" + installed_version +
       "' is the newest known, so the sweep's verdict no longer holds");
+  if (!refresh_model)
+    return;
   w->mod_model_->set_update_state(
       QString::fromStdString(folder_name), false, QString::fromStdString(newest),
       QString::fromStdString(
@@ -1652,6 +1735,7 @@ void DownloadsController::record_installed_version(const std::string &folder_nam
   if (game.empty())
     return;
 
+  const auto generation = w_->instance_generation_;
   const std::filesystem::path mods_dir = w_->mods_dir_path();
   auto meta                            = engine::ModMeta::load(mods_dir, folder_name);
   // Before EVERY gate below, including the API key one. The reconcile compares
@@ -1700,25 +1784,46 @@ void DownloadsController::record_installed_version(const std::string &folder_nam
 
   // The request is a blocking network call, so it never runs on the GUI thread
   // the install just unblocked; the write and the row refresh hop back onto it.
-  QThread::create([this, game, api_key, mod_id, file_id, folder_name, mods_dir] {
+  if (!metadata_jobs_)
+    return;
+  start_metadata_job(QThread::create([this, context = metadata_jobs_.get(), generation,
+                                      game, api_key, mod_id, file_id, folder_name,
+                                      mods_dir, file_id_text] {
     const std::string version =
         engine::Source::Nexus::UpdateCheck::lookup_installed_version(game, mod_id,
                                                                      api_key, file_id);
     if (version.empty())
       return;
     QMetaObject::invokeMethod(
-        w_,
-        [this, version, folder_name, mods_dir] {
-          apply_installed_version(w_, mods_dir, folder_name, version);
+        context,
+        [this, generation, version, folder_name, mods_dir, mod_id, file_id_text] {
+          // A reinstall or manual edit can supersede the lookup even in
+          // the original instance. Never recreate or overwrite that metadata.
+          const auto current = engine::ModMeta::load(mods_dir, folder_name);
+          if (current.get("Nexusmods", "modid") != mod_id ||
+              current.get("Nexusmods", "fileid") != file_id_text ||
+              !current.get("General", "version").empty())
+            return;
+          apply_installed_version_impl(w_, mods_dir, folder_name, version,
+                                  generation == w_->instance_generation_ &&
+                                      mods_dir == w_->mods_dir_path());
         },
         Qt::QueuedConnection);
-  })->start();
+  }));
 }
 
 void DownloadsController::apply_installed_version(ui::MainWindow *w,
                                                   const std::filesystem::path &mods_dir,
                                                   const std::string &folder_name,
                                                   const std::string &version) {
+  apply_installed_version_impl(w, mods_dir, folder_name, version, true);
+}
+
+void DownloadsController::apply_installed_version_impl(ui::MainWindow *w,
+                                                  const std::filesystem::path &mods_dir,
+                                                  const std::string &folder_name,
+                                                  const std::string &version,
+                                                  bool refresh_model) {
   if (!w || folder_name.empty() || version.empty())
     return;
   auto meta = engine::ModMeta::load(mods_dir, folder_name);
@@ -1730,14 +1835,15 @@ void DownloadsController::apply_installed_version(ui::MainWindow *w,
   }
   engine::Logger::instance().debug("Install recorded version " + version + " for " +
                                    folder_name);
-  w->mod_list_->set_mod_version(QString::fromStdString(folder_name),
-                                QString::fromStdString(version));
+  if (refresh_model)
+    w->mod_list_->set_mod_version(QString::fromStdString(folder_name),
+                                  QString::fromStdString(version));
   // The version Nexus just answered with can be the newest one - which is
   // exactly when the badge the last sweep left has to go with it. This is the
   // user's own log line: "Install recorded version 1.0.2", with the row still
   // wearing the orange symbol for 1.0.2. `meta` already carries the version
   // just written, so the reconcile sees the post-install state.
-  reconcile_update_symbol(w, mods_dir, folder_name, meta);
+  reconcile_update_symbol_impl(w, mods_dir, folder_name, meta, refresh_model);
 }
 
 }  // namespace ui
