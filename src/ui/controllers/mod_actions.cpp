@@ -28,6 +28,7 @@
 #include <QInputDialog>
 #include <QMessageBox>
 #include <QRegularExpression>
+#include <QSaveFile>
 #include <QSet>
 #include <chrono>
 #include <filesystem>
@@ -615,17 +616,35 @@ QString ModActions::create_separator_named(const QString &name, const QString &c
   if (mods_subpath.empty())
     return {};
 
-  // Guard against duplicate names
-  if (w_->mod_model_->existing_separator_names().contains(name))
+  // CSV names bypass the interactive sanitizer. Reject unsafe components
+  // without rewriting display names, and check the configured suffix too.
+  static const QRegularExpression invalid(R"([/\\:*?"<>|\x00-\x1f\x7f])");
+  const QString id = name + QString::fromStdString(separator_suffix);
+  if (name.trimmed().isEmpty() || name == "." || name == ".." ||
+      id.contains(invalid) || id.endsWith('.') || id.endsWith(' '))
     return {};
 
-  auto folder_name = name.toStdString() + separator_suffix;
-  auto sep_dir     = w_->mods_dir_path() / folder_name;
+  for (const auto &mod : w_->mod_model_->mods()) {
+    if (mod.id.compare(id, Qt::CaseInsensitive) == 0 ||
+        (mod.is_separator && mod.name.compare(name, Qt::CaseInsensitive) == 0))
+      return {};
+  }
 
-  // Create the separator folder
+  const auto mods_dir = w_->mods_dir_path();
   std::error_code ec;
-  std::filesystem::create_directories(sep_dir, ec);
+  std::filesystem::create_directories(mods_dir, ec);
   if (ec)
+    return {};
+
+  // Include unindexed entries even on case-sensitive filesystems.
+  for (std::filesystem::directory_iterator it(mods_dir, ec), end; it != end;
+       it.increment(ec)) {
+    const auto entry = QString::fromStdString(it->path().filename().string());
+    if (entry.compare(id, Qt::CaseInsensitive) == 0)
+      return {};
+  }
+  const auto sep_dir = mods_dir / id.toStdString();
+  if (ec || !std::filesystem::create_directory(sep_dir, ec))
     return {};
 
   // MO2 writes separator metadata into the mod folder's meta.ini; the only
@@ -633,14 +652,21 @@ QString ModActions::create_separator_named(const QString &name, const QString &c
   // the folder name minus the separator suffix (ModList::getDisplayName),
   // so no explicit name key is needed.
   if (!color.isEmpty()) {
-    if (!write_separator_color_file(sep_dir, color)) {
-      std::filesystem::remove_all(sep_dir, ec);
+    engine::ModMeta meta;
+    meta.set("General", "color", color.toStdString());
+    const auto bytes = QByteArray::fromStdString(meta.serialize());
+    const auto write_color = [&] {
+      QSaveFile file(QFileInfo(sep_dir / "meta.ini").filePath());
+      return file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size() &&
+             file.commit();
+    };
+    if (!write_color()) {
+      std::filesystem::remove(sep_dir, ec);
       return {};
     }
   }
 
   // Add to model
-  auto id = QString::fromStdString(folder_name);
   w_->mod_model_->add_separator(id, name, color);
   engine::Logger::instance().debug("Separator created: " + name.toStdString());
   return id;
