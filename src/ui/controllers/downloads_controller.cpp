@@ -442,42 +442,19 @@ void DownloadsController::setup_nxm_ipc() {
         w_->nxm_ipc_, &engine::NxmIpcServer::nxmUrlReceived, this,
         [this](const QString &url) {
           std::string raw = url.toStdString();
-          // Accept gmm:// URLs too - convert to nxm:// for the parser
-          static const std::string gmm_pre = "gmm://nexus/";
-          if (raw.compare(0, gmm_pre.size(), gmm_pre) == 0) {
-            raw = "nxm://" + raw.substr(gmm_pre.size());
-          }
-          // Try nxm first; fall back to modl (the protocol is a
-          // generic URL forwarder, not nxm-specific - keep the signal
-          // name for backward-compat with older builds).
-          auto nxm = engine::Uri::Router::parse(raw);
+          static const std::string prefix = "gmm://nexus/";
+          if (raw.starts_with(prefix))
+            raw = "nxm://" + raw.substr(prefix.size());
+          const auto nxm = engine::Uri::Router::parse(raw);
           if (nxm.valid()) {
-            engine::Logger::instance().debug(
-                "[NXM-Parse] Parsed NXM link: domain=" + nxm.nexus_domain + " mod_id=" +
-                std::to_string(nxm.mod_id) + " file_id=" + std::to_string(nxm.file_id) +
-                " key=" + (nxm.key.empty() ? "absent" : "present") +
-                " expire=" + (nxm.expire > 0 ? std::to_string(nxm.expire) : "none"));
             handle_nxm_download(nxm);
             return;
           }
-          engine::Logger::instance().debug(
-              "[NXM-Parse] NXM parse failed, trying modl://");
-          auto modl = engine::Uri::Router::parse_modl(raw);
-          if (modl.valid()) {
-            // The inner https URL of a modl:// link is the same signed, session-bound
-            // download URL an nxm:// link delivers, so it carries key= / user_id=
-            // just the same. Redact it here too - the sibling line above does, and
-            // handle_modl_download strips the query string again for its own log,
-            // but this line logged the value whole.
-            engine::Logger::instance().debug(
-                "[NXM-Parse] Parsed modl link: game_id=" + modl.game_id +
-                " direct_url=" +
-                engine::network::redaction::redact_url(modl.direct_url));
+          const auto modl = engine::Uri::Router::parse_modl(raw);
+          if (modl.valid())
             handle_modl_download(modl);
-          } else {
-            engine::Logger::instance().warn(
-                "[NXM-Parse] Failed to parse URL as nxm:// or modl://");
-          }
+          else
+            engine::Logger::instance().warn("[NXM-Parse] Invalid download link");
         });
   }
 }
@@ -1524,14 +1501,7 @@ void DownloadsController::handle_modl_download(const engine::Uri::ModlLink &requ
     return;
   }
 
-  // modl:// has no API or auth secrets in the URL itself - the host is the
-  // MO2 GameShortName and the only payload is a percent-encoded https URL.
-  // The direct URL may still carry site-specific tokens (?token=, ?key=,
-  // ?signature=) that are session-bound, so it goes through the shared
-  // redactor like every other log of a signed URL.
-  const std::string log_url = engine::network::redaction::redact_url(link.direct_url);
-  engine::Logger::instance().debug("modl download: game=" + link.game_id +
-                                   " url=" + log_url);
+  engine::Logger::instance().debug("modl download: game=" + link.game_id);
 
   // Match the host against loaded plugin game_ids. modl is site-agnostic
   // (mod.pub + anywhere), so there is no managed_games.json lookup to do

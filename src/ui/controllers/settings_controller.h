@@ -142,6 +142,7 @@ private:
                        const std::filesystem::path &root);
   bool instance_available(bool allow_pause) const;
   bool switch_instance(const QString &name, const engine::Uri::NxmLink *pending);
+  void offer_nxm_registration(const std::string &runtime_default);
   // Constructs the DebugWindow (parented to MainWindow) and wires the
   // late-bound pointers (game knowledge, profile manager) so the Info tab
   // has the metadata it needs. Centralized so every DebugWindow creation

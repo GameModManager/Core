@@ -35,6 +35,7 @@
 #include <mach-o/dyld.h>
 
 #import <Foundation/Foundation.h>
+#include <CoreFoundation/CFPreferences.h>
 #include <CoreFoundation/CFString.h>
 #include <CoreFoundation/CFURL.h>
 #include <CoreServices/CoreServices.h>
@@ -218,8 +219,11 @@ namespace {
 
   std::filesystem::path bundle_path_for(ProtocolHandler protocol) {
     const SchemeSpec spec = spec_for(protocol);
-    return std::filesystem::temp_directory_path() /
-           ("GameModManager-" + std::string(spec.scheme ? spec.scheme : "") + ".app");
+    const auto home = home_dir_or_empty();
+    if (!spec.scheme || !home.is_absolute())
+      return {};
+    return home / "Library" / "Application Support" / "GameModManager" /
+           "ProtocolHandlers" / ("GameModManager-" + std::string(spec.scheme) + ".app");
   }
 
   CFStringRef cf_string(const std::string &s) {
@@ -244,34 +248,60 @@ namespace {
     return ok ? out : std::string{};
   }
 
-}  // namespace
+  // Keep the two same-typed LaunchServices arguments behind one adapter.
+  struct SchemeDefaults {
+    decltype(&LSCopyDefaultHandlerForURLScheme) copy = LSCopyDefaultHandlerForURLScheme;
+    decltype(&LSSetDefaultHandlerForURLScheme) set = LSSetDefaultHandlerForURLScheme;
 
-bool MacOSPlatform::register_protocol_handler(
-    ProtocolHandler protocol, const std::filesystem::path &exe_path) const {
-  const SchemeSpec spec = spec_for(protocol);
-  if (!spec.scheme)
-    return false;
+    std::string current(CFStringRef scheme) const {
+      CFStringRef handler = copy(scheme);
+      const auto name = narrow(handler);
+      if (handler)
+        CFRelease(handler);
+      return name;
+    }
 
-  const auto bundle = bundle_path_for(protocol);
-  std::error_code ec;
-  std::filesystem::create_directories(bundle / "Contents" / "MacOS", ec);
-  if (ec)
-    return false;
+    bool assign(CFStringRef scheme, const std::string &id) const {
+      CFStringRef bundle = cf_string(id);
+      if (!bundle)
+        return false;
+      const OSStatus result = set(scheme, bundle);
+      CFRelease(bundle);
+      return result == noErr && current(scheme) == id;
+    }
+  };
 
-  const auto link = bundle / "Contents" / "MacOS" / "GameModManager";
-  std::filesystem::remove(link, ec);
-  ec.clear();
-  std::filesystem::create_symlink(exe_path, link, ec);
-  if (ec)
-    return false;
+  // Keep the previous choice outside the bundle so a repair does not lose it.
+  CFStringRef preferences_domain() {
+    return CFSTR("org.gamemodmanager.protocol");
+  }
 
-  const std::string scheme    = spec.scheme;
-  const std::string bundle_id = bundle_id_for(protocol);
-
-  {
-    std::ofstream f(bundle / "Contents" / "Info.plist");
-    if (!f)
+  bool remember_default(CFStringRef scheme, const std::string &id) {
+    CFStringRef value = id.empty() ? nullptr : cf_string(id);
+    if (!id.empty() && !value)
       return false;
+    CFPreferencesSetAppValue(scheme, value, preferences_domain());
+    if (value)
+      CFRelease(value);
+    return CFPreferencesAppSynchronize(preferences_domain());
+  }
+
+  std::string previous_default(CFStringRef scheme) {
+    auto value = CFPreferencesCopyAppValue(scheme, preferences_domain());
+    if (!value)
+      return {};
+    std::string result;
+    if (CFGetTypeID(value) == CFStringGetTypeID())
+      result = narrow(static_cast<CFStringRef>(value));
+    CFRelease(value);
+    return result;
+  }
+
+  std::string handler_plist(ProtocolHandler protocol) {
+    const auto spec = spec_for(protocol);
+    const auto scheme = spec.scheme;
+    const auto bundle_id = bundle_id_for(protocol);
+    std::ostringstream f;
     f << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
       << "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
          "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
@@ -288,9 +318,119 @@ bool MacOSPlatform::register_protocol_handler(
       << "<key>CFBundleTypeRole</key><string>" << spec.role << "</string>\n"
       << "</dict></array>\n"
       << "</dict>\n</plist>\n";
-    if (!f.good())
-      return false;
+    return f.str();
   }
+
+  namespace fs = std::filesystem;
+
+  bool directory_chain(const fs::path &path, bool create) {
+    fs::path part;
+    std::error_code ec;
+    for (const auto &component : path) {
+      part /= component;
+      if (create && !fs::exists(fs::symlink_status(part, ec)))
+        fs::create_directory(part, ec);
+      if (!fs::is_directory(fs::symlink_status(part, ec)))
+        return false;
+    }
+    return true;
+  }
+
+  bool matches_plist(const fs::path &path, const std::string &expected) {
+    std::error_code ec;
+    if (!fs::is_regular_file(fs::symlink_status(path, ec)) ||
+        fs::file_size(path, ec) != expected.size())
+      return false;
+    std::ifstream input(path);
+    std::string data(expected.size(), '\0');
+    return input.read(data.data(), data.size()) && data == expected;
+  }
+
+  bool points_to(const fs::path &link, const fs::path &exe) {
+    std::error_code ec;
+    return fs::is_symlink(fs::symlink_status(link, ec)) &&
+           fs::is_regular_file(link, ec) && access(link.c_str(), X_OK) == 0 &&
+           fs::equivalent(link, exe, ec);
+  }
+
+  bool prepare_bundle(const fs::path &bundle, const std::string &expected,
+                      const fs::path &exe) {
+    const auto contents = bundle / "Contents";
+    const auto plist = contents / "Info.plist";
+    const auto link = contents / "MacOS" / "GameModManager";
+    std::error_code ec;
+    if (!exe.is_absolute() || !fs::is_regular_file(exe, ec) ||
+        access(exe.c_str(), X_OK) != 0 || !directory_chain(bundle.parent_path(), true))
+      return false;
+
+    const bool created = fs::create_directory(bundle, ec);
+    if (ec || !directory_chain(bundle, false))
+      return false;
+    if (!created) {
+      if (!directory_chain(contents, false))
+        return false;
+      // Either the generated plist or the existing executable must identify us.
+      if (!matches_plist(plist, expected) &&
+          (!directory_chain(link.parent_path(), false) || !points_to(link, exe)))
+        return false;
+    }
+    if (!directory_chain(link.parent_path(), true))
+      return false;
+    if (!matches_plist(plist, expected)) {
+      // Exclusive creation never follows a pre-existing plist symlink.
+      auto *file = std::fopen(plist.c_str(), "wx");
+      if (!file)
+        return false;
+      const auto written = std::fwrite(expected.data(), 1, expected.size(), file);
+      if (std::fclose(file) != 0 || written != expected.size()) {
+        fs::remove(plist, ec);
+        return false;
+      }
+    }
+    if (points_to(link, exe))
+      return true;
+    if (fs::is_symlink(fs::symlink_status(link, ec)) && !fs::remove(link, ec))
+      return false;
+    fs::create_symlink(exe, link, ec);
+    return !ec && points_to(link, exe);
+  }
+
+}  // namespace
+
+bool MacOSPlatform::needs_secondary_repair(ProtocolHandler protocol) {
+  if (protocol != ProtocolHandler::Gmm && protocol != ProtocolHandler::Modl)
+    return false;
+  const MacOSPlatform platform;
+  const auto current = platform.current_protocol_handler(protocol);
+  return current.empty() || (current == bundle_id_for(protocol) &&
+                             !platform.is_protocol_handler_registered(protocol));
+}
+
+bool MacOSPlatform::register_protocol_handler(
+    ProtocolHandler protocol, const std::filesystem::path &exe_path) const {
+  const auto bundle = bundle_path_for(protocol);
+  if (bundle.empty())
+    return false;
+  const auto id = bundle_id_for(protocol);
+  const auto previous = current_protocol_handler(protocol);
+  // Both user prompts name only nxm. Do not take another app's secondary scheme.
+  if (!previous.empty() && previous != id && protocol != ProtocolHandler::Nxm)
+    return false;
+  if (!prepare_bundle(bundle, handler_plist(protocol), exe_path))
+    return false;
+
+  const auto scheme = cf_string(spec_for(protocol).scheme);
+  if (!scheme)
+    return false;
+  const SchemeDefaults defaults;
+  // A missing bundle can temporarily leave LaunchServices without a
+  // default. Keep the saved predecessor across that repair.
+  const bool ready = defaults.current(scheme) == previous &&
+                     (previous.empty() || previous == id ||
+                      remember_default(scheme, previous));
+  CFRelease(scheme);
+  if (!ready)
+    return false;
 
   // Hand the bundle to LaunchServices, then claim the scheme for its id.
   CFStringRef path = cf_string(bundle.string());
@@ -306,65 +446,71 @@ bool MacOSPlatform::register_protocol_handler(
   if (reg != noErr)
     return false;
 
-  CFStringRef bid   = cf_string(bundle_id_for(protocol));
-  CFStringRef sch   = cf_string(spec.scheme);
-  const OSStatus ok = LSSetDefaultHandlerForURLScheme(bid, sch);
-  if (bid)
-    CFRelease(bid);
-  if (sch)
-    CFRelease(sch);
-  return ok == noErr;
+  CFStringRef sch = cf_string(spec_for(protocol).scheme);
+  if (!sch)
+    return false;
+  const auto current = defaults.current(sch);
+  const bool ok = current == id || (current == previous && defaults.assign(sch, id));
+  CFRelease(sch);
+  return ok;
 }
 
 bool MacOSPlatform::unregister_protocol_handler(ProtocolHandler protocol) const {
-  if (!spec_for(protocol).scheme)
+  const auto bundle = bundle_path_for(protocol);
+  if (bundle.empty())
+    return false;
+  const auto contents = bundle / "Contents";
+  const auto link = contents / "MacOS" / "GameModManager";
+  const auto plist = contents / "Info.plist";
+  if (!directory_chain(link.parent_path(), false) ||
+      !matches_plist(plist, handler_plist(protocol)) ||
+      !points_to(link, current_executable_path()))
     return false;
 
-  // Drop the claim first; whether LaunchServices accepts the reset is not
-  // worth failing over, the bundle removal below is the part that must work.
-  CFStringRef bid = cf_string(bundle_id_for(protocol));
-  CFStringRef sch = cf_string(spec_for(protocol).scheme);
-  if (bid && sch)
-    LSSetDefaultHandlerForURLScheme(bid, sch);
-  if (bid)
-    CFRelease(bid);
-  if (sch)
-    CFRelease(sch);
+  const auto id = bundle_id_for(protocol);
+  const auto scheme = cf_string(spec_for(protocol).scheme);
+  if (!scheme)
+    return false;
+  const SchemeDefaults defaults;
+  const auto current = defaults.current(scheme);
+  const auto previous = previous_default(scheme);
+  // There is no supported reset to an unknown default. Keep a working bundle
+  // if we cannot restore the old choice, and never replace a later choice.
+  const bool safe = !current.empty() &&
+                    (current != id || (!previous.empty() && previous != id &&
+                                      defaults.current(scheme) == id &&
+                                      defaults.assign(scheme, previous)));
+  const bool cleared = safe && remember_default(scheme, {});
+  CFRelease(scheme);
+  if (!cleared)
+    return false;
 
+  // Only remove known files and empty directories.
   std::error_code ec;
-  std::filesystem::remove_all(bundle_path_for(protocol), ec);
-  return !ec;
+  return fs::remove(link, ec) && fs::remove(plist, ec) &&
+         fs::remove(link.parent_path(), ec) && fs::remove(contents, ec) &&
+         fs::remove(bundle, ec);
 }
 
 bool MacOSPlatform::is_protocol_handler_registered(ProtocolHandler protocol) const {
-  const SchemeSpec spec = spec_for(protocol);
-  if (!spec.scheme)
+  const auto bundle = bundle_path_for(protocol);
+  if (bundle.empty() || current_protocol_handler(protocol) != bundle_id_for(protocol))
     return false;
-  CFStringRef sch     = cf_string(spec.scheme);
-  CFStringRef handler = LSCopyDefaultHandlerForURLScheme(sch);
-  if (sch)
-    CFRelease(sch);
-  if (!handler)
-    return false;
-  CFStringRef bid    = cf_string(bundle_id_for(protocol));
-  const bool is_ours = bid && CFEqual(handler, bid);
-  if (bid)
-    CFRelease(bid);
-  CFRelease(handler);
-  return is_ours;
+  const auto contents = bundle / "Contents";
+  return directory_chain(contents / "MacOS", false) &&
+         matches_plist(contents / "Info.plist", handler_plist(protocol)) &&
+         points_to(contents / "MacOS" / "GameModManager", current_executable_path());
 }
 
 std::string MacOSPlatform::current_protocol_handler(ProtocolHandler protocol) const {
-  const SchemeSpec spec = spec_for(protocol);
+  const auto spec = spec_for(protocol);
   if (!spec.scheme)
     return {};
-  CFStringRef sch     = cf_string(spec.scheme);
-  CFStringRef handler = LSCopyDefaultHandlerForURLScheme(sch);
-  if (sch)
-    CFRelease(sch);
-  const std::string name = narrow(handler);
-  if (handler)
-    CFRelease(handler);
+  const auto scheme = cf_string(spec.scheme);
+  if (!scheme)
+    return {};
+  const auto name = SchemeDefaults{}.current(scheme);
+  CFRelease(scheme);
   return name;
 }
 
@@ -404,6 +550,10 @@ std::filesystem::path default_cache_dir() {
 
 std::filesystem::path find_wine() {
   return MacOSPlatform().find_wine();
+}
+
+DownloadHandlerPolicy download_handler_policy() {
+  return {nullptr, &MacOSPlatform::needs_secondary_repair, true};
 }
 
 bool register_protocol_handler(ProtocolHandler protocol,

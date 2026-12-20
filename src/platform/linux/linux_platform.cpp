@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -24,6 +25,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <dlfcn.h>
@@ -755,12 +757,25 @@ void LinuxPlatform::set_thread_low_priority() const {
 
 namespace {
 
-  struct MimeEntry {
-    std::string key;
-    std::string value;
+  // Keep the original bytes, including line endings, for every untouched line.
+  struct MimeGroup {
+    std::string header;
+    std::vector<std::string> lines;
   };
 
-  using MimeGroup = std::pair<std::string, std::vector<MimeEntry>>;
+  struct DesktopFile {
+    std::filesystem::path target;
+    std::string newline = "\n";
+    std::vector<MimeGroup> groups = {MimeGroup{}};  // Preamble
+    std::optional<struct stat> original;
+  };
+
+  std::string_view trimmed(std::string_view line) {
+    const auto start = line.find_first_not_of(" \t\r\n");
+    if (start == std::string_view::npos)
+      return {};
+    return line.substr(start, line.find_last_not_of(" \t\r\n") - start + 1);
+  }
 
   std::filesystem::path xdg_dir_or(const char *env_var,
                                    const std::filesystem::path &fallback) {
@@ -770,64 +785,100 @@ namespace {
     return fallback;
   }
 
-  bool read_mimeapps_groups(const std::filesystem::path &path,
-                            std::vector<MimeGroup> &groups) {
-    std::ifstream f(path);
-    if (!f)
-      return false;
-    groups.clear();
-    std::string line;
-    while (std::getline(f, line)) {
-      if (line.empty() || line[0] == '#')
-        continue;
-      if (line.front() == '[' && line.back() == ']') {
-        groups.emplace_back(line.substr(1, line.size() - 2), std::vector<MimeEntry>{});
-        continue;
-      }
-      if (groups.empty())
-        continue;
-      const auto eq = line.find('=');
-      if (eq == std::string::npos)
-        continue;
-      auto &entries           = groups.back().second;
-      const std::string key   = line.substr(0, eq);
-      const std::string value = line.substr(eq + 1);
-      bool replaced           = false;
-      for (auto &e : entries) {
-        if (e.key == key) {
-          e.value  = value;
-          replaced = true;
-          break;
-        }
-      }
-      if (!replaced)
-        entries.push_back({key, value});
-    }
-    return true;
-  }
-
-  // Replaces `path` all-or-nothing: temp sibling, fsync, rename. A symlinked
-  // target (dotfile managers) is resolved first so the link survives.
-  bool atomic_write_text(const std::filesystem::path &path, const std::string &text) {
+  bool read_desktop_file(const std::filesystem::path &path, DesktopFile &file) {
     namespace fs = std::filesystem;
     std::error_code ec;
-    fs::path target = path;
-    if (fs::is_symlink(target, ec)) {
-      auto resolved = fs::weakly_canonical(target, ec);
-      if (!ec)
-        target = resolved;
-    }
-    fs::create_directories(target.parent_path(), ec);
-    fs::path tmp = target;
-    tmp += ".gmm_tmp." + std::to_string(static_cast<long>(::getpid()));
-    FILE *f = std::fopen(tmp.c_str(), "wb");
-    if (!f)
+    file.target = path;
+    const auto status = fs::symlink_status(path, ec);
+    if (status.type() == fs::file_type::not_found &&
+        (!ec || ec == std::errc::no_such_file_or_directory))
+      return true;
+    if (ec)
       return false;
+    if (fs::is_symlink(status)) {
+      file.target = fs::canonical(path, ec);
+      if (ec)
+        return false;
+    }
+    struct stat info {};
+    if (::lstat(file.target.c_str(), &info) != 0 || !S_ISREG(info.st_mode))
+      return false;
+
+    std::ifstream input(file.target, std::ios::binary);
+    if (!input)
+      return false;
+    file.original = info;
+    std::uintmax_t bytes = 0;
+    bool first = true;
+    std::string line;
+    while (std::getline(input, line)) {
+      if (first && !line.empty() && line.back() == '\r')
+        file.newline = "\r\n";
+      first = false;
+      if (!input.eof())
+        line += '\n';
+      bytes += line.size();
+      const auto content = trimmed(line);
+      if (!content.empty() && content.front() == '[' && content.back() == ']')
+        file.groups.push_back({line, {}});
+      else
+        file.groups.back().lines.push_back(line);
+    }
+    return input.eof() && !input.bad() &&
+           bytes == static_cast<std::uintmax_t>(info.st_size);
+  }
+
+  // Reject changed or newly appeared targets before committing the sibling.
+  bool unchanged_target(const DesktopFile &file) {
+    struct stat current {};
+    if (::lstat(file.target.c_str(), &current) != 0)
+      return !file.original && errno == ENOENT;
+    if (!file.original)
+      return false;
+    const auto &prior = *file.original;
+    return current.st_dev == prior.st_dev && current.st_ino == prior.st_ino &&
+           current.st_size == prior.st_size &&
+           current.st_ctim.tv_sec == prior.st_ctim.tv_sec &&
+           current.st_ctim.tv_nsec == prior.st_ctim.tv_nsec;
+  }
+
+  std::string desktop_contents(const DesktopFile &file) {
+    std::string text;
+    for (const auto &group : file.groups) {
+      text += group.header;
+      for (const auto &line : group.lines)
+        text += line;
+    }
+    return text;
+  }
+
+  bool write_desktop_file(const DesktopFile &file) {
+    namespace fs = std::filesystem;
+    const auto text = desktop_contents(file);
+    std::error_code ec;
+    const auto &target = file.target;
+    fs::create_directories(target.parent_path(), ec);
+    if (ec)
+      return false;
+    // Exclusive creation prevents a stale sibling or symlink being truncated.
+    std::string tmp = target.string() + ".gmm_tmp.XXXXXX";
+    const int fd = ::mkstemp(tmp.data());
+    if (fd < 0)
+      return false;
+    FILE *f = ::fdopen(fd, "wb");
+    if (!f) {
+      ::close(fd);
+      fs::remove(tmp, ec);
+      return false;
+    }
     bool ok =
         text.empty() || std::fwrite(text.data(), 1, text.size(), f) == text.size();
     ok = (std::fflush(f) == 0) && ok;
-    ok = (::fsync(::fileno(f)) == 0) && ok;
+    if (ok && file.original)
+      ok = ::fchmod(fd, file.original->st_mode & 0777) == 0;
+    ok = (::fsync(fd) == 0) && ok;
     ok = (std::fclose(f) == 0) && ok;
+    ok = ok && unchanged_target(file);
     if (ok)
       fs::rename(tmp, target, ec);
     if (!ok || ec) {
@@ -837,138 +888,139 @@ namespace {
     return true;
   }
 
-  // Written atomically (temp file + rename) so a crash or full disk can never
-  // leave a truncated mimeapps.list that wipes the user's other associations.
-  bool write_mimeapps_groups(const std::filesystem::path &path,
-                             const std::vector<MimeGroup> &groups) {
-    std::ostringstream out;
-    for (const auto &[name, entries] : groups) {
-      out << '[' << name << "]\n";
-      for (const auto &e : entries) {
-        out << e.key << '=' << e.value << '\n';
-      }
+  bool matches_key(std::string_view line, std::string_view key) {
+    const auto eq = line.find('=');
+    return eq != std::string_view::npos && trimmed(line.substr(0, eq)) == key;
+  }
+
+  void append_line(MimeGroup &group, const std::string &line,
+                   const std::string &newline) {
+    auto &previous = group.lines.empty() ? group.header : group.lines.back();
+    if (!previous.empty() && previous.back() != '\n')
+      previous += newline;
+    group.lines.push_back(line + newline);
+  }
+
+  MimeGroup &append_group(DesktopFile &file, const std::string &header) {
+    auto &last = file.groups.back();
+    auto &previous = last.lines.empty() ? last.header : last.lines.back();
+    if (!previous.empty() && previous.back() != '\n')
+      previous += file.newline;
+    file.groups.push_back({header + file.newline, {}});
+    return file.groups.back();
+  }
+
+  void set_entry(MimeGroup &group, const std::string &key, const std::string &value,
+                 const std::string &newline) {
+    bool found = false;
+    for (auto &line : group.lines) {
+      if (!matches_key(line, key))
+        continue;
+      found = true;
+      const auto begin = line.find('=') + 1;
+      const auto end = line.find_last_not_of(" \t\r\n") + 1;
+      line.replace(begin, end - begin, value);
     }
-    return atomic_write_text(path, out.str());
+    if (!found)
+      append_line(group, key + "=" + value, newline);
   }
 
-  void set_entry(std::vector<MimeEntry> &entries, const std::string &key,
-                 const std::string &value) {
-    for (auto &e : entries) {
-      if (e.key == key) {
-        e.value = value;
-        return;
-      }
-    }
-    entries.push_back({key, value});
-  }
-
-  void remove_entry(std::vector<MimeEntry> &entries, const std::string &key) {
-    entries.erase(std::remove_if(entries.begin(), entries.end(),
-                                 [&](const MimeEntry &e) {
-                                   return e.key == key;
-                                 }),
-                  entries.end());
-  }
-
-  // Sets/updates the default app for `scheme` in one mimeapps file.
-  // Desktop-specific files (e.g. kde-mimeapps.list) may only override defaults;
-  // the spec-invalid association entry is dropped there so GIO stops warning.
-  void set_mimeapps_scheme(const std::filesystem::path &path, const std::string &scheme,
+  bool set_mimeapps_scheme(const std::filesystem::path &path, const std::string &scheme,
                            const std::string &desktop_id, bool desktop_specific) {
-    std::vector<MimeGroup> groups;
-    // An existing file that cannot be read must be left alone: continuing with
-    // empty groups would overwrite it with only our entry.
-    std::error_code exists_ec;
-    if (!read_mimeapps_groups(path, groups) &&
-        std::filesystem::exists(path, exists_ec)) {
-      return;
-    }
+    DesktopFile file;
+    if (!read_desktop_file(path, file))
+      return false;
 
+    const auto app = desktop_id + ".desktop";
     bool found_defaults = false;
-    for (auto &[name, entries] : groups) {
-      if (name == "Default Applications") {
+    for (auto &group : file.groups) {
+      const auto header = trimmed(group.header);
+      if (header == "[Default Applications]") {
         found_defaults = true;
-        set_entry(entries, scheme, desktop_id + ".desktop");
-      } else if (name == "Added Associations") {
-        if (desktop_specific) {
-          remove_entry(entries, scheme);
-        } else {
-          set_entry(entries, scheme, desktop_id + ".desktop;");
+        set_entry(group, scheme, app, file.newline);
+      } else if (header == "[Added Associations]") {
+        if (!desktop_specific) {
+          set_entry(group, scheme, app + ";", file.newline);
+          continue;
         }
+        // Desktop-specific files may only override defaults. Drop the invalid
+        // header only if removing our association emptied the group.
+        auto &lines = group.lines;
+        const auto old_size = lines.size();
+        const auto match = [&](const auto &line) { return matches_key(line, scheme); };
+        lines.erase(std::remove_if(lines.begin(), lines.end(), match), lines.end());
+        if (lines.size() != old_size && lines.empty())
+          group.header.clear();
       }
     }
-    if (!found_defaults) {
-      groups.push_back({"Default Applications", {{scheme, desktop_id + ".desktop"}}});
-    }
-
-    if (desktop_specific) {
-      groups.erase(std::remove_if(groups.begin(), groups.end(),
-                                  [](const MimeGroup &g) {
-                                    return g.first == "Added Associations" &&
-                                           g.second.empty();
-                                  }),
-                   groups.end());
-    }
-
-    write_mimeapps_groups(path, groups);
+    if (!found_defaults)
+      append_line(append_group(file, "[Default Applications]"), scheme + "=" + app,
+                  file.newline);
+    return write_desktop_file(file);
   }
 
-  // The mimeapps files that resolve defaults for the current desktop, in spec
-  // priority order.
-  std::vector<std::filesystem::path> mimeapps_files() {
-    const char *home = std::getenv("HOME");
-    std::vector<std::filesystem::path> files;
-    if (!home)
-      return files;
-    const auto config_home =
-        xdg_dir_or("XDG_CONFIG_HOME", std::filesystem::path(home) / ".config");
-    const auto data_home =
-        xdg_dir_or("XDG_DATA_HOME", std::filesystem::path(home) / ".local" / "share");
-
-    if (const char *desktop = std::getenv("XDG_CURRENT_DESKTOP"); desktop) {
-      std::string d = desktop;
-      for (auto &c : d)
+  bool kde_desktop() {
+    const char *desktop = std::getenv("XDG_CURRENT_DESKTOP");
+    std::istringstream names(desktop ? desktop : "");
+    std::string name;
+    while (std::getline(names, name, ':')) {
+      for (auto &c : name)
         c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-      if (d.find("kde") != std::string::npos) {
-        files.push_back(config_home / "kde-mimeapps.list");
-      }
+      if (name == "kde")
+        return true;
     }
-    files.push_back(config_home / "mimeapps.list");
-    files.push_back(data_home / "applications" / "mimeapps.list");
+    return false;
+  }
+
+  struct MimeAppsFile {
+    std::filesystem::path path;
+    bool desktop_specific;
+  };
+
+  // Read in priority order. Explicit registration creates every applicable
+  // user file, including the legacy file for older data-only consumers.
+  std::vector<MimeAppsFile> mimeapps_files() {
+    const char *home = std::getenv("HOME");
+    if (!home)
+      return {};
+    const auto config =
+        xdg_dir_or("XDG_CONFIG_HOME", std::filesystem::path(home) / ".config");
+    const auto data =
+        xdg_dir_or("XDG_DATA_HOME", std::filesystem::path(home) / ".local" / "share");
+    std::vector<MimeAppsFile> files;
+    if (kde_desktop())
+      files.push_back({config / "kde-mimeapps.list", true});
+    files.push_back({config / "mimeapps.list", false});
+    files.push_back({data / "applications" / "mimeapps.list", false});
     return files;
   }
 
-  // Propagates `desktop_id` as the default for `scheme` across all mimeapps
-  // files the resolution path consults.
-  void set_mimeapps_defaults(const std::string &scheme, const std::string &desktop_id) {
-    const char *home = std::getenv("HOME");
-    if (!home)
-      return;
-    const auto config_home =
-        xdg_dir_or("XDG_CONFIG_HOME", std::filesystem::path(home) / ".config");
-    const auto data_home =
-        xdg_dir_or("XDG_DATA_HOME", std::filesystem::path(home) / ".local" / "share");
-
-    set_mimeapps_scheme(config_home / "kde-mimeapps.list", scheme, desktop_id, true);
-    set_mimeapps_scheme(config_home / "mimeapps.list", scheme, desktop_id, false);
-    const auto data_file = data_home / "applications" / "mimeapps.list";
-    if (std::filesystem::exists(data_file)) {
-      set_mimeapps_scheme(data_file, scheme, desktop_id, false);
+  bool set_mimeapps_defaults(const std::string &scheme, const std::string &desktop_id) {
+    const auto files = mimeapps_files();
+    bool complete = !files.empty();
+    for (const auto &[path, desktop_specific] : files) {
+      if (!set_mimeapps_scheme(path, scheme, desktop_id, desktop_specific)) {
+        std::fprintf(stderr, "Failed to update %s in %s\n", scheme.c_str(), path.c_str());
+        complete = false;
+      }
     }
+    return complete;
   }
 
-  // The effective default app for `scheme` per the mimeapps files, or empty.
   std::string default_for_scheme(const std::string &scheme) {
-    for (const auto &path : mimeapps_files()) {
-      std::vector<MimeGroup> groups;
-      if (!read_mimeapps_groups(path, groups))
-        continue;
-      for (const auto &[name, entries] : groups) {
-        if (name != "Default Applications")
+    for (const auto &entry : mimeapps_files()) {
+      const auto &path = entry.path;
+      DesktopFile file;
+      if (!read_desktop_file(path, file))
+        return {};
+      for (const auto &group : file.groups) {
+        if (trimmed(group.header) != "[Default Applications]")
           continue;
-        for (const auto &e : entries) {
-          if (e.key == scheme)
-            return e.value;
+        for (auto it = group.lines.rbegin(); it != group.lines.rend(); ++it) {
+          if (matches_key(*it, scheme)) {
+            const std::string_view line = *it;
+            return std::string(trimmed(line.substr(line.find('=') + 1)));
+          }
         }
       }
     }
@@ -976,8 +1028,8 @@ namespace {
   }
 
   // Runtime default handler for `scheme` via xdg-mime query default.
-  // Returns empty string on failure (xdg-mime missing, error, etc.).
-  std::string runtime_default_for_scheme(const std::string &scheme) {
+  // Distinguish tool failure from a successful query with no answer.
+  std::optional<std::string> query_runtime_default(const std::string &scheme) {
     std::string cmd = "xdg-mime query default " + scheme + " 2>/dev/null";
     FILE *pipe      = popen(cmd.c_str(), "r");
     if (!pipe)
@@ -986,11 +1038,27 @@ namespace {
     std::string result;
     while (fgets(buf, sizeof(buf), pipe))
       result += buf;
-    pclose(pipe);
+    const bool read_ok = !std::ferror(pipe);
+    if (pclose(pipe) != 0 || !read_ok)
+      return std::nullopt;
     while (!result.empty() &&
            (result.back() == '\n' || result.back() == '\r' || result.back() == ' '))
       result.pop_back();
     return result;
+  }
+
+  std::string runtime_default_for_scheme(const std::string &scheme) {
+    return query_runtime_default(scheme).value_or("");
+  }
+
+  bool refresh_handler_cache() {
+    if (!kde_desktop())
+      return true;
+    if (!find_in_path("kbuildsycoca6").empty())
+      return std::system("kbuildsycoca6 --noincremental 2>/dev/null") == 0;
+    if (!find_in_path("kbuildsycoca5").empty())
+      return std::system("kbuildsycoca5 --noincremental 2>/dev/null") == 0;
+    return false;
   }
 
 }  // namespace
@@ -1000,15 +1068,174 @@ namespace {
 static const char *NXM_DESKTOP_FILE = "gamemodmanager-nxm.desktop";
 static const char *NXM_DESKTOP_ID   = "gamemodmanager-nxm";
 
+// Desktop Entry string escaping is undone before Exec argument quoting.
+static std::string desktop_string(const std::string &value) {
+  std::string out;
+  for (char c : value) {
+    switch (c) {
+    case '\\': out += "\\\\"; break;
+    case '\n': out += "\\n"; break;
+    case '\r': out += "\\r"; break;
+    case '\t': out += "\\t"; break;
+    default: out += c;
+    }
+  }
+  return out;
+}
+
+static std::string desktop_argument(const std::string &value) {
+  std::string quoted = "\"";
+  for (char c : value) {
+    if (c == '"' || c == '\\' || c == '$' || c == '`')
+      quoted += '\\';
+    if (c == '%')
+      quoted += '%';
+    quoted += c;
+  }
+  return desktop_string(quoted + '"');
+}
+
 static std::string handler_exec_command(const std::filesystem::path &exe,
-                                        const char *handler_arg) {
-  if (const char *appimage = std::getenv("APPIMAGE"); appimage && appimage[0]) {
-    return std::string("\"") + appimage + "\" " + handler_arg + " %u";
+                                        const std::string &scheme,
+                                        const std::string &appimage) {
+  std::string command;
+  if (!appimage.empty())
+    command = desktop_argument(appimage);
+  else if (const char *id = std::getenv("FLATPAK_ID"); id && *id)
+    command = "flatpak run " + desktop_argument(id);
+  else
+    command = desktop_argument(exe.string());
+  return command + " --handle-" + scheme + " %u";
+}
+
+static std::string handler_entry(const std::string &scheme,
+                                 const std::filesystem::path &exe,
+                                 const std::string &appimage) {
+  const std::string name = scheme == "nxm" ? "" : " (" + scheme + "://)";
+  const std::string comment = scheme == "nxm" ? "Download Nexus Mods via nxm:// links"
+      : scheme == "gmm" ? "Download mods via gmm:// links"
+                        : "Download mods via modl:// links (mod.pub and other sites)";
+  std::ostringstream out;
+  out << "[Desktop Entry]\nType=Application\nName=GameModManager" << name
+      << "\nComment=" << comment
+      << "\nExec=" << handler_exec_command(exe, scheme, appimage)
+      << "\nTerminal=false\nMimeType=x-scheme-handler/" << scheme
+      << ";\nNoDisplay=true\nCategories=Game;\n";
+  if (!appimage.empty())
+    out << "X-GMM-AppImage=" << desktop_string(appimage) << '\n';
+  return out.str();
+}
+
+static std::string current_appimage() {
+  const char *path = std::getenv("APPIMAGE");
+  return path ? path : "";
+}
+
+static std::optional<std::string>
+read_handler_entry(const std::filesystem::path &desktop, struct stat &st) {
+  if (::lstat(desktop.c_str(), &st) != 0 || !S_ISREG(st.st_mode) ||
+      st.st_uid != ::geteuid() || st.st_nlink != 1 || st.st_size > 65536)
+    return {};
+  std::ifstream file(desktop);
+  std::ostringstream contents;
+  contents << file.rdbuf();
+  if (!contents || contents.str().size() != static_cast<size_t>(st.st_size))
+    return {};
+  return contents.str();
+}
+
+static std::string registered_appimage(const std::string &original,
+                                       const std::string &scheme) {
+  const std::string marker = "\nX-GMM-AppImage=";
+  const auto pos = original.find(marker);
+  if (pos == std::string::npos || !original.ends_with('\n'))
+    return {};
+  std::string old;
+  for (size_t i = pos + marker.size(); i + 1 < original.size(); ++i) {
+    if (original[i] != '\\') {
+      old += original[i];
+      continue;
+    }
+    switch (original[++i]) {
+    case '\\': old += '\\'; break;
+    case 'n': old += '\n'; break;
+    case 'r': old += '\r'; break;
+    case 't': old += '\t'; break;
+    default: return {};
+    }
   }
-  if (const char *flatpak = std::getenv("FLATPAK_ID"); flatpak && flatpak[0]) {
-    return std::string("flatpak run ") + flatpak + " " + handler_arg + " %u";
+  if (!old.starts_with('/') || old.find('\0') != std::string::npos ||
+      original != handler_entry(scheme, {}, old))
+    return {};
+  return old;
+}
+
+static bool write_handler_entry(const std::filesystem::path &desktop,
+                                const std::string &scheme,
+                                const std::filesystem::path &exe) {
+  DesktopFile file;
+  if (desktop.empty() || !read_desktop_file(desktop, file))
+    return false;
+  if (file.original && (file.original->st_uid != ::geteuid() ||
+                        file.original->st_nlink != 1 || file.original->st_size > 65536))
+    return false;
+  const auto original = desktop_contents(file);
+  if (file.original && registered_appimage(original, scheme).empty()) {
+    // Explicit re-registration may replace our legacy, unmarked template.
+    // Only the executable can differ, never extra keys or arguments.
+    const auto legacy = handler_entry(scheme, exe, {});
+    const auto start = legacy.find("\nExec=") + 6;
+    const auto end = legacy.rfind(" --handle-");
+    const auto suffix = legacy.substr(end);
+    if (!original.starts_with(legacy.substr(0, start)) ||
+        !original.ends_with(suffix) || original.size() <= start + suffix.size())
+      return false;
+    const auto command =
+        original.substr(start, original.size() - start - suffix.size());
+    if (command.find_first_of("\r\n") != std::string::npos)
+      return false;
+    if (command.starts_with("flatpak run ")) {
+      if (command.find_first_of(" \t", 12) != std::string::npos)
+        return false;
+    } else {
+      if (!command.starts_with("\"/") || !command.ends_with('"'))
+        return false;
+      for (size_t i = 1; i + 1 < command.size(); ++i) {
+        if (command[i] == '"' && command[i - 1] != '\\')
+          return false;
+      }
+    }
   }
-  return "\"" + exe.string() + "\" " + handler_arg + " %u";
+  file.groups = {{handler_entry(scheme, exe, current_appimage()), {}}};
+  return write_desktop_file(file);
+}
+
+static bool handler_registered(const std::filesystem::path &desktop,
+                               const std::string &scheme) {
+  std::error_code ec;
+  const auto target = std::filesystem::canonical(desktop, ec);
+  if (ec)
+    return false;
+  struct stat st {};
+  const auto original = read_handler_entry(target, st);
+  if (!original)
+    return false;
+  const auto expected = "\nExec=" + handler_exec_command(current_executable_path(),
+                                                        scheme, current_appimage()) +
+                        "\n";
+  if (original->find(expected) == std::string::npos ||
+      original->find("\nExec=") != original->rfind("\nExec="))
+    return false;
+
+  // Require the first file-based default and reject any conflicting runtime
+  // result. xdg-mime can return nothing for quoted executable paths.
+  const auto mime = "x-scheme-handler/" + scheme;
+  const auto value = default_for_scheme(mime);
+  const auto id = desktop.filename().string();
+  if (value.substr(0, value.find(';')) != id)
+    return false;
+  const auto runtime = query_runtime_default(mime);
+  return runtime && (runtime->empty() || *runtime == id);
 }
 
 static std::filesystem::path nxm_desktop_path() {
@@ -1023,54 +1250,12 @@ static std::filesystem::path nxm_desktop_path() {
 }
 
 bool LinuxPlatform::register_nxm_handler(const std::filesystem::path &exe_path) {
-  auto desktop = nxm_desktop_path();
-  if (desktop.empty())
+  const std::string scheme = "x-scheme-handler/nxm";
+  if (!write_handler_entry(nxm_desktop_path(), "nxm", exe_path))
     return false;
-
-  std::error_code ec;
-  std::filesystem::create_directories(desktop.parent_path(), ec);
-
-  std::ofstream f(desktop);
-  if (!f)
-    return false;
-
-  // Quote the Exec path only when it contains whitespace. xdg-mime's
-  // desktop_file_to_binary() runs `command -v` on the raw first word and does
-  // NOT strip quotes, so a quoted path makes `xdg-mime query default` skip
-  // this entry entirely and is_nxm_handler_registered() reports false even
-  // when we are the default.
-  const std::string exec = handler_exec_command(exe_path, "--handle-nxm");
-
-  f << "[Desktop Entry]\n"
-    << "Type=Application\n"
-    << "Name=GameModManager\n"
-    << "Comment=Download Nexus Mods via nxm:// links\n"
-    << "Exec=" << exec << "\n"
-    << "Terminal=false\n"
-    << "MimeType=x-scheme-handler/nxm;\n"
-    << "NoDisplay=true\n"
-    << "Categories=Game;\n";
-
-  f.close();
-  if (!f.good())
-    return false;
-
-  // Register with xdg-mime as the default handler (generic config file;
-  // keeps non-KDE desktops correct)
-  std::string cmd = "xdg-mime default " + std::string(NXM_DESKTOP_ID) +
-                    ".desktop x-scheme-handler/nxm 2>/dev/null";
-  std::system(cmd.c_str());
-
-  // KDE's resolution (GIO + KService/KSycoca) reads kde-mimeapps.list and
-  // the data-level mimeapps file before/along the generic one, so propagate
-  // the default to every file the resolution path consults.
-  set_mimeapps_defaults("x-scheme-handler/nxm", NXM_DESKTOP_ID);
-
-  // Refresh the KService database so portals/choosers pick the change up
-  // without a logout. Best-effort.
-  std::system("kbuildsycoca6 --noincremental 2>/dev/null");
-
-  return true;
+  const bool complete = set_mimeapps_defaults(scheme, NXM_DESKTOP_ID);
+  const bool refreshed = refresh_handler_cache();
+  return is_nxm_handler_registered() && complete && refreshed;
 }
 
 bool LinuxPlatform::unregister_nxm_handler() {
@@ -1090,45 +1275,7 @@ bool LinuxPlatform::unregister_nxm_handler() {
 }
 
 bool LinuxPlatform::is_nxm_handler_registered() {
-  auto desktop = nxm_desktop_path();
-  if (!std::filesystem::exists(desktop))
-    return false;
-
-  // KDE-aware: read the mimeapps files in spec priority order. `xdg-mime
-  // query default` is not used here because its desktop_file_to_binary()
-  // skips entries whose Exec cannot be resolved (e.g. amethyst's quoted
-  // path), which makes it report us as the default even when the KDE state
-  // still names a stale competitor.
-  const std::string value = default_for_scheme("x-scheme-handler/nxm");
-  if (value.empty())
-    return false;
-  const auto first = value.substr(0, value.find(';'));
-  if (first != (std::string(NXM_DESKTOP_ID) + ".desktop"))
-    return false;
-
-  // Layer 2: KDE runtime resolution agrees (xdg-mime query default).
-  // Without this, a stale competitor desktop entry (e.g. amethyst) can
-  // win at runtime while our entry sits unused in the mimeapps files.
-  // Run xdg-mime and compare the result; on failure (xdg-mime missing),
-  // fall back to the file-based check.
-  FILE *pipe = popen("xdg-mime query default x-scheme-handler/nxm 2>/dev/null", "r");
-  if (pipe) {
-    char buf[256];
-    std::string runtime_default;
-    while (fgets(buf, sizeof(buf), pipe))
-      runtime_default += buf;
-    pclose(pipe);
-    // Trim trailing whitespace/newline
-    while (!runtime_default.empty() &&
-           (runtime_default.back() == '\n' || runtime_default.back() == '\r' ||
-            runtime_default.back() == ' '))
-      runtime_default.pop_back();
-    if (!runtime_default.empty() && runtime_default != first) {
-      return false;
-    }
-  }
-
-  return true;
+  return handler_registered(nxm_desktop_path(), "nxm");
 }
 
 // --- GMM protocol handler registration (XDG) ---
@@ -1148,44 +1295,12 @@ static std::filesystem::path gmm_desktop_path() {
 }
 
 bool LinuxPlatform::register_gmm_handler(const std::filesystem::path &exe_path) {
-  auto desktop = gmm_desktop_path();
-  if (desktop.empty())
+  const std::string scheme = "x-scheme-handler/gmm";
+  if (!write_handler_entry(gmm_desktop_path(), "gmm", exe_path))
     return false;
-
-  std::error_code ec;
-  std::filesystem::create_directories(desktop.parent_path(), ec);
-
-  std::ofstream f(desktop);
-  if (!f)
-    return false;
-
-  // Same quoting rule as register_nxm_handler: keep the path unquoted unless
-  // it contains whitespace so xdg-mime can resolve this entry.
-  const std::string exec = handler_exec_command(exe_path, "--handle-gmm");
-
-  f << "[Desktop Entry]\n"
-    << "Type=Application\n"
-    << "Name=GameModManager (gmm://)\n"
-    << "Comment=Download mods via gmm:// links\n"
-    << "Exec=" << exec << "\n"
-    << "Terminal=false\n"
-    << "MimeType=x-scheme-handler/gmm;\n"
-    << "NoDisplay=true\n"
-    << "Categories=Game;\n";
-
-  f.close();
-  if (!f.good())
-    return false;
-
-  std::string cmd = "xdg-mime default " + std::string(GMM_DESKTOP_ID) +
-                    ".desktop x-scheme-handler/gmm 2>/dev/null";
-  std::system(cmd.c_str());
-
-  // Same KDE-aware propagation as register_nxm_handler.
-  set_mimeapps_defaults("x-scheme-handler/gmm", GMM_DESKTOP_ID);
-  std::system("kbuildsycoca6 --noincremental 2>/dev/null");
-
-  return true;
+  const bool complete = set_mimeapps_defaults(scheme, GMM_DESKTOP_ID);
+  const bool refreshed = refresh_handler_cache();
+  return is_gmm_handler_registered() && complete && refreshed;
 }
 
 bool LinuxPlatform::unregister_gmm_handler() {
@@ -1202,36 +1317,7 @@ bool LinuxPlatform::unregister_gmm_handler() {
 }
 
 bool LinuxPlatform::is_gmm_handler_registered() {
-  auto desktop = gmm_desktop_path();
-  if (!std::filesystem::exists(desktop))
-    return false;
-
-  // KDE-aware, same rationale as is_nxm_handler_registered.
-  const std::string value = default_for_scheme("x-scheme-handler/gmm");
-  if (value.empty())
-    return false;
-  const auto first = value.substr(0, value.find(';'));
-  if (first != (std::string(GMM_DESKTOP_ID) + ".desktop"))
-    return false;
-
-  // Layer 2: KDE runtime resolution agrees (xdg-mime query default).
-  FILE *pipe = popen("xdg-mime query default x-scheme-handler/gmm 2>/dev/null", "r");
-  if (pipe) {
-    char buf[256];
-    std::string runtime_default;
-    while (fgets(buf, sizeof(buf), pipe))
-      runtime_default += buf;
-    pclose(pipe);
-    while (!runtime_default.empty() &&
-           (runtime_default.back() == '\n' || runtime_default.back() == '\r' ||
-            runtime_default.back() == ' '))
-      runtime_default.pop_back();
-    if (!runtime_default.empty() && runtime_default != first) {
-      return false;
-    }
-  }
-
-  return true;
+  return handler_registered(gmm_desktop_path(), "gmm");
 }
 
 // --- modl:// protocol handler registration (XDG) ---
@@ -1251,44 +1337,12 @@ static std::filesystem::path modl_desktop_path() {
 }
 
 bool LinuxPlatform::register_modl_handler(const std::filesystem::path &exe_path) {
-  auto desktop = modl_desktop_path();
-  if (desktop.empty())
+  const std::string scheme = "x-scheme-handler/modl";
+  if (!write_handler_entry(modl_desktop_path(), "modl", exe_path))
     return false;
-
-  std::error_code ec;
-  std::filesystem::create_directories(desktop.parent_path(), ec);
-
-  std::ofstream f(desktop);
-  if (!f)
-    return false;
-
-  // Same quoting rule as register_nxm_handler: only quote when the path
-  // contains whitespace so xdg-mime can resolve this entry.
-  const std::string exec = handler_exec_command(exe_path, "--handle-modl");
-
-  f << "[Desktop Entry]\n"
-    << "Type=Application\n"
-    << "Name=GameModManager (modl://)\n"
-    << "Comment=Download mods via modl:// links (mod.pub and other sites)\n"
-    << "Exec=" << exec << "\n"
-    << "Terminal=false\n"
-    << "MimeType=x-scheme-handler/modl;\n"
-    << "NoDisplay=true\n"
-    << "Categories=Game;\n";
-
-  f.close();
-  if (!f.good())
-    return false;
-
-  std::string cmd = "xdg-mime default " + std::string(MODL_DESKTOP_ID) +
-                    ".desktop x-scheme-handler/modl 2>/dev/null";
-  std::system(cmd.c_str());
-
-  // Same KDE-aware propagation as the nxm/gmm registration paths.
-  set_mimeapps_defaults("x-scheme-handler/modl", MODL_DESKTOP_ID);
-  std::system("kbuildsycoca6 --noincremental 2>/dev/null");
-
-  return true;
+  const bool complete = set_mimeapps_defaults(scheme, MODL_DESKTOP_ID);
+  const bool refreshed = refresh_handler_cache();
+  return is_modl_handler_registered() && complete && refreshed;
 }
 
 bool LinuxPlatform::unregister_modl_handler() {
@@ -1305,35 +1359,54 @@ bool LinuxPlatform::unregister_modl_handler() {
 }
 
 bool LinuxPlatform::is_modl_handler_registered() {
-  auto desktop = modl_desktop_path();
-  if (!std::filesystem::exists(desktop))
-    return false;
+  return handler_registered(modl_desktop_path(), "modl");
+}
 
-  const std::string value = default_for_scheme("x-scheme-handler/modl");
-  if (value.empty())
-    return false;
-  const auto first = value.substr(0, value.find(';'));
-  if (first != (std::string(MODL_DESKTOP_ID) + ".desktop"))
-    return false;
+// Only entries created by explicit AppImage registration carry the old path.
+// Rebuild the entire old entry before replacing it, preserving custom commands.
+static void refresh_appimage_entry(const std::filesystem::path &desktop,
+                                   const std::string &scheme,
+                                   const std::string &current) {
+  struct stat st {};
+  const auto original = read_handler_entry(desktop, st);
+  if (!original)
+    return;
+  const auto old = registered_appimage(*original, scheme);
+  if (old.empty() || old == current)
+    return;
 
-  // Layer 2: KDE runtime resolution agrees (xdg-mime query default).
-  FILE *pipe = popen("xdg-mime query default x-scheme-handler/modl 2>/dev/null", "r");
-  if (pipe) {
-    char buf[256];
-    std::string runtime_default;
-    while (fgets(buf, sizeof(buf), pipe))
-      runtime_default += buf;
-    pclose(pipe);
-    while (!runtime_default.empty() &&
-           (runtime_default.back() == '\n' || runtime_default.back() == '\r' ||
-            runtime_default.back() == ' '))
-      runtime_default.pop_back();
-    if (!runtime_default.empty() && runtime_default != first) {
-      return false;
-    }
+  // A second installation is not a move. Require a definitively missing path.
+  struct stat previous {};
+  if (::lstat(old.c_str(), &previous) == 0 || errno != ENOENT)
+    return;
+  const auto mime = "x-scheme-handler/" + scheme;
+  const auto value = default_for_scheme(mime);
+  const auto id = desktop.filename().string();
+  if (value.substr(0, value.find(';')) != id)
+    return;
+  const auto runtime = query_runtime_default(mime);
+  if (!runtime || (!runtime->empty() && *runtime != id))
+    return;
+
+  // Recheck after the external query. Never change mimeapps or call registration.
+  if (default_for_scheme(mime) == value) {
+    DesktopFile file;
+    file.target = desktop;
+    file.original = st;
+    file.groups = {{handler_entry(scheme, {}, current), {}}};
+    write_desktop_file(file);
   }
+}
 
-  return true;
+void refresh_appimage_handlers() {
+  const auto current = current_appimage();
+  std::error_code ec;
+  if (!current.starts_with('/') || !std::filesystem::is_regular_file(current, ec) ||
+      ::access(current.c_str(), X_OK) != 0)
+    return;
+  refresh_appimage_entry(nxm_desktop_path(), "nxm", current);
+  refresh_appimage_entry(gmm_desktop_path(), "gmm", current);
+  refresh_appimage_entry(modl_desktop_path(), "modl", current);
 }
 
 std::string LinuxPlatform::nxm_runtime_default_handler() {
@@ -1451,6 +1524,10 @@ std::filesystem::path default_cache_dir() {
 
 std::filesystem::path find_wine() {
   return LinuxPlatform().find_wine();
+}
+
+DownloadHandlerPolicy download_handler_policy() {
+  return {&refresh_appimage_handlers, nullptr, false};
 }
 
 bool register_protocol_handler(ProtocolHandler protocol,

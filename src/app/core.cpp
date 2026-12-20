@@ -10,6 +10,8 @@
 #include <QUuid>
 #include <QDir>
 #include <QEventLoop>
+#include <QFileOpenEvent>
+#include <QUrl>
 #include <QHBoxLayout>
 #include <QIcon>
 #include <QLabel>
@@ -41,7 +43,6 @@
 #include "engine/log/crash_handler.h"
 #include "engine/log/logger.h"
 #include "engine/game/detect/game_detector.h"
-#include "engine/network/network_manager.h"
 #include "engine/plugin_host/plugin_loader.h"
 #include "engine/plugin_host/python_loader.h"
 #include "engine/source/game_catalog.h"
@@ -286,6 +287,60 @@ private:
 }  // namespace
 
 namespace Core {
+
+// LaunchServices delivers scheme opens to QApplication, including on an
+// already running bundle. Keep nested modl query values percent-encoded.
+static void deliver_link(ui::MainWindow &window, const QString &url) {
+  const auto raw = url.toStdString();
+  if (url.startsWith("modl://"))
+    window.handle_modl_download(engine::Uri::Router::parse_modl(raw));
+  else
+    window.handle_nxm_download(engine::Uri::Router::parse(raw));
+}
+
+bool Application::DesktopApplication::event(QEvent *event) {
+  if (event->type() != QEvent::FileOpen)
+    return QApplication::event(event);
+  const auto url = static_cast<QFileOpenEvent *>(event)->url();
+  if (!url.isValid() || (url.scheme() != "nxm" && url.scheme() != "gmm" &&
+                         url.scheme() != "modl"))
+    return QApplication::event(event);
+
+  QString link = url.toString(QUrl::FullyEncoded);
+  const auto prefix = QStringLiteral("gmm://nexus/");
+  if (link.startsWith(prefix))
+    link.replace(0, prefix.size(), "nxm://");
+  const auto raw = link.toStdString();
+  if (url.scheme() == "modl" ? !engine::Uri::Router::parse_modl(raw).valid()
+                             : !engine::Uri::Router::parse(raw).valid())
+    return true;
+
+  if (links.contains(link))
+    return true;
+  links.append(link);
+  if (target_ && links.size() == 1) {
+    // Defer modal download UI until the native open event has returned.
+    QTimer::singleShot(0, target_.data(), [this] {
+      target_->restore_window();
+      drain_links();
+    });
+  }
+  return true;
+}
+
+void Application::DesktopApplication::attach(ui::MainWindow &window) {
+  target_ = &window;
+  drain_links();
+}
+
+void Application::DesktopApplication::drain_links() {
+  // Keep the current link queued while a handler runs a nested event loop.
+  while (target_ && !links.isEmpty()) {
+    const auto link = links.first();
+    deliver_link(*target_, link);
+    links.removeFirst();
+  }
+}
 
 Application::Application(int &argc, char **argv)
     : app_(argc, argv), command_line_(argc, argv) {
@@ -550,7 +605,7 @@ int Application::run() {
   if (early_exit_)
     return early_exit_code_;
 
-  const auto &args = command_line_.args();
+  auto args = command_line_.args();
 
   // Both the standalone pack wizard and MainWindow can start download workers.
   // Finish registration before either UI (or the CLI catalog) sees the registry.
@@ -582,6 +637,29 @@ int Application::run() {
   // line is visible too.
   if (args.logs)
     engine::Logger::instance().enable_console();
+
+  // Drain launch events before a second process can take the focus-only
+  // exit. Route the first link through the same instance selection as argv.
+  if (!args.headless && !args.cli) {
+    app_.processEvents();
+    if (!pending_url_.empty()) {
+      app_.links.removeAll(QUrl(QString::fromStdString(pending_url_))
+                               .toString(QUrl::FullyEncoded));
+    } else if (!app_.links.isEmpty()) {
+      const auto first = app_.links.takeFirst();
+      pending_url_ = first.toStdString();
+      args.handle_modl = first.startsWith("modl://");
+      args.handle_nxm = !args.handle_modl;
+    }
+  }
+
+  auto forward_remaining = [this] {
+    while (!app_.links.isEmpty()) {
+      if (!engine::send_url_to_running_instance(app_.links.takeFirst()))
+        return 1;
+    }
+    return 0;
+  };
 
   // -- Single-instance fast path (plain GUI launch only) ------------------
   // Probe the singleton lock BEFORE instance scanning / URL handling so a
@@ -757,7 +835,7 @@ int Application::run() {
     // Try to send to a running GMM instance via local socket
     if (engine::send_url_to_running_instance(QString::fromStdString(pending_url_))) {
       engine::Logger::instance().info("Download URL forwarded to running instance");
-      return 0;
+      return forward_remaining();
     }
 
     // Find an existing instance for this game
@@ -779,10 +857,7 @@ int Application::run() {
     // GameShortName (not a Nexus domain) and "other" means "last instance".
     auto link = engine::Uri::Router::parse_modl(pending_url_);
     if (!link.valid()) {
-      // Redact: a malformed modl:// URL can still carry key= / expires=.
-      engine::Logger::instance().error(
-          "Invalid modl:// URL: " +
-          engine::network::redaction::redact_url(pending_url_));
+      engine::Logger::instance().error("Invalid modl:// URL");
       return 1;
     }
 
@@ -810,7 +885,7 @@ int Application::run() {
 
     if (engine::send_url_to_running_instance(QString::fromStdString(pending_url_))) {
       engine::Logger::instance().info("modl:// URL forwarded to running instance");
-      return 0;
+      return forward_remaining();
     }
 
     // "other" -> last instance; otherwise find an instance for the matched
@@ -861,7 +936,7 @@ int Application::run() {
           engine::Logger::instance().info(
               "Download URL forwarded to running instance (after " +
               std::to_string(attempt) + " retries)");
-          return 0;
+          return forward_remaining();
         }
         QThread::msleep(250);
       }
@@ -1011,6 +1086,8 @@ int Application::run() {
           main_window->show();
           main_window->apply_initial_geometry();
           stack.hide();
+
+          app_.attach(*main_window);
         });
 
     stack.addWidget(selection);
@@ -1061,6 +1138,7 @@ int Application::run() {
     if (link.is_collection) {
       pending_url_.clear();
       window.handle_nxm_download(link);
+      app_.attach(window);
       // Append runs its wizard against the chosen instance directly. Only
       // creation (or another incoming request) may have activated a game.
       if (window.current_game_id().empty())
@@ -1107,8 +1185,12 @@ int Application::run() {
             return 1;
           }
         } else {
-          ui::restart_application(
-              {"--instance", QString::fromStdString(active_instance)});
+          QStringList restart{"--instance", QString::fromStdString(active_instance)};
+          if (!pending_url_.empty()) {
+            restart << "--handle-modl"
+                    << QString::fromStdString(pending_url_);
+          }
+          ui::restart_application(restart);
         }
         return 0;
       }
@@ -1161,21 +1243,22 @@ int Application::run() {
   if (!args.profile_name.isEmpty())
     window.switch_profile(args.profile_name);
 
-  // If a download link was passed, queue it for the active instance
   if (!pending_url_.empty()) {
-    if (args.handle_modl) {
-      window.handle_modl_download(engine::Uri::Router::parse_modl(pending_url_));
-    } else {
-      auto link = engine::Uri::Router::parse(pending_url_);
-      pending_url_.clear();
-      // Registration was just offered by set_game_info. Honour a refusal
-      // without immediately opening another chooser for the same game.
-      if (link.is_collection || window.current_game_id().empty() ||
-          managed_games.is_managed(window.current_game_id()) ||
-          plugin_loader_->nexus_domain_for(window.current_game_id()) != link.nexus_domain)
-        window.handle_nxm_download(link);
+    const auto first = QString::fromStdString(pending_url_);
+    app_.links.removeAll(QUrl(first).toString(QUrl::FullyEncoded));
+    bool dispatch = true;
+    if (!args.handle_modl) {
+      const auto link = engine::Uri::Router::parse(pending_url_);
+      // Honour a registration refusal without immediately reopening the chooser.
+      dispatch = link.is_collection || window.current_game_id().empty() ||
+                 managed_games.is_managed(window.current_game_id()) ||
+                 plugin_loader_->nexus_domain_for(window.current_game_id()) != link.nexus_domain;
     }
+    if (dispatch)
+      app_.links.prepend(first);
+    pending_url_.clear();
   }
+  app_.attach(window);
 
   if (first_run && window.current_game_id().empty())
     return 0;
