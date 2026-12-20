@@ -836,13 +836,52 @@ if(UNIX AND NOT APPLE)
     # standalone LSan; `-fsanitize=address` enables LSan by default on Linux.
     # Without either, the binary leaks silently and exits 0, so registering
     # the test unconditionally leaves it permanently red in a default build.
-    # CMAKE_C_FLAGS is what compiles this target, but a project-wide sanitizer
-    # is often set through CXX-only flags, so accept either.
-    if(CMAKE_C_FLAGS MATCHES "fsanitize=(address|leak)"
-       OR CMAKE_CXX_FLAGS MATCHES "fsanitize=(address|leak)")
+    # CMake passes the C flags to both compilation and linking of this
+    # pure-C executable. Later driver flags can disable a sanitizer again.
+    function(lsan_enabled config result)
+        string(TOUPPER "${config}" config)
+        set(active "")
+        set(c_flags "${CMAKE_C_FLAGS} ${CMAKE_C_FLAGS_${config}}")
+        set(link_flags "${CMAKE_EXE_LINKER_FLAGS} ${CMAKE_EXE_LINKER_FLAGS_${config}}")
+        foreach(flags IN ITEMS "${c_flags}" "${link_flags}")
+            separate_arguments(options UNIX_COMMAND "${flags}")
+            foreach(option IN LISTS options)
+                if(option MATCHES "^-f(no-)?sanitize=(.+)$")
+                    string(REPLACE "," ";" sanitizers "${CMAKE_MATCH_2}")
+                    if(CMAKE_MATCH_1 AND "all" IN_LIST sanitizers)
+                        set(active "")
+                    elseif(CMAKE_MATCH_1)
+                        list(REMOVE_ITEM active ${sanitizers})
+                    else()
+                        list(APPEND active ${sanitizers})
+                    endif()
+                endif()
+            endforeach()
+            if(NOT "address" IN_LIST active AND NOT "leak" IN_LIST active)
+                set(${result} OFF PARENT_SCOPE)
+                return()
+            endif()
+        endforeach()
+        set(${result} ON PARENT_SCOPE)
+    endfunction()
+
+    set(lsan_configurations)
+    if(CMAKE_CONFIGURATION_TYPES)
+        foreach(config IN LISTS CMAKE_CONFIGURATION_TYPES)
+            lsan_enabled("${config}" enabled)
+            if(enabled)
+                list(APPEND lsan_configurations "${config}")
+            endif()
+        endforeach()
+        set(register_lsan "${lsan_configurations}")
+        list(PREPEND lsan_configurations CONFIGURATIONS)
+    else()
+        lsan_enabled("${CMAKE_BUILD_TYPE}" register_lsan)
+    endif()
+    if(register_lsan)
         add_executable(lsan_selftest engine/lsan_selftest.c
             support/lsan_suppressions.c)
-        add_test(NAME lsan_selftest COMMAND lsan_selftest)
+        add_test(NAME lsan_selftest COMMAND lsan_selftest ${lsan_configurations})
         set_tests_properties(lsan_selftest PROPERTIES
             ENVIRONMENT "TZ=UTC"
             PASS_REGULAR_EXPRESSION "detected memory leaks")
