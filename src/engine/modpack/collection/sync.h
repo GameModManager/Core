@@ -5,7 +5,7 @@
 // Tracks which installed mods belong to which collection revision and diffs
 // a newly fetched revision against the installed set on update. Works for
 // ANY collection format: it only reads Manifest::id/revision, ModEntry::id,
-// and the per-source version string - never provider-specific fields.
+// and the source version or file identity.
 //
 // Membership lives on engine::Mod (collection_id, collection_revision,
 // in_collection) and persists via ModMeta's [GameModManager] keys. The
@@ -64,12 +64,15 @@ struct CollectionDiff {
 // carries a version string (Steam Workshop reports it unknown/empty).
 std::string entry_version(const ModEntry &entry);
 
+// Compare provider file identity when either version is unavailable.
+bool same_source_file(const ::engine::Mod &installed, const ModEntry &entry);
+
 // Diff an incoming manifest revision against installed mods.
 //
 // Only installed mods tracked to incoming.id (in_collection + matching
 // collection_id) participate: untracked standalone mods and mods belonging
-// to other collections are ignored. Updated = version string differs
-// between the installed mod and the incoming entry.
+// to other collections are ignored. Compare versions when both exist,
+// otherwise require matching file identity.
 CollectionDiff diff_revision(const std::vector<::engine::Mod> &installed,
                              const Manifest &incoming);
 

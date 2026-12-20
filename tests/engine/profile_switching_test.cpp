@@ -163,7 +163,7 @@ TEST_CASE("save_current_profile skips tweaked ini when empty", "[engine]") {
   std::string error;
   REQUIRE(engine::profile::save_current_profile(profile, state, nullptr, &error));
   REQUIRE_FALSE(fs::exists(created.directory / "initweaks.ini"));
-  // archives.txt is always written (empty list is a valid state).
+  // The empty archive list created with the profile is preserved.
   REQUIRE(fs::exists(created.directory / "archives.txt"));
 }
 
@@ -238,7 +238,7 @@ TEST_CASE("save_current_profile preserves archives when the state carries none",
   REQUIRE(archives.find("Skyrim - Meshes.bsa") != std::string::npos);
 
   // A missing file still yields an empty one: an empty list is a valid state.
-  write_text(created.directory / "archives.txt", "");
+  REQUIRE(fs::remove(created.directory / "archives.txt"));
   REQUIRE(engine::profile::save_current_profile(profile, state, nullptr, &error));
   REQUIRE(fs::exists(created.directory / "archives.txt"));
 }
@@ -510,11 +510,21 @@ TEST_CASE("switch_profile saves and restores plugin state via PluginDatabase",
   REQUIRE(read_text(b.directory / "plugins.txt").find("*Beta.esp") !=
           std::string::npos);
 
+  // Return to Alpha's live state so a no-op restore cannot pass.
+  REQUIRE(db.set_enabled("Beta.esp", false));
+  REQUIRE(db.find("Beta.esp") != nullptr);
+  REQUIRE_FALSE(db.find("Beta.esp")->enabled);
+
   // Switch to Beta: the live DB must now reflect Beta's plugin state.
   std::vector<std::string> log;
   auto result = engine::profile::switch_profile(profiles_dir, "Beta", &current, state,
                                                 &db, recording_callbacks(log));
   REQUIRE(result.success);
+
+  REQUIRE(result.changed);
+  REQUIRE(result.profile != nullptr);
+  REQUIRE(result.profile->modlist_ready());
+  REQUIRE(read_text(a.directory / "plugins.txt") == alpha_plugins);
 
   const auto *beta_plugin = db.find("Beta.esp");
   REQUIRE(beta_plugin != nullptr);

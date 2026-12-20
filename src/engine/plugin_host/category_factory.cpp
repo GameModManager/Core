@@ -1,123 +1,46 @@
 #include "engine/plugin_host/category_factory.h"
+#include "engine/mod/meta/categories.h"
 #include "engine/mod/meta/category_set_registry.h"
 
-#include <fstream>
-#include <sstream>
-#include <vector>
+#include <utility>
 
 namespace engine {
 
 namespace {
+  using Entries = std::map<int, Category::Factory::Entry>;
 
-  // Splits on '|' and trims each cell. Returns false when the row does not have
-  // at least `min_cells` cells.
-  bool split_row(const std::string &line, int min_cells,
-                 std::vector<std::string> &out) {
-    out.clear();
-    std::stringstream ss(line);
-    std::string cell;
-    while (std::getline(ss, cell, '|')) {
-      size_t b = cell.find_first_not_of(" \t\r");
-      size_t e = cell.find_last_not_of(" \t\r");
-      if (b == std::string::npos) {
-        out.emplace_back();
-      } else {
-        out.push_back(cell.substr(b, e - b + 1));
-      }
-    }
-    return static_cast<int>(out.size()) >= min_cells;
+  bool valid_tree(const Entries &entries) {
+    std::map<int, int> parents;
+    for (const auto &[id, entry] : entries)
+      parents.emplace(id, entry.parent_id);
+    return category_io::valid_tree(parents);
   }
-
 }  // namespace
 
 void Category::Factory::load(const std::filesystem::path &path) {
-  std::ifstream in(path);
-  if (!in)
-    return;  // missing/unreadable file: keep the current set
+  category_io::Pair data;
+  if (!category_io::load(path, data))
+    return;
 
-  std::map<int, Entry> loaded;
-  std::string line;
-  while (std::getline(in, line)) {
-    if (!line.empty() && line.back() == '\r')
-      line.pop_back();
-    if (line.empty() || line[0] == '#')
-      continue;
-
-    std::vector<std::string> cells;
-    if (!split_row(line, 3, cells))
-      continue;
-
-    int id     = 0;
-    int parent = 0;
-    try {
-      id = std::stoi(cells[0]);
-      // Last cell is the parent id, so the 4-cell nexus variant
-      // (id|name|nexusIds|parentId) parses the same way.
-      parent = std::stoi(cells[cells.size() - 1]);
-    } catch (...) {
-      continue;  // malformed row: skip
-    }
-    if (id == 0)
-      continue;  // "None" is implicit
-
-    Entry cat;
-    cat.id        = id;
-    cat.name      = cells[1];
-    cat.parent_id = parent;
-    loaded[id]    = std::move(cat);
-  }
-
-  categories_ = std::move(loaded);
-  nexus_map_.clear();
-
-  // nexuscatmap.dat: `categoryId|name|nexusId` per line. A missing file simply
-  // means no mappings, which is what a first run looks like; a malformed row is
-  // skipped, as everywhere else in this file.
-  {
-    std::ifstream nexus_in(path.parent_path() / "nexuscatmap.dat");
-    std::string nexus_line;
-    while (std::getline(nexus_in, nexus_line)) {
-      if (!nexus_line.empty() && nexus_line.back() == '\r')
-        nexus_line.pop_back();
-      if (nexus_line.empty() || nexus_line[0] == '#')
-        continue;
-      std::vector<std::string> cells;
-      if (!split_row(nexus_line, 3, cells))
-        continue;
-      try {
-        NexusMapping map;
-        map.category_id = std::stoi(cells[0]);
-        map.name        = cells[1];
-        map.id          = std::stoi(cells[2]);
-        if (map.id != 0)
-          nexus_map_[map.id] = std::move(map);
-      } catch (...) {
-        continue;
-      }
-    }
-  }
-
+  Entries loaded;
+  std::map<int, NexusMapping> mappings;
+  for (auto &cat : data.categories)
+    loaded.emplace(cat.id, Entry{cat.id, std::move(cat.name), cat.parent_id,
+                                 false, std::move(cat.nexus_ids)});
+  for (auto &[id, map] : data.mappings)
+    mappings.emplace(id, NexusMapping{id, std::move(map.name), map.category_id});
+  categories_.swap(loaded);
+  nexus_map_.swap(mappings);
   rebuildTree();
 }
 
 void Category::Factory::save(const std::filesystem::path &path) const {
-  std::error_code ec;
-  std::filesystem::create_directories(path.parent_path(), ec);
-
-  std::ofstream out(path);
-  for (const auto &[id, cat] : categories_) {
-    if (id == 0)
-      continue;  // "None" is implicit
-    out << id << '|' << cat.name << '|' << cat.parent_id << '\n';
-  }
-
-  // The Nexus mapping lives in its own file beside categories.dat, not in a
-  // fourth column of it: MO2's nexuscatmap.dat
-  // (references/modorganizer/src/categories.cpp:48-50) written in the same
-  // `categoryId|name|nexusId` order (:221-224).
-  std::ofstream nexus_out(path.parent_path() / "nexuscatmap.dat");
-  for (const auto &[nexus_id, map] : nexus_map_)
-    nexus_out << map.category_id << '|' << map.name << '|' << nexus_id << '\n';
+  category_io::Pair data;
+  for (const auto &[id, cat] : categories_)
+    data.categories.push_back({id, cat.name, cat.nexus_ids, cat.parent_id, false});
+  for (const auto &[id, map] : nexus_map_)
+    data.mappings.emplace(id, Categories::NexusCat{map.name, id, map.category_id});
+  category_io::save(path, data);
 }
 
 void Category::Factory::merge(const std::string &game_id, const int *ids,
@@ -126,7 +49,10 @@ void Category::Factory::merge(const std::string &game_id, const int *ids,
   if (!ids || !names || count == 0)
     return;
 
-  auto &declared = plugin_categories_by_game_[game_id];
+  Entries declared;
+  const auto it = plugin_categories_by_game_.find(game_id);
+  if (it != plugin_categories_by_game_.end())
+    declared = it->second;
   for (size_t i = 0; i < count; ++i) {
     Entry cat;
     cat.id        = ids[i];
@@ -136,6 +62,8 @@ void Category::Factory::merge(const std::string &game_id, const int *ids,
     // with, which is the contract merge() has always had.
     declared.insert({cat.id, cat});
   }
+  if (valid_tree(declared))
+    plugin_categories_by_game_[game_id] = std::move(declared);
 }
 
 void Category::Factory::activate_game(const std::string &game_id,
@@ -167,6 +95,10 @@ void Category::Factory::activate_game(const std::string &game_id,
 int Category::Factory::import_external(const std::vector<Entry> &cats,
                                        Factory::ImportMode mode, bool assign,
                                        bool remap) {
+  for (const auto &cat : cats)
+    if (cat.id < 0 || cat.parent_id < 0)
+      return 0;
+
   // Replace clears the active set only. The per-game plugin registrations are
   // input to activate_game(), not part of the active set, so an import cannot
   // touch them and a later activate_game() still finds the game's own
@@ -201,7 +133,8 @@ int Category::Factory::import_external(const std::vector<Entry> &cats,
       // in every tree that walks the map, so it degrades to a root rather than
       // importing a link to nothing.
       entry.parent_id = categories_.count(cat.parent_id) ? cat.parent_id : 0;
-      categories_.emplace(cat.id, std::move(entry));
+      if (!categories_.emplace(cat.id, std::move(entry)).second)
+        continue;
       ++added;
       if (assign)
         assign_nexus_mapping(cat.id, cat.name, cat.id);
@@ -219,6 +152,8 @@ int Category::Factory::import_external(const std::vector<Entry> &cats,
 
 void Category::Factory::assign_nexus_mapping(int nexus_id, const std::string &name,
                                              int category_id) {
+  if (nexus_id <= 0 || category_id < 0)
+    return;
   NexusMapping map;
   map.id               = nexus_id;
   map.name             = name;
@@ -246,17 +181,21 @@ bool Category::Factory::applyCoreSet(const std::string &set_name) {
   if (!set)
     return false;
 
+  auto merged = categories_;
   for (const auto &entry : set->categories) {
     if (entry.id == 0)
       continue;
-    if (!categories_.count(entry.id)) {
+    if (!merged.count(entry.id)) {
       Entry cat;
       cat.id        = entry.id;
       cat.name      = entry.name;
       cat.parent_id = entry.parent_id;
-      categories_.emplace(entry.id, std::move(cat));
+      merged.emplace(entry.id, std::move(cat));
     }
   }
+  if (!valid_tree(merged))
+    return false;
+  categories_.swap(merged);
   rebuildTree();
   return true;
 }
@@ -271,7 +210,7 @@ const Category::Factory::Entry *Category::Factory::categoryById(int id) const {
 }
 
 void Category::Factory::addCategory(int id, const std::string &name, int parent_id) {
-  if (id == 0 || categories_.count(id))
+  if (id <= 0 || categories_.count(id) || (parent_id && !categories_.count(parent_id)))
     return;  // "None" is implicit; duplicates are skipped
   Entry cat;
   cat.id        = id;
@@ -295,6 +234,12 @@ void Category::Factory::updateCategory(int id, const std::string &name, int pare
   auto it = categories_.find(id);
   if (it == categories_.end())
     return;
+  for (int ancestor = parent_id; ancestor != 0;) {
+    const auto parent = categories_.find(ancestor);
+    if (ancestor == id || parent == categories_.end())
+      return;
+    ancestor = parent->second.parent_id;
+  }
   it->second.name      = name;
   it->second.parent_id = parent_id;
   rebuildTree();

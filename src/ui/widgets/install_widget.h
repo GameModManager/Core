@@ -204,13 +204,14 @@ private:
   std::vector<std::string> patch_mods_;
   std::optional<bool> patch_consent_;
 
-  // INI page: tweak id -> (checkbox, required). Grouped by target file.
+  // INI page: normalized target::tweak id -> (checkbox, required). Grouped by target file.
   struct IniRow {
     QCheckBox *box = nullptr;
     bool required  = false;
   };
   QWidget *ini_body_ = nullptr;
   std::unordered_map<std::string, IniRow> ini_rows_;
+  std::unordered_map<std::string, std::string> ini_aliases_;
   std::vector<std::string> ini_order_;
 
   // Choice page: group id -> radio group; rebuilt from groups_.

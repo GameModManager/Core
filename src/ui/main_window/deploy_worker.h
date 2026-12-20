@@ -4,10 +4,14 @@
 #include "engine/deploy/launch/launcher.h"
 
 #include <QObject>
+#include <functional>
+#include <memory>
 
 class QThread;
 
 namespace ui {
+
+using PluginWriter = std::shared_ptr<std::function<bool()>>;
 
 // Runs engine::prepare_launch_params - which deploys all enabled mods into
 // <instance>/.gmm_staging on the parallel executor - on a dedicated worker
@@ -29,6 +33,8 @@ public:
   explicit DeployWorker(QObject *parent = nullptr);
 
   void run(engine::LaunchPrepRequest req);
+  void run_with_plugins(engine::LaunchPrepRequest req, const std::string &profile,
+                        const PluginWriter &writer);
 
 signals:
   void progress(int files_done, int files_total);
@@ -50,6 +56,8 @@ public:
   DeployWorker *worker() const { return worker_; }
 
   void start(engine::LaunchPrepRequest req);
+  [[nodiscard]] bool try_start(engine::LaunchPrepRequest req, std::string profile,
+                               PluginWriter writer);
 
 signals:
   void operation_finished();

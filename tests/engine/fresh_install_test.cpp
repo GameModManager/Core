@@ -1,6 +1,6 @@
 // Engine test for the fresh install path (Workspace-grz6): game gating,
 // plan contents (mods, patch consent, INI keys, tree/executable counts),
-// and clean-slate state seeding. Builds Gmmpack structs directly.
+// and finalization after successful installs. Builds Gmmpack structs directly.
 #include "engine/install/fresh_install.h"
 
 #include <filesystem>
@@ -141,10 +141,20 @@ TEST_CASE("fresh install consent list is sorted and deduplicated", "[fresh_insta
   REQUIRE(plan.patch_consent_mods == std::vector<std::string>{"alpha", "beta"});
 }
 
-TEST_CASE("fresh install seeds conforming state with revision", "[fresh_install]") {
+TEST_CASE("fresh install finalizes only after every mod is recorded", "[fresh_install]") {
   const gmmpack::Gmmpack pack = make_pack();
   InstalledPackState state(std::filesystem::temp_directory_path() / "gmm_fresh_state");
-  apply_fresh_state(pack, state);
+  REQUIRE_FALSE(apply_fresh_state(pack, state));
+  REQUIRE_FALSE(state.has_pack());
+  REQUIRE(state.all_resolved_mods().empty());
+
+  state.record_pack_version("alpha", 101, "1.0", "hash-alpha", 4);
+  REQUIRE_FALSE(apply_fresh_state(pack, state));
+  REQUIRE_FALSE(state.has_pack());
+  REQUIRE(state.resolved_mod("beta") == nullptr);
+
+  state.record_pack_version("beta", 202, "2.0", "hash-beta", 4);
+  REQUIRE(apply_fresh_state(pack, state));
 
   REQUIRE(state.has_pack());
   REQUIRE(state.pack_id() == "pack-1");
@@ -156,7 +166,8 @@ TEST_CASE("fresh install seeds conforming state with revision", "[fresh_install]
     CHECK(entry->presence == PackModPresence::Installed);
     CHECK(entry->placement == PackModPlacement::Conforming);
     CHECK(entry->last_applied_revision == 4);
-    CHECK(entry->actual_file_id == 0);
-    CHECK(entry->actual_version.empty());
+    CHECK(entry->actual_file_id == (id == "alpha" ? 101 : 202));
+    CHECK(entry->actual_version == (id == "alpha" ? "1.0" : "2.0"));
+    CHECK(entry->actual_hash == "hash-" + id);
   }
 }

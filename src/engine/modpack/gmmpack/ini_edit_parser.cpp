@@ -1,24 +1,29 @@
 #include "engine/modpack/gmmpack/ini_edit_parser.h"
 
+#include <stdexcept>
+
 namespace engine::gmmpack {
 
 IniEntry parse_ini_entry(const nlohmann::json &j) {
+  std::string error;
+  auto file = modpack::parse_ini_document(j, &error);
+  if (!file)
+    throw std::invalid_argument(error);
+
   IniEntry ie;
-  ie.target_file = j.value("targetFile", "");
-  if (j.contains("tweaks")) {
-    for (const auto &tj : j["tweaks"]) {
-      IniTweak tweak;
-      tweak.id      = tj.value("id", "");
-      tweak.name    = tj.value("name", "");
-      tweak.status  = tj.value("status", "recommended");
-      tweak.enabled = tj.value("enabled", true);
-      tweak.content = tj.value("content", "");
-      if (tj.contains("sourceModId") && !tj["sourceModId"].is_null()) {
-        tweak.source_mod_id     = tj["sourceModId"].get<std::string>();
-        tweak.has_source_mod_id = true;
-      }
-      ie.tweaks.push_back(std::move(tweak));
+  ie.target_file = std::move(file->target_file);
+  for (auto &t : file->tweaks) {
+    IniTweak tweak;
+    tweak.id = std::move(t.id);
+    tweak.name = std::move(t.name);
+    tweak.status = t.status == modpack::TweakStatus::Required ? "required" : "recommended";
+    tweak.enabled = t.enabled;
+    tweak.content = std::move(t.content);
+    if (t.source_mod_id) {
+      tweak.source_mod_id = std::move(*t.source_mod_id);
+      tweak.has_source_mod_id = true;
     }
+    ie.tweaks.push_back(std::move(tweak));
   }
   return ie;
 }

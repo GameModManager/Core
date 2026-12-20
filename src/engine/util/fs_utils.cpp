@@ -7,14 +7,14 @@
 #include <ctime>
 #include <fstream>
 #include <string>
+#include <string_view>
 #include <system_error>
+#include <unordered_set>
 #include <vector>
 
 #include <algorithm>
 #include <atomic>
-#include <cctype>
 #include <cerrno>
-#include <cstring>
 #include <memory>
 
 namespace engine {
@@ -79,27 +79,47 @@ std::string sanitize_directory_name(std::string name) {
   if (name.empty())
     return {};
 
-  const std::string invalid_chars = ":<>\"?*|/\\";
-  for (auto &c : name) {
-    unsigned char uc = static_cast<unsigned char>(c);
-    if (invalid_chars.find(c) != std::string::npos || !std::isprint(uc)) {
-      c = '_';
-    }
-  }
-
-  // Collapse consecutive underscores into a single one.
+  constexpr std::string_view invalid_chars = ":<>\"?*|/\\";
   std::string result;
   result.reserve(name.size());
-  bool last_underscore = false;
-  for (char c : name) {
-    if (c == '_') {
-      if (!last_underscore)
-        result += c;
-      last_underscore = true;
-    } else {
-      result += c;
-      last_underscore = false;
+  bool previous_invalid = false;
+  for (size_t i = 0; i < name.size();) {
+    const auto lead = static_cast<unsigned char>(name[i]);
+    if (lead < 0x80) {
+      char c = name[i++];
+      const bool invalid = lead < 0x20 || lead == 0x7f ||
+                           invalid_chars.find(c) != std::string_view::npos;
+      if (!invalid || !previous_invalid)
+        result += invalid ? '_' : c;
+      previous_invalid = invalid;
+      continue;
     }
+
+    // Reject malformed UTF-8 instead of mapping unrelated names to one folder.
+    if (lead < 0xc2 || lead > 0xf4)
+      return {};
+    const size_t width = lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
+    if (name.size() - i < width)
+      return {};
+    for (size_t j = 1; j < width; ++j) {
+      if ((name[i + j] & 0xc0) != 0x80)
+        return {};
+    }
+    // Exclude overlong encodings, surrogates and values above U+10FFFF.
+    const auto second = static_cast<unsigned char>(name[i + 1]);
+    if ((lead == 0xe0 && second < 0xa0) || (lead == 0xed && second >= 0xa0) ||
+        (lead == 0xf0 && second < 0x90) || (lead == 0xf4 && second >= 0x90))
+      return {};
+
+    if (lead == 0xc2 && second < 0xa0) {  // C1 controls
+      if (!previous_invalid)
+        result += '_';
+      previous_invalid = true;
+    } else {
+      previous_invalid = false;
+      result.append(name, i, width);
+    }
+    i += width;
   }
   name = std::move(result);
 
@@ -112,26 +132,60 @@ std::string sanitize_directory_name(std::string name) {
   if (name.empty())
     return {};
 
-  // Reserved Windows device names (case-insensitive).
-  const auto is_reserved = [](const std::string &n) {
-    static const char *const reserved[] = {
-        "con",  "prn",  "aux",  "nul",  "com1", "com2", "com3", "com4",
-        "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3",
-        "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9"};
-    for (const auto *r : reserved) {
-      if (n.size() == std::strlen(r) &&
-          std::equal(n.begin(), n.end(), r, [](char a, char b) {
-            return std::tolower(static_cast<unsigned char>(a)) ==
-                   std::tolower(static_cast<unsigned char>(b));
-          })) {
-        return true;
-      }
+  // Windows also reserves COM/LPT with superscript digits 1, 2 or 3,
+  // including when followed by an extension.
+  const auto is_reserved = [](std::string_view n) {
+    n = n.substr(0, n.find('.'));
+    while (!n.empty() && n.back() == ' ')
+      n.remove_suffix(1);
+    if (n.size() < 3 || n.size() > 5)
+      return false;
+    std::string prefix(n.substr(0, 3));
+    for (char &c : prefix) {
+      if (c >= 'A' && c <= 'Z')
+        c = static_cast<char>(c + ('a' - 'A'));
     }
-    return false;
+    if (n.size() == 3)
+      return prefix == "con" || prefix == "prn" || prefix == "aux" || prefix == "nul";
+    if (prefix != "com" && prefix != "lpt")
+      return false;
+    const auto digit = n.substr(3);
+    return (digit.size() == 1 && digit[0] >= '1' && digit[0] <= '9') ||
+           digit == "\xc2\xb9" || digit == "\xc2\xb2" || digit == "\xc2\xb3";
   };
   if (is_reserved(name))
     name = "_" + name;
 
+  return name;
+}
+
+bool is_install_scratch(const std::string &name) {
+  // Legacy cross-volume trash recoveries used mkdtemp(".gmm-XXXXXX").
+  constexpr std::string_view prefix = ".gmm-";
+  if (name.starts_with(prefix) && name.size() == prefix.size() + 6 &&
+      name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+                             prefix.size()) == std::string::npos)
+    return true;
+  return name.starts_with(".gmm_") || name.ends_with(".gmm_new") ||
+         name.ends_with(".gmm_old");
+}
+
+std::string sanitize_mod_folder(std::string name) {
+  name = sanitize_directory_name(std::move(name));
+  // Leave 15 bytes of a 255-byte component for replacement and backup suffixes.
+  constexpr size_t limit = 240;
+  if (name.size() > limit) {
+    size_t end = limit;
+    while ((name[end] & 0xc0) == 0x80)
+      --end;
+    name.resize(end);
+    // Trimming a newly exposed run of spaces can reveal a device stem.
+    name = sanitize_directory_name(std::move(name));
+  }
+  // Leading dots were stripped above. Escape the replacement suffix so
+  // a user-provided name cannot disappear from the scanner after install.
+  if (is_install_scratch(name))
+    name[name.rfind('.')] = '_';
   return name;
 }
 
@@ -140,12 +194,28 @@ bool create_empty_file(const std::filesystem::path &path, std::error_code &ec) {
 }
 
 bool remove_path(const std::filesystem::path &path, bool permanent) {
+  std::filesystem::path recovery;
+  return remove_path_with_recovery(path, permanent, recovery);
+}
+
+bool remove_path_with_recovery(const std::filesystem::path &path, bool permanent,
+                               std::filesystem::path &recovery) {
+  recovery.clear();
   if (path.empty())
     return false;
 
   std::error_code ec;
-  if (!std::filesystem::exists(path, ec))
-    return true;  // already gone
+  // Inspect the entry itself, including dangling links. Some libraries also
+  // report not_found for ENOTDIR, which is a lookup failure.
+  const auto status = std::filesystem::symlink_status(path, ec);
+  if (status.type() == std::filesystem::file_type::not_found &&
+      (!ec || ec == std::errc::no_such_file_or_directory))
+    return true;
+  if (ec || !std::filesystem::status_known(status)) {
+    Logger::instance().error("Failed to inspect " + path.string() + ": " +
+                             (ec ? ec.message() : "unknown file status"));
+    return false;
+  }
 
   if (permanent) {
     std::filesystem::remove_all(path, ec);
@@ -157,10 +227,14 @@ bool remove_path(const std::filesystem::path &path, bool permanent) {
     return true;
   }
 
-  if (move_to_recycle_bin(path))
+  if (recycle_with_recovery(path, recovery))
     return true;
 
-  Logger::instance().error("Failed to move " + path.string() + " to the trash");
+  if (!recovery.empty())
+    Logger::instance().error("Incomplete cleanup of " + path.string() +
+                             ". Recover from " + recovery.string());
+  else
+    Logger::instance().error("Failed to move " + path.string() + " to the trash");
   return false;
 }
 
@@ -205,38 +279,50 @@ bool move_path(const std::filesystem::path &source, const std::filesystem::path 
 
 namespace {
 
-  // Remove all empty directories under root (deepest first, repeatedly) so a
-  // relayed scratch dir leaves no skeleton behind.
-  void prune_empty_dirs(const std::filesystem::path &root) {
+  // Check each component before creating parents or copying over a file.
+  // weakly_canonical alone treats a dangling link like a missing component.
+  bool safe_output_path(const std::filesystem::path &root,
+                        const std::filesystem::path &relative) {
+    namespace fs = std::filesystem;
+    if (root.empty() || relative.empty() || relative.has_root_path())
+      return false;
+    auto path = root;
     std::error_code ec;
-    bool any_removed = true;
-    while (any_removed) {
-      any_removed = false;
-      std::filesystem::recursive_directory_iterator it(
-          root, std::filesystem::directory_options::skip_permission_denied, ec);
-      auto end = std::filesystem::recursive_directory_iterator();
-      while (it != end && !ec) {
-        auto &entry = *it;
-        if (entry.is_directory() && !entry.is_symlink()) {
-          auto dir = entry.path();
-          if (std::filesystem::is_empty(dir, ec) && !ec) {
-            std::filesystem::remove(dir, ec);
-            if (!ec)
-              any_removed = true;
-          }
-          ec.clear();
-        }
-        it.increment(ec);
-        if (ec) {
-          ec.clear();
-          it = std::filesystem::recursive_directory_iterator(
-              root, std::filesystem::directory_options::skip_permission_denied, ec);
-        }
-      }
+    for (auto it = relative.begin(); it != relative.end();) {
+      const auto &part = *it;
+      const auto name = part.u8string();
+      if (name.empty() || name == u8"." || name == u8".." ||
+          name.find_first_of(u8"/\\:") != std::u8string::npos ||
+          name.find(u8'\0') != std::u8string::npos ||
+          name.back() == u8' ' || name.back() == u8'.')
+        return false;
+      path /= part;
+      ++it;
+      const auto status = fs::symlink_status(path, ec);
+      if (status.type() == fs::file_type::not_found)
+        continue;
+      if (ec || fs::is_symlink(status) ||
+          (it != relative.end() && !fs::is_directory(status)))
+        return false;
+      // Also catch directory junctions reported as ordinary directories.
+      const auto resolved = fs::canonical(path, ec);
+      if (ec)
+        return false;
+      const auto parent = fs::canonical(path.parent_path(), ec);
+      if (ec || resolved.parent_path() != parent)
+        return false;
     }
+    return true;
   }
 
 }  // namespace
+
+std::filesystem::path output_mod_path(const std::filesystem::path &mods_root,
+                                      const std::filesystem::path &name) {
+  if (name.has_parent_path() || !safe_output_path(mods_root, name))
+    return {};
+  return mods_root / name;
+}
 
 size_t relay_output_to_mod(const std::filesystem::path &scratch_dir,
                            const std::filesystem::path &mod_dir,
@@ -245,37 +331,47 @@ size_t relay_output_to_mod(const std::filesystem::path &scratch_dir,
                            const std::string &mod_id) {
   (void)overwrite_dir;  // P2: ALL output goes into the mod, never Overwrite
   std::error_code ec;
-  if (!std::filesystem::is_directory(scratch_dir, ec))
+  if (!std::filesystem::is_directory(std::filesystem::symlink_status(scratch_dir, ec)))
     return 0;
-  if (mod_dir.empty())
+  if (mod_dir.empty() ||
+      output_mod_path(mod_dir.parent_path(), mod_dir.filename()) != mod_dir)
     return 0;
 
   // Collect regular files first (moving during iteration invalidates it).
-  std::vector<std::filesystem::path> files;
+  std::vector<std::filesystem::path> files, directories;
   {
-    std::filesystem::recursive_directory_iterator it(
-        scratch_dir, std::filesystem::directory_options::skip_permission_denied, ec);
+    std::filesystem::recursive_directory_iterator it(scratch_dir, ec);
     auto end = std::filesystem::recursive_directory_iterator();
-    while (it != end) {
-      if (ec) {
-        ec.clear();
-        it.increment(ec);
-        continue;
-      }
-      if (it->is_regular_file() && !it->is_symlink())
+    while (it != end && !ec) {
+      const auto status = it->symlink_status(ec);
+      if (ec)
+        break;
+      if (std::filesystem::is_regular_file(status))
         files.push_back(it->path());
+      else if (std::filesystem::is_directory(status))
+        directories.push_back(it->path());
       it.increment(ec);
     }
   }
 
-  size_t relayed = 0;
+  if (ec) {
+    Logger::instance().error("Output-to-mod: incomplete scratch scan: " + ec.message());
+    return 0;
+  }
+
+  // Prefix stripping can collapse distinct scratch paths. Validate the entire
+  // batch before move_in can overwrite a previously relayed original.
+  struct Move {
+    std::filesystem::path mapped;
+    bool existed;
+  };
+  std::vector<Move> moves;
+  moves.reserve(files.size());
+  std::unordered_set<std::string> destinations;
   for (const auto &file : files) {
-    auto rel = std::filesystem::relative(file, scratch_dir, ec);
-    if (ec) {
-      ec.clear();
-      continue;
-    }
-    std::string rel_str = rel.string();
+    const auto rel = file.lexically_relative(scratch_dir);
+    const auto utf8 = rel.u8string();
+    std::string rel_str(utf8.begin(), utf8.end());
     std::replace(rel_str.begin(), rel_str.end(), '\\', '/');
 
     // Route EVERY file into the mod, mapping the scratch path through the
@@ -291,28 +387,61 @@ size_t relay_output_to_mod(const std::filesystem::path &scratch_dir,
       mod_rel = rel_str;
     }
 
-    std::filesystem::path dest = mod_dir / mod_rel;
-    if (!dest.parent_path().empty())
-      std::filesystem::create_directories(dest.parent_path(), ec);
-    std::filesystem::rename(file, dest, ec);
-    if (ec) {
-      // Cross-device fallback: copy then remove the source.
-      ec.clear();
-      std::filesystem::copy_file(file, dest,
-                                 std::filesystem::copy_options::overwrite_existing, ec);
-      if (!ec)
-        std::filesystem::remove(file, ec);
+    const std::filesystem::path mapped(std::u8string(mod_rel.begin(), mod_rel.end()));
+    if (mapped.has_root_path() ||
+        !safe_output_path(mod_dir.parent_path(), mod_dir.filename() / mapped)) {
+      Logger::instance().error("Output-to-mod: unsafe destination for " + rel_str);
+      return 0;
     }
-    if (ec) {
-      Logger::instance().error("relay_output_to_mod: failed to move " + file.string() +
-                               " -> " + dest.string() + ": " + ec.message());
-      ec.clear();
+    const auto target = mod_dir / mapped;
+    const auto status = std::filesystem::symlink_status(target, ec);
+    const bool existed = status.type() != std::filesystem::file_type::not_found;
+    if (existed && (ec || !std::filesystem::is_regular_file(status))) {
+      Logger::instance().error("Output-to-mod: invalid destination for " + rel_str);
+      return 0;
+    }
+    const auto key = mapped.generic_u8string();
+    if (!destinations.insert(toLower(std::string(key.begin(), key.end()))).second) {
+      Logger::instance().error("Output-to-mod: duplicate destination for " + rel_str);
+      return 0;
+    }
+    moves.push_back({mapped, existed});
+  }
+  for (const auto &key : destinations) {
+    for (auto pos = key.find('/'); pos != std::string::npos; pos = key.find('/', pos + 1)) {
+      if (destinations.contains(key.substr(0, pos))) {
+        Logger::instance().error("Output-to-mod: file also required as directory: " + key);
+        return 0;
+      }
+    }
+  }
+
+  size_t relayed = 0;
+  for (size_t i = 0; i < files.size(); ++i) {
+    const auto &file = files[i];
+    const auto &[mapped, existed] = moves[i];
+    // The filesystem may recognize aliases beyond our case folding.
+    if (!safe_output_path(mod_dir.parent_path(), mod_dir.filename() / mapped) ||
+        (!existed && std::filesystem::symlink_status(mod_dir / mapped, ec).type() !=
+                         std::filesystem::file_type::not_found)) {
+      Logger::instance().error("Output-to-mod: destination changed during relay");
+      break;
+    }
+    OutputDirectory parent;
+    bool created = false;
+    if (!parent.open_tree(mod_dir / mapped.parent_path(), true, created) ||
+        !parent.move_in(file, mapped.filename())) {
+      const auto utf8 = file.lexically_relative(scratch_dir).generic_u8string();
+      Logger::instance().error("Output-to-mod: refused or failed to move " +
+                               std::string(utf8.begin(), utf8.end()));
     } else {
       ++relayed;
     }
   }
 
-  prune_empty_dirs(scratch_dir);
+  // Children precede their parents. Refused files keep directories nonempty.
+  for (auto it = directories.rbegin(); it != directories.rend(); ++it)
+    (void)OutputDirectory::remove_empty(*it);
   return relayed;
 }
 

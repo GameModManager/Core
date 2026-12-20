@@ -9,12 +9,15 @@
 #include <cstdint>
 #include <deque>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <vector>
 
+#include "engine/modpack/ini_edits.h"
 #include "engine/modpack/model.h"
 #include "engine/mod/model/mod.h"
 
+class QCheckBox;
 class QListWidget;
 class QListWidgetItem;
 class QPushButton;
@@ -23,7 +26,6 @@ class QLineEdit;
 class QProgressBar;
 class QTableWidget;
 class QLabel;
-class QTimer;
 class QThread;
 
 namespace ui {
@@ -33,10 +35,10 @@ namespace ui {
 //
 // Steps: Intro (pack info), Paths (new-instance dirs, skipped in append
 // mode), Choices (choice groups), INI Tweaks, Downloads, Run Tools,
-// Patches (binary-patch consent), Finishing (apply checklist), End
+// Patches (preview), Finishing (preview), End
 // (author closing message).
 //
-// Choice selections, INI toggles and patch consent live in the wizard so
+// Choice selections and INI toggles live in the wizard so
 // they persist while the user navigates back and forth.
 class ModpackInstallWizard : public QDialog {
   Q_OBJECT
@@ -54,6 +56,10 @@ public:
     End,
   };
 
+  // Call before creating or switching instances for either import path.
+  [[nodiscard]] static bool preflight_downloads(const engine::gmmpack::Gmmpack &pack,
+                                                QWidget *parent);
+
   ModpackInstallWizard(engine::gmmpack::Gmmpack pack, Mode mode,
                        QWidget *parent = nullptr);
   ~ModpackInstallWizard() override;
@@ -66,7 +72,7 @@ public:
     return choice_selections_;
   }
   [[nodiscard]] QMap<QString, bool> ini_enabled() const { return ini_enabled_; }
-  [[nodiscard]] QMap<QString, bool> patch_allowed() const { return patch_allowed_; }
+  [[nodiscard]] QMap<QString, bool> patch_allowed() const { return {}; }
   [[nodiscard]] QMap<QString, QString> download_status() const {
     return download_status_;
   }
@@ -81,6 +87,9 @@ public:
   // user can still Browse over whatever was seeded.
   void set_paths(const QString &instance_root, const QString &mods_dir,
                  const QString &downloads_dir, const QString &profile_path);
+
+  // Provided separately by the instance chooser, never by editable path fields.
+  void set_ini_profile(const std::filesystem::path &directory);
 
 private:
   struct StepState {
@@ -115,8 +124,9 @@ private:
   void on_page_entered(int index);
   void refresh_downloads_ui();
   void refresh_next_enabled();
-  void start_finishing_animation();
   [[nodiscard]] QString mod_display_name(const std::string &id) const;
+  [[nodiscard]] bool embedded_install_pending() const;
+  [[nodiscard]] bool verify_required_downloads();
   [[nodiscard]] bool downloads_complete() const;
   [[nodiscard]] bool choices_complete() const;
 
@@ -127,7 +137,7 @@ private slots:
   void on_download_one();
   void on_download_start_all();
   void on_download_open_browser();
-  void on_download_mark_done();
+  void on_download_verify();
   void on_download_skip_optional();
   void on_download_extract();
   void extract_bundled_mod(const QString &mod_id);
@@ -136,13 +146,6 @@ private slots:
                      const QString &display_name);
   void on_fetch_done(const QString &mod_id, bool ok, const QString &archive_path,
                      const QString &error);
-  void on_run_tool_one();
-  void on_run_tool_skip();
-  void on_patch_allow_all();
-  void on_patch_deny_all();
-  void on_patch_cell_changed(int row, int column);
-  void on_tool_sim_tick();
-  void on_finishing_tick();
 
 private:
   engine::gmmpack::Gmmpack pack_;
@@ -163,10 +166,19 @@ private:
 
   // Steps 3/4/5/7: persisted user decisions.
   QMap<QString, QStringList> choice_selections_;  // group id -> mod ids
-  QMap<QString, bool> ini_enabled_;               // tweak id -> enabled
+  QMap<QString, bool> ini_enabled_;  // normalized target::tweak id -> enabled
+  struct IniRow {
+    QCheckBox *save = nullptr;
+    QPushButton *undo = nullptr;
+    QLabel *status = nullptr;
+    std::vector<QCheckBox *> tweaks;
+    std::optional<engine::modpack::ProfileIni> preview;
+  };
+  std::vector<IniRow> ini_rows_;  // parallel to pack_.ini_edits
+  QPushButton *save_ini_only_ = nullptr;
+  bool save_selected_inis(IniRow *undo = nullptr);
   QMap<QString, QString>
-      download_status_;  // mod id -> pending|downloading|downloaded|failed|skipped
-  QMap<QString, bool> patch_allowed_;  // patch key -> allowed
+      download_status_;  // mod id -> pending|queued|downloading|downloaded|failed|skipped
 
   // Step 5 widgets (refreshed live).
   QProgressBar *downloads_bar_      = nullptr;
@@ -176,9 +188,8 @@ private:
 
   // Step 5 real download pipeline: one in-flight fetch at a time, driven
   // in phase order from download_queue_. The fetch itself runs on
-  // fetch_thread_ through the Source::Registry providers (the same
-  // Interface the main-window pipeline uses); progress/completion come
-  // back via queued invokes into the on_fetch_* slots.
+  // fetch_thread_ through the Source::Registry providers or the embedded
+  // installer. Progress and completion are delivered on the UI thread.
   QThread *fetch_thread_ = nullptr;
   std::deque<QString> download_queue_;
   QString active_download_id_;
@@ -186,6 +197,7 @@ private:
   QMap<QString, QString> download_error_;    // mod id -> failure reason
   QMap<QString, double> download_fraction_;  // mod id -> 0..1 live progress
   QMap<QString, QString> download_archive_;  // mod id -> fetched file path
+  QMap<QString, QString> fetched_sha256_;  // Identity accepted by FetchStage, including prefer fallback.
 
   // Phase-ordered mod ids (phase asc, manifest order within a phase).
   [[nodiscard]] std::vector<QString> ordered_download_ids() const;
@@ -198,15 +210,8 @@ private:
   // Step 6 widgets.
   QTableWidget *tools_table_ = nullptr;
   QLabel *tools_status_      = nullptr;
-  QMap<QString, QString> tool_status_;  // exe id -> pending|running|done|skipped
-  QString tool_running_id_;
-  int tool_sim_ticks_ = 0;
 
-  // Step 7 widgets. patch_chains_ is the validated plan from
-  // build_patch_chains() over pack_.patches (grouped by mod,
-  // sequence-sorted, contiguity-checked); consent is per chain keyed by
-  // mod id. patch_plan_error_ carries validation errors - chains still
-  // display so consent stays usable.
+  // Preview choices are keyed by mod and target path.
   QTableWidget *patches_table_ = nullptr;
   std::vector<engine::gmmpack::PatchChain> patch_chains_;
   QString patch_plan_error_;
@@ -214,13 +219,6 @@ private:
 
   // Step 8 widgets.
   QTableWidget *finishing_table_ = nullptr;
-  QMap<int, bool> finishing_done_;
-  int finishing_tick_     = 0;
-  bool finishing_started_ = false;
-
-  // Simulated async progress for the run-tools/finishing animations
-  // (the downloads step uses the real fetch pipeline above).
-  QTimer *sim_timer_ = nullptr;
 };
 
 }  // namespace ui

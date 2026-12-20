@@ -154,6 +154,7 @@ gmmpack::Gmmpack manifest_to_gmmpack(const Coll::Manifest &manifest) {
   pack.manifest.info.description = manifest.info.description;
   pack.manifest.info.gmm_game_id = manifest.info.game_id;
   pack.manifest.info.homepage    = manifest.info.homepage;
+  pack.instructions              = non_empty(manifest.info.install_instructions);
   pack.manifest.info.created_at  = manifest.info.created_at;
   pack.manifest.info.updated_at  = manifest.info.updated_at;
   for (const auto &tool : manifest.tools) {

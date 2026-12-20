@@ -3,12 +3,8 @@
 // Pack source detection - classify a user-supplied pack reference BEFORE any
 // adapter parses it.
 //
-// A pack is either file-based (a .gmmpack zip archive on disk) or API-based
-// (a Nexus collection reached through an nxm:// URL or a
-// nexusmods.com/collections/ page URL - never as a raw file). Detection runs
-// cheap string probes first (scheme, host, extension) and touches the
-// filesystem only as a last resort (content sniffing), so classifying a URL
-// never stats the disk.
+// Supports local pack archives, local Nexus exports and Nexus collection
+// slugs or links. Remote pack archives must be downloaded before import.
 //
 // The result carries the adapter format id ("gmmpack" / "nexus-collection")
 // so the installer can route to the adapter that handles it. This header

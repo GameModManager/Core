@@ -7,6 +7,10 @@
 
 namespace engine::gmmpack {
 
+// Match the archive file and total byte ceilings for standalone decoding.
+inline constexpr size_t kPatchFileLimit = 256u * 1024 * 1024;
+inline constexpr size_t kPatchBufferLimit = 512u * 1024 * 1024;
+
 // Genuine bsdiff (Colin Percival's suffix-sort + ctrl/diff/extra algorithm)
 // used for the .gmmpack `algorithm: "bsdiff"` patch payloads.
 //

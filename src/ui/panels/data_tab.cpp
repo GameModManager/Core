@@ -37,6 +37,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
+#include <utility>
 #include <functional>
 #include <string>
 #include <unordered_map>
@@ -226,9 +227,10 @@ namespace {
   // Insert or update one row's tree item. When the row is already present it is
   // overwritten in place (provider counts, winner, sizes) so callers never
   // recreate items - this is what keeps the install path incremental.
-  void upsert_data_row(QTreeWidget *tree, const DataTabRow &row,
-                       QHash<QString, QTreeWidgetItem *> &index,
-                       QHash<QString, QString> &names, QSet<QString> &conflicts) {
+  QTreeWidgetItem *upsert_data_row(
+      QTreeWidget *tree, const DataTabRow &row,
+      QHash<QString, QTreeWidgetItem *> &index, QHash<QString, QString> &names,
+      QSet<QString> &conflicts) {
     const QColor dim =
         QApplication::palette().color(QPalette::Disabled, QPalette::Text);
     auto parts        = row.path.split('/');
@@ -252,7 +254,7 @@ namespace {
     // A hidden copy whose display name is already owned by a visible (or
     // earlier hidden) row stays invisible - the visible copy wins.
     if (row.hidden && !file_item->data(0, DataRealPathRole).toString().isEmpty())
-      return;
+      return file_item;
 
     file_item->setIcon(0, icon_for_file(parts.last()));
     file_item->setText(1, row.size >= 0 ? format_size(row.size) : QString());
@@ -285,6 +287,7 @@ namespace {
       file_item->setData(0, Qt::ForegroundRole, QVariant());
       file_item->setData(2, Qt::ForegroundRole, QVariant());
     }
+    return file_item;
   }
 
   // --- Root view (root-override mods + game-native root files) helpers ---
@@ -419,10 +422,26 @@ void DataTab::clear_content() {
   path_display_names_.clear();
   path_casing_conflicts_.clear();
   applied_rows_.clear();
-  dirty_ = true;  // next show/refresh repopulates
+  // A show event before the next conflict scan must not rebuild the old instance.
+  stored_registry_.clear();
+  stored_mods_.clear();
+  stored_mods_dir_.clear();
+  stored_game_mods_dir_.clear();
+  stored_game_root_dir_.clear();
+  stored_mods_subpath_.clear();
+  stored_deploy_prefix_.clear();
+  view_ = View::Data;
+  dirty_ = false;
 }
 
 // --- filter bar + archive contents (MO2 filetreemodel / mainwindow.ui) ---
+
+void DataTab::set_filter_text(const QString &text) {
+  if (filter_text_ == text)
+    return;
+  filter_text_ = text;
+  apply_filters();
+}
 
 void DataTab::set_conflicts_only(bool on) {
   if (conflicts_only_ == on)
@@ -435,14 +454,12 @@ void DataTab::set_archives(bool on) {
   if (show_archives_ == on)
     return;
   show_archives_ = on;
-  // Archive children are built lazily on expand, so turning the box off has to
-  // drop what it built: a subtree that outlives the control that produced it
-  // keeps showing files the user just filtered away.
-  if (!on && tree_) {
-    const auto root = tree_->invisibleRootItem();
-    for (int i = 0; i < root->childCount(); ++i)
-      clear_archive_children(root->child(i));
-  }
+  refresh_archive_indicators();
+}
+
+void DataTab::refresh_archive_indicators() {
+  for (auto *item : std::as_const(item_index_))
+    update_archive_indicator(item);
   apply_filters();
 }
 
@@ -473,6 +490,7 @@ void DataTab::fill_archive_children(QTreeWidgetItem *item, const QString &real_p
     // here the reason goes on the row, because a subtree that stays empty with
     // no explanation reads as "this archive is empty".
     auto *note = new QTreeWidgetItem(item);
+    note->setData(0, DataArchiveRole, true);
     note->setText(0, tr("(could not be read)"));
     note->setToolTip(0, QString::fromStdString(error));
     note->setForeground(
@@ -515,6 +533,7 @@ void DataTab::expand_archive(QTreeWidgetItem *item) {
   if (!show_archives_ || !Settings::instance().experimental_archive_parsing())
     return;
   fill_archive_children(item, real_path);
+  apply_filters_to(item);
 }
 
 void DataTab::apply_filters() {
@@ -525,54 +544,61 @@ void DataTab::apply_filters() {
   tree_->setUpdatesEnabled(true);
 }
 
-void DataTab::apply_filters_to(QTreeWidgetItem *parent) {
-  bool any_child_visible = false;
-  for (int i = 0; i < parent->childCount(); ++i) {
-    auto *child = parent->child(i);
-    // Folder: visible when anything under it survives. Decided by the
-    // children, so recurse first and read the outcome back.
-    if (child->childCount() > 0) {
-      apply_filters_to(child);
-      if (child->data(0, DataArchiveRole).isValid()) {
-        // An expanded archive's listing is not mod data and carries no
-        // provider count; the filter never touches it.
-        child->setHidden(false);
-      } else {
-        child->setHidden(!child->isExpanded() && !has_visible_child(child));
-      }
-      if (child->isExpanded())
-        any_child_visible = true;
-      else if (!child->isHidden())
-        any_child_visible = true;
-      continue;
+bool DataTab::apply_filters_to(QTreeWidgetItem *item) {
+  bool visible = item->data(0, DataNavRole).isValid();
+  for (int i = 0; i < item->childCount(); ++i)
+    visible |= apply_filters_to(item->child(i));
+
+  // Directories follow their descendants. Archive entries have no providers
+  // of their own, so the containing file enforces the checkbox filters.
+  const bool archive_entry = item->data(0, DataArchiveRole).isValid();
+  if (archive_entry || item->data(0, DataHiddenRole).isValid()) {
+    bool match = filter_text_.isEmpty();
+    for (int col = 0; !match && col < item->columnCount(); ++col)
+      match = item->text(col).contains(filter_text_, Qt::CaseInsensitive);
+    visible |= match;
+    if (!archive_entry) {
+      if (conflicts_only_ &&
+          item->data(0, DataProviderPathsRole).toStringList().size() < 2)
+        visible = false;
+      if (!show_hidden_files_ && item->data(0, DataHiddenRole).toBool())
+        visible = false;
     }
-    // File row: keep it when it passes every active filter.
-    const QString real = child->data(0, DataRealPathRole).toString();
-    const bool is_nav  = child->data(0, DataNavRole).isValid();
-    bool visible       = true;
-    if (!is_nav && conflicts_only_ &&
-        child->data(0, DataProviderPathsRole).toStringList().size() < 2)
-      visible = false;
-    if (!is_nav && !show_hidden_files_ && child->data(0, DataHiddenRole).toBool())
-      visible = false;
-    child->setHidden(!visible);
-    if (visible)
-      any_child_visible = true;
   }
-  // The scope-switch rows are pinned to the front and never filtered, so the
-  // root itself always keeps a row.
-  (void)any_child_visible;
+  if (item != tree_->invisibleRootItem())
+    item->setHidden(!visible);
+  return visible;
+}
+
+void DataTab::upsert_row(const DataTabRow &row) {
+  // A winner change keeps the tree item but invalidates its lazy listing.
+  auto *previous = item_index_.value(row.path);
+  if (previous && !row.hidden && previous->childCount() > 0 &&
+      previous->data(0, DataRealPathRole).toString() != row.real_path) {
+    previous->setExpanded(false);
+    clear_archive_children(previous);
+  }
+  auto *item = upsert_data_row(tree_, row, item_index_, path_display_names_,
+                               path_casing_conflicts_);
+  update_archive_indicator(item);
+}
+
+void DataTab::update_archive_indicator(QTreeWidgetItem *item) {
+  const QString path = item->data(0, DataRealPathRole).toString();
+  if (show_archives_ && !path.isEmpty() && is_listable_archive(path) &&
+      Settings::instance().experimental_archive_parsing()) {
+    item->setChildIndicatorPolicy(QTreeWidgetItem::ShowIndicator);
+  } else if (item->childIndicatorPolicy() == QTreeWidgetItem::ShowIndicator) {
+    item->setExpanded(false);
+    clear_archive_children(item);
+    item->setChildIndicatorPolicy(QTreeWidgetItem::DontShowIndicatorWhenChildless);
+  }
 }
 
 void DataTab::clear_archive_children(QTreeWidgetItem *parent) {
-  for (int i = 0; i < parent->childCount(); ++i) {
-    auto *child = parent->child(i);
-    if (child->data(0, DataArchiveRole).isValid()) {
+  for (int i = parent->childCount() - 1; i >= 0; --i) {
+    if (parent->child(i)->data(0, DataArchiveRole).isValid())
       delete parent->takeChild(i);
-      --i;
-      continue;
-    }
-    clear_archive_children(child);
   }
 }
 
@@ -620,6 +646,7 @@ void DataTab::switch_view(View v) {
   if (view_ == v)
     return;
   view_ = v;
+  applied_rows_.clear();  // Navigation changes even if the file rows match.
   // A different view shows a different row set - always repopulate, even if
   // the stored inputs are unchanged.
   dirty_ = true;
@@ -666,7 +693,7 @@ void DataTab::apply_build_result(DataTabBuildResult result) {
   // applying it again would recreate every item and collapse the user's
   // expansion state (rows encode everything display-relevant, so equality
   // is exact).
-  if (result.rows == applied_rows_)
+  if (!applied_rows_.empty() && result.rows == applied_rows_)
     return;
 
   // Incremental path: on a mod reorder only the winners of conflicted files
@@ -775,16 +802,15 @@ void DataTab::apply_build_result(DataTabBuildResult result) {
         }
       }
       for (const auto *row : added)
-        upsert_data_row(tree_, *row, item_index_, path_display_names_,
-                        path_casing_conflicts_);
+        upsert_row(*row);
       for (const auto *row : changed)
-        upsert_data_row(tree_, *row, item_index_, path_display_names_,
-                        path_casing_conflicts_);
+        upsert_row(*row);
       // Winner-only deltas (reorder) keep path order, so no re-sort is
       // needed; structural deltas re-sort once (pointer moves, no item
       // recreation).
       if (!added.empty() || !removed.empty())
         sort_dirs_first(root_item);
+      apply_filters_to(root_item);
       tree_->setUpdatesEnabled(true);
       applied_rows_ = std::move(result.rows);
       pending_rows_.clear();
@@ -798,6 +824,7 @@ void DataTab::apply_build_result(DataTabBuildResult result) {
     }
   }
 
+  applied_rows_.clear();  // No complete snapshot until the final chunk.
   tree_->setUpdatesEnabled(false);
   tree_->clear();
   item_index_.clear();
@@ -825,19 +852,18 @@ void DataTab::apply_build_result(DataTabBuildResult result) {
   tree_->setUpdatesEnabled(true);
 
   if (pending_rows_.empty()) {
-    applied_rows_.clear();
     engine::Logger::instance().debug(
         "Data tab populated (" + std::string(view_ == View::Root ? "root" : "data") +
         " view): 0 files");
     return;
   }
-  QTimer::singleShot(0, this, &DataTab::apply_chunk_step);
+  QTimer::singleShot(0, this, [this, generation = build_generation_]() {
+    apply_chunk_step(generation);
+  });
 }
 
-void DataTab::apply_chunk_step() {
-  // Cancelled: apply_mod superseded an in-flight population, so the pending
-  // row set was cleared and a fresh build was queued instead.
-  if (pending_rows_.empty())
+void DataTab::apply_chunk_step(quint64 generation) {
+  if (generation != build_generation_ || pending_rows_.empty())
     return;
 
   // Fill the next ~100 rows in one event-loop turn (with the tree's updates
@@ -846,17 +872,34 @@ void DataTab::apply_chunk_step() {
   // streams in across subsequent event-loop turns.
   constexpr int kChunk = 100;
   tree_->setUpdatesEnabled(false);
+  const bool filtering =
+      conflicts_only_ || !show_hidden_files_ || !filter_text_.isEmpty();
   int n = 0;
   while (pending_pos_ < pending_rows_.size() && n < kChunk) {
-    upsert_data_row(tree_, pending_rows_[pending_pos_], item_index_,
-                    path_display_names_, path_casing_conflicts_);
+    const auto &row = pending_rows_[pending_pos_];
+    const bool replacing = filtering && item_index_.contains(row.path);
+    upsert_row(row);
+    if (filtering) {
+      auto *item = item_index_.value(row.path);
+      bool visible = apply_filters_to(item);
+      // A new nonmatch cannot hide an existing sibling. Only a replacement
+      // can remove a previous match and require checking siblings again.
+      for (auto *dir = item->parent(); dir; dir = dir->parent()) {
+        if (!visible && dir->childCount() > 1) {
+          if (!replacing)
+            break;
+          visible = has_visible_child(dir);
+        }
+        dir->setHidden(!visible);
+      }
+    }
     ++pending_pos_;
     ++n;
   }
   tree_->setUpdatesEnabled(true);
 
   if (pending_pos_ < pending_rows_.size()) {
-    QTimer::singleShot(0, this, &DataTab::apply_chunk_step);
+    QTimer::singleShot(0, this, [this, generation]() { apply_chunk_step(generation); });
     return;
   }
 
@@ -929,16 +972,15 @@ void DataTab::apply_mod(
     if (!root_view && cls.space != engine::DeploySpace::Data)
       continue;
     any = true;
-    upsert_data_row(tree_,
-                    build_data_row(path, cls.display_path, owners, display_names,
-                                   conflict_reversed, mods_dir, game_mods_dir,
-                                   cls.space, deploy_prefix, deploy_include_mod_id,
-                                   root_mods),
-                    item_index_, path_display_names_, path_casing_conflicts_);
+    upsert_row(build_data_row(path, cls.display_path, owners, display_names,
+                              conflict_reversed, mods_dir, game_mods_dir,
+                              cls.space, deploy_prefix, deploy_include_mod_id,
+                              root_mods));
   }
 
   if (any) {
     sort_dirs_first(tree_->invisibleRootItem());
+    apply_filters();
     applied_rows_.clear();  // the in-place merge no longer matches the last build
     engine::Logger::instance().debug(
         "Data tab updated incrementally for installed mod: " + mod_id);

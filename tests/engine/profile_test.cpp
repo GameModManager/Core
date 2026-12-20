@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -431,6 +432,57 @@ TEST_CASE("DelayedFileWriter write_immediately flushes now", "[engine]") {
   }
 }
 
+TEST_CASE("DelayedFileWriter immediate flush waits for an active callback",
+          "[engine]") {
+  std::promise<void> entered, release, flushing;
+  auto gate = release.get_future();
+  std::atomic<int> calls{0};
+  std::atomic<bool> first_done{false}, overlap{false}, timed_out{false};
+  engine::profile::DelayedFileWriter writer(
+      [&] {
+        if (++calls == 1) {
+          entered.set_value();
+          timed_out = gate.wait_for(5s) != std::future_status::ready;
+          first_done = true;
+        } else if (!first_done) {
+          overlap = true;
+        }
+      },
+      1min);  // Only the explicit flushes should run callbacks.
+
+  writer.write();
+  auto first = std::async(std::launch::async, [&] {
+    writer.write_immediately();
+  });
+  const auto started = entered.get_future().wait_for(2s);
+
+  int expected = 1;
+  SECTION("without another pending write") {}
+  SECTION("with a write scheduled during the callback") {
+    writer.write();
+    expected = 2;
+  }
+  auto second = std::async(std::launch::async, [&] {
+    flushing.set_value();
+    writer.write_immediately();
+    return calls.load();
+  });
+  const auto waiting = flushing.get_future().wait_for(2s);
+  const auto before_release = second.wait_for(100ms);
+  release.set_value();
+  first.get();
+  const int at_return = second.get();
+
+  REQUIRE(started == std::future_status::ready);
+  REQUIRE(waiting == std::future_status::ready);
+  REQUIRE_FALSE(timed_out.load());
+  CHECK(before_release == std::future_status::timeout);
+  CHECK_FALSE(overlap.load());
+  CHECK(at_return == expected);
+  writer.write_immediately();
+  CHECK(calls.load() == expected);
+}
+
 TEST_CASE("DelayedFileWriter cancel discards pending", "[engine]") {
   std::atomic<int> calls{0};
   {
@@ -480,12 +532,14 @@ TEST_CASE("Profile destructor flushes pending modlist write", "[engine]") {
   auto dir = make_temp_dir("dtor_flush");
   {
     engine::profile::ProfileManager profile(dir, 10s);  // long delay: nothing flushes
+    REQUIRE_FALSE(profile.modlist_ready());
     profile.refresh_mod_status({"ModA"});
-    profile.set_mod_enabled("ModA", false);
+    REQUIRE(profile.modlist_ready());
+    profile.set_mod_enabled("ModA", true);
     REQUIRE_FALSE(fs::exists(dir / "modlist.txt"));
   }  // destructor flushes pending changes
   REQUIRE(fs::exists(dir / "modlist.txt"));
-  REQUIRE(read_text(dir / "modlist.txt").find("-ModA") != std::string::npos);
+  REQUIRE(read_text(dir / "modlist.txt").find("+ModA") != std::string::npos);
 }
 
 // ---------------------------------------------------------------------------
@@ -567,8 +621,11 @@ TEST_CASE("remove cancels a pending modlist write", "[engine]") {
   {
     engine::profile::ProfileManager profile(dir,
                                             10s);  // long debounce: nothing flushes
+    REQUIRE_FALSE(profile.modlist_ready());
     profile.refresh_mod_status({"ModA"});
-    profile.set_mod_enabled("ModA", false);  // schedules a delayed write
+    REQUIRE(profile.modlist_ready());
+    profile.set_mod_enabled("ModA", true);
+    REQUIRE_FALSE(fs::exists(dir / "modlist.txt"));
     REQUIRE(profile.remove() == engine::profile::ProfileRemoveResult::Removed);
   }  // destructor would flush pending writes — must be a no-op now
   REQUIRE_FALSE(fs::exists(dir));

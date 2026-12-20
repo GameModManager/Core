@@ -13,9 +13,11 @@ namespace Sorter {
   public:
     static Registry &instance();
 
-    // Register a sort provider for a game
+    // The latest owner wins. Keep displaced owners for selective unload.
     void register_provider(const std::string &game_id,
-                           std::unique_ptr<Interface> provider);
+                           std::unique_ptr<Interface> provider,
+                           const void *owner = nullptr);
+    void clear_owner(const void *owner);
 
     // Get the sort provider for a game (or nullptr if none)
     [[nodiscard]] Interface *get_provider(const std::string &game_id) const;
@@ -25,7 +27,12 @@ namespace Sorter {
 
   private:
     Registry() = default;
-    std::vector<std::pair<std::string, std::unique_ptr<Interface>>> providers_;
+    struct Entry {
+      std::string game_id;
+      std::unique_ptr<Interface> provider;
+      const void *owner;
+    };
+    std::vector<Entry> providers_;
   };
 
 }  // namespace Sorter

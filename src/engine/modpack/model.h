@@ -297,7 +297,7 @@ struct PatchEntry {
   std::string archive_path;  // original path in the archive (e.g. "patches/skyui.json")
 };
 
-// A sorted chain of patches for one mod, applied in ascending sequence order.
+// A sorted chain of patches for one target of one mod, applied in ascending sequence order.
 struct PatchChain {
   std::string mod_id;
   std::vector<PatchEntry> patches;  // sorted by sequence ascending
@@ -371,6 +371,8 @@ struct Gmmpack {
   // files/** entries, kept so an embedded mod can be written out without
   // re-reading the archive (see extract_embedded_mod).
   std::vector<ArchiveFile> payload;
+  // Local build diagnostics only, never serialized into the pack.
+  std::string build_error;
 };
 
 // ---------------------------------------------------------------------------
@@ -433,11 +435,13 @@ const ModEntry *find_mod(const Gmmpack &pack, const std::string &mod_id);
 std::optional<std::pair<std::string, int>>
 parse_patch_filename(const std::string &path);
 
+// Validate numbering without copying patch payloads.
+Diagnostics validate_patch_sequences(const std::vector<PatchEntry> &patches);
+
 // Group patches by mod_id, sort each group by sequence ascending,
 // and validate contiguity (1, 2, 3...). Single patches (no sequence)
-// become a chain of one. A mod with both single and chained patches is
-// an error. Chains are always returned alongside diagnostics - callers
-// must refuse to apply when diagnostics contain errors.
+// become a chain of one. Validate numbering across the mod before splitting by target.
+// Duplicate singles, mixed groups or invalid sequences yield no chains.
 std::pair<std::vector<PatchChain>, Diagnostics>
 build_patch_chains(const std::vector<PatchEntry> &patches);
 

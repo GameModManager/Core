@@ -287,6 +287,36 @@ TEST_CASE("retention keeps 10 stamped backups and never evicts anything else",
   fs::remove_all(dir);
 }
 
+TEST_CASE("the backup picker and eviction agree across hours and midnight",
+          "[engine][backup]") {
+  const fs::path dir = make_temp_dir("chronology");
+  engine::profile::ProfileManager profile(dir, std::chrono::milliseconds{50});
+  const auto live = profile.modlist_path();
+  write_text(live, "live\n");
+  const std::vector<std::string> newest_first{
+      "2026_10_02_00_00_00", "2026_10_01_23_59_59", "2026_10_01_12_00_00",
+      "2026_10_01_09_00_00", "2026_10_01_08_00_00", "2026_10_01_06_00_00",
+      "2026_10_01_04_00_00-10", "2026_10_01_04_00_00-2", "2026_10_01_04_00_00",
+      "2026_10_01_02_59_59", "2026_10_01_01_00_00", "2026_10_01_00_01_00-2"};
+  for (const auto &stamp : newest_first)
+    write_text(dir / ("modlist.txt." + stamp), "seed\n");
+
+  const auto entries = engine::backup::list_backups(live);
+  REQUIRE(entries.size() == newest_first.size());
+  for (std::size_t i = 0; i < entries.size(); ++i)
+    CHECK(entries[i].suffix == newest_first[i]);
+
+  const auto result = engine::backup::create_backup(
+      engine::backup::BackupKind::ModList, profile, [] { return true; },
+      at(kStampInstant) + std::chrono::hours(48));
+  REQUIRE(result.ok());
+  CHECK(count_stamped(live) == 10);
+  CHECK(read_text(dir / ("modlist.txt." + result.stamp)) == "live\n");
+  CHECK(fs::exists(dir / "modlist.txt.2026_10_01_04_00_00"));
+  CHECK_FALSE(fs::exists(dir / "modlist.txt.2026_10_01_02_59_59"));
+  fs::remove_all(dir);
+}
+
 // Ordering by the PARSED stamp, not by file-name sort. The fixture is built so
 // the two rules DISAGREE on the victim set, because with a single victim they
 // cannot: the plain stamp is both lexicographically first and copy index 0, so
@@ -642,23 +672,86 @@ TEST_CASE("the safety stamp never collides with the stamp being restored",
   fs::remove_all(dir);
 }
 
-// A file the safety copy could not capture is SPARED, not overwritten. MO2 has
-// no safety copy at all; once one exists, overwriting a file whose copy failed
-// destroys a state nothing holds - the exact outcome the safety backup is there
-// to prevent. The live lockedorder.txt is absent here, so there is nothing to
-// capture and nothing to clobber, while its two siblings restore normally.
+TEST_CASE("restore recreates missing load order files and protects existing siblings",
+          "[engine][backup]") {
+  const fs::path dir = make_temp_dir("recreate");
+  engine::profile::ProfileManager profile(dir, std::chrono::milliseconds{50});
+  const auto files =
+      engine::backup::backup_files(engine::backup::BackupKind::LoadOrder, profile);
+  write_text(dir / ("plugins.txt." + kStamp), "saved plugins\n");
+  write_text(dir / ("loadorder.txt." + kStamp), "saved order\n");
+  write_text(dir / ("lockedorder.txt." + kStamp), "saved locks\n");
+
+  bool had_plugins = false;
+  SECTION("one sibling needs a safety copy") {
+    had_plugins = true;
+    write_text(profile.plugins_path(), "current plugins\n");
+  }
+  SECTION("all live files are missing") {
+    REQUIRE_FALSE(fs::exists(profile.plugins_path()));
+  }
+
+  const auto result =
+      engine::backup::restore_backup(files, kStamp, at(kStampInstant + 3600));
+
+  REQUIRE(result.files.size() == 3);
+  CHECK(result.ok());
+  CHECK_FALSE(result.safety_ok);
+  CHECK(read_text(profile.plugins_path()) == "saved plugins\n");
+  CHECK(read_text(profile.loadorder_path()) == "saved order\n");
+  CHECK(read_text(profile.lockedorder_path()) == "saved locks\n");
+  if (had_plugins) {
+    REQUIRE_FALSE(result.safety_stamp.empty());
+    CHECK(read_text(dir / ("plugins.txt." + result.safety_stamp)) ==
+          "current plugins\n");
+    CHECK_FALSE(fs::exists(dir / ("loadorder.txt." + result.safety_stamp)));
+    CHECK_FALSE(fs::exists(dir / ("lockedorder.txt." + result.safety_stamp)));
+  } else {
+    CHECK(result.safety_stamp.empty());
+  }
+
+  fs::remove_all(dir);
+}
+
+TEST_CASE("restore leaves a dangling live symlink and its missing target alone",
+          "[engine][backup]") {
+  const fs::path dir = make_temp_dir("dangling");
+  const auto live = dir / "modlist.txt";
+  const auto target = dir / "missing";
+  std::error_code ec;
+  fs::create_symlink(target, live, ec);
+  if (ec) {
+    fs::remove_all(dir);
+    SKIP("Cannot create symlink on this host: " << ec.message());
+  }
+  write_text(dir / ("modlist.txt." + kStamp), "saved mods\n");
+
+  const auto result =
+      engine::backup::restore_backup({live}, kStamp, at(kStampInstant + 3600));
+
+  REQUIRE(result.files.size() == 1);
+  CHECK_FALSE(result.any_restored());
+  CHECK(result.files.front().failure ==
+        engine::backup::RestoreFailure::SafetyBackupFailed);
+  REQUIRE(fs::is_symlink(live));
+  CHECK(fs::read_symlink(live) == target);
+  CHECK_FALSE(fs::exists(target));
+
+  fs::remove_all(dir);
+}
+
 TEST_CASE("a file whose safety copy failed is spared, not overwritten",
           "[engine][backup]") {
   const fs::path dir = make_temp_dir("safetymiss");
   engine::profile::ProfileManager profile(dir, std::chrono::milliseconds{50});
   write_text(profile.plugins_path(), "current plugins\n");
   write_text(profile.loadorder_path(), "current order\n");
-  // lockedorder.txt is deliberately absent from disk.
+  REQUIRE(fs::create_directory(profile.lockedorder_path()));
+  write_text(profile.lockedorder_path() / "keep", "original");
 
   const auto files =
       engine::backup::backup_files(engine::backup::BackupKind::LoadOrder, profile);
-  // A backup of it exists, so the refusal is about the SAFETY copy alone, not
-  // about the chosen stamp.
+  write_text(dir / ("lockedorder.txt." + kStamp), "saved locks\n");
   write_text(dir / (std::string("plugins.txt.") + kStamp), "backed up plugins\n");
   write_text(dir / (std::string("loadorder.txt.") + kStamp), "backed up order\n");
 
@@ -675,8 +768,8 @@ TEST_CASE("a file whose safety copy failed is spared, not overwritten",
   CHECK_FALSE(result.files[2].ok);
   CHECK(result.files[2].file == "lockedorder.txt");
   CHECK(result.files[2].failure == engine::backup::RestoreFailure::SafetyBackupFailed);
-  // SPARED: not created, not written.
-  CHECK_FALSE(fs::exists(profile.lockedorder_path()));
+  CHECK(fs::is_directory(profile.lockedorder_path()));
+  CHECK(read_text(profile.lockedorder_path() / "keep") == "original");
 
   // The two that DID change are recoverable, and restorable, from the safety
   // stamp the same call reported.
@@ -769,4 +862,71 @@ TEST_CASE("a mod backup takes the next free name and restores into its original"
   CHECK_FALSE(fs::exists(mods_dir / "SkyUI_backup2"));
 
   fs::remove_all(mods_dir);
+}
+
+TEST_CASE("mod restore preserves earlier recovery data and rolls back failed promotion",
+          "[engine][backup]") {
+  const auto mods = make_temp_dir("mod_restore");
+  const auto mod = mods / "SkyUI";
+  const auto occupied = mods / ".gmm_restore_0";
+  fs::create_directory(occupied);
+  write_text(occupied / "keep", "earlier recovery");
+  fs::create_directory(mod);
+  write_text(mod / "data", "current");
+
+  SECTION("a nested backup is rejected before moving the current mod") {
+    const auto nested = mod / "SkyUI_backup";
+    fs::create_directory(nested);
+    write_text(nested / "data", "saved");
+    const auto result = engine::backup::restore_mod_backup(mods, nested, "SkyUI");
+    CHECK_FALSE(result.ok);
+    CHECK_FALSE(result.error.empty());
+    CHECK(read_text(mod / "data") == "current");
+    CHECK(read_text(nested / "data") == "saved");
+  }
+
+  SECTION("a changed disable marker rolls back both moves after promotion") {
+    const auto backup = engine::backup::create_mod_backup(mod, "disabled");
+    REQUIRE(backup.ok);
+    REQUIRE(fs::is_regular_file(backup.path / "disabled"));
+    write_text(mod / "data", "newer");
+    const auto result = engine::backup::restore_mod_backup(
+        mods, backup.path, "SkyUI", "disabled", [&] {
+          write_text(backup.path / "disabled", "user marker");
+          return true;
+        });
+    CHECK_FALSE(result.ok);
+    CHECK(result.error.find("Failed to enable") != std::string::npos);
+    CHECK(read_text(mod / "data") == "newer");
+    CHECK_FALSE(fs::exists(mod / "disabled"));
+    CHECK(read_text(backup.path / "data") == "current");
+    CHECK(read_text(backup.path / "disabled") == "user marker");
+  }
+
+  SECTION("a link to the current mod cannot replace it") {
+    const auto link = mods / "SkyUI_backup";
+    std::error_code ec;
+    fs::create_directory_symlink(mod, link, ec);
+    if (!ec) {
+      CHECK_FALSE(engine::backup::restore_mod_backup(mods, link, "SkyUI").ok);
+      CHECK(fs::is_symlink(link));
+      CHECK(read_text(mod / "data") == "current");
+    } else {
+      WARN("Cannot create directory symlink: " << ec.message());
+    }
+  }
+
+  SECTION("successful promotion consumes only the chosen backup") {
+    const auto backup = mods / "SkyUI_backup";
+    fs::create_directory(backup);
+    write_text(backup / "data", "saved");
+    const auto result = engine::backup::restore_mod_backup(mods, backup, "SkyUI");
+    CHECK(result.ok);
+    CHECK(read_text(mod / "data") == "saved");
+    CHECK_FALSE(fs::exists(backup));
+  }
+
+  CHECK(read_text(occupied / "keep") == "earlier recovery");
+  CHECK_FALSE(fs::exists(mods / ".gmm_restore_1"));
+  fs::remove_all(mods);
 }

@@ -25,6 +25,7 @@ public:
   bool open();
   void close();
 
+  // Duplicate IDs fail without replacing the existing entry.
   bool add_mod(const CachedMod &mod);
   bool update_mod(const CachedMod &mod);
   bool remove_mod(const std::string &id);
@@ -38,7 +39,7 @@ public:
   bool is_open() const { return db_ != nullptr; }
 
 private:
-  void create_tables();
+  bool create_tables();
 
   sqlite3 *db_ = nullptr;
   std::string db_path_;

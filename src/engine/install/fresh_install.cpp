@@ -56,21 +56,34 @@ FreshInstallPlan plan_fresh_install(const gmmpack::Gmmpack &pack,
 
   for (const auto &ini : pack.ini_edits)
     for (const auto &tweak : ini.tweaks)
-      plan.ini_keys.push_back(
-          modpack::ini_key(ini.target_file, tweak.id, tweak.content));
+      if (tweak.enabled)
+        plan.ini_keys.push_back(
+            modpack::ini_key(ini.target_file, tweak.id, tweak.content));
 
   plan.tree_mod_count   = count_tree_mods(pack.tree);
   plan.executable_count = pack.executables.size();
   return plan;
 }
 
-void apply_fresh_state(const gmmpack::Gmmpack &pack, InstalledPackState &state) {
-  state.set_pack(pack.manifest.id, pack.manifest.revision);
+bool apply_fresh_state(const gmmpack::Gmmpack &pack, InstalledPackState &state) {
+  if (state.load_failed() || state.has_pack() || pack.manifest.id.empty() ||
+      pack.manifest.revision <= 0)
+    return false;
+  std::set<std::string> expected;
   for (const auto &mod : pack.mods) {
-    state.ensure_pack_mod(mod.id);
-    // Fresh entries: nothing resolved yet, so actuals stay empty.
-    state.record_pack_version(mod.id, 0, {}, {}, pack.manifest.revision);
+    if (mod.id.empty() || !expected.insert(mod.id).second)
+      return false;
+    const auto *entry = state.resolved_mod(mod.id);
+    if (!entry || entry->origin != PackModOrigin::Pack ||
+        entry->presence != PackModPresence::Installed ||
+        entry->last_applied_revision != pack.manifest.revision)
+      return false;
   }
+  for (const auto &[id, entry] : state.all_resolved_mods())
+    if (entry.origin == PackModOrigin::Pack && !expected.contains(id))
+      return false;
+  state.set_pack(pack.manifest.id, pack.manifest.revision);
+  return true;
 }
 
 }  // namespace engine::Install

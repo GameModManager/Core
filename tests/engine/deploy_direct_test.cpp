@@ -13,7 +13,9 @@
 //      Original_Files on first collision and restored on undeploy.
 //   6. Queries: is_deployed / list_deployed / current_ledger reflect the
 //      ledger state.
+#include "engine/deploy/deploy_ledger.h"
 #include "engine/deploy/strategy_direct.h"
+#include "platform/platform.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -196,12 +198,12 @@ TEST_CASE("direct strategy sync is O(delta)", "[engine]") {
   fs::create_directories(base);
   auto strategy = make_strategy(base);
 
-  // Run 1: AMod and CMod fight over Data/shared.esp; AMod has the lower
+  // Run 1: AMod and CMod fight over Data/shared.esp; AMod has the higher
   // priority value and wins. CMod also owns cunique.esp.
   write_file(base / "mods" / "AMod" / "shared.esp", "A");
   write_file(base / "mods" / "CMod" / "shared.esp", "C");
   write_file(base / "mods" / "CMod" / "cunique.esp", "C");
-  write_file(base / "mods" / "AMod" / "meta.ini", "[GameModManager]\npriority=1\n");
+  write_file(base / "mods" / "AMod" / "meta.ini", "[GameModManager]\npriority=11\n");
   write_file(base / "mods" / "CMod" / "meta.ini", "[GameModManager]\npriority=10\n");
 
   auto result = strategy.sync();
@@ -220,11 +222,11 @@ TEST_CASE("direct strategy sync is O(delta)", "[engine]") {
   check(result.files_removed == 0, "unchanged sync removes nothing");
   check(result.files_unchanged == 2, "unchanged sync counts both as unchanged");
 
-  // Run 3: DMod appears with the same file plus a unique file and a lower
+  // Run 3: DMod appears with the same file plus a unique file and a higher
   // priority value, so it wins the contest and owns dunique.esp.
   write_file(base / "mods" / "DMod" / "shared.esp", "D");
   write_file(base / "mods" / "DMod" / "dunique.esp", "D");
-  write_file(base / "mods" / "DMod" / "meta.ini", "[GameModManager]\npriority=0\n");
+  write_file(base / "mods" / "DMod" / "meta.ini", "[GameModManager]\npriority=20\n");
   result = strategy.sync();
   check(result.files_failed == 0, "winner-change sync succeeds");
   check(result.files_deployed == 2,
@@ -251,6 +253,102 @@ TEST_CASE("direct strategy sync is O(delta)", "[engine]") {
   fs::remove_all(base);
 }
 
+namespace {
+struct DirectTestTree {
+  fs::path base = fs::current_path() / ("gmm_direct_failure_" + std::to_string(getpid()));
+
+  DirectTestTree() { REQUIRE(fs::create_directory(base)); }
+  ~DirectTestTree() {
+    std::error_code ec;
+    fs::remove_all(base, ec);
+  }
+};
+}  // namespace
+
+TEST_CASE("failed backup leaves the original unowned through disable and retry", "[engine]") {
+  DirectTestTree tree;
+  auto strategy = make_strategy(tree.base);
+  const auto mod = tree.base / "mods" / "AMod";
+  const auto target = tree.base / "game" / "Data" / "original.esp";
+  const auto backups = tree.base / "game" / engine::kOriginalFilesDirName;
+  write_file(target, "original");
+  write_file(mod / "original.esp", "modded");
+  write_file(backups, "obstruction");
+
+  REQUIRE_FALSE(strategy.deploy_all());
+  REQUIRE_FALSE(fs::is_symlink(target));
+  REQUIRE(read_file(target) == "original");
+  REQUIRE(strategy.current_ledger().count(target) == 0);
+
+  write_file(mod / ".gmmdisabled", "x");
+  REQUIRE(strategy.deploy_all());
+  REQUIRE(read_file(target) == "original");
+  REQUIRE(read_file(backups) == "obstruction");
+
+  REQUIRE(fs::remove(backups));
+  REQUIRE(fs::remove(mod / ".gmmdisabled"));
+  REQUIRE(strategy.deploy_all());
+  REQUIRE(strategy.current_ledger().at(target) == mod / "original.esp");
+  REQUIRE(read_file(target) == "modded");
+  REQUIRE(read_file(backups / "Data" / "original.esp") == "original");
+}
+
+TEST_CASE("failed replacement retains the previous copy ledger entry", "[engine]") {
+  DirectTestTree tree;
+  auto strategy = make_strategy(tree.base);
+  const auto mod = tree.base / "mods" / "AMod";
+  const auto target = tree.base / "game" / "Data" / "Tool.exe";
+  const auto ledger = tree.base / ".gmm_deploy_ledger";
+  write_file(mod / "Tool.exe", "MZ");
+  REQUIRE(strategy.deploy_all());
+  const auto before = engine::DeployLedger::load(ledger).entries.at(target);
+  REQUIRE(before.kind == engine::LedgerEntry::Kind::Copy);
+
+  // A directory blocks placement even when the previous winner is known.
+  REQUIRE(fs::remove(target));
+  write_file(target / "keep.txt", "keep");
+  write_file(mod / ".gmmdisabled", "x");
+  write_file(tree.base / "mods" / "BMod" / "Tool.exe", "replacement");
+  REQUIRE_FALSE(strategy.deploy_all());
+  REQUIRE(read_file(target / "keep.txt") == "keep");
+  const auto after = engine::DeployLedger::load(ledger).entries.at(target);
+  REQUIRE(after.source == before.source);
+  REQUIRE(after.kind == before.kind);
+  REQUIRE(after.size == before.size);
+  REQUIRE(after.mtime == before.mtime);
+  REQUIRE_FALSE(before.digest.empty());
+  REQUIRE(after.digest == before.digest);
+  REQUIRE(after.owner == before.owner);
+  REQUIRE(after.staged.empty());
+}
+
+TEST_CASE("rename_no_replace moves only to a vacant destination", "[engine]") {
+  DirectTestTree tree;
+  const auto source = tree.base / "source";
+  const auto destination = tree.base / "destination";
+  write_file(source, "original");
+
+  SECTION("occupied") {
+    write_file(destination, "other");
+    REQUIRE(engine::rename_no_replace(source, destination));
+    REQUIRE(read_file(source) == "original");
+    REQUIRE(read_file(destination) == "other");
+  }
+  SECTION("dangling symlink") {
+    const auto missing = tree.base / "missing";
+    fs::create_symlink(missing, destination);
+    REQUIRE(engine::rename_no_replace(source, destination));
+    REQUIRE(read_file(source) == "original");
+    REQUIRE(fs::read_symlink(destination) == missing);
+    REQUIRE_FALSE(fs::exists(missing));
+  }
+  SECTION("vacant") {
+    REQUIRE_FALSE(engine::rename_no_replace(source, destination));
+    REQUIRE_FALSE(fs::exists(source));
+    REQUIRE(read_file(destination) == "original");
+  }
+}
+
 TEST_CASE("direct strategy undeploy restores originals", "[engine]") {
   const fs::path base =
       fs::current_path() / ("gmm_test_direct_undeploy_" + std::to_string(getpid()));
@@ -272,8 +370,26 @@ TEST_CASE("direct strategy undeploy restores originals", "[engine]") {
   check(read_file(backup) == "original", "backup preserves original content");
   check(strategy.is_deployed(original_target), "collided path is deployed");
 
-  // undeploy: mod artifacts gone, originals restored, ledger dropped.
+  const auto ledger_file = base / ".gmm_deploy_ledger";
+  const auto journal = base / ".gmm_deploy_ledger.pending";
+  SECTION("committed deployment") {
+    REQUIRE(fs::is_regular_file(ledger_file));
+    REQUIRE(fs::symlink_status(journal).type() == fs::file_type::not_found);
+  }
+  SECTION("published deployment awaiting ledger commit") {
+    auto pending = engine::DeployLedger::load(ledger_file);
+    REQUIRE(pending.valid());
+    REQUIRE(pending.entries.size() == 2);
+    REQUIRE(pending.entries.at(original_target).parked == fs::path("Data/original.esp"));
+    pending.entries.at(original_target).staged = ".gmm-pending-0/0";
+    pending.entries.at(base / "game" / "Data" / "newfile.esp").staged = ".gmm-pending-0/1";
+    REQUIRE(pending.save(journal));
+    REQUIRE(fs::remove(ledger_file));
+  }
+
+  // undeploy: recover both published artifacts, restore the original and retire the journal.
   check(strategy.undeploy(), "undeploy succeeds");
+  REQUIRE(fs::symlink_status(journal).type() == fs::file_type::not_found);
   check(fs::is_regular_file(original_target) && !fs::is_symlink(original_target),
         "collided path restored as the original file");
   check(read_file(original_target) == "original", "undeploy leaves original content");

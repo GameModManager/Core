@@ -1,5 +1,7 @@
 #include "engine/modpack/pack/source_detector.h"
 
+#include "engine/modpack/collection/nexus/adapter.h"
+
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
@@ -17,10 +19,6 @@ namespace {
   // ---------------------------------------------------------------------------
   // Small string helpers (ASCII-only; URLs and extensions are ASCII)
   // ---------------------------------------------------------------------------
-
-  bool starts_with(std::string_view s, std::string_view prefix) {
-    return s.size() >= prefix.size() && s.compare(0, prefix.size(), prefix) == 0;
-  }
 
   bool ends_with(std::string_view s, std::string_view suffix) {
     return s.size() >= suffix.size() &&
@@ -47,63 +45,8 @@ namespace {
     return std::string(s.substr(begin, end - begin));
   }
 
-  // Strip a URL query ('?...') and fragment ('#...'). Only applied to
-  // URL-shaped input (containing "://") - a plain filename may legally
-  // contain '?' or '#'.
-  std::string_view strip_url_suffix(std::string_view s) {
-    const auto pos = s.find_first_of("?#");
-    return (pos == std::string_view::npos) ? s : s.substr(0, pos);
-  }
-
-  struct UrlParts {
-    std::string_view scheme;  // "" when no "://" present
-    std::string_view host;    // authority minus userinfo/port
-    std::string_view path;    // starts with '/' or "" (query/fragment kept)
-  };
-
-  UrlParts split_url(std::string_view s) {
-    UrlParts parts;
-    const auto scheme_end = s.find("://");
-    if (scheme_end == std::string_view::npos)
-      return parts;
-    parts.scheme          = s.substr(0, scheme_end);
-    auto rest             = s.substr(scheme_end + 3);
-    const auto path_begin = rest.find_first_of("/?#");
-    auto authority =
-        (path_begin == std::string_view::npos) ? rest : rest.substr(0, path_begin);
-    parts.path = (path_begin == std::string_view::npos) ? std::string_view{}
-                                                        : rest.substr(path_begin);
-    if (const auto at = authority.rfind('@'); at != std::string_view::npos) {
-      authority = authority.substr(at + 1);
-    }
-    if (const auto colon = authority.find(':'); colon != std::string_view::npos) {
-      authority = authority.substr(0, colon);
-    }
-    parts.host = authority;
-    return parts;
-  }
-
-  bool path_has_segment(std::string_view path_lower, std::string_view segment) {
-    std::size_t pos = 0;
-    while (pos < path_lower.size()) {
-      while (pos < path_lower.size() && path_lower[pos] == '/')
-        ++pos;
-      if (pos >= path_lower.size())
-        break;
-      auto end = path_lower.find('/', pos);
-      if (end == std::string_view::npos)
-        end = path_lower.size();
-      if (path_lower.substr(pos, end - pos) == segment)
-        return true;
-      pos = end;
-    }
-    return false;
-  }
-
-  // ---------------------------------------------------------------------------
   // Zip content sniffing - reads the End Of Central Directory and walks entry
-  // names only (no decompression, no full-file reads). Classic (non-Zip64)
-  // archives only; Zip64 packs still route via their .gmmpack extension.
+  // names only (no decompression, no full-file reads).
   // ---------------------------------------------------------------------------
 
   std::uint16_t read_u16le(const std::vector<char> &buf, std::size_t pos) {
@@ -118,6 +61,11 @@ namespace {
                                       (static_cast<unsigned char>(buf[pos + 3]) << 24));
   }
 
+  std::uint64_t read_u64le(const std::vector<char> &buf, std::size_t pos) {
+    return read_u32le(buf, pos) |
+           (static_cast<std::uint64_t>(read_u32le(buf, pos + 4)) << 32);
+  }
+
   bool read_exact(std::ifstream &f, std::uint64_t offset, char *dst,
                   std::size_t count) {
     f.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
@@ -127,7 +75,7 @@ namespace {
     return f.gcount() == static_cast<std::streamsize>(count);
   }
 
-  // True when the file is a classic zip containing an entry whose name matches
+  // True when the file is a zip containing an entry whose name matches
   // want_name_lower (ASCII case-insensitive - the gmmpack parser itself owns
   // strict name validation).
   bool zip_has_entry(const std::filesystem::path &path,
@@ -155,7 +103,7 @@ namespace {
     std::size_t eocd = tail.size();
     for (std::size_t i = tail.size() - 22;; --i) {
       if (tail[i] == '\x50' && tail[i + 1] == '\x4b' && tail[i + 2] == '\x05' &&
-          tail[i + 3] == '\x06') {
+          tail[i + 3] == '\x06' && i + 22 + read_u16le(tail, i + 20) == tail.size()) {
         eocd = i;
         break;
       }
@@ -163,16 +111,35 @@ namespace {
         return false;
     }
 
-    const std::uint16_t total     = read_u16le(tail, eocd + 10);
-    const std::uint32_t cd_size   = read_u32le(tail, eocd + 12);
-    const std::uint32_t cd_offset = read_u32le(tail, eocd + 16);
-    const std::uint64_t cd_end    = static_cast<std::uint64_t>(cd_offset) + cd_size;
-    if (cd_end > size)
+    std::uint64_t total     = read_u16le(tail, eocd + 10);
+    std::uint64_t cd_size   = read_u32le(tail, eocd + 12);
+    std::uint64_t cd_offset = read_u32le(tail, eocd + 16);
+    std::uint64_t limit     = tail_start + eocd;
+    if (total == 0xffff || cd_size == 0xffffffff || cd_offset == 0xffffffff) {
+      // Single-disk Zip64 locator immediately precedes the classic EOCD.
+      std::vector<char> locator(20), record(56);
+      if (limit < 76 || !read_exact(f, limit - 20, locator.data(), locator.size()) ||
+          read_u32le(locator, 0) != 0x07064b50 || read_u32le(locator, 4) != 0 ||
+          read_u32le(locator, 16) != 1)
+        return false;
+      const auto offset = read_u64le(locator, 8);
+      if (offset > limit - 76 || !read_exact(f, offset, record.data(), record.size()) ||
+          read_u32le(record, 0) != 0x06064b50 || read_u64le(record, 4) < 44 ||
+          read_u32le(record, 16) != 0 || read_u32le(record, 20) != 0)
+        return false;
+      total     = read_u64le(record, 32);
+      cd_size   = read_u64le(record, 40);
+      cd_offset = read_u64le(record, 48);
+      limit     = offset;
+    }
+    if (cd_offset > limit || cd_size > limit - cd_offset || total > cd_size / 46 ||
+        total > 1000000)
       return false;
+    const auto cd_end = cd_offset + cd_size;
 
     std::uint64_t pos = cd_offset;
     std::vector<char> header(46);
-    for (std::uint16_t i = 0; i < total; ++i) {
+    for (std::uint64_t i = 0; i < total; ++i) {
       if (pos + 46 > cd_end)
         return false;
       if (!read_exact(f, pos, header.data(), 46))
@@ -228,53 +195,29 @@ namespace {
   }
 
   // A probe returns a Detection when decisive, std::nullopt to pass the input
-  // on to the next probe. Probes run in kProbes order: cheap string matches
-  // first, filesystem access last.
+  // on to the next probe. URL decisions always precede archive sniffing.
   using Probe = std::optional<Detection> (*)(std::string_view);
 
-  // Nexus collections come through the nxm:// API, never as raw files, so any
-  // nxm:// link offered as a pack reference routes to the Nexus adapter. The
-  // adapter itself validates the link shape and reports precise errors.
-  std::optional<Detection> probe_nxm(std::string_view input) {
-    if (!starts_with(lower_ascii(input), "nxm://"))
-      return std::nullopt;
-    return make_detection(PackFormat::NexusCollection,
-                          "nxm:// link resolves through the Nexus API, not as a file");
-  }
-
-  // https://www.nexusmods.com/<game>/collections/<id>[?...] page URLs.
-  std::optional<Detection> probe_nexus_web(std::string_view input) {
-    const UrlParts parts = split_url(input);
-    if (parts.scheme.empty())
-      return std::nullopt;
-    const std::string scheme = lower_ascii(parts.scheme);
-    if (scheme != "http" && scheme != "https")
-      return std::nullopt;
-    const std::string host = lower_ascii(parts.host);
-    if (host != "nexusmods.com" && host != "www.nexusmods.com") {
-      return std::nullopt;
-    }
-    if (!path_has_segment(lower_ascii(parts.path), "collections")) {
-      return std::nullopt;
-    }
-    return make_detection(
-        PackFormat::NexusCollection,
-        "nexusmods.com/collections/ page resolves through the Nexus API");
+  std::optional<Detection> probe_collection(std::string_view input) {
+    const auto ref = Collection::Nexus::parse_source_id(std::string(input));
+    if (ref.is_file || !ref.slug.empty())
+      return make_detection(PackFormat::NexusCollection,
+                            ref.is_file ? "local collection JSON" : "Nexus collection");
+    if (input.find("://") != input.npos)
+      return make_unknown("Expected a Nexus collection link. Download remote packs "
+                          "first, then select the local file.");
+    return std::nullopt;
   }
 
   // .gmmpack extension (a .gmmpack is a zip). A missing file is trusted - the
   // reference may be validated before anything is downloaded. An existing file
   // must at least be a zip; the gmmpack parser owns manifest validation.
   std::optional<Detection> probe_gmmpack_extension(std::string_view input) {
-    std::string_view candidate = input;
-    if (input.find("://") != std::string_view::npos) {
-      candidate = strip_url_suffix(input);
-    }
-    if (!ends_with(lower_ascii(candidate), ".gmmpack"))
+    if (!ends_with(lower_ascii(input), ".gmmpack"))
       return std::nullopt;
 
     std::error_code ec;
-    const std::filesystem::path path(candidate);
+    const std::filesystem::path path(input);
     if (std::filesystem::is_regular_file(path, ec)) {
       if (!file_starts_with_pk(path)) {
         return make_unknown("file has a .gmmpack extension but is not a zip archive");
@@ -302,8 +245,7 @@ namespace {
   }
 
   constexpr Probe kProbes[] = {
-      probe_nxm,
-      probe_nexus_web,
+      probe_collection,
       probe_gmmpack_extension,
       probe_zip_sniff,
   };
@@ -330,7 +272,8 @@ Detection detect_pack_source(const std::string &url_or_path) {
     if (auto decision = probe(input))
       return *decision;
   }
-  return make_unknown("unsupported pack reference (expected a .gmmpack file, an nxm:// "
+  return make_unknown("unsupported pack reference (expected a .gmmpack file, "
+                      "collection JSON, slug, nxm:// "
                       "link, or a nexusmods.com/collections/ URL)");
 }
 

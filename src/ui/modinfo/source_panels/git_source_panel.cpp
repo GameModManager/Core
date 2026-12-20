@@ -189,7 +189,8 @@ void GitSourcePanel::populate() {
   // The sidecar is the manager's record; the repository is the truth. A .git
   // on disk wins over a stale (or absent) sidecar, and a recorded remote is
   // kept when the repo has none configured so the icon does not flip.
-  const QString meta_remote = meta_value("Git", "remote_url");
+  const QString meta_remote = QString::fromStdString(
+      engine::Git::display_url(meta_value("Git", "remote_url").toStdString()));
   QString remote            = meta_remote;
   if (!dir.empty() && engine::Git::is_repository(dir)) {
     const std::string live = engine::Git::remote_url(dir);
@@ -378,7 +379,7 @@ void GitSourcePanel::persist_checkout() {
   if (meta.get("Git", "commit") == commit.toStdString() &&
       meta.get("Git", "branch") == branch.toStdString())
     return;
-  meta.set_git(meta.git_remote_url(), commit.toStdString(), branch.toStdString());
+  meta.set_git({}, commit.toStdString(), branch.toStdString());
   data_.save_meta(meta);
 }
 

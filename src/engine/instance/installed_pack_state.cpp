@@ -22,9 +22,20 @@ std::filesystem::path InstalledPackState::file_path() const {
 }
 
 bool InstalledPackState::load() {
-  std::ifstream in(file_path());
+  load_failed_ = true;
+  std::error_code ec;
+  const auto status = std::filesystem::symlink_status(file_path(), ec);
+  if (status.type() == std::filesystem::file_type::not_found) {
+    clear();
+    load_failed_ = false;
+    return true;
+  }
+  if (ec || !std::filesystem::is_regular_file(status))
+    return false;
+
+  std::ifstream in(file_path(), std::ios::binary);
   if (!in) {
-    return true;  // missing file = empty state
+    return false;
   }
 
   nlohmann::json j;
@@ -33,7 +44,13 @@ bool InstalledPackState::load() {
   } catch (const nlohmann::json::exception &) {
     return false;
   }
-  if (!j.is_object()) {
+  if (in.bad() || !j.is_object()) {
+    return false;
+  }
+  // Pre-version records use the original layout. Never narrow a version
+  // before comparing it (a large unsigned value could wrap to version 1).
+  if (auto v = j.find("version"); v != j.end() &&
+      (!v->is_number_integer() || *v != kStateVersion)) {
     return false;
   }
 
@@ -53,10 +70,12 @@ bool InstalledPackState::load() {
     if (auto it = j.find("installedRevision"); it != j.end()) {
       revision = it->get<int64_t>();
     }
-    if (auto it = j.find("resolvedMods"); it != j.end() && it->is_object()) {
+    if (auto it = j.find("resolvedMods"); it != j.end()) {
+      if (!it->is_object())
+        return false;
       for (auto &[key, val] : it->items()) {
         if (!val.is_object()) {
-          continue;
+          return false;
         }
         ResolvedModEntry e;
         e.origin    = pack_origin_from_string(val.value("origin", std::string()));
@@ -73,13 +92,19 @@ bool InstalledPackState::load() {
     if (auto it = j.find("treeSnapshot"); it != j.end()) {
       tree_snapshot = it->get<std::string>();
     }
-    if (auto it = j.find("appliedPatches"); it != j.end() && it->is_array()) {
+    if (auto it = j.find("appliedPatches"); it != j.end()) {
+      if (!it->is_array())
+        return false;
       patches = it->get<std::vector<std::string>>();
     }
-    if (auto it = j.find("appliedIniEdits"); it != j.end() && it->is_array()) {
+    if (auto it = j.find("appliedIniEdits"); it != j.end()) {
+      if (!it->is_array())
+        return false;
       ini_edits = it->get<std::vector<std::string>>();
     }
-    if (auto it = j.find("iniTweaks"); it != j.end() && it->is_object()) {
+    if (auto it = j.find("iniTweaks"); it != j.end()) {
+      if (!it->is_object())
+        return false;
       for (auto &[key, val] : it->items()) {
         tweaks[key] = val.get<bool>();
       }
@@ -95,10 +120,14 @@ bool InstalledPackState::load() {
   } catch (const nlohmann::json::exception &) {
     return false;
   }
+  load_failed_ = false;
   return true;
 }
 
 bool InstalledPackState::save() const {
+  if (load_failed_)
+    return false;
+
   nlohmann::json j;
   j["version"]           = kStateVersion;
   j["packId"]            = pack_id_;
@@ -134,7 +163,11 @@ bool InstalledPackState::save() const {
   }
   j["iniTweaks"] = std::move(tweaks_obj);
 
-  return profile::safe_write_file(file_path(), j.dump(2) + "\n");
+  try {
+    return profile::safe_write_file(file_path(), j.dump(2) + "\n");
+  } catch (const nlohmann::json::exception &) {
+    return false;
+  }
 }
 
 void InstalledPackState::clear() {

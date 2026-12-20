@@ -58,9 +58,7 @@ public:
   // or to the lazy first-show trigger (Workspace-ugm3).
   void request_scan(SavesScanRequest request);
 
-  // Lazy-scan entry point (Workspace-ugm3): emits scan_requested exactly
-  // once per saves dir; later calls are no-ops until set_saves_dir or
-  // clear_saves resets the latch.
+  // Request one scan on first show or after the list is invalidated.
   void ensure_scanned();
 
   // Row's save at `row`, or nullptr when out of range.
@@ -161,16 +159,13 @@ private:
   QTableWidget *table_          = nullptr;
   QLabel *empty_label_          = nullptr;
   SavesScanThread *scan_thread_ = nullptr;
-  // Debounced directory watch (Workspace-69xt): directoryChanged restarts
-  // the 500ms single-shot; the timeout re-scans only while visible.
+  // Debounce visible changes for 500ms and defer hidden changes until show.
   QFileSystemWatcher *dir_watcher_ = nullptr;
   QTimer *rescan_debounce_         = nullptr;
   SavesScanResult saves_;
   std::filesystem::path saves_dir_;
   bool scanning_ = false;
-  // Lazy-scan latch (Workspace-ugm3): set on the first showEvent (or the
-  // first ensure_scanned call); reset when the saves dir changes or the
-  // list is cleared so the next game/instance scans on first show.
+  // Reset on directory switch, list clear, or changes while hidden.
   bool scanned_once_ = false;
   // Coalesce: a scan request that arrives while one is in flight replaces
   // the latest pending request. Avoids the double-fire on boot (k53a) and

@@ -47,6 +47,8 @@ struct AppendInstallPlan {
   std::vector<std::string> ini_retract_keys;      // stale applied keys, sorted
   std::vector<std::string> ini_apply_keys;        // new keys, pack order
   std::vector<std::string> patch_consent_mods;    // newly-patched mods, sorted
+  std::string pack_id;
+  std::int64_t revision = 0;
 };
 
 // Builds the append plan. existing_mods are the installed mods as the
@@ -63,7 +65,8 @@ plan_append_install(const gmmpack::Gmmpack &pack, const std::string &instance_ga
 // Seeds state for newly installed mods: pack identity (only when the
 // instance has none) plus one conforming/installed/pack entry per new mod
 // with lastAppliedRevision set. Tracked entries are never touched.
-void apply_append_state(const AppendInstallPlan &plan, const gmmpack::Gmmpack &pack,
+// Returns false without mutation for failed, unresolved or mismatched plans.
+bool apply_append_state(const AppendInstallPlan &plan, const gmmpack::Gmmpack &pack,
                         InstalledPackState &state);
 
 }  // namespace engine::Install
