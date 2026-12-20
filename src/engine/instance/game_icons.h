@@ -12,9 +12,7 @@ namespace engine {
 // the UI enforces the target size when rendering.
 inline constexpr const char *kIconUrlKey = "game_icon_url";
 
-// Global game-icon cache directory: <data root>/cache/icons
-// (data root = parent of default_instances_dir(), e.g.
-// ~/.local/share/GameModManager/cache/icons).
+// Per-user game-icon cache directory.
 [[nodiscard]] std::filesystem::path icon_cache_dir();
 
 // Full path of a game's cached icon (keyed by game_id, .png).
@@ -24,9 +22,9 @@ inline constexpr const char *kIconUrlKey = "game_icon_url";
 [[nodiscard]] std::string icon_url_for(const GameKnowledge &knowledge,
                                        const std::string &game_id);
 
-// Download url into the cache if not already present. Qt-free and worker-thread
-// safe (network + filesystem only). Returns true when a valid cached file
-// exists on return; error is populated only on failure.
+[[nodiscard]] bool icon_needs_refresh(const std::filesystem::path &path);
+
+// Refresh stale or unreadable icons without replacing a good file on failure.
 [[nodiscard]] bool ensure_icon_cached(const std::string &game_id,
                                       const std::string &url, std::string &error);
 
