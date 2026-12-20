@@ -694,15 +694,13 @@ void DebugWindow::populate_info() {
   // caller wired one in via set_instance_registry(), use it. Otherwise
   // lazily build a temporary one from the on-disk file (load() is silent
   // on missing files, so this is cheap on a clean install).
-  engine::InstanceRegistry local_registry;
   engine::InstanceRegistry *reg = instance_registry_;
   std::unique_ptr<engine::InstanceRegistry> owned_reg;
   if (!reg) {
     owned_reg = std::make_unique<engine::InstanceRegistry>();
-    (void)owned_reg->load();
     reg = owned_reg.get();
   }
-  if (reg) {
+  if (!reg->load_failed()) {
     auto all    = reg->all_entries();
     reg_total   = static_cast<int>(all.size());
     active_name = QString::fromStdString(reg->active_name());
@@ -744,8 +742,8 @@ void DebugWindow::populate_info() {
       validation = tr("(not in registry)");
     }
   } else {
-    entry_type = tr("(no registry)");
-    validation = tr("(no registry)");
+    entry_type = tr("(registry load failed)");
+    validation = tr("(registry load failed)");
   }
   add_kv_row(info_table_, tr("Entry type"), entry_type, false);
   add_kv_row(info_table_, tr("Created at"), created_at, true);
