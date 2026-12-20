@@ -21,8 +21,8 @@ namespace engine::Collection::Nexus {
 // an enrichment, not a requirement, so a failure here must leave the metadata
 // import intact and merely say what is missing.
 //
-// Never throws. Both temp files (the .zip and its extraction directory) are
-// removed on every path, success included.
+// Never throws. Each request owns a separate staging directory. Cleanup is
+// attempted on every exit and failures are logged.
 bool fetch_collection_json(const std::string &download_link, std::string &out_json,
                            std::string &out_error);
 

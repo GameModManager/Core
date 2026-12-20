@@ -199,48 +199,36 @@ bool parse_patch_json(const std::string &json_text, const std::string &filename,
 
 bool group_patches(std::vector<BinaryPatch> entries,
                    std::vector<PatchChain> &out_chains, std::string &error) {
-  std::map<std::pair<std::string, std::string>, std::vector<BinaryPatch>> groups;
-  for (auto &e : entries) {
-    groups[{e.mod_id, e.target_path}].push_back(std::move(e));
-  }
   out_chains.clear();
-  for (auto &[key, steps] : groups) {
-    bool any_seq = false, all_seq = true;
-    for (auto &s : steps) {
-      any_seq = any_seq || s.sequence.has_value();
-      all_seq = all_seq && s.sequence.has_value();
-    }
-    if (any_seq && !all_seq) {
-      error = key.first + "/" + key.second +
-              ": cannot mix sequenced and unsequenced patches";
-      return false;
-    }
-    if (!any_seq && steps.size() > 1) {
-      error = key.first + "/" + key.second +
-              ": multiple unsequenced patches for one target";
-      return false;
-    }
+  std::map<std::string, std::vector<BinaryPatch>> by_mod;
+  for (auto &entry : entries)
+    by_mod[entry.mod_id].push_back(std::move(entry));
+
+  std::vector<PatchChain> chains;
+  for (auto &[mod_id, steps] : by_mod) {
     std::sort(steps.begin(), steps.end(),
               [](const BinaryPatch &a, const BinaryPatch &b) {
-                return *a.sequence < *b.sequence;
+                return a.sequence < b.sequence;
               });
+    // Archive numbering spans every target of the mod. Only split by
+    // file after validation so each file can still be applied atomically.
+    std::map<std::string, std::vector<BinaryPatch>> targets;
     for (size_t i = 0; i < steps.size(); ++i) {
-      if (steps[i].sequence && *steps[i].sequence != static_cast<int>(i + 1)) {
-        error = key.first + "/" + key.second + ": sequence gap (want 1..N)";
+      auto &step = steps[i];
+      if (!step.sequence && steps.size() > 1) {
+        error = mod_id + ": multiple patches require a sequence on every entry";
         return false;
       }
+      if (step.sequence && *step.sequence != static_cast<int>(i + 1)) {
+        error = mod_id + ": sequence gap or duplicate (want 1..N)";
+        return false;
+      }
+      targets[step.target_path].push_back(std::move(step));
     }
-    PatchChain chain;
-    chain.mod_id      = key.first;
-    chain.target_path = key.second;
-    chain.steps       = std::move(steps);
-    out_chains.push_back(std::move(chain));
+    for (auto &[target, patches] : targets)
+      chains.push_back({mod_id, target, std::move(patches)});
   }
-  std::sort(out_chains.begin(), out_chains.end(),
-            [](const PatchChain &a, const PatchChain &b) {
-              return std::tie(a.mod_id, a.target_path) <
-                     std::tie(b.mod_id, b.target_path);
-            });
+  out_chains = std::move(chains);
   return true;
 }
 

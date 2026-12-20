@@ -219,7 +219,9 @@ namespace {
     // releases the stream once the entry is written, which lands here.
     ~FileOutStream() {
       if (file_) {
-        if (std::fclose(file_) != 0)
+        const bool flush_failed = std::fflush(file_) != 0;
+        const bool close_failed = std::fclose(file_) != 0;
+        if (flush_failed || close_failed)
           close_failed_ = true;
         file_ = nullptr;
       }

@@ -2,6 +2,7 @@
 
 #include <archive.h>
 #include <archive_entry.h>
+#include <openssl/evp.h>
 
 #include <algorithm>
 #include <cctype>
@@ -86,6 +87,15 @@ namespace {
   // Slug + timestamp + UUID
   // ---------------------------------------------------------------------------
 
+  std::string unique_slug(const std::string &name,
+                          std::unordered_set<std::string> &used) {
+    const auto base = mod_slug(name);
+    std::string id = base;
+    for (size_t n = 2; !used.insert(id).second; ++n)
+      id = base + "-" + std::to_string(n);
+    return id;
+  }
+
   // Folder -> exported-mod-id map shared by build_mod_entries/build_tree/
   // build_executables so all three agree. Sorted input -> deterministic.
   std::map<std::string, std::string>
@@ -98,17 +108,8 @@ namespace {
 
     std::map<std::string, std::string> out;
     std::unordered_set<std::string> used;
-    for (const auto &folder : folders) {
-      std::string slug = mod_slug(folder);
-      if (used.count(slug)) {
-        int n = 2;
-        while (used.count(slug + "-" + std::to_string(n)))
-          ++n;
-        slug += "-" + std::to_string(n);
-      }
-      used.insert(slug);
-      out[folder] = slug;
-    }
+    for (const auto &folder : folders)
+      out[folder] = unique_slug(folder, used);
     return out;
   }
 
@@ -467,35 +468,91 @@ bool can_embed_folder(const std::filesystem::path &mods_dir,
   return !scan_files(mods_dir / folder).empty();
 }
 
-std::optional<ModSource> resolve_embedded_source(const std::filesystem::path &mods_dir,
-                                                 const std::string &folder,
-                                                 const PackCancel *cancel) {
-  if (!can_embed_folder(mods_dir, folder))
+// Retain the same bytes we hash only when assembling an in-memory pack.
+static bool hash_file(const std::filesystem::path &path, int64_t &size,
+                      std::string &digest, std::string *content,
+                      const PackCancel *cancel) {
+  std::ifstream input(path, std::ios::binary);
+  if (!input)
+    return false;
+  std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> hash(EVP_MD_CTX_new(),
+                                                               EVP_MD_CTX_free);
+  if (!hash || EVP_DigestInit_ex(hash.get(), EVP_sha256(), nullptr) != 1)
+    return false;
+  char buffer[64 * 1024];
+  int64_t total = 0;
+  while (input) {
+    if (pack_cancelled(cancel))
+      return false;
+    input.read(buffer, sizeof(buffer));
+    const auto count = static_cast<size_t>(input.gcount());
+    if (EVP_DigestUpdate(hash.get(), buffer, count) != 1)
+      return false;
+    if (content)
+      content->append(buffer, count);
+    total += static_cast<int64_t>(count);
+  }
+  if (input.bad() || !input.eof())
+    return false;
+  unsigned char bytes[EVP_MAX_MD_SIZE];
+  unsigned int length = 0;
+  if (EVP_DigestFinal_ex(hash.get(), bytes, &length) != 1 || length != 32)
+    return false;
+  static constexpr char hex[] = "0123456789abcdef";
+  digest.resize(2 * length);
+  for (unsigned int i = 0; i < length; ++i) {
+    digest[2 * i]     = hex[bytes[i] >> 4];
+    digest[2 * i + 1] = hex[bytes[i] & 15];
+  }
+  size = total;
+  return true;
+}
+
+static std::optional<ModSource>
+collect_embedded(const std::filesystem::path &mods_dir, const std::string &folder,
+                 const std::string &mod_id, const PackCancel *cancel,
+                 std::vector<ArchiveFile> *payload) {
+  if (mods_dir.empty() || folder.empty())
     return std::nullopt;
   const std::filesystem::path root = mods_dir / folder;
   const auto files                 = scan_files(root);
-  if (files.empty())
-    return std::nullopt;
-
   ModSourceEmbedded s;
-  s.root = mod_slug(folder);
+  s.root = mod_id;
   report_detail(cancel, static_cast<int>(files.size()));
-  std::string content;
   for (const auto &rel : files) {
     if (pack_cancelled(cancel))
       return std::nullopt;
     report_detail_step(cancel);
-    if (!read_file(root / rel, content))
-      continue;
     ModSourceEmbedded::File f;
-    f.path   = rel;
-    f.size   = static_cast<int64_t>(content.size());
-    f.sha256 = sha256_hex(content);
+    std::string content;
+    if (!hash_file(root / rel, f.size, f.sha256, payload ? &content : nullptr, cancel))
+      continue;
+    if (payload)
+      payload->push_back({root_prefix(s) + rel, std::move(content)});
+    f.path = rel;
     s.files.push_back(std::move(f));
   }
-  if (s.files.empty())
+  if (s.files.empty() || pack_cancelled(cancel))
     return std::nullopt;
-  return ModSource{s};
+  return ModSource{std::move(s)};
+}
+
+std::optional<ModSource> resolve_embedded_source(const std::filesystem::path &mods_dir,
+                                                 const std::string &folder,
+                                                 const PackCancel *cancel) {
+  return collect_embedded(mods_dir, folder, mod_slug(folder), cancel, nullptr);
+}
+
+static std::optional<ModSource>
+collect_source(const ModMeta &meta, const std::filesystem::path &mods_dir,
+               const std::string &folder, const std::string &mod_id,
+               const std::string &game_id, uint32_t steam_appid, const PackOptions &options,
+               const PackCancel *cancel, std::vector<ArchiveFile> *payload) {
+  if (options.embed_folders.count(folder)) {
+    if (auto embedded = collect_embedded(mods_dir, folder, mod_id, cancel, payload))
+      return embedded;
+  }
+  return resolve_mod_source(meta, game_id, steam_appid);
 }
 
 std::optional<ModSource>
@@ -503,11 +560,8 @@ resolve_for_export(const ModMeta &meta, const std::filesystem::path &mods_dir,
                    const std::string &folder, const std::string &game_id,
                    uint32_t steam_appid, const PackOptions &options,
                    const PackCancel *cancel) {
-  if (options.embed_folders.count(folder)) {
-    if (auto embedded = resolve_embedded_source(mods_dir, folder, cancel))
-      return embedded;
-  }
-  return resolve_mod_source(meta, game_id, steam_appid);
+  return collect_source(meta, mods_dir, folder, mod_slug(folder), game_id, steam_appid,
+                        options, cancel, nullptr);
 }
 
 // ---------------------------------------------------------------------------
@@ -552,13 +606,31 @@ DownloadIdentity resolve_download_identity(const ModMeta &meta,
     return id;
   // Installed before the identity was recorded: the archive is usually still
   // in the instance's downloads folder, so hash it now.
-  if (!id.file_name.empty() && !downloads_dir.empty()) {
-    std::string content;
-    const std::filesystem::path archive = downloads_dir / id.file_name;
-    if (read_file(archive, content) && !content.empty()) {
-      id.file_size = static_cast<int64_t>(content.size());
-      id.sha256    = sha256_hex(content);
-    }
+  namespace fs = std::filesystem;
+  if (downloads_dir.empty() || id.file_name.empty() ||
+      id.file_name.find_first_of("\\:") != std::string::npos ||
+      id.file_name.find('\0') != std::string::npos)
+    return id;
+  const fs::path name(id.file_name);
+  if (name.has_root_path() || std::find(name.begin(), name.end(), "..") != name.end())
+    return id;
+
+  std::error_code ec;
+  const auto root = fs::canonical(downloads_dir, ec);
+  if (ec)
+    return id;
+  const auto archive = fs::canonical(root / name, ec);
+  if (ec)
+    return id;
+  const auto relative = archive.lexically_relative(root);
+  if (relative.empty() || *relative.begin() == ".." || !fs::is_regular_file(archive, ec))
+    return id;
+
+  int64_t size = 0;
+  std::string digest;
+  if (hash_file(archive, size, digest, nullptr, nullptr) && size > 0) {
+    id.file_size = size;
+    id.sha256    = std::move(digest);
   }
   return id;
 }
@@ -567,15 +639,13 @@ DownloadIdentity resolve_download_identity(const ModMeta &meta,
 // build_tree
 // ---------------------------------------------------------------------------
 
-TreeRoot build_tree(const InstanceSnapshot &snapshot,
-                    const std::filesystem::path &mods_dir, const PackCancel *cancel) {
-  PackOptions options;
-  return build_tree(snapshot, mods_dir, options, cancel);
-}
+using ExportedFolders = std::unordered_set<std::string>;
 
-TreeRoot build_tree(const InstanceSnapshot &snapshot,
-                    const std::filesystem::path &mods_dir, const PackOptions &options,
-                    const PackCancel *cancel) {
+// Standalone layout builders have no mod entries to reuse.
+static ExportedFolders resolve_folders(const InstanceSnapshot &snapshot,
+                                       const std::filesystem::path &mods_dir,
+                                       const PackOptions &options, PackStage stage,
+                                       const PackCancel *cancel) {
   // Separators: folder names referenced as someone's parent_separator.
   std::unordered_set<std::string> separators;
   for (const auto &[folder, entry] : snapshot.mod_entries) {
@@ -587,13 +657,14 @@ TreeRoot build_tree(const InstanceSnapshot &snapshot,
   std::unordered_set<std::string> exported;
   const int resolvable =
       static_cast<int>(snapshot.mod_entries.size() - separators.size());
-  report_stage(cancel, PackStage::Tree, resolvable);
+  report_stage(cancel, stage, resolvable);
   if (mods_dir.empty()) {
     for (const auto &[folder, _] : snapshot.mod_entries) {
       if (!separators.count(folder))
         exported.insert(folder);
     }
   } else {
+    const auto slugs = slug_all(snapshot.mod_entries);
     for (const auto &[folder, _] : snapshot.mod_entries) {
       if (separators.count(folder))
         continue;
@@ -601,11 +672,23 @@ TreeRoot build_tree(const InstanceSnapshot &snapshot,
         break;
       report_step(cancel, folder);
       ModMeta meta = ModMeta::load(mods_dir, folder);
-      if (resolve_for_export(meta, mods_dir, folder, snapshot.game_id,
-                             snapshot.steam_appid, options, cancel))
+      if (collect_source(meta, mods_dir, folder, slugs.at(folder), snapshot.game_id,
+                         snapshot.steam_appid, options, cancel, nullptr))
         exported.insert(folder);
     }
   }
+  return exported;
+}
+
+static TreeRoot tree_from_folders(const InstanceSnapshot &snapshot,
+                                  const ExportedFolders &exported) {
+  // Separators: folder names referenced as someone's parent_separator.
+  std::unordered_set<std::string> separators;
+  for (const auto &[folder, entry] : snapshot.mod_entries) {
+    if (!entry.parent_separator.empty())
+      separators.insert(entry.parent_separator);
+  }
+
   auto slugs = slug_all(snapshot.mod_entries);
 
   // Children lookup: parent folder -> member folders, sorted by position.
@@ -723,6 +806,19 @@ TreeRoot build_tree(const InstanceSnapshot &snapshot,
   return root;
 }
 
+TreeRoot build_tree(const InstanceSnapshot &snapshot,
+                    const std::filesystem::path &mods_dir, const PackCancel *cancel) {
+  PackOptions options;
+  return build_tree(snapshot, mods_dir, options, cancel);
+}
+
+TreeRoot build_tree(const InstanceSnapshot &snapshot,
+                    const std::filesystem::path &mods_dir, const PackOptions &options,
+                    const PackCancel *cancel) {
+  return tree_from_folders(snapshot, resolve_folders(snapshot, mods_dir, options,
+                                                      PackStage::Tree, cancel));
+}
+
 // ---------------------------------------------------------------------------
 // build_manifest
 // ---------------------------------------------------------------------------
@@ -783,10 +879,10 @@ Manifest build_manifest(const InstanceSnapshot &snapshot, const PackOptions &opt
 // build_mod_entries
 // ---------------------------------------------------------------------------
 
-std::vector<ModEntry> build_mod_entries(const InstanceSnapshot &snapshot,
-                                        const std::filesystem::path &mods_dir,
-                                        const PackOptions &options,
-                                        const PackCancel *cancel) {
+static std::vector<ModEntry>
+collect_mod_entries(const InstanceSnapshot &snapshot, const std::filesystem::path &mods_dir,
+                    const PackOptions &options, const PackCancel *cancel,
+                    std::vector<ArchiveFile> *payload) {
   auto slugs = slug_all(snapshot.mod_entries);
 
   std::unordered_set<std::string> separators;
@@ -836,12 +932,15 @@ std::vector<ModEntry> build_mod_entries(const InstanceSnapshot &snapshot,
       break;
     report_step(cancel, row.folder);
     ModMeta meta = ModMeta::load(mods_dir, row.folder);
-    auto source  = resolve_for_export(meta, mods_dir, row.folder, snapshot.game_id,
-                                      snapshot.steam_appid, options, cancel);
+    const auto &mod_id = slugs.at(row.folder);
+    auto source = collect_source(meta, mods_dir, row.folder, mod_id, snapshot.game_id,
+                                 snapshot.steam_appid, options, cancel, payload);
     if (!source)
       continue;  // nothing to point at: no source, and not bundled
     const auto policy = options.update_policies.find(row.folder);
     if (policy != options.update_policies.end() && policy->second == "exact" &&
+        !std::holds_alternative<ModSourceEmbedded>(*source) &&
+        !std::holds_alternative<ModSourceSteamWorkshop>(*source) &&
         !pin_is_complete(*source)) {
       // User asked to pin this mod. Steam workshop resolution is
       // client-subscription based and an embedded mod carries its bytes in the
@@ -851,6 +950,7 @@ std::vector<ModEntry> build_mod_entries(const InstanceSnapshot &snapshot,
       // unbacked pin is a pack GMM refuses to reopen.
       const DownloadIdentity id =
           resolve_download_identity(meta, options.downloads_dir);
+      ModSource candidate = *source;
       std::visit(
           [&](auto &s) {
             using T = std::decay_t<decltype(s)>;
@@ -872,17 +972,18 @@ std::vector<ModEntry> build_mod_entries(const InstanceSnapshot &snapshot,
                 s.version = id.version;
             }
           },
-          *source);
-      if (pin_is_complete(*source)) {
+          candidate);
+      if (pin_is_complete(candidate)) {
         std::visit(
             [](auto &s) {
               s.update_policy = "exact";
             },
-            *source);
+            candidate);
+        *source = std::move(candidate);
       }
     }
     ModEntry e;
-    e.id       = slugs.at(row.folder);
+    e.id       = mod_id;
     e.name     = row.folder;
     e.category = category_for(options.categories.count(row.folder)
                                   ? options.categories.at(row.folder)
@@ -892,6 +993,13 @@ std::vector<ModEntry> build_mod_entries(const InstanceSnapshot &snapshot,
     out.push_back(std::move(e));
   }
   return out;
+}
+
+std::vector<ModEntry> build_mod_entries(const InstanceSnapshot &snapshot,
+                                        const std::filesystem::path &mods_dir,
+                                        const PackOptions &options,
+                                        const PackCancel *cancel) {
+  return collect_mod_entries(snapshot, mods_dir, options, cancel, nullptr);
 }
 
 // ---------------------------------------------------------------------------
@@ -904,59 +1012,28 @@ bool is_setup_executable(const std::string &relative_path) {
   return setup_executable_name(base);
 }
 
-std::vector<ExecutableEntry> build_executables(const InstanceSnapshot &snapshot,
-                                               const std::filesystem::path &mods_dir,
-                                               const PackCancel *cancel) {
-  PackOptions options;
-  return build_executables(snapshot, mods_dir, options, cancel);
-}
-
-std::vector<ExecutableEntry> build_executables(const InstanceSnapshot &snapshot,
-                                               const std::filesystem::path &mods_dir,
-                                               const PackOptions &options,
-                                               const PackCancel *cancel) {
-  // Exported mod ids, to validate sourceModId references.
-  std::unordered_set<std::string> exported_ids;
-  {
-    auto slugs = slug_all(snapshot.mod_entries);
-    std::unordered_set<std::string> separators;
-    for (const auto &[folder, entry] : snapshot.mod_entries) {
-      if (!entry.parent_separator.empty())
-        separators.insert(entry.parent_separator);
-    }
-    report_stage(cancel, PackStage::Executables,
-                 static_cast<int>(snapshot.mod_entries.size() - separators.size()));
-    for (const auto &[folder, _] : snapshot.mod_entries) {
-      if (separators.count(folder))
-        continue;
-      if (mods_dir.empty()) {
-        exported_ids.insert(slugs.at(folder));
-        continue;
-      }
-      if (pack_cancelled(cancel))
-        break;
-      report_step(cancel, folder);
-      ModMeta meta = ModMeta::load(mods_dir, folder);
-      if (resolve_for_export(meta, mods_dir, folder, snapshot.game_id,
-                             snapshot.steam_appid, options, cancel))
-        exported_ids.insert(slugs.at(folder));
-    }
-  }
+static std::vector<ExecutableEntry>
+executables_from_folders(const InstanceSnapshot &snapshot, const ExportedFolders &exported) {
   auto slugs = slug_all(snapshot.mod_entries);
 
   std::vector<ExecutableEntry> out;
+  // Rules refer to mods and executables in one shared ID space.
+  std::unordered_set<std::string> used;
+  for (const auto &[folder, id] : slugs)
+    if (exported.count(folder))
+      used.insert(id);
   for (const auto &exec : snapshot.executables) {
     if (exec.path.empty())
       continue;
     if (exec.mod.empty())
       continue;  // game-root exe: no source mod
     auto it = slugs.find(exec.mod);
-    if (it == slugs.end() || !exported_ids.count(it->second))
+    if (it == slugs.end() || !exported.count(exec.mod))
       continue;
 
     ExecutableEntry e;
     std::string base = std::filesystem::path(exec.path).stem().string();
-    e.id             = mod_slug(!exec.title.empty() ? exec.title : base);
+    e.id             = unique_slug(!exec.title.empty() ? exec.title : base, used);
     e.source_mod_id  = it->second;
     e.relative_path  = exec.path;
     {
@@ -981,6 +1058,21 @@ std::vector<ExecutableEntry> build_executables(const InstanceSnapshot &snapshot,
     out.push_back(std::move(e));
   }
   return out;
+}
+
+std::vector<ExecutableEntry> build_executables(const InstanceSnapshot &snapshot,
+                                               const std::filesystem::path &mods_dir,
+                                               const PackCancel *cancel) {
+  PackOptions options;
+  return build_executables(snapshot, mods_dir, options, cancel);
+}
+
+std::vector<ExecutableEntry> build_executables(const InstanceSnapshot &snapshot,
+                                               const std::filesystem::path &mods_dir,
+                                               const PackOptions &options,
+                                               const PackCancel *cancel) {
+  return executables_from_folders(
+      snapshot, resolve_folders(snapshot, mods_dir, options, PackStage::Executables, cancel));
 }
 
 // ---------------------------------------------------------------------------
@@ -1076,104 +1168,134 @@ static constexpr int64_t kMaxPatchFileBytes = 8 * 1024 * 1024;
 std::vector<PatchEntry> build_patches(const InstanceSnapshot &snapshot,
                                       const std::filesystem::path &mods_dir,
                                       const std::vector<ModEntry> &mods,
-                                      const PackCancel *cancel) {
-  if (mods_dir.empty() || mods.size() < 2)
+                                      const PackCancel *cancel,
+                                      std::optional<bool> conflict_reversed) {
+  if (!conflict_reversed.has_value() || mods_dir.empty() || mods.size() < 2)
     return {};
 
-  // Mods in list order: the earlier one wins the conflict, every later one
-  // becomes an opt-in patch against it. mods[] is already list-ordered.
+  // Only embedded sources pin individual installed files. A download hash
+  // identifies an archive, not the bytes installed by an upstream installer.
+  if (std::none_of(mods.begin(), mods.end(), [](const ModEntry &mod) {
+        return std::holds_alternative<ModSourceEmbedded>(mod.source);
+      }))
+    return {};
+
   struct Owner {
-    std::string mod_id;
-    std::string name;
-    int32_t pos = 0;
+    const ModEntry *mod;
+    const ModSourceEmbedded::File *pin;
+    int32_t pos;
   };
-  std::unordered_map<std::string, std::vector<Owner>> by_path;  // relative path
+  std::map<std::string, std::vector<Owner>> by_path;
   report_stage(cancel, PackStage::Patches, static_cast<int>(mods.size()));
   for (const auto &mod : mods) {
+    if (pack_cancelled(cancel))
+      return {};
     report_step(cancel, mod.name);
-    const auto it     = snapshot.mod_entries.find(mod.name);
-    const int32_t pos = it == snapshot.mod_entries.end()
-                            ? INT32_MAX
-                            : sort_pos(it->second.list_position);
-    for (const auto &rel : scan_files(mods_dir / mod.name)) {
-      if (is_manager_metadata(rel))
-        continue;
-      by_path[rel].push_back(Owner{mod.id, mod.name, pos});
+    const auto it = snapshot.mod_entries.find(mod.name);
+    if (it != snapshot.mod_entries.end() && (it->second.hidden || it->second.disabled))
+      continue;
+    const int32_t pos =
+        it == snapshot.mod_entries.end() ? -1 : it->second.list_position;
+    // Keep ineligible owners in the priority order. Never promote a later
+    // file to base just because the winning file cannot be patched.
+    if (const auto *src = std::get_if<ModSourceEmbedded>(&mod.source)) {
+      for (const auto &file : src->files) {
+        if (!is_manager_metadata(file.path))
+          by_path[file.path].push_back({&mod, &file, pos});
+      }
+    } else {
+      for (const auto &rel : scan_files(mods_dir / mod.name)) {
+        if (!is_manager_metadata(rel))
+          by_path[rel].push_back({&mod, nullptr, pos});
+      }
     }
   }
 
-  // Per mod, its patches in discovery order become a contiguous chain
-  // (patches/<mod-id>-<N>.json); a single patch keeps the plain filename.
-  std::unordered_map<std::string, std::vector<PatchEntry>> by_mod;
-  std::vector<std::string> mod_order;
-  // The walk above is done, so the colliding paths are known: from here the unit
-  // is one file to binary-diff, which is the stage the time goes into.
+  auto read_candidate = [](const std::filesystem::path &file, std::string &bytes) {
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(file, ec);
+    if (ec || size == 0 || size > static_cast<uintmax_t>(kMaxPatchFileBytes))
+      return false;
+    std::ifstream in(file, std::ios::binary);
+    bytes.resize(static_cast<size_t>(size));
+    return in.read(bytes.data(), static_cast<std::streamsize>(size)) &&
+           in.peek() == std::char_traits<char>::eof() && !in.bad();
+  };
+
+  std::map<std::string, std::vector<PatchEntry>> by_mod;
   int colliding = 0;
   for (const auto &entry : by_path) {
     if (entry.second.size() >= 2)
       ++colliding;
   }
   report_stage(cancel, PackStage::Patches, colliding);
-  for (const auto &[rel, owners] : by_path) {
+  for (auto &[rel, owners] : by_path) {
     if (owners.size() < 2)
       continue;
-    // One bsdiff per colliding file below: stop before starting the next.
     if (pack_cancelled(cancel))
-      break;
+      return {};
     report_step(cancel, rel);
-    auto sorted = owners;
-    std::sort(sorted.begin(), sorted.end(), [](const Owner &a, const Owner &b) {
-      return a.pos != b.pos ? a.pos < b.pos : a.mod_id < b.mod_id;
-    });
-    std::string base;
-    std::string base_hash;
-    for (size_t i = 0; i < sorted.size(); ++i) {
-      if (pack_cancelled(cancel))
-        break;
-      const std::filesystem::path file = mods_dir / sorted[i].name / rel;
-      std::error_code ec;
-      const auto size = std::filesystem::file_size(file, ec);
-      if (ec || size == 0 || size > static_cast<uintmax_t>(kMaxPatchFileBytes))
-        continue;
-      std::string content;
-      if (!read_file(file, content))
-        continue;
-      if (i == 0) {
-        base      = content;
-        base_hash = sha256_hex(content);
-        continue;
-      }
-      if (base == content)
-        continue;  // identical bytes: nothing to patch
-      std::vector<uint8_t> payload;
-      std::string error;
-      if (!bsdiff_create(reinterpret_cast<const uint8_t *>(base.data()), base.size(),
-                         reinterpret_cast<const uint8_t *>(content.data()),
-                         content.size(), payload, error)) {
-        continue;
-      }
-      PatchEntry p;
-      p.mod_id           = sorted[i].mod_id;
-      p.target_path      = rel;
-      p.base_file_sha256 = base_hash;
-      p.algorithm        = "bsdiff";
-      p.payload_base64   = base64_encode(payload);
-      if (!by_mod.contains(p.mod_id))
-        mod_order.push_back(p.mod_id);
-      by_mod[p.mod_id].push_back(std::move(p));
-    }
-  }
-  std::sort(mod_order.begin(), mod_order.end());
-
-  std::vector<PatchEntry> out;
-  for (const auto &mod_id : mod_order) {
-    auto &entries = by_mod[mod_id];
-    if (entries.size() == 1) {
-      out.push_back(std::move(entries.front()));
+    // An unset priority or tied winner cannot identify a reliable base.
+    if (std::any_of(owners.begin(), owners.end(), [](const Owner &o) {
+          return o.pos < 0;
+        }))
       continue;
+    std::sort(owners.begin(), owners.end(), [&](const Owner &a, const Owner &b) {
+      return *conflict_reversed ? a.pos < b.pos : a.pos > b.pos;
+    });
+    const auto &winner = owners.front();
+    if (winner.pos == owners[1].pos)
+      continue;
+    std::string base;
+    if (!winner.pin || !read_candidate(mods_dir / winner.mod->name / rel, base) ||
+        winner.pin->size != static_cast<int64_t>(base.size()) ||
+        winner.pin->sha256 != sha256_hex(base))
+      continue;
+
+    // Consent is per mod. Competing replacements of one target cannot be
+    // represented as a chain: each would expect the original base.
+    std::string replacement;
+    for (size_t i = 1; i < owners.size(); ++i) {
+      if (pack_cancelled(cancel))
+        return {};
+      std::string content;
+      if (!read_candidate(mods_dir / owners[i].mod->name / rel, content) ||
+          (content != base && !replacement.empty() && content != replacement)) {
+        replacement.clear();
+        break;
+      }
+      if (content != base && replacement.empty())
+        replacement = std::move(content);
     }
+    if (replacement.empty())
+      continue;
+
+    std::vector<uint8_t> payload;
+    std::string error;
+    if (!bsdiff_create(reinterpret_cast<const uint8_t *>(base.data()), base.size(),
+                       reinterpret_cast<const uint8_t *>(replacement.data()),
+                       replacement.size(), payload, error))
+      continue;
+    PatchEntry p;
+    p.mod_id           = winner.mod->id;
+    p.target_path      = rel;
+    p.base_file_sha256 = winner.pin->sha256;
+    p.algorithm        = "bsdiff";
+    p.payload_base64   = base64_encode(payload);
+    by_mod[p.mod_id].push_back(std::move(p));
+  }
+
+  // The importer and consent wizard sequence per mod, in target path order.
+  // A numeric suffix in a bare mod id would be parsed as a sequence number.
+  std::vector<PatchEntry> out;
+  for (auto &[mod_id, entries] : by_mod) {
+    const auto dash = mod_id.rfind('-');
+    const bool numeric_suffix =
+        dash != std::string::npos && dash + 1 < mod_id.size() &&
+        mod_id.find_first_not_of("0123456789", dash + 1) == std::string::npos;
     for (size_t i = 0; i < entries.size(); ++i) {
-      entries[i].sequence = static_cast<int>(i + 1);
+      if (entries.size() > 1 || numeric_suffix)
+        entries[i].sequence = static_cast<int>(i + 1);
       out.push_back(std::move(entries[i]));
     }
   }
@@ -1458,12 +1580,24 @@ Gmmpack build_gmmpack(const InstanceSnapshot &snapshot,
                       const std::filesystem::path &mods_dir, const PackOptions &options,
                       const PackCancel *cancel) {
   Gmmpack pack;
-  pack.manifest    = build_manifest(snapshot, options);
-  pack.mods        = build_mod_entries(snapshot, mods_dir, options, cancel);
-  pack.executables = build_executables(snapshot, mods_dir, options, cancel);
+  pack.manifest = build_manifest(snapshot, options);
+  std::vector<ArchiveFile> payload;
+  pack.mods = collect_mod_entries(snapshot, mods_dir, options, cancel, &payload);
+  ExportedFolders exported;
+  if (mods_dir.empty()) {
+    // Layout-only snapshots include every non-separator even without metadata.
+    exported = resolve_folders(snapshot, mods_dir, options, PackStage::Executables, cancel);
+  } else {
+    for (const auto &mod : pack.mods)
+      exported.insert(mod.name);
+  }
+  report_stage(cancel, PackStage::Executables, 0);
+  pack.executables = executables_from_folders(snapshot, exported);
   pack.ini_edits   = build_ini_entries(mods_dir, pack.mods, cancel);
-  pack.patches     = build_patches(snapshot, mods_dir, pack.mods, cancel);
-  pack.tree        = build_tree(snapshot, mods_dir, options, cancel);
+  pack.patches     = build_patches(snapshot, mods_dir, pack.mods, cancel,
+                                   options.conflict_reversed);
+  report_stage(cancel, PackStage::Tree, 0);
+  pack.tree = tree_from_folders(snapshot, exported);
   // Rules need both sides built: an executable needs its source mod on disk
   // before it can run, and executable ids share the mod id-space for
   // before/after/requires (see the format spec's Executables section).
@@ -1477,36 +1611,8 @@ Gmmpack build_gmmpack(const InstanceSnapshot &snapshot,
   if (!options.instructions.empty())
     pack.instructions = options.instructions;
 
-  // Payload for bundled mods: read once here so create_gmmpack can write the
-  // exact bytes the mod entries' hashes were computed over.
-  {
-    int bundled_files = 0;
-    for (const auto &mod : pack.mods) {
-      const auto *src = std::get_if<ModSourceEmbedded>(&mod.source);
-      if (src != nullptr)
-        bundled_files += static_cast<int>(src->files.size());
-    }
-    report_stage(cancel, PackStage::Payload, bundled_files);
-    if (!mods_dir.empty()) {
-      for (const auto &mod : pack.mods) {
-        const auto *src = std::get_if<ModSourceEmbedded>(&mod.source);
-        if (src == nullptr)
-          continue;
-        const std::filesystem::path root = mods_dir / mod.name;
-        for (const auto &f : src->files) {
-          if (pack_cancelled(cancel))
-            return pack;
-          // The stage's unit is the file here, so the mod is only the name the
-          // file count is read against.
-          report_step(cancel, root_prefix(*src) + f.path);
-          std::string content;
-          if (!read_file(root / f.path, content))
-            continue;
-          pack.payload.push_back({root_prefix(*src) + f.path, std::move(content)});
-        }
-      }
-    }
-  }
+  report_stage(cancel, PackStage::Payload, 0);
+  pack.payload = std::move(payload);
   return pack;
 }
 
@@ -1573,7 +1679,12 @@ PackResult create_gmmpack(const InstanceSnapshot &snapshot,
     files.emplace_back("instructions.md", *pack.instructions);
 
   for (const auto &[path, content] : files) {
-    pack.manifest.archive.file_hashes[path] = "sha256:" + sha256_hex(content);
+    auto &hashes = pack.manifest.archive.file_hashes;
+    if (!valid_archive_path(path) || path == "manifest.json" ||
+        !hashes.emplace(path, "sha256:" + sha256_hex(content)).second) {
+      result.error = "Invalid or duplicate archive entry: " + path;
+      return result;
+    }
   }
   const std::string manifest_json = serialize_manifest(pack.manifest).dump(2);
 

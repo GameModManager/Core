@@ -32,11 +32,11 @@ namespace engine::gmmpack {
 // gets one part per stage plus the share of the current one.
 enum class PackStage {
   Sources,      // resolve every exported mod's source; a bundled mod is hashed here
-  Executables,  // resolve sources again, to validate sourceModId references
+  Executables,  // validate sourceModId references against exported mods
   Ini,          // parse every INI the exported mods ship
-  Patches,      // bsdiff every file two mods ship at the same path
-  Tree,         // resolve sources a third time, for the separator/mod layout
-  Payload,      // read the bundled bytes into RAM for the archive
+  Patches,      // bsdiff eligible file conflicts
+  Tree,         // assemble the separator/mod layout
+  Payload,      // attach the bundled bytes collected during Sources
   Count,
 };
 inline constexpr int kPackStageCount = static_cast<int>(PackStage::Count);
@@ -68,7 +68,7 @@ struct PackProgress {
 };
 
 // Cooperative cancellation for the long pack builders. Building a pack hashes
-// every bundled byte and binary-diffs every file two mods ship at the same path,
+// every bundled byte and binary-diffs eligible file conflicts,
 // so it is unbounded work and cannot run on a GUI thread. A caller that runs a
 // build on a worker thread hands in one of these to abandon the build at the
 // next file boundary, and - when it wants a progress bar - a shared sink the
@@ -110,6 +110,9 @@ struct PackOptions {
   // Schema directory for the validation create_gmmpack runs on its own output.
   // Empty = referential integrity only (no schemas to validate against).
   std::filesystem::path schema_dir;
+  // From game knowledge (conflict_order_reversed). The snapshot alone
+  // cannot identify the winning owner, so omit patches when unknown.
+  std::optional<bool> conflict_reversed = std::nullopt;
 };
 
 struct PackResult {
@@ -141,9 +144,8 @@ std::optional<ModSource> resolve_embedded_source(const std::filesystem::path &mo
 // UI asks this once per row.
 bool can_embed_folder(const std::filesystem::path &mods_dir, const std::string &folder);
 
-// Source resolution shared by every pack builder: the mod's own source when
-// it has one, otherwise its embedded payload when options.embed_folders names
-// the folder. Nullopt = the mod cannot be represented in a pack at all.
+// Resolve one folder in isolation, preferring its embedded payload when requested.
+// Snapshot builders use the collision-resolved mod id for the payload root.
 std::optional<ModSource>
 resolve_for_export(const ModMeta &meta, const std::filesystem::path &mods_dir,
                    const std::string &folder, const std::string &game_id,
@@ -162,14 +164,14 @@ struct DownloadIdentity {
 DownloadIdentity read_download_identity(const ModMeta &meta);
 
 // Same, but falls back to hashing the archive in downloads_dir named by the
-// mod's recorded installation file. Returns a zero identity when neither
-// source can supply one.
+// mod's recorded installation file. Only regular files resolving inside
+// downloads_dir qualify. Otherwise retain the recorded fields.
 DownloadIdentity resolve_download_identity(const ModMeta &meta,
                                            const std::filesystem::path &downloads_dir);
 
 // Folder name -> schema-valid mod id slug. Lowercase alnum runs joined by
-// single hyphens; collisions get -2/-3 suffixes. Deterministic for a given
-// input set (inputs are sorted before slugging).
+// single hyphens. Snapshot builders resolve collisions with -2/-3 suffixes
+// in sorted folder order.
 std::string mod_slug(const std::string &folder_name);
 
 // Build the display tree from mod-state nesting. Separators are entries
@@ -238,17 +240,14 @@ std::vector<IniEntry> build_ini_entries(const std::filesystem::path &mods_dir,
                                         const std::vector<ModEntry> &mods,
                                         const PackCancel *cancel = nullptr);
 
-// One bsdiff patch per file that 2+ exported mods ship at the same relative
-// path: the higher-priority mod's copy is the base, each lower-priority mod's
-// copy becomes a patch against it (this is the pack format's consent-gated
-// alternative to silent file-priority conflict resolution). Files above
-// ~8 MB are skipped - a base64 diff of a game-sized asset is not something a
-// pack should carry. Empty when no exported mods collide, or when `cancel` was
-// raised first.
+// An opt-in patch belongs to the winning mod and requires its embedded
+// file hash to match. Skip ambiguous replacements, unreadable or empty
+// files, and files over 8 MiB. Sequence distinct targets per mod.
 std::vector<PatchEntry> build_patches(const InstanceSnapshot &snapshot,
                                       const std::filesystem::path &mods_dir,
                                       const std::vector<ModEntry> &mods,
-                                      const PackCancel *cancel = nullptr);
+                                      const PackCancel *cancel = nullptr,
+                                      std::optional<bool> conflict_reversed = std::nullopt);
 
 // JSON serializers (reverse of unpacker.cpp parse_*).
 nlohmann::json serialize_manifest(const Manifest &m);
@@ -261,18 +260,12 @@ nlohmann::json serialize_patch_entry(const PatchEntry &p);
 // patches/<mod-id>-<N>.json for chain step N.
 std::string patch_archive_path(const PatchEntry &p);
 
-// Assemble the full pack in memory. Reads every exported mod's folder several
-// times over (once per stage that resolves sources, once for ini/, once for
-// patches/, once to load the bundled payload), so it is as slow as the mod
-// folder it is given - never call it on a GUI thread. `cancel` abandons it at
+// Assemble the full pack in memory. Source resolution collects embedded bytes
+// while hashing them, and the tree and executables reuse the exported mods.
+// INI and patch generation still read files separately. Never call this on
+// a GUI thread. `cancel` abandons it at
 // the next file boundary and receives the progress the build publishes; a
 // cancelled result is incomplete and must be discarded.
-//
-// Measured on a 199-mod / 5.6 GB Skyrim SE instance: every stage except
-// Patches together take about 11 s, while Patches - one bsdiff per file two
-// mods ship at the same path, 1,061 of them - took over 40 minutes. On that
-// instance Patches is ~99% of the build, so a caller that only needs the
-// layout should not be paying for it.
 Gmmpack build_gmmpack(const InstanceSnapshot &snapshot,
                       const std::filesystem::path &mods_dir, const PackOptions &options,
                       const PackCancel *cancel = nullptr);

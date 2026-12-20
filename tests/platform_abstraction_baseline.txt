@@ -25,7 +25,6 @@ engine/log/crash_handler.cpp	include:unistd.h	1
 engine/log/crash_handler.cpp	include:windows.h	1
 engine/log/crash_handler.cpp	osbranch	7
 engine/log/crash_handler.cpp	pathlit:/proc/	1
-engine/modpack/gmmpack/executable_pipeline.cpp	osbranch	1
 engine/plugin_host/plugin_loader.cpp	osbranch	1
 engine/proton/proton_tweaks.cpp	osbranch	7
 engine/update/appimage_updater.cpp	osbranch	1

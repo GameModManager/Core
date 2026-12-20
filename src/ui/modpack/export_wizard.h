@@ -4,6 +4,7 @@
 #include <QString>
 
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -61,6 +62,11 @@ public:
                std::filesystem::path downloads_dir = {},
                std::filesystem::path schema_dir = {}, QWidget *parent = nullptr);
   ~ExportWizard() override;
+
+  void set_conflict_reversed(bool reversed) {
+    conflict_reversed_ = reversed;
+    mark_pack_dirty();
+  }
 
 protected:
   void closeEvent(QCloseEvent *event) override;
@@ -155,6 +161,7 @@ private:
   std::filesystem::path mods_dir_;
   std::filesystem::path downloads_dir_;
   std::filesystem::path schema_dir_;
+  std::optional<bool> conflict_reversed_;
   std::unordered_set<std::string> foreign_mods_;  // unmanaged vanilla masters
   std::vector<StepState> steps_;
   int current_ = 0;

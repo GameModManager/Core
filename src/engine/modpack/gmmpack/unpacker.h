@@ -4,6 +4,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <unordered_map>
 
@@ -46,6 +47,9 @@ struct UnpackResult {
 // `on_progress` is optional, reports extraction progress.
 UnpackResult unpack_gmmpack(const std::filesystem::path &archive_path,
                             const std::filesystem::path &schema_dir);
+
+// The importer and exporter must agree on canonical archive entry names.
+bool valid_archive_path(std::string_view path);
 
 // Stage 1: Extract all files from the archive into memory + parse manifest.
 struct ExtractResult {

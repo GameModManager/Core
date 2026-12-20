@@ -1179,6 +1179,7 @@ void ExportWizard::refresh_review() {
 
 engine::gmmpack::PackOptions ExportWizard::pack_options() const {
   engine::gmmpack::PackOptions options;
+  options.conflict_reversed = conflict_reversed_;
   options.schema_dir    = schema_dir_;
   options.downloads_dir = downloads_dir_;
   if (author_edit_ != nullptr)
