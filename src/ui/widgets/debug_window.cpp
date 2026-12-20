@@ -7,6 +7,7 @@
 #include "engine/network/network_manager.h"
 #include "engine/plugin_host/category_factory.h"
 #include "engine/plugin_host/plugin_loader.h"
+#include "ui/controllers/settings_controller.h"
 #include "engine/profile/profile.h"
 #include "ui/widgets/rolling_chart.h"
 
@@ -181,6 +182,12 @@ DebugWindow::DebugWindow(const fs::path &instance_root, const std::string &game_
   reset_btn->setToolTip(tr("Re-show every panel and restore the tabbed layout"));
   connect(reset_btn, &QPushButton::clicked, this, &DebugWindow::reset_dock_layout);
   toolbar->addWidget(reset_btn);
+  if (plugin_loader_) {
+    auto *discovery = new QPushButton(tr("Plugin discovery"), this);
+    connect(discovery, &QPushButton::clicked, this,
+            [this] { show_plugin_discovery(this, *plugin_loader_); });
+    toolbar->addWidget(discovery);
+  }
   auto *close_btn = new QPushButton(tr("Close"), this);
   connect(close_btn, &QPushButton::clicked, this, [this]() {
     hide();
