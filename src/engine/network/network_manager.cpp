@@ -553,9 +553,27 @@ namespace {
     return 0;
   }
 
+  // Check again when the first body arrives. A slow response must not
+  // authorize appending to a partial replaced while waiting for headers.
+  bool safe_destination(const std::filesystem::path &path, std::int64_t offset,
+                        std::filesystem::file_time_type modified) {
+    std::error_code ec;
+    const auto status = std::filesystem::symlink_status(path, ec);
+    if (status.type() == std::filesystem::file_type::not_found)
+      return offset == 0;
+    if (ec || !std::filesystem::is_regular_file(status) ||
+        std::filesystem::hard_link_count(path, ec) != 1 || ec)
+      return false;
+    return !offset ||
+           (std::filesystem::file_size(path, ec) == static_cast<std::uintmax_t>(offset) &&
+            !ec && std::filesystem::last_write_time(path, ec) == modified && !ec);
+  }
+
   // File write callback. Returns 0 to abort the transfer on file error.
   struct FileWriteState {
     std::ofstream *file         = nullptr;
+    const std::filesystem::path *dest = nullptr;
+    std::filesystem::file_time_type modified{};
     std::int64_t bytes_written  = 0;
     CURL *curl = nullptr;
     DownloadHeaders headers;
@@ -576,13 +594,20 @@ namespace {
 
   size_t write_to_file(char *ptr, std::size_t size, std::size_t nmemb, void *userdata) {
     auto *st = static_cast<FileWriteState *>(userdata);
-    if (!st || !st->file || !st->file->is_open())
+    if (!st || !st->file || !st->dest)
       return 0;
     const std::size_t bytes = size * nmemb;
+    if (!bytes)
+      return 0;
     if (!st->bytes_written) {
       long status = 0;
       curl_easy_getinfo(st->curl, CURLINFO_RESPONSE_CODE, &status);
-      if (!st->accepts(status))
+      if (!st->accepts(status) || !safe_destination(*st->dest, st->offset, st->modified))
+        return 0;
+      // Even a full restart must not truncate a partial on an HTTP error.
+      const auto mode = st->offset ? std::ios::app : std::ios::trunc;
+      st->file->open(*st->dest, std::ios::binary | mode);
+      if (!*st->file)
         return 0;
     }
     if (st->offset && bytes > static_cast<std::size_t>(st->remaining - st->bytes_written))
@@ -841,20 +866,11 @@ CURL *Manager::prepare_request(const Request &req, Response &out_resp,
 
 CURL *Manager::prepare_download(DownloadRequest &req, DownloadResult &out_res,
                                 std::ofstream &out_file, std::string &out_err,
-                                const std::string &if_range) {
+                                const std::string &if_range,
+                                std::filesystem::file_time_type modified) {
   CURL *curl = curl_easy_init();
   if (!curl) {
     out_err = "curl_easy_init failed";
-    return nullptr;
-  }
-
-  if (req.resume_from > 0)
-    out_file.open(req.dest, std::ios::binary | std::ios::app);
-  else
-    out_file.open(req.dest, std::ios::binary);
-  if (!out_file) {
-    curl_easy_cleanup(curl);
-    out_err = "cannot open destination: " + req.dest.string();
     return nullptr;
   }
 
@@ -881,6 +897,8 @@ CURL *Manager::prepare_download(DownloadRequest &req, DownloadResult &out_res,
   // All three are owned by PrivateData and freed there after perform.
   auto *fws          = new FileWriteState;
   fws->file          = &out_file;
+  fws->dest          = &req.dest;
+  fws->modified      = modified;
   fws->curl          = curl;
   fws->offset        = req.resume_from;
   fws->if_range      = if_range;
@@ -1222,7 +1240,14 @@ Response Manager::request(const Request &req) {
 }
 
 DownloadResult Manager::download(DownloadRequest &request) {
-  auto req = request;
+  // Only staged archives can safely retain bytes between attempts.
+  const int retries = request.dest.extension() == ".unfinished"
+                          ? std::clamp(options().max_retries, 1, 3)
+                          : 0;
+  return download_attempt(request, retries);
+}
+
+DownloadResult Manager::download_attempt(DownloadRequest req, int retries) {
   // redact_url, not req.url: a Nexus download_link reply hands the URL a
   // one-shot key sits in, and this is the line every download writes first, so
   // the raw form puts the key in the log before anything else has a chance to
@@ -1262,28 +1287,21 @@ DownloadResult Manager::download(DownloadRequest &request) {
       paused = std::move(node.mapped());
   }
   std::string if_range;
-  if (req.resume_from > 0) {
-    std::error_code ec;
-    const auto status = std::filesystem::symlink_status(req.dest, ec);
-    if (status.type() != std::filesystem::file_type::not_found &&
-        (!std::filesystem::is_regular_file(status) ||
-         std::filesystem::hard_link_count(req.dest, ec) != 1 || ec)) {
-      res.error = "Unsafe partial download destination";
-      return res;
-    }
-    if (paused.size == req.resume_from && !paused.url_digest.empty() &&
-        paused.url_digest == url_digest(req.url) &&
-        std::filesystem::file_size(req.dest, ec) == static_cast<std::uintmax_t>(paused.size) &&
-        !ec && std::filesystem::last_write_time(req.dest, ec) == paused.modified && !ec)
-      if_range = paused.etag;
+  if (!safe_destination(req.dest, 0, {})) {
+    res.error = "Unsafe partial download destination";
+    return res;
   }
+  if (req.resume_from > 0 && paused.size == req.resume_from &&
+      !paused.url_digest.empty() && paused.url_digest == url_digest(req.url) &&
+      safe_destination(req.dest, paused.size, paused.modified))
+    if_range = paused.etag;
   if (if_range.empty())
     req.resume_from = 0;
   req.progress.resume_base = req.resume_from;
 
   std::ofstream file;
   std::string prep_err;
-  CURL *curl = prepare_download(req, res, file, prep_err, if_range);
+  CURL *curl = prepare_download(req, res, file, prep_err, if_range, paused.modified);
   if (!curl) {
     res.error = prep_err;
     LogEntry entry;
@@ -1361,6 +1379,14 @@ DownloadResult Manager::download(DownloadRequest &request) {
   auto *writer = priv ? priv->fws : nullptr;
   const bool accepted = writer && writer->accepts(res.http_code);
   const auto written = writer ? writer->bytes_written : 0;
+  // A range at EOF can follow a failed final rename. Only the same
+  // representation at the exact local length may proceed to pin checks.
+  const bool at_eof = req.resume_from && writer && !written && !redirects &&
+                      res.http_code == 416 && writer->headers.strong() &&
+                      writer->headers.etag == if_range &&
+                      safe_destination(req.dest, paused.size, paused.modified) &&
+                      writer->headers.range == "bytes */" + std::to_string(req.resume_from) &&
+                      (rc == CURLE_OK || rc == CURLE_RANGE_ERROR || rc == CURLE_WRITE_ERROR);
   const bool complete = accepted && (!req.resume_from || written == writer->remaining);
   const auto etag = accepted && !redirects && writer->headers.strong()
                         ? writer->headers.etag : std::string{};
@@ -1376,21 +1402,35 @@ DownloadResult Manager::download(DownloadRequest &request) {
 
   // Buffered writes can fail after the last callback. close() preserves
   // any flush error and sets failbit if closing itself fails.
-  file.flush();
-  file.close();
-
-  const bool aborted = (rc == CURLE_ABORTED_BY_CALLBACK);
-  // Never follow redirects with If-Range. Retry once without a range when
-  // the server changes the representation, ignores Range or rejects it.
-  if (req.resume_from && !aborted && !file.fail() &&
-      (rc == CURLE_RANGE_ERROR || res.http_code == 416 || res.http_code == 412 ||
-       (res.http_code >= 200 && res.http_code < 400 && !accepted))) {
-    req.resume_from = 0;
-    req.progress.resume_base = 0;
-    return download(req);
+  if (file.is_open()) {
+    file.flush();
+    file.close();
   }
-  if (aborted && !file.fail() && written > 0 && !etag.empty() &&
-      (res.http_code == 200 || res.http_code == 206)) {
+  const bool aborted = rc == CURLE_ABORTED_BY_CALLBACK;
+  const bool transport_error = rc == CURLE_PARTIAL_FILE || rc == CURLE_RECV_ERROR ||
+                               rc == CURLE_OPERATION_TIMEDOUT || rc == CURLE_COULDNT_CONNECT ||
+                               rc == CURLE_COULDNT_RESOLVE_HOST || rc == CURLE_HTTP2_STREAM;
+  const bool transient = (res.http_code >= 500 && res.http_code < 600) ||
+                         (transport_error && res.http_code < 400);
+  res.aborted = aborted;
+  res.ok = at_eof || (rc == CURLE_OK && complete && written > 0 && !file.fail());
+  if (!res.ok && !aborted) {
+    if (file.fail())
+      res.error = "Failed to write or close the downloaded file";
+    else if (rc == CURLE_OK || (rc == CURLE_WRITE_ERROR && !accepted))
+      res.error = "Invalid or incomplete download response";
+    else
+      res.error = curl_easy_strerror(rc);
+  }
+
+  // Keep the validator through finalization so a failed rename can retry.
+  // Never authorize bytes after a write failure or a rejected response.
+  if (!written && !file.fail() && !paused.etag.empty() &&
+      safe_destination(req.dest, paused.size, paused.modified)) {
+    std::lock_guard<std::mutex> lock(mu_);
+    partials_[req.dest] = paused;
+  } else if (written && !file.fail() && !etag.empty() &&
+             (aborted || ((transient || res.ok) && req.dest.extension() == ".unfinished"))) {
     std::error_code ec;
     const auto size = req.resume_from + written;
     const auto modified = std::filesystem::last_write_time(req.dest, ec);
@@ -1398,24 +1438,17 @@ DownloadResult Manager::download(DownloadRequest &request) {
         !ec) {
       Partial partial{url_digest(req.url), etag, size, modified};
       std::lock_guard<std::mutex> lock(mu_);
+      // Successful renames leave stale entries. Eviction only forces a full GET.
+      if (partials_.size() >= 512)
+        partials_.erase(partials_.begin());
       partials_[req.dest] = std::move(partial);
     }
-  }
-  res.aborted        = aborted;
-  res.error          = aborted ? std::string() : std::string(curl_easy_strerror(rc));
-  res.ok             = rc == CURLE_OK && complete;
-  if (rc == CURLE_OK && !complete)
-    res.error = "Invalid or incomplete download response";
-  if (res.ok && file.fail()) {
-    res.ok    = false;
-    res.error = "Failed to flush or close the downloaded file";
-  }
-
-  // Cleanup partial file on failure (mirror curl_download behaviour:
-  // aborted (pause) keeps the partial file).
-  if (!res.ok && !aborted) {
+  } else if (!res.ok && written && !aborted && safe_destination(req.dest, 0, {})) {
     std::error_code ec;
-    std::filesystem::remove(req.dest, ec);
+    if (req.resume_from)
+      std::filesystem::resize_file(req.dest, req.resume_from, ec);
+    else
+      std::filesystem::remove(req.dest, ec);
   }
 
   LogEntry entry;
@@ -1459,6 +1492,31 @@ DownloadResult Manager::download(DownloadRequest &request) {
   record_entry(std::move(entry));
 
   res.request_id = id;
+  if (!res.ok && !aborted && !file.fail()) {
+    // A rejected range gets one full GET. Never follow a redirect with If-Range.
+    if (req.resume_from && !written &&
+        (res.http_code == 416 || res.http_code == 412 ||
+         (res.http_code >= 200 && res.http_code < 400 && !accepted))) {
+      req.resume_from = 0;
+      return download_attempt(std::move(req), retries);
+    }
+    const int delay = parse_retry_after_ms(res.response_headers);
+    if (transient && retries > 0 && delay <= 8000) {
+      int wait = delay > 0 ? delay : std::clamp(options().retry_backoff_ms, 1, 8000);
+      while (wait > 0) {
+        if (cancelled_ || (req.progress.should_abort && req.progress.should_abort())) {
+          res.aborted = true;
+          return res;
+        }
+        const int slice = std::min(wait, 50);
+        std::this_thread::sleep_for(std::chrono::milliseconds(slice));
+        wait -= slice;
+      }
+      if (written && !etag.empty())
+        req.resume_from += written;
+      return download_attempt(std::move(req), retries - 1);
+    }
+  }
   return res;
 }
 

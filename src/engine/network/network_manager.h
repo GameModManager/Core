@@ -177,7 +177,8 @@ struct NetworkOptions {
   // Default per-request timeout for non-download requests (Nexus JSON,
   // probes, etc). Downloads use 0 (no overall cap) when long_lived.
   int default_timeout_seconds = 30;
-  // Max retries on transient failure (5xx, network). 0 = no retry.
+  // Max retries on transient failure (5xx, network). Staged archives
+  // always have one recovery attempt and cap retries at three.
   int max_retries = 0;
   // Initial backoff in milliseconds (doubles each attempt up to 8x).
   int retry_backoff_ms = 500;
@@ -404,9 +405,12 @@ private:
   // Build + configure a CURL* easy handle for a file download.
   CURL *prepare_download(DownloadRequest &req, DownloadResult &out_res,
                          std::ofstream &out_file, std::string &out_err,
-                         const std::string &if_range);
+                         const std::string &if_range,
+                         std::filesystem::file_time_type modified);
 
-  // Only paused transfers in this session can authorize an append. No URL
+  DownloadResult download_attempt(DownloadRequest req, int retries);
+
+  // Only validated transfers in this session can authorize an append. No URL
   // or credentials are stored alongside the archive.
   struct Partial {
     std::string url_digest;

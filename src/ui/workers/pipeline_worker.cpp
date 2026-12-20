@@ -115,6 +115,8 @@ void FetchRunner::run(const std::string &id, engine::Mod mod,
   } else {
     engine::Logger::instance().error("[Fetch] Download failed: " + id);
     emit download_complete(id, false, archive_path, display_name);
+    if (ctx.download_auth_rejected)
+      emit download_auth_rejected(id, ctx.error_message);
   }
   emit fetch_finished(id);
 }
@@ -133,6 +135,8 @@ PipelineWorker::PipelineWorker(QObject *parent) : QObject(parent) {
             &PipelineWorker::download_progress);
     connect(runner.get(), &FetchRunner::download_meta, this,
             &PipelineWorker::download_meta);
+    connect(runner.get(), &FetchRunner::download_auth_rejected, this,
+            &PipelineWorker::download_auth_rejected);
     connect(runner.get(), &FetchRunner::download_complete, this,
             &PipelineWorker::download_complete);
     connect(runner.get(), &FetchRunner::paused, this, &PipelineWorker::paused);
