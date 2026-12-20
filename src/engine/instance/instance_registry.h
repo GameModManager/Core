@@ -48,6 +48,8 @@ public:
   [[nodiscard]] bool load();        // load from instance_registry.toml
   [[nodiscard]] bool save() const;  // save to instance_registry.toml
 
+  [[nodiscard]] bool load_failed() const { return load_failed_; }
+
   // Registry path
   [[nodiscard]] static std::filesystem::path registry_path();
 
@@ -60,14 +62,14 @@ public:
   find_by_root(const std::filesystem::path &root) const;
   [[nodiscard]] std::string active_name() const;  // name of active entry
 
-  // --- Mutations ---
-  void register_instance(const std::string &name, const std::filesystem::path &root,
+  // Mutations return false on load/save failure and roll back to the last successful load.
+  bool register_instance(const std::string &name, const std::filesystem::path &root,
                          const std::string &type, const std::string &game_id,
                          const std::string &display_name);
-  void unregister_instance(const std::string &name);
-  void set_active(const std::string &name);  // marks one active, all others inactive
-  void update_last_used(const std::string &name);  // bump timestamp
-  void update_root(const std::string &name, const std::filesystem::path &new_root);
+  bool unregister_instance(const std::string &name);
+  bool set_active(const std::string &name);  // marks one active, all others inactive
+  bool update_last_used(const std::string &name);  // bump timestamp
+  bool update_root(const std::string &name, const std::filesystem::path &new_root);
 
   // --- Validation ---
   // Validates all entries. Returns list of entries with problems.
@@ -86,6 +88,9 @@ public:
   RepairResult repair_missing(const std::string &name);
 
 private:
+  bool save_locked() const;
+  mutable std::optional<std::string> loaded_bytes_;
+  bool commit(std::vector<Entry> previous);
   std::vector<Entry> entries_;
   std::filesystem::path path_;
   bool load_failed_ = false;

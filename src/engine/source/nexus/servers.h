@@ -34,9 +34,15 @@ public:
   std::vector<NexusServer> preferred() const;         // preferred > 0, top rank first
   int preferred_rank(const std::string &name) const;  // 0 when not preferred
 
-  // Discovery: called for every download_link.json entry. New servers are
+  struct Discovery {
+    std::string name;
+    bool premium;
+  };
+
+  // Record one download_link.json response in API order. New servers are
   // added; the CDN mirror starts preferred (MO2 behavior) so it outranks
   // anonymous mirrors before the user expresses a preference.
+  void record_discovered(const std::vector<Discovery> &mirrors);
   void record_discovered(const std::string &name, bool premium);
   // Called after a served download completes (bps > 0). Adds a rolling
   // sample and marks the server as seen today.
@@ -51,7 +57,13 @@ public:
 private:
   Servers() = default;
   void load_locked() const;
-  void save_locked() const;
+  void save_and_unlock(std::unique_lock<std::mutex> &lock);
+
+  // Writers take this first and hold it through replacement so an older
+  // snapshot cannot overwrite newer preferences. Readers only take mutex_.
+  std::mutex writer_mutex_;
+  bool dirty_ = false;
+  mutable bool writable_ = false;
 
   // Mutable so the const accessors can lazily populate state while the
   // mutex (also mutable) holds the lock - the registry is a threadsafe

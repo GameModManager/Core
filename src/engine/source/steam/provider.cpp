@@ -15,6 +15,7 @@ Provider::Provider(const std::string &db_path, int rate_limit, int rate_window)
 bool Provider::fetch(const Mod &mod, PipelineContext &ctx,
                      const std::filesystem::path &dest_path) {
   (void)dest_path;
+  ctx.metadata_only = true;
   if (mod.download_source_type != "steam")
     return false;
 

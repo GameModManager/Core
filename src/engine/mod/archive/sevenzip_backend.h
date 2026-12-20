@@ -12,10 +12,15 @@
 // extractor's single done/total byte counter is the contract on both sides,
 // and an entry is written as a plain file, matching the libarchive path.
 
+#include <chrono>
+#include <cstdio>
+#include <map>
+#include <optional>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "engine/mod/archive/archive_extractor.h"
@@ -69,4 +74,44 @@ bool extract_with_sevenzip(const std::filesystem::path &archive,
                            const std::function<bool(const std::string &archive_name,
                                                     std::string &passphrase)> &ask_password);
 
+namespace archive_detail {
+
+// One attempt, including any implicit directories created for its files.
+struct Output {
+  explicit Output(std::filesystem::path destination) : root(std::move(destination)) {}
+
+  static constexpr int64_t max_bytes = 100LL * 1024 * 1024 * 1024;
+  int64_t declared = 0;
+  bool known = true;
+  int64_t written = 0;
+  int64_t limit = max_bytes;
+  std::string error;
+
+  bool declare_size(uint64_t bytes);
+  bool preflight();
+  bool fits(int64_t bytes);
+  // A null stream without an error means a directory or a repeated file.
+  std::FILE *open(const std::string &name, bool directory, std::filesystem::path &path);
+  void metadata(const std::filesystem::path &path, bool executable,
+                std::optional<std::chrono::sys_time<std::chrono::nanoseconds>> mtime);
+  bool rollback(std::string &reason);
+
+private:
+  std::filesystem::path root;
+  struct Node {
+    size_t id;
+    std::string spelling;
+    bool directory;
+  };
+  std::map<std::pair<size_t, std::string>, Node> nodes;
+  std::vector<std::filesystem::path> created;
+};
+
+std::string utf8(const std::filesystem::path &path);
+bool valid_component(const std::string &name);
+bool sevenzip(const std::filesystem::path &archive, Output &output,
+              std::vector<ExtractedFile> &files, std::string &error,
+              const ExtractProgressFn &progress, const PassphraseFn &ask);
+
+}  // namespace archive_detail
 }  // namespace engine

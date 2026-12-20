@@ -1,4 +1,5 @@
 #include "ui/main_window/main_window.h"
+#include "ui/main_window/source_update_worker.h"
 
 #include <QApplication>
 #include <QCloseEvent>
@@ -7,7 +8,7 @@
 #include <QDropEvent>
 #include <QEvent>
 #include <QFileDialog>
-#include <QFileInfo>
+#include <QMessageBox>
 #include <QIcon>
 #include <QKeyEvent>
 #include <QLabel>
@@ -24,6 +25,7 @@
 #include <QVBoxLayout>
 #include <QWidget>
 
+#include "engine/mod/archive/archive_extractor.h"
 #include "ui/controllers/downloads_controller.h"
 #include "ui/controllers/launch_controller.h"
 #include "ui/controllers/mod_list_controller.h"
@@ -137,37 +139,39 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
         engine::IconManager::instance().resolve_icon("proton", QStyle::SP_ComputerIcon);
     toolbar_->add_instance_options_button(instance_options_icon);
 
-    auto *instance_options_menu = new QMenu(this);
-    instance_options_menu->addAction(tr("Run winecfg"), this, [this]() {
-      launch_->run_prefix_tool({"winecfg"});
-    });
-    instance_options_menu->addAction(tr("Run winetricks"), this, [this]() {
-      launch_->run_prefix_tool({});
-    });
-    instance_options_menu->addAction(tr("Run an .exe in this prefix..."), this,
-                                     [this]() {
-                                       launch_->run_exe_in_prefix();
-                                     });
+    if (engine::proton_tools_supported()) {
+      auto *instance_options_menu = new QMenu(this);
+      instance_options_menu->addAction(tr("Run winecfg"), this, [this]() {
+        launch_->run_prefix_tool({"winecfg"});
+      });
+      instance_options_menu->addAction(tr("Run winetricks"), this, [this]() {
+        launch_->run_prefix_tool({});
+      });
+      instance_options_menu->addAction(tr("Run an .exe in this prefix..."), this,
+                                       [this]() {
+                                         launch_->run_exe_in_prefix();
+                                       });
 
-    instance_options_menu->addSeparator();
+      instance_options_menu->addSeparator();
 
-    instance_options_menu->addAction(tr("Open Wine Registry"), this, [this]() {
-      launch_->run_prefix_tool({"regedit"});
-    });
-    instance_options_menu->addAction(tr("Install a DLL..."), this, [this]() {
-      // winetricks `dlls` lands straight on the "Install a Windows DLL
-      // or component" picker.
-      launch_->run_prefix_tool({"dlls"});
-    });
+      instance_options_menu->addAction(tr("Open Wine Registry"), this, [this]() {
+        launch_->run_prefix_tool({"regedit"});
+      });
+      instance_options_menu->addAction(tr("Install a DLL..."), this, [this]() {
+        // winetricks `dlls` lands straight on the "Install a Windows DLL
+        // or component" picker.
+        launch_->run_prefix_tool({"dlls"});
+      });
 
-    instance_options_menu->addSeparator();
+      instance_options_menu->addSeparator();
 
-    instance_options_menu->addAction(tr("Install recommended packages"), this,
-                                     [this]() {
-                                       tab_mode_->route_instance_options();
-                                     });
+      instance_options_menu->addAction(tr("Install recommended packages"), this,
+                                       [this]() {
+                                         tab_mode_->route_instance_options();
+                                       });
 
-    toolbar_->set_instance_options_menu(instance_options_menu);
+      toolbar_->set_instance_options_menu(instance_options_menu);
+    }
     connect(toolbar_, &MainToolbar::instance_options_clicked, tab_mode_.get(),
             &TabModeController::route_instance_options);
   }
@@ -379,6 +383,13 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
 // SettingsController, LaunchController, ...) are destroyed here, where every
 // controller header is included (complete types are available).
 MainWindow::~MainWindow() {
+  // Application exit can bypass closeEvent. Keep controllers and session
+  // state alive until all blocking pipeline callbacks have returned.
+  draining_pipeline_ = true;
+  downloads_->cancel_install_prompts();
+  if (pipeline_thread_)
+    pipeline_thread_->stop();
+  downloads_->stop_metadata_jobs();
   // The EventBus is a process-wide singleton, so this subscription would
   // outlive the window and fire into freed memory if a game-finished event
   // landed during shutdown.
@@ -480,7 +491,8 @@ void MainWindow::set_active_profile(
 bool MainWindow::prompt_for_game_path() {
   const QString dir = FileDialogMemory::get_existing_directory(
       "game-directory", this, tr("Choose game directory"), QString());
-  if (dir.isEmpty() || current_instance_root_.empty())
+  if (dir.isEmpty() || current_instance_root_.empty() ||
+      !settings_->can_change_instance())
     return false;
   // write_key read-modify-writes the whole file, so app-owned sections
   // ([executables], ...) survive; write_toml() would clobber them.
@@ -555,21 +567,21 @@ void MainWindow::keyReleaseEvent(QKeyEvent *event) {
 }
 
 namespace {
-  // A drop is a modpack drop when any dragged URL is a local .gmmpack/.zip.
-  bool is_pack_drop(const QMimeData *mime) {
-    if (mime == nullptr || !mime->hasUrls())
-      return false;
-    for (const QUrl &url : mime->urls()) {
-      const QString suffix = QFileInfo(url.toLocalFile()).suffix().toLower();
-      if (suffix == "gmmpack" || suffix == "zip")
-        return true;
+  QStringList dropped_files(const QMimeData *mime) {
+    QStringList paths;
+    if (!mime)
+      return paths;
+    for (const auto &url : mime->urls()) {
+      if (url.isLocalFile() &&
+          engine::ArchiveExtractor::drop_candidate(url.toLocalFile().toStdString()))
+        paths.append(url.toLocalFile());
     }
-    return false;
+    return paths;
   }
 }  // namespace
 
 void MainWindow::dragEnterEvent(QDragEnterEvent *event) {
-  if (!is_pack_drop(event->mimeData()))
+  if (dropped_files(event->mimeData()).isEmpty())
     return;
   event->acceptProposedAction();
   set_drop_overlay_visible(true);
@@ -582,17 +594,38 @@ void MainWindow::dragLeaveEvent(QDragLeaveEvent *event) {
 
 void MainWindow::dropEvent(QDropEvent *event) {
   set_drop_overlay_visible(false);
-  if (!is_pack_drop(event->mimeData()))
+  const auto paths = dropped_files(event->mimeData());
+  if (paths.isEmpty())
     return;
-  for (const QUrl &url : event->mimeData()->urls()) {
-    const QString local  = url.toLocalFile();
-    const QString suffix = QFileInfo(local).suffix().toLower();
-    if (!local.isEmpty() && (suffix == "gmmpack" || suffix == "zip")) {
-      event->acceptProposedAction();
-      settings_->import_modpack(local);
-      return;
+  if (!event->possibleActions().testFlag(Qt::CopyAction))
+    return;
+  event->setDropAction(Qt::CopyAction);
+  event->accept();
+  route_dropped_files(paths);
+}
+
+void MainWindow::route_dropped_files(const QStringList &paths) {
+  using Extractor = engine::ArchiveExtractor;
+  QStringList mods, packs, rejected;
+  for (const auto &path : paths) {
+    switch (Extractor::inspect_drop(path.toStdString())) {
+      case Extractor::DropKind::Mod: mods.append(path); break;
+      case Extractor::DropKind::Pack: packs.append(path); break;
+      case Extractor::DropKind::Unsupported: rejected.append(path); break;
     }
   }
+  // The pack wizard can switch instances. Import mods into the drop target first.
+  if (!mods.isEmpty()) {
+    if (current_instance_root_.empty())
+      QMessageBox::information(this, tr("Import archives"),
+                               tr("Select an instance before importing mod archives."));
+    else
+      mod_list_->import_archives(mods);
+  }
+  if (!rejected.isEmpty())
+    QMessageBox::warning(this, tr("Unsupported archives"), rejected.join('\n'));
+  for (const auto &pack : packs)
+    settings_->import_modpack(pack);
 }
 
 void MainWindow::set_drop_overlay_visible(bool visible) {
@@ -621,17 +654,32 @@ void MainWindow::set_drop_overlay_visible(bool visible) {
             .arg(bg.blue())
             .arg(fg.name()));
   }
-  drop_overlay_->setText(tr("Drop to import modpack (.gmmpack)"));
+  drop_overlay_->setText(tr("Drop to import mod archives or modpacks"));
   drop_overlay_->setGeometry(rect());
   drop_overlay_->raise();
   drop_overlay_->show();
 }
 
 ui::PipelineWorker *MainWindow::pipeline_worker() const {
-  return pipeline_thread_ ? pipeline_thread_->worker() : nullptr;
+  return pipeline_thread_ && !close_confirmed_ && !draining_pipeline_
+             ? pipeline_thread_->worker()
+             : nullptr;
+}
+
+bool MainWindow::install_matches_instance() const {
+  // Direct completion notifications outside the locked install flow are
+  // scoped to the current instance. Both GUI entry points capture an origin.
+  return !current_instance_root_.empty() && !current_game_id_.empty() &&
+         (!install_instance_root_ ||
+          (*install_instance_root_ == current_instance_root_ &&
+           install_game_id_ == current_game_id_));
 }
 
 bool MainWindow::lock_ui(LockReason reason) {
+  if (reason == LockReason::OutputRequired) {
+    install_instance_root_ = current_instance_root_;
+    install_game_id_ = current_game_id_;
+  }
   // Delegate to the UI Locker which handles the actual enable/disable logic
   return locker_->lock(reason);
 }
@@ -655,6 +703,10 @@ void MainWindow::switch_profile(const QString &profile) {
 }
 
 void MainWindow::closeEvent(QCloseEvent *event) {
+  if (draining_pipeline_) {
+    event->ignore();
+    return;
+  }
   // Minimize-to-tray is decided before anything destructive runs: the app
   // keeps running, so the manifest, settings and mod order must not be written
   // and the pipeline must not be stopped.
@@ -667,15 +719,25 @@ void MainWindow::closeEvent(QCloseEvent *event) {
     return;
   }
 
-  // Ask before closing with active downloads (downloads_->confirm_close);
-  // Cancel aborts the close, everything else falls through. A restart close
-  // (instance switch) is exempt: it has already paused its in-flight
-  // downloads deliberately and they survive the relaunch, so the "closing
-  // will cancel them" confirm would be a lie. The flag is consumed here so
-  // it applies to exactly one close.
+  // The pending restart owns its close until all pauses are acknowledged.
+  // Ordinary quits cancel installs and unwind any open prompt below.
+  if (downloads_->restart_pending() || (restarting_ && install_pending_)) {
+    event->ignore();
+    quitting_ = restarting_ = false;
+    return;
+  }
+
+  // Install prompts arrange their own queued close after cancellation.
+  // Other modal callbacks must unwind before we join their caller.
+  if (auto *modal = QApplication::activeModalWidget(); modal && !install_pending_) {
+    close_after_modal_ = modal;
+    event->ignore();
+    return;
+  }
+
   const bool restarting = restarting_;
   restarting_           = false;
-  if (!restarting && !downloads_->confirm_close()) {
+  if (!close_confirmed_ && !restarting && !downloads_->confirm_close()) {
     event->ignore();
     // A tray Quit the user then declined must not latch: the next window close
     // has to ask again rather than sail straight through.
@@ -683,15 +745,26 @@ void MainWindow::closeEvent(QCloseEvent *event) {
     return;
   }
 
-  downloads_->save_download_manifest();
-  settings_->save_app_state();
+  close_confirmed_ = true;
+  quitting_ = true;
+  draining_pipeline_ = true;
+  if (source_update_thread_)
+    source_update_thread_->cancel();
 
-  // Disconnect pipeline signals to prevent callbacks on a partially-destroyed
-  // MainWindow
-  if (pipeline_thread_) {
+  downloads_->stop_metadata_jobs();
+  if (pipeline_thread_ && pipeline_thread_->worker()) {
+    pipeline_thread_->worker()->request_stop();
+    if (!downloads_->cancel_install_prompts()) {
+      draining_pipeline_ = false;
+      event->ignore();
+      return;
+    }
     disconnect(pipeline_thread_->worker(), nullptr, this, nullptr);
     pipeline_thread_->stop();
+    draining_pipeline_ = false;
   }
+  downloads_->save_download_manifest();
+  settings_->save_app_state();
 
   // Save mod order before closing
   if (!loading_) {
@@ -707,6 +780,11 @@ void MainWindow::closeEvent(QCloseEvent *event) {
 }
 
 bool MainWindow::eventFilter(QObject *obj, QEvent *event) {
+  // Progress dialogs can hide without emitting QDialog::finished.
+  if (obj == close_after_modal_ && event->type() == QEvent::Hide) {
+    close_after_modal_.clear();
+    QTimer::singleShot(0, this, [this] { close(); });
+  }
   if (settings_->handle_global_event(obj, event))
     return true;
 

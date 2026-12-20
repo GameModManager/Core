@@ -1,6 +1,6 @@
 #include "ui/install/install_progress_dialog.h"
 
-#include <QKeyEvent>
+#include <QPushButton>
 #include <QLabel>
 #include <QProgressBar>
 #include <QVBoxLayout>
@@ -28,10 +28,14 @@ InstallProgressDialog::InstallProgressDialog(QWidget *parent) : QDialog(parent) 
   progress_bar_->setValue(0);
   progress_bar_->setTextVisible(false);
   layout->addWidget(progress_bar_);
+  cancel_button_ = new QPushButton(tr("Cancel before installation"), this);
+  layout->addWidget(cancel_button_);
+  connect(cancel_button_, &QPushButton::clicked, this, &InstallProgressDialog::reject);
 }
 
 void InstallProgressDialog::begin(const QString &title) {
   setWindowTitle(title);
+  cancel_button_->setText(tr("Cancel before installation"));
   status_label_->setText(QString());
   progress_bar_->setRange(0, 100);
   progress_bar_->setValue(0);
@@ -50,14 +54,17 @@ void InstallProgressDialog::set_status(const QString &status, int percent) {
   }
 }
 
-void InstallProgressDialog::keyPressEvent(QKeyEvent *event) {
-  // MO2 parity: the install progress popup has no cancel, so Escape must not
-  // dismiss it. Cancellation lives at the FOMOD wizard / overwrite steps.
-  if (event->key() == Qt::Key_Escape) {
-    event->ignore();
+void InstallProgressDialog::set_cancel_enabled(bool enabled) {
+  cancel_button_->setEnabled(enabled);
+}
+
+void InstallProgressDialog::reject() {
+  // Escape and Close request cancellation without releasing the modal lock.
+  if (!cancel_button_->isEnabled())
     return;
-  }
-  QDialog::keyPressEvent(event);
+  set_cancel_enabled(false);
+  cancel_button_->setText(tr("Waiting for a safe stopping point…"));
+  emit cancel_requested();
 }
 
 }  // namespace ui

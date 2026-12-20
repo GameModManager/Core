@@ -1,11 +1,13 @@
 #ifdef _WIN32
 
 #include "platform/windows/windows_platform.h"
+#include "engine/game/detect/game_detector.h"
 
 #include <algorithm>
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
+#include <memory>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
@@ -21,8 +23,15 @@
 #include <shellapi.h>
 #include <sys/stat.h>
 #include <windows.h>
+#include <sddl.h>
+#include <shobjidl.h>
+#include <versionhelpers.h>
 
 namespace engine {
+
+std::filesystem::path application_data_dir() {
+  return safe_home_dir() / ".local/share/GameModManager";
+}
 
 // --- Helper: expand environment variables ---
 
@@ -169,16 +178,16 @@ std::filesystem::path WindowsPlatform::steam_userdata_dir() const {
 
 // --- Steam discovery ---
 
+std::vector<std::filesystem::path> WindowsPlatform::steam_library_paths() const {
+  const auto root = find_steam_root();
+  if (root.empty())
+    return {};
+  return steam_metadata::libraries(root);
+}
+
 std::filesystem::path WindowsPlatform::find_steam_root() const {
   // 1. Try registry first
   auto reg_path = registry_read_string(LR"(SOFTWARE\Valve\Steam)", L"SteamPath");
-  if (!reg_path.empty()) {
-    // Registry stores forward slashes; normalize
-    reg_path.make_preferred();
-    auto vdf = reg_path / L"steamapps" / L"libraryfolders.vdf";
-    if (std::filesystem::exists(vdf))
-      return reg_path;
-  }
 
   // 2. Try common Windows install paths
   std::vector<std::filesystem::path> candidates = {
@@ -188,15 +197,23 @@ std::filesystem::path WindowsPlatform::find_steam_root() const {
       expand_env(LR"(%PROGRAMFILES%\Steam)"),
   };
 
-  for (const auto &root : candidates) {
-    if (root.empty())
-      continue;
-    auto vdf = root / "steamapps" / "libraryfolders.vdf";
-    if (std::filesystem::exists(vdf))
-      return root;
-  }
+  if (!reg_path.empty())
+    candidates.insert(candidates.begin(), reg_path.make_preferred());
 
-  return {};
+  std::filesystem::path fallback;
+  for (const auto &root : candidates) {
+    if (!root.is_absolute())
+      continue;
+    std::error_code ec;
+    const auto apps = root / L"steamapps";
+    if (!std::filesystem::is_directory(apps, ec))
+      continue;
+    if (std::filesystem::is_regular_file(apps / L"libraryfolders.vdf", ec))
+      return root;
+    if (fallback.empty() && std::filesystem::is_directory(apps / "common", ec))
+      fallback = root;
+  }
+  return fallback;
 }
 
 // --- Registry access ---
@@ -273,11 +290,27 @@ bool WindowsPlatform::is_elevated() const {
 
 // --- Symlink availability ---
 
+bool probe_file_symlink(const std::filesystem::path &directory) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  for (int attempt = 0; attempt < 16; ++attempt) {
+    const auto probe = directory / (".gmm-probe-" + std::to_string(GetCurrentProcessId()) +
+                                    "-" + std::to_string(attempt));
+    const auto destination = probe.filename().string() + ".target";
+    fs::create_symlink(destination, probe, ec);
+    if (ec == std::errc::file_exists)
+      continue;
+    if (ec || fs::read_symlink(probe, ec) != destination || ec)
+      return false;
+    return fs::remove(probe, ec) && !ec;
+  }
+  return false;
+}
+
 bool WindowsPlatform::symlinks_available() const {
-  // Symlinks on Windows require either:
-  // - SeCreateSymbolicLinkPrivilege (admin or Developer Mode enabled)
-  // - The process is elevated
-  return is_elevated();
+  std::error_code ec;
+  const auto dir = std::filesystem::temp_directory_path(ec);
+  return !ec && probe_file_symlink(dir);
 }
 
 // --- Home / temp / thread priority ---
@@ -527,6 +560,43 @@ std::string WindowsPlatform::current_protocol_handler(ProtocolHandler protocol) 
 
 // --- Free-function forms (see platform.h) ---
 
+std::unique_ptr<Platform> make_platform() {
+  return std::make_unique<WindowsPlatform>();
+}
+
+bool supports_fakeroot() {
+  return false;
+}
+
+std::vector<std::filesystem::path> executable_fallback_roots() {
+  return {};
+}
+
+std::filesystem::path epic_manifest_dir() {
+  const auto data = env_path(L"ProgramData");
+  if (!data.is_absolute())
+    return {};
+  return data / L"Epic/EpicGamesLauncher/Data/Manifests";
+}
+
+std::filesystem::path gog_install(const std::string &id) {
+  if (id.empty() || id.find_first_not_of("0123456789") != std::string::npos)
+    return {};
+  const auto key = LR"(SOFTWARE\GOG.com\Games\)" + utf8_to_wide(id);
+  for (DWORD view : {RRF_SUBKEY_WOW6432KEY, RRF_SUBKEY_WOW6464KEY}) {
+    wchar_t buffer[32768];
+    DWORD size = sizeof(buffer);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, key.c_str(), L"path", RRF_RT_REG_SZ | view,
+                     nullptr, buffer, &size) != ERROR_SUCCESS)
+      continue;
+    const std::filesystem::path path(buffer);
+    std::error_code ec;
+    if (path.is_absolute() && std::filesystem::is_directory(path, ec))
+      return path;
+  }
+  return {};
+}
+
 std::string platform_id() {
   return WindowsPlatform().platform_name();
 }
@@ -626,6 +696,74 @@ bool atomic_replace(const std::filesystem::path &from,
                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
 }
 
+namespace {
+  std::shared_ptr<void> open_directory(const std::filesystem::path &path,
+                                       BY_HANDLE_FILE_INFORMATION &info) {
+    HANDLE handle = ::CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                  nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS |
+                                                              FILE_FLAG_OPEN_REPARSE_POINT,
+                                  nullptr);
+    if (handle == INVALID_HANDLE_VALUE)
+      return {};
+    std::shared_ptr<void> held(handle, ::CloseHandle);
+    if (!::GetFileInformationByHandle(handle, &info) ||
+        !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+      return {};
+    return held;
+  }
+}  // namespace
+
+DirectoryMatch pin_directory(const std::filesystem::path &path) {
+  BY_HANDLE_FILE_INFORMATION expected{};
+  auto held = open_directory(path, expected);
+  if (!held)
+    return {};
+  return [held, expected](const std::filesystem::path &candidate) {
+    BY_HANDLE_FILE_INFORMATION actual{};
+    return held && open_directory(candidate, actual) &&
+           actual.dwVolumeSerialNumber == expected.dwVolumeSerialNumber &&
+           actual.nFileIndexHigh == expected.nFileIndexHigh &&
+           actual.nFileIndexLow == expected.nFileIndexLow;
+  };
+}
+
+bool create_private_directory(const std::filesystem::path &path) {
+  // Protected DACL with an inheritable full-access ACE for the owner.
+  PSECURITY_DESCRIPTOR descriptor = nullptr;
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+          L"D:P(A;OICI;FA;;;OW)", SDDL_REVISION_1, &descriptor, nullptr))
+    return false;
+  SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), descriptor, FALSE};
+  const bool created = CreateDirectoryW(path.c_str(), &attributes) != FALSE;
+  LocalFree(descriptor);
+  return created;
+}
+
+std::FILE *open_archive_input(const std::filesystem::path &path) {
+  return _wfopen(path.c_str(), L"rb");
+}
+
+std::FILE *create_archive_output(const std::filesystem::path &path) {
+  return _wfopen(path.c_str(), L"wbx");
+}
+
+int64_t seek_archive_input(std::FILE *file, int64_t offset, int origin) {
+  if (_fseeki64(file, offset, origin) != 0)
+    return -1;
+  return _ftelli64(file);
+}
+
+std::size_t filename_limit(const std::filesystem::path &directory) {
+  wchar_t root[MAX_PATH];
+  DWORD limit = 0;
+  if (!GetVolumePathNameW(directory.c_str(), root, MAX_PATH) ||
+      !GetVolumeInformationW(root, nullptr, 0, nullptr, &limit, nullptr, nullptr, 0))
+    return 0;
+  return limit;
+}
+
 std::error_code rename_no_replace(const std::filesystem::path &from,
                                   const std::filesystem::path &to) {
   if (::MoveFileExW(from.c_str(), to.c_str(), 0))
@@ -649,19 +787,148 @@ bool create_truncated_file(const std::filesystem::path &path, std::error_code &e
   return true;
 }
 
-bool move_to_recycle_bin(const std::filesystem::path &path) {
-  // SHFileOperationW takes a double-NUL-terminated multi-string of paths;
-  // FOF_ALLOWUNDO is what routes it to the Recycle Bin instead of deleting.
-  const std::wstring w = path.wstring();
-  std::vector<wchar_t> from(w.begin(), w.end());
-  from.push_back(L'\0');
-  from.push_back(L'\0');
+namespace {
 
-  SHFILEOPSTRUCTW op{};
-  op.wFunc  = FO_DELETE;
-  op.pFrom  = from.data();
-  op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT;
-  return SHFileOperationW(&op) == 0;
+  // DeleteItem holds this sink through PerformOperations. Veto a permanent
+  // deletion before the Shell touches the item, including a fallback attempt.
+  class RecycleSink final : public IFileOperationProgressSink {
+  public:
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override {
+      if (!out)
+        return E_POINTER;
+      *out = nullptr;
+      if (iid != IID_IUnknown && iid != __uuidof(IFileOperationProgressSink))
+        return E_NOINTERFACE;
+      *out = static_cast<IFileOperationProgressSink *>(this);
+      AddRef();
+      return S_OK;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&refs_); }
+    ULONG STDMETHODCALLTYPE Release() override {
+      const auto refs = InterlockedDecrement(&refs_);
+      if (!refs)
+        delete this;
+      return refs;
+    }
+
+    HRESULT STDMETHODCALLTYPE PreDeleteItem(DWORD flags, IShellItem *) override {
+      if (!(flags & TSF_DELETE_RECYCLE_IF_POSSIBLE)) {
+        failed_ = true;
+        return E_ABORT;
+      }
+      return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE PostDeleteItem(DWORD, IShellItem *, HRESULT result,
+                                             IShellItem *recycled) override {
+      completed_ = true;
+      if (result != S_OK || !recycled)
+        failed_ = true;
+      return S_OK;
+    }
+
+    bool succeeded() const { return completed_ && !failed_; }
+
+    HRESULT STDMETHODCALLTYPE StartOperations() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE FinishOperations(HRESULT) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PreRenameItem(DWORD, IShellItem *, LPCWSTR) override {
+      return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE PostRenameItem(DWORD, IShellItem *, LPCWSTR, HRESULT,
+                                             IShellItem *) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PreMoveItem(DWORD, IShellItem *, IShellItem *,
+                                          LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PostMoveItem(DWORD, IShellItem *, IShellItem *, LPCWSTR,
+                                           HRESULT, IShellItem *) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PreCopyItem(DWORD, IShellItem *, IShellItem *,
+                                          LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PostCopyItem(DWORD, IShellItem *, IShellItem *, LPCWSTR,
+                                           HRESULT, IShellItem *) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PreNewItem(DWORD, IShellItem *, LPCWSTR) override {
+      return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE PostNewItem(DWORD, IShellItem *, LPCWSTR, LPCWSTR,
+                                          DWORD, HRESULT, IShellItem *) override {
+      return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE UpdateProgress(UINT, UINT) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE ResetTimer() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PauseTimer() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE ResumeTimer() override { return S_OK; }
+
+  private:
+    LONG refs_ = 1;
+    bool completed_ = false;
+    bool failed_ = false;
+  };
+
+  struct ReleaseCom {
+    void operator()(IUnknown *object) const { object->Release(); }
+  };
+
+}  // namespace
+
+bool move_to_recycle_bin(const std::filesystem::path &path) {
+  // FOFX_RECYCLEONDELETE requires Windows 8. Older shells can ignore it.
+  if (!IsWindows8OrGreater() || path.empty() ||
+      path.native().find(L'\0') != std::wstring::npos)
+    return false;
+  std::error_code ec;
+  auto absolute = std::filesystem::absolute(path, ec);
+  if (ec || !absolute.is_absolute())
+    return false;
+  absolute.make_preferred();
+  if (absolute == absolute.root_path() || path.filename() == L"." ||
+      path.filename() == L"..")
+    return false;
+
+  if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)))
+    return false;
+  struct Apartment {
+    ~Apartment() { CoUninitialize(); }
+  } apartment;
+
+  IShellItem *item = nullptr;
+  if (SHCreateItemFromParsingName(absolute.c_str(), nullptr, IID_PPV_ARGS(&item)) != S_OK)
+    return false;
+  std::unique_ptr<IShellItem, ReleaseCom> target(item);
+  // Shell parsing can normalize an ambiguous name to a different target.
+  PWSTR parsed = nullptr;
+  if (target->GetDisplayName(SIGDN_FILESYSPATH, &parsed) != S_OK || !parsed)
+    return false;
+  const bool same_target = absolute.native() == parsed;
+  CoTaskMemFree(parsed);
+  if (!same_target)
+    return false;
+
+  IFileOperation *operation = nullptr;
+  if (CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_INPROC_SERVER,
+                       IID_PPV_ARGS(&operation)) != S_OK)
+    return false;
+  std::unique_ptr<IFileOperation, ReleaseCom> op(operation);
+  std::unique_ptr<RecycleSink, ReleaseCom> sink(new RecycleSink);
+  // Some MinGW headers omit the Windows 8 flag.
+#ifdef FOFX_RECYCLEONDELETE
+  constexpr DWORD recycle = FOFX_RECYCLEONDELETE;
+#else
+  constexpr DWORD recycle = 0x00080000;
+#endif
+  BOOL aborted = TRUE;
+  return op->SetOperationFlags(recycle | FOF_SILENT | FOF_NOERRORUI |
+                               FOF_NO_CONNECTED_ELEMENTS | FOF_WANTNUKEWARNING) == S_OK &&
+         op->DeleteItem(target.get(), sink.get()) == S_OK &&
+         op->PerformOperations() == S_OK &&
+         op->GetAnyOperationsAborted(&aborted) == S_OK && !aborted &&
+         sink->succeeded();
+}
+
+bool supports_wine_tools() {
+  return false;
+}
+
+std::filesystem::path find_wine_helper(const std::string &) {
+  return {};
 }
 
 bool path_is_executable(const std::filesystem::path &path) {
@@ -859,10 +1126,50 @@ void unload_shared_library(void *handle) noexcept {
     FreeLibrary(static_cast<HMODULE>(handle));
 }
 
+namespace {
+  bool wait_for_pid(std::int64_t pid, DWORD timeout, int &status) {
+    status = -1;
+    if (pid <= 0)
+      return true;
+    HANDLE proc = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                              FALSE, static_cast<DWORD>(pid));
+    if (!proc)
+      return true;
+    const DWORD result = WaitForSingleObject(proc, timeout);
+    DWORD code;
+    if (result == WAIT_OBJECT_0 && GetExitCodeProcess(proc, &code))
+      status = static_cast<int>(code);
+    CloseHandle(proc);
+    return result != WAIT_TIMEOUT;
+  }
+}  // namespace
+
 bool poll_process_exit(std::int64_t pid, int &status) {
-  (void)pid;
-  (void)status;
-  return true;  // Windows launch path is not wired yet
+  return wait_for_pid(pid, 0, status);
+}
+
+int wait_process_exit(std::int64_t pid) {
+  int status;
+  wait_for_pid(pid, INFINITE, status);
+  return status;
+}
+
+int process_exit_code(int status, bool) {
+  return status;
+}
+
+bool process_alive(std::int64_t pid) {
+  int status;
+  return !poll_process_exit(pid, status);
+}
+
+std::error_code terminate_process_group(std::int64_t, bool) {
+  return std::make_error_code(std::errc::operation_not_supported);
+}
+
+std::vector<ProcessInfo>
+process_snapshot(const std::optional<std::vector<std::int64_t>> &) {
+  return {};
 }
 
 void terminate_process(std::int64_t pid) {
