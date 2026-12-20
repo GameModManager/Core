@@ -1241,8 +1241,14 @@ public:
       tool.invoke_fn        = py_tool_bridge;
       tool.invoke_user_data = user_data;
 
-      engine::PluginToolRegistry::instance().register_tool(
-          tool_id, kind_str, py_tool_bridge, user_data, plugin_->path);
+      if (!engine::PluginToolRegistry::instance().try_register_tool(
+              tool_id, kind_str, py_tool_bridge, user_data, plugin_->path, true)) {
+        g_py_tool_providers.pop_back();
+        return *this;
+      }
+    } else if (!engine::PluginToolRegistry::instance().try_register_tool(
+                   tool_id, kind_str, nullptr, nullptr, plugin_->path, false)) {
+      return *this;
     }
     loader_->tool_registry().register_tool(tool);
     return *this;

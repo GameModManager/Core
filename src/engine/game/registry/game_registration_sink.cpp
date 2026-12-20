@@ -465,16 +465,10 @@ ExternalTool RegistrationSink::tool_register(const char *tool_id, const char *ki
     tool.game_id = "";
   }
 
-  loader_->tool_registry().register_tool(tool);
-
-  if (callback_registry) {
-    // Also register into the v2 IPluginTool registry - the canonical store of
-    // plugin-provided tool callbacks (raw fn + user_data + owning plugin path,
-    // used for unload cleanup). The platform/tools ToolRegistry above drives
-    // the Tools menu; this one is the v2 source of truth.
-    PluginToolRegistry::instance().register_tool(
-        tool.tool_id, kind_str, reinterpret_cast<ToolInvokeFn>(invoke_fn), user_data,
-        plugin_->path);
+  if (PluginToolRegistry::instance().try_register_tool(
+          tool.tool_id, kind_str, reinterpret_cast<ToolInvokeFn>(invoke_fn), user_data,
+          plugin_->path, callback_registry)) {
+    loader_->tool_registry().register_tool(tool);
   }
 
   return tool;
