@@ -24,6 +24,7 @@
 #include <openssl/evp.h>
 
 #include "engine/network/network_manager.h"
+#include "engine/source/http_util.h"
 
 #include "engine/log/logger.h"
 
@@ -35,6 +36,29 @@
 #include <thread>
 
 namespace engine::network {
+
+bool valid_download_url(const std::string &url) {
+  if (url.size() <= 8 || url[8] == '/' || url.find('\0') != std::string::npos ||
+      url.find_first_of("\\\r\n\t") != std::string::npos)
+    return false;
+  // Direct links may carry spaces in the path. Validate the same encoding
+  // used by the download adapter, without relaxing host or scheme parsing.
+  const auto encoded = Source::Http::encode_url_path(url);
+  CURLU *parsed = curl_url();
+  if (!parsed)
+    return false;
+  char *scheme = nullptr;
+  char *host = nullptr;
+  const bool valid =
+      curl_url_set(parsed, CURLUPART_URL, encoded.c_str(), CURLU_DISALLOW_USER) == CURLUE_OK &&
+      curl_url_get(parsed, CURLUPART_SCHEME, &scheme, 0) == CURLUE_OK &&
+      curl_strequal(scheme, "https") && url.compare(5, 3, "://") == 0 &&
+      curl_url_get(parsed, CURLUPART_HOST, &host, 0) == CURLUE_OK && *host;
+  curl_free(host);
+  curl_free(scheme);
+  curl_url_cleanup(parsed);
+  return valid;
+}
 
 // -----------------------------------------------------------------------------
 // redaction
@@ -583,8 +607,7 @@ namespace {
 
     bool accepts(long status) {
       if (!offset)
-        return headers.http ? status == 200 && headers.complete && headers.range.empty()
-                            : status < 400;
+        return status == 200 && headers.http && headers.complete && headers.range.empty();
       if (status != 206 || !headers.strong() || headers.etag != if_range)
         return false;
       remaining = headers.suffix_length(offset);
@@ -617,6 +640,34 @@ namespace {
       return 0;
     st->bytes_written += static_cast<std::int64_t>(bytes);
     return bytes;
+  }
+
+  // Keep the transfer's raw headers for its caller. Diagnostic history must
+  // never retain cookies, signed redirect URLs or private extension headers.
+  std::string response_header_preview(std::string_view raw) {
+    constexpr std::size_t limit = 2048;
+    std::string out;
+    while (!raw.empty() && out.size() < limit) {
+      const auto end = raw.find('\n');
+      auto line = raw.substr(0, end);
+      raw.remove_prefix(end == std::string_view::npos ? raw.size() : end + 1);
+      if (!line.empty() && line.back() == '\r')
+        line.remove_suffix(1);
+      const auto colon = line.find(':');
+      if (colon == std::string_view::npos || colon == 0 || colon > 64)
+        continue;
+      auto name = std::string(line.substr(0, colon));
+      for (auto &ch : name)
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      if (name != "content-length" && name != "content-type" &&
+          name != "content-range" && name != "accept-ranges" &&
+          name != "retry-after" && name != "date" && name != "last-modified")
+        continue;
+      out.append(line.substr(0, limit - out.size()));
+      if (out.size() < limit)
+        out.push_back('\n');
+    }
+    return out;
   }
 
   std::string join_headers(const std::vector<std::string> &headers) {
@@ -871,6 +922,22 @@ CURL *Manager::prepare_download(DownloadRequest &req, DownloadResult &out_res,
   CURL *curl = curl_easy_init();
   if (!curl) {
     out_err = "curl_easy_init failed";
+    return nullptr;
+  }
+
+  // Restrict both the first request and every Location before opening the file.
+#if LIBCURL_VERSION_NUM >= 0x075500
+  const bool https_only =
+      curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "https") == CURLE_OK &&
+      curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "https") == CURLE_OK;
+#else
+  const bool https_only =
+      curl_easy_setopt(curl, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS) == CURLE_OK &&
+      curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTPS) == CURLE_OK;
+#endif
+  if (!https_only || !valid_download_url(req.url)) {
+    curl_easy_cleanup(curl);
+    out_err = "download requires HTTPS";
     return nullptr;
   }
 
@@ -1197,20 +1264,7 @@ Response Manager::request(const Request &req) {
   entry.request_body_redacted    = redaction::redact_body(req.body);
   // response headers: take only what we actually captured; trim to a
   // reasonable preview size.
-  entry.response_headers_redacted = [&]() {
-    std::string s;
-    for (std::size_t i = 0; i < resp.response_headers.size() && s.size() < 2048; ++i) {
-      const char c = resp.response_headers[i];
-      const char next =
-          (i + 1 < resp.response_headers.size()) ? resp.response_headers[i + 1] : '\0';
-      if (c == '\r' && next == '\n')
-        continue;
-      if (c == '\n')
-        continue;
-      s.push_back(c);
-    }
-    return s;
-  }();
+  entry.response_headers_redacted = response_header_preview(resp.response_headers);
   entry.response_body_preview = redaction::redact_body(resp.body, 4096);
   // effective_url is CURLINFO_EFFECTIVE_URL - the final URL after redirects.
   // A redirect Location can carry a token (Nexus signed URLs do), so it gets
@@ -1464,20 +1518,7 @@ DownloadResult Manager::download_attempt(DownloadRequest req, int retries) {
       v.push_back(redaction::redact_header_line(h));
     return v;
   }());
-  entry.response_headers_redacted = [&]() {
-    std::string s;
-    for (std::size_t i = 0; i < res.response_headers.size() && s.size() < 2048; ++i) {
-      const char c = res.response_headers[i];
-      const char next =
-          (i + 1 < res.response_headers.size()) ? res.response_headers[i + 1] : '\0';
-      if (c == '\r' && next == '\n')
-        continue;
-      if (c == '\n')
-        continue;
-      s.push_back(c);
-    }
-    return s;
-  }();
+  entry.response_headers_redacted = response_header_preview(res.response_headers);
   // Same redirect rule as request(): the final URL after redirects is
   // redacted before it enters the log ring.
   entry.effective_url    = redaction::redact_url(res.effective_url);

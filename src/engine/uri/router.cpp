@@ -1,4 +1,5 @@
 #include "engine/uri/router.h"
+#include "engine/network/network_manager.h"
 
 #include "engine/source/download/manager.h"
 
@@ -204,23 +205,6 @@ std::string Router::normalize_modl_game_id(const std::string &host) {
   return lower;  // passthrough (lowercased) - caller decides if it matches a plugin
 }
 
-// ponytail: only_ascii - case-insensitive ASCII compare via the two-arg form
-// of std::equal. Rejects HTTPS://, Https://, etc. without a temporary copy.
-static bool istarts_with_ascii(const std::string &s, const char *prefix) {
-  const std::size_t n = std::strlen(prefix);
-  if (s.size() < n)
-    return false;
-  for (std::size_t i = 0; i < n; ++i) {
-    if (static_cast<unsigned char>(s[i]) != static_cast<unsigned char>(prefix[i])) {
-      // Allow case-insensitive only for the scheme letters [A-Za-z]
-      const unsigned char a = static_cast<unsigned char>(s[i]);
-      const unsigned char b = static_cast<unsigned char>(prefix[i]);
-      if (std::tolower(a) != std::tolower(b))
-        return false;
-    }
-  }
-  return true;
-}
 
 ModlLink Router::parse_modl(const std::string &url) {
   ModlLink link;
@@ -291,7 +275,7 @@ ModlLink Router::parse_modl(const std::string &url) {
     decoded.resize(h);
   // Case-insensitive on the scheme (RFC 3986 says schemes are ASCII
   // case-insensitive; HTTPS:// is valid even if every site emits lower).
-  if (!istarts_with_ascii(decoded, "https://"))
+  if (!network::valid_download_url(decoded))
     return link;
   link.direct_url = std::move(decoded);
   return link;

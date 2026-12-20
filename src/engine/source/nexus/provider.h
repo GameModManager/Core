@@ -25,6 +25,8 @@ public:
   std::string source_type() const override { return "nexus"; }
   bool fetch(const ::engine::Mod &mod, ::engine::PipelineContext &ctx,
              const std::filesystem::path &dest_path) override;
+  // Resolve once before naming or resuming an archive. Zero means unavailable.
+  int64_t resolve_file_id(const ::engine::Mod &mod) const;
   // Returns the real Nexus file metadata (files/{file}.json): the archive
   // name (file_name) for correct naming/extension and the display name.
   SourceDownloadInfo resolve_download_info(const ::engine::Mod &mod) const override;

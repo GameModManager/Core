@@ -98,11 +98,12 @@ Provider::FileList Provider::parse_file_list(const std::string &body) {
       return list;
 
     for (const auto &f : *files_at) {
-      if (!f.is_object())
-        continue;
+      if (!f.is_object() || !f.contains("file_id") ||
+          !f.at("file_id").is_number_integer())
+        return {};
       const long long id = f.value("file_id", 0LL);
       if (id <= 0)
-        continue;
+        return {};
       // Archived and removed files are not downloadable, so they are not
       // offered as a target: the same filter the update sweep applies, decided
       // on `category_id` as MO2 does (nexusinterface.h:181-193).
@@ -187,6 +188,49 @@ Provider::FileList Provider::fetch_file_list(const std::string &nexus_domain,
 // Provider::fetch
 // ---------------------------------------------------------------------------
 
+int64_t Provider::resolve_file_id(const Mod &mod) const {
+  const auto &nxm = mod.download_nxm;
+  if (!valid_file_source(mod))
+    return 0;
+
+  // ---- Step 0: decide WHICH file this policy asks for ----
+  //
+  // exact  - the pinned fileId or a failure; no fallback to offer.
+  // prefer - the pinned fileId while Nexus still serves it, the mod's newest
+  //          file once it was archived or deleted upstream.
+  // latest - whatever Nexus currently reports as newest.
+  // The file list is only fetched when the answer can differ from the pin, so
+  // an exact pin costs no extra request.
+  const std::string policy = nxm.update_policy.empty() ? "exact" : nxm.update_policy;
+  int64_t file_id          = nxm.file_id;
+  const bool allows_fallback = allows_file_selection(policy);
+  if (policy != "exact" && !allows_fallback)
+    return 0;
+  if (file_id <= 0 && policy != "latest") {
+    // Both exact and prefer need an original file to compare against.
+    Logger::instance().error("[NexusProvider] Invalid file_id: " +
+                             std::to_string(nxm.file_id));
+    return 0;
+  }
+  if (allows_fallback) {
+    const FileList list    = fetch_file_list(nxm.nexus_domain, mod.download_source_id);
+    const long long picked = select_file_id(policy, nxm.file_id, list);
+    if (!list.ok || picked <= 0) {
+      Logger::instance().error("[NexusProvider] No downloadable file for mod " +
+                               mod.download_source_id + " under policy '" + policy +
+                               "'" + (list.ok ? "" : " (file list unavailable)"));
+      return 0;
+    }
+    if (policy == "prefer" && picked != file_id)
+      Logger::instance().warn("[NexusProvider] updatePolicy=" + policy +
+                              ": pinned file " + std::to_string(nxm.file_id) +
+                              " is unavailable, using file " + std::to_string(picked));
+    file_id = picked;
+  }
+
+  return file_id;
+}
+
 bool Provider::fetch(const Mod &mod, PipelineContext &ctx,
                      const std::filesystem::path &dest_path) {
   Logger::instance().debug(
@@ -210,42 +254,9 @@ bool Provider::fetch(const Mod &mod, PipelineContext &ctx,
     return download_from_url(mod.download_url, ctx, dest_path);
   }
 
-  if (!valid_file_source(mod))
+  const auto file_id = resolve_file_id(mod);
+  if (file_id <= 0)
     return false;
-
-  // ---- Step 0: decide WHICH file this policy asks for ----
-  //
-  // exact  - the pinned fileId or a failure; no fallback to offer.
-  // prefer - the pinned fileId while Nexus still serves it, the mod's newest
-  //          file once it was archived or deleted upstream.
-  // latest - whatever Nexus currently reports as newest.
-  // The file list is only fetched when the answer can differ from the pin, so
-  // an exact pin costs no extra request.
-  const std::string policy = nxm.update_policy.empty() ? "exact" : nxm.update_policy;
-  int64_t file_id          = nxm.file_id;
-  const bool allows_fallback = allows_file_selection(policy);
-  if (file_id <= 0 && !allows_fallback) {
-    // An exact pin with no pin at all is a pack that cannot be honoured; say so
-    // instead of quietly installing whatever happens to be newest.
-    Logger::instance().error("[NexusProvider] Invalid file_id: " +
-                             std::to_string(nxm.file_id));
-    return false;
-  }
-  if (allows_fallback) {
-    const FileList list    = fetch_file_list(nxm.nexus_domain, mod.download_source_id);
-    const long long picked = select_file_id(policy, nxm.file_id, list);
-    if (picked <= 0) {
-      Logger::instance().error("[NexusProvider] No downloadable file for mod " +
-                               mod.download_source_id + " under policy '" + policy +
-                               "'" + (list.ok ? "" : " (file list unavailable)"));
-      return false;
-    }
-    if (picked != file_id)
-      Logger::instance().warn("[NexusProvider] updatePolicy=" + policy +
-                              ": pinned file " + std::to_string(nxm.file_id) +
-                              " is unavailable, using file " + std::to_string(picked));
-    file_id = picked;
-  }
 
   bool use_api_key  = nxm.key.empty() && Auth::instance().has_api_key();
   bool use_nxm_auth = !nxm.key.empty();
@@ -291,7 +302,7 @@ bool Provider::fetch(const Mod &mod, PipelineContext &ctx,
         std::string uri = e.value("URI", "");
         if (uri.empty())
           uri = e.value("download_url", "");
-        if (uri.empty())
+        if (!network::valid_download_url(uri))
           continue;
 
         std::string long_name = e.value("name", "");
