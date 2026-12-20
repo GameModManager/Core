@@ -184,7 +184,7 @@ private:
   [[nodiscard]] bool apply_deferred_queue();
   std::string launch_profile_;
 
-  void finish_launch(const std::filesystem::path &exec_path,
+  void finish_launch(const engine::LaunchParams &lparams,
                      const engine::LaunchResult &lresult);
 
   // Migration + materialization for toolbar shortcuts (Issue #34): after the
@@ -203,6 +203,8 @@ private:
   quint64 launch_plugin_generation_ = 0;
   QElapsedTimer empty_group_timer_;
   bool tracking_error_ = false;
+  std::filesystem::path session_stderr_;
+  std::shared_ptr<void> game_process_;
   // Transient legacy-icon handoff between load_order() (toolbar restore runs
   // before load_executables/populate_executables) and materialization. Keyed
   // by the game-relative path; cleared after populate_executables.

@@ -532,6 +532,26 @@ spawn_detached_process(const std::filesystem::path &executable,
                        const std::filesystem::path &work_dir, bool shell_fallback,
                        const std::filesystem::path &stderr_log_path = {});
 
+// Scope handle retention to a synchronous game launch on the calling thread.
+// Ordinary detached launches still release their handles immediately.
+class GameProcessCapture {
+public:
+#ifdef _WIN32
+  GameProcessCapture();
+  ~GameProcessCapture();
+  GameProcessCapture(const GameProcessCapture &) = delete;
+  GameProcessCapture &operator=(const GameProcessCapture &) = delete;
+  std::shared_ptr<void> take(std::int64_t pid);
+
+private:
+  std::shared_ptr<void> process_;
+  std::shared_ptr<void> *previous_;
+#else
+  // POSIX waitpid retains the result until the parent collects it.
+  std::shared_ptr<void> take(std::int64_t) const { return {}; }
+#endif
+};
+
 // Non-blocking reap check for a detached child: true once it has exited and
 // been reaped, with its wait status in `status`. On POSIX an invalid PID or
 // ECHILD ends polling with status -1. Terminate asks a child to stop.
