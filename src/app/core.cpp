@@ -265,14 +265,17 @@ Application::Application(int &argc, char **argv)
   if (!command_line_.parse())
     return;  // --help was printed
 
-  // Initialize logger. A failed open means every later line goes nowhere, so
-  // say so once, loudly, and say where the file was meant to be - MO2 raises a
-  // critical dialog from loglist.cpp's createAndMakeWritable in the same case.
+  // Report a failed log open without blocking unattended commands on a dialog.
+  const auto &args = command_line_.args();
   if (!engine::Logger::instance().set_log_file(log_path())) {
-    ui::critical_on_top(
+    const QString warning =
         QObject::tr("Failed to open the log file %1. The user account probably "
                     "lacks permission. Logging is off until restart.")
-            .arg(QString::fromStdString(log_path())));
+            .arg(QString::fromStdString(log_path()));
+    if (args.list_games || (args.cli && !args.launcher))
+      fprintf(stderr, "GameModManager: %s\n", qPrintable(warning));
+    else
+      ui::critical_on_top(warning);
   }
   engine::Logger::instance().info("GameModManager v" + std::string(VERSION) +
                                   " started");
@@ -296,7 +299,7 @@ Application::Application(int &argc, char **argv)
   // Resolve the coming session's instance now so theme/icons/disabled
   // plugins below use its effective (per-instance with global fallback)
   // settings (Workspace-jagw).
-  startup_instance_root_  = resolve_startup_instance_root(command_line_.args());
+  startup_instance_root_  = resolve_startup_instance_root(args);
   const QString log_level = settings.log_level();
   if (log_level == "debug")
     engine::Logger::instance().set_level(engine::LogLevel::Debug);
@@ -340,7 +343,6 @@ Application::Application(int &argc, char **argv)
   // modl ...) silently dropping the second URL is the kind of footgun the
   // user notices three days later. Set the early-exit flag here and let
   // run() handle the actual return code (constructors can't return values).
-  const auto &args       = command_line_.args();
   const int handle_count = (args.handle_nxm ? 1 : 0) + (args.handle_gmm ? 1 : 0) +
                            (args.handle_modl ? 1 : 0);
   if (handle_count > 1) {
