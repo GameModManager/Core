@@ -87,7 +87,8 @@ struct InstanceSnapshot {
   // Deployed file manifest (<instance>/.gmm_deploy_ledger TSV rows).
   std::vector<DeployedFile> deployed_files;
 
-  // Capture all tracked state from an instance on disk.
+  // Capture all tracked state from an instance on disk. Throws on read,
+  // enumeration or locked priority errors so callers cannot export partial state.
   [[nodiscard]] static InstanceSnapshot capture(const Instance &instance);
 
   // Apply snapshot state to an instance on disk.

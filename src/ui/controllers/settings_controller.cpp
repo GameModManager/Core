@@ -1742,8 +1742,16 @@ void SettingsController::export_modpack() {
                              tr("Load an instance before exporting."));
     return;
   }
-  auto inst     = engine::Instance::from_root(w_->current_instance_root_);
-  auto snapshot = engine::InstanceSnapshot::capture(inst);
+  auto inst = engine::Instance::from_root(w_->current_instance_root_);
+  engine::InstanceSnapshot snapshot;
+  try {
+    snapshot = engine::InstanceSnapshot::capture(inst);
+  } catch (const std::exception &e) {
+    QMessageBox::warning(w_, tr("Export Failed"),
+                         tr("Could not capture the instance.\n%1")
+                             .arg(QString::fromUtf8(e.what())));
+    return;
+  }
   auto mods_dir = w_->mods_dir_path();
   // The packer validates its own output against the shipped schemas, and
   // derives an exact version pin from the archive that was actually downloaded.

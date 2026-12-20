@@ -5,8 +5,10 @@
 #include "engine/profile/safe_write_file.h"
 
 #include <algorithm>
+#include <charconv>
 #include <fstream>
 #include <sstream>
+#include <stdexcept>
 #include <toml++/toml.hpp>
 #include <unordered_set>
 
@@ -22,11 +24,26 @@ namespace {
   // File I/O helpers
   // ---------------------------------------------------------------------------
 
-  std::string read_file_text(const std::filesystem::path &p) {
-    std::ifstream in(p, std::ios::binary);
-    if (!in)
+  enum class Input { Required, Optional };
+
+  std::string read_file_text(const std::filesystem::path &p,
+                             Input input = Input::Required) {
+    // Only an absent optional file is empty. A dangling link, directory or
+    // failed read must not turn into a successful export of empty state.
+    if (input == Input::Optional &&
+        !std::filesystem::exists(std::filesystem::symlink_status(p)))
       return {};
-    return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    if (!std::filesystem::is_regular_file(p))
+      throw std::runtime_error("Expected a regular file: " + p.string());
+    std::ifstream in(p, std::ios::binary);
+    std::string content;
+    char buffer[8192];
+    while (in.read(buffer, sizeof buffer))
+      content.append(buffer, sizeof buffer);
+    if (in.bad() || !in.eof())
+      throw std::runtime_error("Cannot read " + p.string());
+    content.append(buffer, in.gcount());
+    return content;
   }
 
   bool write_file_atomic(const std::filesystem::path &p, const std::string &content) {
@@ -80,8 +97,10 @@ namespace {
       }
       if (mod_id.empty())
         continue;
+      // The profile reader trims names. Refuse a lossy export when
+      // distinct lines (for example "+A" and "+ A") would become one.
       if (!seen.insert(mod_id).second)
-        continue;
+        throw std::runtime_error("Ambiguous modlist entry: " + mod_id);
       entries.push_back({mod_id, enabled, foreign, 0});
     }
     // File order: first line = highest priority.
@@ -110,9 +129,10 @@ namespace {
   // Line-based file helpers (plugins.txt, loadorder.txt, archives.txt)
   // ---------------------------------------------------------------------------
 
-  std::vector<std::string> read_lines(const std::filesystem::path &path) {
+  std::vector<std::string> read_lines(const std::filesystem::path &path,
+                                      Input input = Input::Optional) {
     std::vector<std::string> lines;
-    const auto content = read_file_text(path);
+    const auto content = read_file_text(path, input);
     if (content.empty())
       return lines;
     std::istringstream stream(content);
@@ -146,20 +166,16 @@ namespace {
     std::vector<profile::LockedPlugin> result;
     for (const auto &line : read_lines(path)) {
       const auto sep = line.find('|');
-      if (sep == std::string::npos)
+      if (sep == std::string::npos && line.front() == '#')
         continue;
       const auto name = trim(line.substr(0, sep));
-      if (name.empty())
-        continue;
-      int priority  = 0;
-      auto prio_str = trim(line.substr(sep + 1));
-      if (prio_str.empty())
-        continue;
-      try {
-        priority = std::stoi(prio_str);
-      } catch (...) {
-        continue;
-      }
+      const auto value =
+          sep == std::string::npos ? std::string{} : trim(line.substr(sep + 1));
+      int priority = 0;
+      const auto end = value.data() + value.size();
+      const auto [ptr, ec] = std::from_chars(value.data(), end, priority);
+      if (name.empty() || ec != std::errc{} || ptr != end || priority < 0)
+        throw std::runtime_error("Invalid locked priority in " + path.string());
       result.push_back({name, priority});
     }
     return result;
@@ -299,11 +315,12 @@ namespace {
 
 InstanceSnapshot InstanceSnapshot::capture(const Instance &instance) {
   InstanceSnapshot snap;
-  // Refresh config from disk: from_root() does not read instance.toml, so
-  // the in-memory info may be empty/stale. A missing/unparseable file keeps
-  // the in-memory values.
-  Instance inst = instance;
-  inst.read_toml();
+  // Start fresh so removed path overrides cannot linger in a stale copy.
+  auto inst = Instance::from_root(instance.info().root);
+  // The parsed TOML cache can outlive read access to the file.
+  read_file_text(inst.toml_path());
+  if (!inst.read_toml())
+    throw std::runtime_error("Cannot load " + inst.toml_path().string());
   const auto &info = inst.info();
 
   // Instance config.
@@ -318,15 +335,24 @@ InstanceSnapshot InstanceSnapshot::capture(const Instance &instance) {
 
   // Mod tracking entries.
   ModStateTracker tracker(info.root);
-  tracker.load();
+  // Both tracker and ledger loaders treat open failures as missing files.
+  const auto state_path = info.root / "mod_state.json";
+  read_file_text(state_path, Input::Optional);
+  if (!tracker.load())
+    throw std::runtime_error("Cannot load " + state_path.string());
   snap.mod_entries        = tracker.all_entries();
   snap.next_install_order = tracker.next_install_order();
 
   // Profiles.
-  auto profiles_dir = instance.path_for(InstanceKind::Profiles);
-  if (std::filesystem::exists(profiles_dir)) {
+  const auto profiles_dir = inst.path_for(InstanceKind::Profiles);
+  if (!info.profiles_dir.empty() ||
+      std::filesystem::exists(std::filesystem::symlink_status(profiles_dir))) {
     for (const auto &entry : std::filesystem::directory_iterator(profiles_dir)) {
-      if (!entry.is_directory())
+      const auto status = entry.status();
+      if (!std::filesystem::exists(status) ||
+          status.type() == std::filesystem::file_type::unknown)
+        throw std::runtime_error("Cannot inspect " + entry.path().string());
+      if (!std::filesystem::is_directory(status))
         continue;
       ProfileSnapshot ps;
       ps.name = entry.path().filename().string();
@@ -344,7 +370,7 @@ InstanceSnapshot InstanceSnapshot::capture(const Instance &instance) {
       ps.locked_order = read_locked_order(entry.path() / "lockedorder.txt");
 
       // archives.txt
-      ps.archives = read_lines(entry.path() / "archives.txt");
+      ps.archives = read_lines(entry.path() / "archives.txt", Input::Required);
 
       // settings.ini
       auto settings = parse_settings_ini(read_file_text(entry.path() / "settings.ini"));
@@ -353,20 +379,22 @@ InstanceSnapshot InstanceSnapshot::capture(const Instance &instance) {
       ps.auto_archive_invalidation = settings.auto_archive_invalidation;
 
       // initweaks.ini
-      ps.tweaked_ini = read_file_text(entry.path() / "initweaks.ini");
+      ps.tweaked_ini = read_file_text(entry.path() / "initweaks.ini", Input::Optional);
 
       snap.profiles.push_back(std::move(ps));
     }
   }
 
   // Executables from instance.toml.
-  auto tbl = parse_instance_toml(instance.toml_path());
-  if (tbl)
-    snap.executables = parse_executables_from_toml(*tbl);
+  auto tbl = parse_instance_toml(inst.toml_path());
+  if (!tbl)
+    throw std::runtime_error("Cannot load " + inst.toml_path().string());
+  snap.executables = parse_executables_from_toml(*tbl);
 
   // Deployed file manifest (<instance>/.gmm_deploy_ledger TSV).
-  for (const auto &[target, source] :
-       load_deploy_ledger(info.root / kDeployLedgerFileName)) {
+  const auto ledger_path = info.root / kDeployLedgerFileName;
+  read_file_text(ledger_path, Input::Optional);
+  for (const auto &[target, source] : load_deploy_ledger(ledger_path)) {
     snap.deployed_files.push_back({target.string(), source.string()});
   }
 
