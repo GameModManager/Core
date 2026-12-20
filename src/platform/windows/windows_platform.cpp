@@ -21,8 +21,13 @@
 #include <shellapi.h>
 #include <sys/stat.h>
 #include <windows.h>
+#include <sddl.h>
 
 namespace engine {
+
+std::filesystem::path application_data_dir() {
+  return safe_home_dir() / ".local/share/GameModManager";
+}
 
 // --- Helper: expand environment variables ---
 
@@ -613,6 +618,51 @@ bool atomic_replace(const std::filesystem::path &from,
                     const std::filesystem::path &to) {
   return MoveFileExW(from.c_str(), to.c_str(),
                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+}
+
+namespace {
+  std::shared_ptr<void> open_directory(const std::filesystem::path &path,
+                                       BY_HANDLE_FILE_INFORMATION &info) {
+    HANDLE handle = ::CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                  nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS |
+                                                              FILE_FLAG_OPEN_REPARSE_POINT,
+                                  nullptr);
+    if (handle == INVALID_HANDLE_VALUE)
+      return {};
+    std::shared_ptr<void> held(handle, ::CloseHandle);
+    if (!::GetFileInformationByHandle(handle, &info) ||
+        !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+      return {};
+    return held;
+  }
+}  // namespace
+
+DirectoryMatch pin_directory(const std::filesystem::path &path) {
+  BY_HANDLE_FILE_INFORMATION expected{};
+  auto held = open_directory(path, expected);
+  if (!held)
+    return {};
+  return [held, expected](const std::filesystem::path &candidate) {
+    BY_HANDLE_FILE_INFORMATION actual{};
+    return held && open_directory(candidate, actual) &&
+           actual.dwVolumeSerialNumber == expected.dwVolumeSerialNumber &&
+           actual.nFileIndexHigh == expected.nFileIndexHigh &&
+           actual.nFileIndexLow == expected.nFileIndexLow;
+  };
+}
+
+bool create_private_directory(const std::filesystem::path &path) {
+  // Protected DACL with an inheritable full-access ACE for the owner.
+  PSECURITY_DESCRIPTOR descriptor = nullptr;
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+          L"D:P(A;OICI;FA;;;OW)", SDDL_REVISION_1, &descriptor, nullptr))
+    return false;
+  SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), descriptor, FALSE};
+  const bool created = CreateDirectoryW(path.c_str(), &attributes) != FALSE;
+  LocalFree(descriptor);
+  return created;
 }
 
 std::error_code rename_no_replace(const std::filesystem::path &from,

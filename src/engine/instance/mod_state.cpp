@@ -1,61 +1,120 @@
 #include "engine/instance/mod_state.h"
 
-#include <algorithm>
+#include "engine/profile/safe_write_file.h"
+
 #include <chrono>
 #include <fstream>
+#include <utility>
 
 #include <nlohmann/json.hpp>
 
 namespace engine {
+namespace {
+
+  bool valid_placement(const ModTrackingEntry &entry) {
+    return entry.list_position >= -1 && entry.depth >= 0;
+  }
+
+  // JSON numeric conversions otherwise silently truncate or wrap.
+  template <typename T>
+  bool read_integer(const nlohmann::json &entry, const char *key, T &out) {
+    auto it = entry.find(key);
+    if (it == entry.end())
+      return true;
+    if (!it->is_number_integer())
+      return false;
+    if (it->is_number_unsigned()) {
+      if (!std::in_range<T>(it->get<uint64_t>()))
+        return false;
+    } else if (!std::in_range<T>(it->get<int64_t>())) {
+      return false;
+    }
+    out = it->get<T>();
+    return true;
+  }
+
+}  // namespace
 
 ModStateTracker::ModStateTracker(std::filesystem::path instance_root)
     : instance_root_(std::move(instance_root)) {}
 
 bool ModStateTracker::load() {
-  auto path = instance_root_ / "mod_state.json";
-  std::ifstream in(path);
-  if (!in)
-    return true;  // missing file = empty state
-
-  nlohmann::json j;
-  try {
-    j = nlohmann::json::parse(in);
-  } catch (const nlohmann::json::parse_error &) {
-    return false;
+  load_state_ = LoadState::Failed;
+  const auto path = instance_root_ / "mod_state.json";
+  std::error_code ec;
+  const auto status = std::filesystem::symlink_status(path, ec);
+  if (status.type() == std::filesystem::file_type::not_found &&
+      (!ec || ec == std::errc::no_such_file_or_directory)) {
+    entries_.clear();
+    load_state_ = LoadState::Loaded;
+    return true;
   }
+  if (ec || !std::filesystem::is_regular_file(status))
+    return false;
 
-  entries_.clear();
-  if (auto it = j.find("entries"); it != j.end() && it->is_object()) {
-    for (auto &[key, val] : it->items()) {
+  std::ifstream in(path, std::ios::binary);
+  std::string content;
+  // Require a complete read. A raw NUL cannot occur in a JSON document.
+  if (!std::getline(in, content, '\0') || !in.eof())
+    return false;
+
+  decltype(entries_) decoded;
+  try {
+    const auto j = nlohmann::json::parse(content);
+    if (!j.is_object() || !j.contains("entries"))
+      return false;
+    if (auto v = j.find("version");
+        v != j.end() && (!v->is_number_integer() || *v != 1))
+      return false;
+
+    const auto &entries = j.at("entries");
+    // The existing writer serializes an empty map as null.
+    if (!entries.is_object() && !entries.is_null())
+      return false;
+    for (const auto &[key, val] : entries.items()) {
       if (!val.is_object())
-        continue;
+        return false;
       ModTrackingEntry e;
-      e.install_order    = val.value("install_order", 0u);
-      e.installed_at     = val.value("installed_at", int64_t(0));
-      e.list_position    = val.value("list_position", -1);
+      if (!read_integer(val, "install_order", e.install_order) ||
+          !read_integer(val, "installed_at", e.installed_at) ||
+          !read_integer(val, "list_position", e.list_position) ||
+          !read_integer(val, "depth", e.depth) || !valid_placement(e))
+        return false;
       e.parent_separator = val.value("parent_separator", std::string());
-      e.depth            = val.value("depth", 0);
       e.separator_color  = val.value("separator_color", std::string());
       e.collapsed        = val.value("collapsed", false);
       e.hidden           = val.value("hidden", false);
       e.disabled         = val.value("disabled", false);
       e.deploy_at_root   = val.value("deploy_at_root", false);
-      if (auto hf = val.find("hidden_files"); hf != val.end() && hf->is_array()) {
-        e.hidden_files = hf->get<std::vector<std::string>>();
+      if (auto hf = val.find("hidden_files"); hf != val.end()) {
+        if (!hf->is_array())
+          return false;
+        hf->get_to(e.hidden_files);
       }
-      entries_[key] = std::move(e);
+      decoded.emplace(key, std::move(e));
     }
+  } catch (const nlohmann::json::exception &) {
+    return false;
   }
 
+  entries_.swap(decoded);
+  load_state_ = LoadState::Loaded;
   return true;
 }
 
 bool ModStateTracker::save() const {
+  // Snapshot imports may call save without loading the destination first.
+  if (load_state_ == LoadState::Failed ||
+      (load_state_ == LoadState::Unchecked && !ModStateTracker(instance_root_).load()))
+    return false;
+
   nlohmann::json j;
   j["version"] = 1;
 
   nlohmann::json entries_obj;
   for (const auto &[key, e] : entries_) {
+    if (!valid_placement(e))
+      return false;
     nlohmann::json val;
     val["install_order"] = e.install_order;
     val["installed_at"]  = e.installed_at;
@@ -79,25 +138,11 @@ bool ModStateTracker::save() const {
   }
   j["entries"] = std::move(entries_obj);
 
-  // Atomic write: write to temp, then rename.
-  auto path = instance_root_ / "mod_state.json";
-  auto tmp  = path;
-  tmp += ".tmp";
-
-  std::ofstream out(tmp);
-  if (!out)
-    return false;
-  out << j.dump(2) << "\n";
-  if (!out.good()) {
-    std::error_code ec;
-    std::filesystem::remove(tmp, ec);
+  try {
+    return profile::safe_write_file(instance_root_ / "mod_state.json", j.dump(2) + "\n");
+  } catch (const nlohmann::json::exception &) {
     return false;
   }
-  out.close();
-
-  std::error_code ec;
-  std::filesystem::rename(tmp, path, ec);
-  return !ec;
 }
 
 ModTrackingEntry &ModStateTracker::entry(const std::string &folder_name) {

@@ -6,11 +6,9 @@
 // highest-priority parser for a game wins. The save scanner resolves the parser
 // through parse_save() instead of hardcoding per-game parsers.
 //
-// Lifetime contract: a parser is a std::function that wraps the plugin's ABI
-// callback (GmmSaveParserFn / GmmSaveParserFnV2) plus its user_data. The
-// function object owns the captured ABI fn + user_data, so it stays valid only
-// while the plugin is loaded. clear_plugin() drops every parser registered by a
-// plugin's path before dlclose so no dangling ABI pointer survives.
+// A copied callable may borrow plugin code and user_data. The loader and
+// interpreter drain in-flight calls after unregistering and before teardown.
+// Direct registrants must likewise keep borrowed data alive through invocation.
 
 #include <cstdint>
 #include <filesystem>
@@ -43,7 +41,7 @@ using SaveFastParserFn =
 // One registered save parser. Mirrors the ABI registration tuple
 // {game_id, fn, priority, user_data, plugin_path} exactly.
 struct SaveParserEntry {
-  std::string game_id;        // game this parser handles ("" = wildcard/all)
+  std::string game_id;        // exact game ID this parser handles
   SaveParserFn fn;            // wrapped ABI callback (captures user_data)
   int priority    = 0;        // higher wins on resolve
   void *user_data = nullptr;  // ABI user_data, captured by fn (kept for audit)
@@ -57,7 +55,7 @@ class SaveParserRegistry {
 public:
   static SaveParserRegistry &instance();
 
-  // Register a parser for `game_id`. Higher priority wins on resolve.
+  // Register a parser for `game_id`. First registration wins priority ties.
   // `plugin_path` identifies the owning plugin so unload can drop it. A null
   // fn is ignored.
   void register_parser(std::string game_id, int priority, SaveParserFn fn,

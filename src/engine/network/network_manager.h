@@ -79,6 +79,8 @@ typedef void CURLSH;
 
 namespace engine::network {
 
+[[nodiscard]] bool valid_download_url(const std::string &url);
+
 // NET_CALLER expands to a short "<symbol> @ <file>:<line>" string identifying
 // where the request originated. The Debug panel's Network tab shows this
 // verbatim, so callers always have a hop from "request failed" -> "the mod

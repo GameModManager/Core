@@ -10,7 +10,9 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMessageBox>
+#include <QProgressDialog>
 #include <QPushButton>
+#include <QThread>
 #include <QStyle>
 #include <QVBoxLayout>
 
@@ -27,6 +29,7 @@
 #include "ui/widgets/task_dialog.h"
 
 #include <algorithm>
+#include <memory>
 #include <utility>
 #include <unordered_set>
 #include <filesystem>
@@ -619,23 +622,54 @@ void InstanceSwitcherContentWidget::duplicate_selected() {
   if (new_name.isEmpty())
     return;
 
-  // warn about external overrides not cloned
-  auto ext = engine::instance_external_paths(name.toStdString());
-  if (!ext.empty()) {
-    QMessageBox::information(
-        this, tr("Duplicate instance"),
-        tr("External override folders are not cloned; the new instance will use "
-           "default paths under its own root."));
-  }
-
-  auto inst = engine::clone_instance(name.toStdString(), new_name.toStdString());
-  if (inst.info().game_id.empty() && inst.info().root.empty()) {
-    QMessageBox::warning(this, tr("Duplicate instance"),
-                         tr("Failed to duplicate instance %1.").arg(name));
+  QString details = tr("The copy keeps the pack ID and revision. It uses the same "
+                       "game installation and deployment target. Symbolic links "
+                       "may still point to shared files. The copy uses the default "
+                       "Plugins.txt location.");
+  if (!engine::instance_external_paths(name.toStdString()).empty())
+    details += tr("\n\nExternal override folders are not copied. The new instance "
+                  "uses default folders under its own root.");
+  if (QMessageBox::question(this, tr("Duplicate instance"),
+                            details + tr("\n\nCreate the copy?")) != QMessageBox::Yes)
     return;
-  }
-  refresh_list();
-  emit instances_changed();
+
+  auto *progress = new QProgressDialog(tr("Duplicating %1…").arg(name),
+                                       tr("Cancel"), 0, 0, this);
+  progress->setWindowTitle(tr("Duplicate instance"));
+  progress->setWindowModality(Qt::ApplicationModal);
+  progress->setMinimumDuration(0);
+  struct CloneResult {
+    std::string error;
+    bool created = false;
+  };
+  auto result = std::make_shared<CloneResult>();
+  auto *worker = QThread::create([source = name.toStdString(),
+                                  target = new_name.toStdString(), result] {
+    const auto cancelled = [] {
+      return QThread::currentThread()->isInterruptionRequested();
+    };
+    auto inst = engine::clone_instance(source, target, cancelled, &result->error);
+    result->created = !inst.info().root.empty();
+  });
+  connect(progress, &QProgressDialog::canceled, worker, &QThread::requestInterruption);
+  connect(this, &QObject::destroyed, worker, &QThread::requestInterruption);
+  connect(worker, &QThread::finished, this, [this, progress, result, name] {
+    progress->hide();
+    progress->deleteLater();
+    if (!result->error.empty()) {
+      QMessageBox::warning(this, tr("Duplicate instance"),
+                           tr("Failed to duplicate instance %1.\n%2")
+                               .arg(name, QString::fromStdString(result->error)));
+      return;
+    }
+    if (result->created) {
+      refresh_list();
+      emit instances_changed();
+    }
+  });
+  connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+  worker->start();
+  progress->show();
 }
 
 void InstanceSwitcherContentWidget::open_folder_selected() {

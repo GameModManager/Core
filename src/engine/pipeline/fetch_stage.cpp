@@ -2,12 +2,14 @@
 #include "engine/pipeline/pipeline.h"
 #include "engine/mod/model/mod.h"
 #include "engine/source/registry.h"
+#include "engine/source/nexus/provider.h"
 #include "engine/instance/instance.h"
 #include "engine/log/logger.h"
 #include "engine/source/update_policy.h"
 #include "engine/uri/modl/provider.h"
 #include "engine/util/fs_utils.h"
 
+#include <optional>
 #include <sstream>
 
 namespace engine {
@@ -25,46 +27,69 @@ Source::Interface *fetch_provider_for(const Mod &mod) {
   return nullptr;
 }
 
-Source::VerifyResult verify_downloaded_archive(const Mod &mod,
-                                               const std::filesystem::path &archive) {
-  // A "latest" policy is the pack saying "whatever the source has now", so
-  // there is deliberately nothing to check against.
-  if (mod.download_nxm.update_policy == "latest") {
-    Source::VerifyResult r;
-    r.verdict = Source::PinVerdict::NoPin;
-    r.message = "latest policy - the pack pinned no digest";
-    return r;
+static Source::VerifyResult verify_archive(
+    const Mod &mod, const std::filesystem::path &archive,
+    int64_t selected_id, bool size_declared) {
+  Source::SourcePin pin;
+  const auto &policy = mod.download_nxm.update_policy;
+  if (policy == "latest")
+    pin.policy = Source::UpdatePolicy::Latest;
+  else if (policy == "prefer")
+    pin.policy = Source::UpdatePolicy::Prefer;
+  else if (!policy.empty() && policy != "exact")
+    return {Source::PinVerdict::Mismatch, "invalid updatePolicy"};
+
+  // Only Nexus can confirm that a prefer pin was no longer available.
+  // Its old digest and size describe the unavailable file, not its replacement.
+  const bool fallback = policy == "prefer" && selected_id > 0 &&
+                        mod.download_nxm.file_id > 0 &&
+                        selected_id != mod.download_nxm.file_id;
+  std::error_code ec;
+  const auto size = std::filesystem::file_size(archive, ec);
+  if (ec)
+    return {Source::PinVerdict::Incomplete, "cannot read archive size"};
+  if (fallback)
+    return {Source::PinVerdict::NoPin,
+            "prefer fallback selected Nexus file " + std::to_string(selected_id)};
+  pin.sha256 = mod.expected_sha256;
+  pin.file_size = mod.expected_file_size;
+  pin.size_declared = size_declared;
+  if (mod.download_source_type == "nexus" && policy != "latest" &&
+      (mod.download_url.empty() || !policy.empty())) {
+    pin.file_id = mod.download_nxm.file_id;
+    if (!policy.empty() && pin.file_id <= 0)
+      return {Source::PinVerdict::Incomplete, "missing Nexus fileId"};
   }
 
-  Source::SourcePin pin;
-  pin.sha256    = mod.expected_sha256;
-  pin.file_size = mod.expected_file_size;
-  pin.version   = mod.version;
-
   Source::ResolvedIdentity got;
+  got.file_id = selected_id;
   if (!pin.sha256.empty()) {
     got.sha256 = Source::compute_file_sha256(archive.string());
     if (got.sha256.empty())
       return {Source::PinVerdict::Incomplete, "could not read the pinned archive"};
   }
-  std::error_code ec;
-  const auto size = std::filesystem::file_size(archive, ec);
-  if (!ec)
-    got.file_size = static_cast<int64_t>(size);
-
-  if (pin.file_size > 0) {
-    if (ec)
-      return {Source::PinVerdict::Incomplete, "could not read the archive size"};
-    if (got.file_size != pin.file_size)
-      return {Source::PinVerdict::Mismatch, "archive size differs from the pin"};
-  }
+  got.file_size = static_cast<int64_t>(size);
   return Source::verify_resolved(pin, got);
 }
 
+Source::VerifyResult verify_downloaded_archive(const Mod &mod,
+                                               const std::filesystem::path &archive) {
+  return verify_archive(mod, archive, 0, false);
+}
+
 bool FetchStage::execute(Mod &mod, PipelineContext &ctx) {
+  if (!ctx.downloads_dir_override.empty())
+    return execute_to(mod, ctx, ctx.downloads_dir_override);
+  return execute_to(mod, ctx, ctx.instance ? ctx.instance->path_for(InstanceKind::Downloads)
+                                           : ctx.mods_dir.parent_path() / "downloads");
+}
+
+bool FetchStage::execute_to(Mod &mod, PipelineContext &ctx,
+                            const std::filesystem::path &dest_dir, bool size_declared) {
   ctx.error_message.clear();
   ctx.metadata_only = false;
   ctx.download_auth_rejected = false;
+  ctx.download_paused = false;
   Logger::instance().debug("[FetchStage] execute: id=" + mod.id +
                            " source_type=" + mod.download_source_type +
                            " source_id=" + mod.download_source_id);
@@ -90,30 +115,46 @@ bool FetchStage::execute(Mod &mod, PipelineContext &ctx) {
   Logger::instance().debug("[FetchStage] Found provider: " + provider->display_name() +
                            " for source_type=" + mod.download_source_type);
 
-  // Determine download destination
-  std::filesystem::path dest_dir;
-  if (!ctx.downloads_dir_override.empty()) {
-    dest_dir = ctx.downloads_dir_override;
-  } else if (ctx.instance) {
-    dest_dir = ctx.instance->path_for(InstanceKind::Downloads);
-  } else {
-    dest_dir = ctx.mods_dir.parent_path() / "downloads";
-  }
   std::error_code ec;
   std::filesystem::create_directories(dest_dir, ec);
+
+  if (ec) {
+    ctx.error_message = "cannot create downloads directory: " + ec.message();
+    return false;
+  }
+
+  // Resolve before looking up metadata or resuming. Never append a replacement
+  // file to a partial named for the original Nexus pin.
+  int64_t selected_id = 0;
+  std::optional<Mod> resolved;
+  if (auto *nexus = dynamic_cast<Source::Nexus::Provider *>(provider);
+      nexus && mod.download_url.empty()) {
+    selected_id = nexus->resolve_file_id(mod);
+    if (selected_id <= 0) {
+      ctx.error_message = "cannot resolve the requested Nexus file";
+      return false;
+    }
+    if (mod.download_nxm.update_policy == "prefer" ||
+        mod.download_nxm.update_policy == "latest") {
+      resolved = mod;
+      resolved->download_nxm.file_id = selected_id;
+      resolved->download_nxm.update_policy = "exact";
+    }
+  }
+  const Mod &request = resolved ? *resolved : mod;
 
   // Build archive filename. Providers may resolve the real file name (e.g.
   // Nexus file_name, with the correct extension); otherwise fall back to the
   // generic "<source_id>[-<file_id>].zip".
   std::ostringstream fname;
-  auto info                   = provider->resolve_download_info(mod);
+  auto info                   = provider->resolve_download_info(request);
   const bool name_from_source = !info.archive_name.empty();
   if (name_from_source) {
     fname << info.archive_name;
   } else {
     fname << mod.download_source_id;
-    if (mod.download_nxm.file_id > 0)
-      fname << "-" << mod.download_nxm.file_id;
+    if (request.download_nxm.file_id > 0)
+      fname << "-" << request.download_nxm.file_id;
     fname << ".zip";
   }
   mod.archive_filename = fname.str();
@@ -167,9 +208,24 @@ bool FetchStage::execute(Mod &mod, PipelineContext &ctx) {
   // Size is only a candidate offset. The network manager checks the paused
   // file and its strong validator before allowing any bytes to be appended.
   ctx.download_resume_from = 0;
-  if (std::filesystem::exists(partial_path, ec)) {
+  const auto partial_status = std::filesystem::symlink_status(partial_path, ec);
+  if ((ec && ec != std::errc::no_such_file_or_directory) ||
+      (std::filesystem::exists(partial_status) &&
+       !std::filesystem::is_regular_file(partial_status))) {
+    ctx.error_message = "unsafe or inaccessible partial download";
+    return false;
+  }
+  if (std::filesystem::is_regular_file(partial_status)) {
+    if (std::filesystem::hard_link_count(partial_path, ec) != 1 || ec) {
+      ctx.error_message = "cannot safely resume a shared partial download";
+      return false;
+    }
     auto sz = std::filesystem::file_size(partial_path, ec);
-    if (!ec && sz > 0) {
+    if (ec) {
+      ctx.error_message = "cannot determine partial download size: " + ec.message();
+      return false;
+    }
+    if (sz > 0) {
       ctx.download_resume_from = static_cast<int64_t>(sz);
       Logger::instance().debug("[FetchStage] Found partial download of " +
                                mod.download_source_id + " at byte " +
@@ -182,7 +238,7 @@ bool FetchStage::execute(Mod &mod, PipelineContext &ctx) {
       mod.download_source_id + " to " + partial_path.string() +
       " resume_from=" + std::to_string(ctx.download_resume_from));
 
-  if (!provider->fetch(mod, ctx, partial_path)) {
+  if (!provider->fetch(request, ctx, partial_path)) {
     Logger::instance().error("[FetchStage] Provider fetch returned false for " +
                              mod.id);
     if (!ctx.error_message.empty())
@@ -196,6 +252,11 @@ bool FetchStage::execute(Mod &mod, PipelineContext &ctx) {
 
   // Some providers (e.g. SteamWorkshop) are metadata-only - no file produced
   if (ctx.metadata_only) {
+    if (mod.download_source_type == "nexus" || !mod.download_url.empty() ||
+        !mod.expected_sha256.empty() || mod.expected_file_size > 0 || size_declared) {
+      ctx.error_message = "provider produced no verifiable archive";
+      return false;
+    }
     mod.archive_filename.clear();
     mod.state = ModState::Downloaded;
     Logger::instance().debug("[FetchStage] Metadata updated, no archive file");
@@ -213,14 +274,13 @@ bool FetchStage::execute(Mod &mod, PipelineContext &ctx) {
   // afterwards the archive is extracted and its identity is gone. A mismatch
   // stops the install: the file left behind is not the file the pack named,
   // and installing it would put unverified content in the instance.
-  const Source::VerifyResult verified = verify_downloaded_archive(mod, partial_path);
-  if (verified.verdict == Source::PinVerdict::Incomplete &&
-      (!mod.expected_sha256.empty() || mod.expected_file_size > 0)) {
+  const auto verified = verify_archive(mod, partial_path, selected_id, size_declared);
+  if (verified.verdict == Source::PinVerdict::Incomplete) {
     ctx.error_message = verified.message;
     return false;
   }
   if (verified.verdict == Source::PinVerdict::Mismatch) {
-    Logger::instance().error("[FetchStage] Digest mismatch for " + mod.id + ": " +
+    Logger::instance().error("[FetchStage] Verification failed for " + mod.id + ": " +
                              verified.message);
     // The partial is the known-bad payload, and keeping it buys nothing: the
     // next run reads its size as the HTTP Range offset, so a complete-but-wrong
