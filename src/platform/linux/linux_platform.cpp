@@ -1529,6 +1529,25 @@ std::filesystem::path trash_root() {
   return LinuxPlatform().home_dir() / ".local" / "share" / "Trash";
 }
 
+// Copy into a private directory so a concurrent arrival at the final name
+// cannot turn a cross-device copy into a merge with an existing directory.
+static std::error_code copy_to_trash(const std::filesystem::path &path,
+                                     const std::filesystem::path &target) {
+  namespace fs = std::filesystem;
+  auto staging = (target.parent_path() / ".gmm-XXXXXX").string();
+  if (!::mkdtemp(staging.data()))
+    return {errno, std::generic_category()};
+
+  const auto copy = fs::path(staging) / "item";
+  std::error_code ec;
+  fs::copy(path, copy, fs::copy_options::recursive | fs::copy_options::copy_symlinks, ec);
+  if (!ec)
+    ec = rename_no_replace(copy, target);
+  std::error_code cleanup_ec;
+  fs::remove_all(staging, cleanup_ec);
+  return ec;
+}
+
 // freedesktop.org Trash spec (home.trashinfo is the per-volume fallback; the
 // home trash covers every path the user can delete from the UI, which is all
 // this is ever asked to handle).
@@ -1542,36 +1561,11 @@ bool move_to_recycle_bin(const std::filesystem::path &path) {
 
   std::error_code ec;
   std::filesystem::create_directories(files_dir, ec);
+  if (ec)
+    return false;
   std::filesystem::create_directories(info_dir, ec);
   if (ec)
     return false;
-
-  // Collision-free name: name, name.1, name.2, ...
-  const auto base = path.filename();
-  auto target     = files_dir / base;
-  int n           = 0;
-  for (;;) {
-    ec.clear();
-    if (!std::filesystem::exists(target, ec))
-      break;
-    target = files_dir / (base.string() + "." + std::to_string(++n));
-  }
-
-  std::error_code move_ec;
-  std::filesystem::rename(path, target, move_ec);
-  if (move_ec) {
-    // Cross-device fallback: copy recursively, then remove the source.
-    std::error_code copy_ec;
-    std::filesystem::copy(path, target,
-                          std::filesystem::copy_options::recursive |
-                              std::filesystem::copy_options::copy_symlinks,
-                          copy_ec);
-    if (copy_ec)
-      return false;
-    std::filesystem::remove_all(path, ec);
-    if (ec)
-      return false;
-  }
 
   // The .trashinfo sidecar is what makes the entry restorable rather than just
   // a file in a folder: it records the original absolute path and the time.
@@ -1585,14 +1579,68 @@ bool move_to_recycle_bin(const std::filesystem::path &path) {
   if (offset.size() == 5 && (offset[0] == '+' || offset[0] == '-'))
     offset = offset.substr(0, 3) + ":" + offset.substr(3);
 
-  const auto info_path = info_dir / (target.filename().string() + ".trashinfo");
-  std::ofstream info(info_path);
-  if (!info)
+  const auto original = std::filesystem::absolute(path, ec);
+  if (ec)
     return false;
-  info << "[Trash Info]\n"
-       << "Path=" << url_encode_path(std::filesystem::absolute(path)) << "\n"
-       << "DeletionDate=" << date_buf << offset << "\n";
-  return true;
+  const auto info = "[Trash Info]\nPath=" + url_encode_path(original) +
+                    "\nDeletionDate=" + date_buf + offset + "\n";
+
+  const auto base = path.filename().string();
+  for (size_t n = 0;; ++n) {
+    const auto name = n == 0 ? base : base + "." + std::to_string(n);
+    const auto target = files_dir / name;
+    struct stat entry {};
+    if (::lstat(target.c_str(), &entry) == 0)
+      continue;
+    if (errno != ENOENT)
+      return false;
+
+    const auto info_path = info_dir / (name + ".trashinfo");
+    const int fd = ::open(info_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) {
+      if (errno == EEXIST)
+        continue;
+      return false;
+    }
+
+    struct stat owned {};
+    if (::fstat(fd, &owned) != 0) {
+      ::close(fd);
+      return false;
+    }
+    const bool written =
+        ::write(fd, info.data(), info.size()) == static_cast<ssize_t>(info.size());
+    const bool closed = ::close(fd) == 0;
+    const auto owns_info = [&] {
+      return ::lstat(info_path.c_str(), &entry) == 0 &&
+             entry.st_dev == owned.st_dev && entry.st_ino == owned.st_ino;
+    };
+    if (!owns_info())
+      return false;
+    if (!written || !closed) {
+      ::unlink(info_path.c_str());
+      return false;
+    }
+
+    ec = rename_no_replace(path, target);
+    const bool cross_device = ec == std::errc::cross_device_link;
+    if (cross_device)
+      ec = copy_to_trash(path, target);
+    if (ec) {
+      if (!owns_info() || ::unlink(info_path.c_str()) != 0)
+        return false;
+      if (ec == std::errc::file_exists)
+        continue;
+      return false;
+    }
+    // Once parked, keep the recovery record even if source cleanup fails.
+    if (cross_device) {
+      if (!owns_info())
+        return false;
+      std::filesystem::remove_all(path, ec);
+    }
+    return !ec;
+  }
 }
 
 bool path_is_executable(const std::filesystem::path &path) {

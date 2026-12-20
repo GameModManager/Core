@@ -476,6 +476,25 @@ bool create_truncated_file(const std::filesystem::path &path, std::error_code &e
   return true;
 }
 
+// Copy into a private directory so a concurrent arrival at the final name
+// cannot turn a cross-device copy into a merge with an existing directory.
+static std::error_code copy_to_trash(const std::filesystem::path &path,
+                                     const std::filesystem::path &target) {
+  namespace fs = std::filesystem;
+  auto staging = (target.parent_path() / ".gmm-XXXXXX").string();
+  if (!::mkdtemp(staging.data()))
+    return {errno, std::generic_category()};
+
+  const auto copy = fs::path(staging) / "item";
+  std::error_code ec;
+  fs::copy(path, copy, fs::copy_options::recursive | fs::copy_options::copy_symlinks, ec);
+  if (!ec)
+    ec = rename_no_replace(copy, target);
+  std::error_code cleanup_ec;
+  fs::remove_all(staging, cleanup_ec);
+  return ec;
+}
+
 bool move_to_recycle_bin(const std::filesystem::path &path) {
   // macOS has no freedesktop trash: the Trash is a per-volume .Trashes
   // directory that Finder owns, and moving a file into it by rename is what
@@ -503,34 +522,31 @@ bool move_to_recycle_bin(const std::filesystem::path &path) {
     if (::access(trash.c_str(), W_OK) != 0)
       continue;
 
-    // Collision-free name, same shape as the Linux side.
-    const auto base = path.filename();
-    auto target     = trash / base;
-    int n           = 0;
-    for (;;) {
-      ec.clear();
-      if (!std::filesystem::exists(target, ec))
-        break;
-      target = trash / (base.string() + "." + std::to_string(++n));
+    const auto base = path.filename().string();
+    for (size_t n = 0;; ++n) {
+      const auto target = trash / (n == 0 ? base : base + "." + std::to_string(n));
+      struct stat entry {};
+      if (::lstat(target.c_str(), &entry) == 0)
+        continue;
+      if (errno != ENOENT)
+        return false;
+
+      ec = rename_no_replace(path, target);
+      if (!ec)
+        return true;
+      if (ec == std::errc::file_exists)
+        continue;
+      if (ec != std::errc::cross_device_link)
+        return false;
+
+      ec = copy_to_trash(path, target);
+      if (ec == std::errc::file_exists)
+        continue;
+      if (ec)
+        return false;
+      std::filesystem::remove_all(path, ec);
+      return !ec;
     }
-
-    ec.clear();
-    std::filesystem::rename(path, target, ec);
-    if (!ec)
-      return true;
-
-    // Cross-device (the volume-local trash lives on another filesystem than
-    // a home-directory path): copy then remove.
-    ec.clear();
-    std::filesystem::copy(path, target,
-                          std::filesystem::copy_options::recursive |
-                              std::filesystem::copy_options::copy_symlinks,
-                          ec);
-    if (ec)
-      continue;
-    std::filesystem::remove_all(path, ec);
-    if (!ec)
-      return true;
   }
   return false;
 }

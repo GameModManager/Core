@@ -240,7 +240,8 @@ bool unhide_file(const std::filesystem::path &path);
 // By default the path is moved to the platform trash bin (recoverable).
 // Pass permanent=true to delete it irreversibly - a "permanently delete"
 // user setting will drive this later. Returns true if the path was removed
-// (or did not exist), false on failure.
+// (or was already missing), false on lookup or removal failure. A dangling
+// symlink counts as an entry to remove.
 //
 // This is the single canonical removal function: every mod / separator /
 // download removal in the app routes through it.

@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <chrono>
 
 namespace fs = std::filesystem;
 
@@ -168,4 +169,37 @@ TEST_CASE("fs utils", "[engine]") {
 
   std::printf("fs_utils_test: all checks passed\n");
   fs::remove_all(base);
+}
+
+TEST_CASE("permanent removal distinguishes missing entries, errors and links", "[engine]") {
+  const auto root = fs::temp_directory_path() /
+      ("gmm-remove-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  REQUIRE(fs::create_directory(root));
+  struct Cleanup {
+    fs::path path;
+    ~Cleanup() {
+      std::error_code ec;
+      fs::remove_all(path, ec);
+    }
+  } cleanup{root};
+
+  const auto file = root / "file";
+  touch(file);
+  REQUIRE(fs::is_regular_file(file));
+  REQUIRE(engine::remove_path(root / "missing", true));
+  REQUIRE_FALSE(engine::remove_path(file / "child", true));
+
+  const auto link = root / "link";
+  std::error_code ec;
+  fs::create_symlink(file, link, ec);
+  if (!ec) {
+    REQUIRE(engine::remove_path(link, true));
+    REQUIRE(fs::symlink_status(link).type() == fs::file_type::not_found);
+    REQUIRE(fs::is_regular_file(file));
+
+    fs::create_symlink(root / "missing", link);
+    REQUIRE(fs::is_symlink(link));
+    REQUIRE(engine::remove_path(link, true));
+    REQUIRE(fs::symlink_status(link).type() == fs::file_type::not_found);
+  }
 }

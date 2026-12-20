@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QHash>
 #include <QList>
 #include <QObject>
 #include <QPointer>
@@ -265,7 +266,20 @@ private:
   QString conflict_file_abs_path(const QString &mod_id,
                                  const QString &relative_path) const;
 
+  void apply_mod_enable_state(const QString &mod_id, bool enabled,
+                              bool previous_enabled);
+  QString installing_mod_id_;
+  bool updating_checkbox_ = false;
+
   MainWindow *w_ = nullptr;
+
+  // Replacing a token cancels only that mod's previous hidden-file scan.
+  struct HiddenScan {
+    quint64 generation;
+  };
+  QHash<QString, std::shared_ptr<HiddenScan>> hidden_scans_;
+  void update_hidden_flag(const QString &id, const std::filesystem::path &folder,
+                          bool hid_regular_file);
 
   // Extracted sub-controllers for mod actions and context menu.
   struct PriorityJob;

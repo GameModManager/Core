@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
+#include <memory>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
@@ -21,6 +22,8 @@
 #include <shellapi.h>
 #include <sys/stat.h>
 #include <windows.h>
+#include <shobjidl.h>
+#include <versionhelpers.h>
 
 namespace engine {
 
@@ -638,19 +641,140 @@ bool create_truncated_file(const std::filesystem::path &path, std::error_code &e
   return true;
 }
 
-bool move_to_recycle_bin(const std::filesystem::path &path) {
-  // SHFileOperationW takes a double-NUL-terminated multi-string of paths;
-  // FOF_ALLOWUNDO is what routes it to the Recycle Bin instead of deleting.
-  const std::wstring w = path.wstring();
-  std::vector<wchar_t> from(w.begin(), w.end());
-  from.push_back(L'\0');
-  from.push_back(L'\0');
+namespace {
 
-  SHFILEOPSTRUCTW op{};
-  op.wFunc  = FO_DELETE;
-  op.pFrom  = from.data();
-  op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT;
-  return SHFileOperationW(&op) == 0;
+  // DeleteItem holds this sink through PerformOperations. Veto a permanent
+  // deletion before the Shell touches the item, including a fallback attempt.
+  class RecycleSink final : public IFileOperationProgressSink {
+  public:
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override {
+      if (!out)
+        return E_POINTER;
+      *out = nullptr;
+      if (iid != IID_IUnknown && iid != __uuidof(IFileOperationProgressSink))
+        return E_NOINTERFACE;
+      *out = static_cast<IFileOperationProgressSink *>(this);
+      AddRef();
+      return S_OK;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&refs_); }
+    ULONG STDMETHODCALLTYPE Release() override {
+      const auto refs = InterlockedDecrement(&refs_);
+      if (!refs)
+        delete this;
+      return refs;
+    }
+
+    HRESULT STDMETHODCALLTYPE PreDeleteItem(DWORD flags, IShellItem *) override {
+      if (!(flags & TSF_DELETE_RECYCLE_IF_POSSIBLE)) {
+        failed_ = true;
+        return E_ABORT;
+      }
+      return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE PostDeleteItem(DWORD, IShellItem *, HRESULT result,
+                                             IShellItem *recycled) override {
+      completed_ = true;
+      if (result != S_OK || !recycled)
+        failed_ = true;
+      return S_OK;
+    }
+
+    bool succeeded() const { return completed_ && !failed_; }
+
+    HRESULT STDMETHODCALLTYPE StartOperations() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE FinishOperations(HRESULT) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PreRenameItem(DWORD, IShellItem *, LPCWSTR) override {
+      return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE PostRenameItem(DWORD, IShellItem *, LPCWSTR, HRESULT,
+                                             IShellItem *) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PreMoveItem(DWORD, IShellItem *, IShellItem *,
+                                          LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PostMoveItem(DWORD, IShellItem *, IShellItem *, LPCWSTR,
+                                           HRESULT, IShellItem *) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PreCopyItem(DWORD, IShellItem *, IShellItem *,
+                                          LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PostCopyItem(DWORD, IShellItem *, IShellItem *, LPCWSTR,
+                                           HRESULT, IShellItem *) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PreNewItem(DWORD, IShellItem *, LPCWSTR) override {
+      return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE PostNewItem(DWORD, IShellItem *, LPCWSTR, LPCWSTR,
+                                          DWORD, HRESULT, IShellItem *) override {
+      return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE UpdateProgress(UINT, UINT) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE ResetTimer() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PauseTimer() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE ResumeTimer() override { return S_OK; }
+
+  private:
+    LONG refs_ = 1;
+    bool completed_ = false;
+    bool failed_ = false;
+  };
+
+  struct ReleaseCom {
+    void operator()(IUnknown *object) const { object->Release(); }
+  };
+
+}  // namespace
+
+bool move_to_recycle_bin(const std::filesystem::path &path) {
+  // FOFX_RECYCLEONDELETE requires Windows 8. Older shells can ignore it.
+  if (!IsWindows8OrGreater() || path.empty() ||
+      path.native().find(L'\0') != std::wstring::npos)
+    return false;
+  std::error_code ec;
+  auto absolute = std::filesystem::absolute(path, ec);
+  if (ec || !absolute.is_absolute())
+    return false;
+  absolute.make_preferred();
+  if (absolute == absolute.root_path() || path.filename() == L"." ||
+      path.filename() == L"..")
+    return false;
+
+  if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)))
+    return false;
+  struct Apartment {
+    ~Apartment() { CoUninitialize(); }
+  } apartment;
+
+  IShellItem *item = nullptr;
+  if (SHCreateItemFromParsingName(absolute.c_str(), nullptr, IID_PPV_ARGS(&item)) != S_OK)
+    return false;
+  std::unique_ptr<IShellItem, ReleaseCom> target(item);
+  // Shell parsing can normalize an ambiguous name to a different target.
+  PWSTR parsed = nullptr;
+  if (target->GetDisplayName(SIGDN_FILESYSPATH, &parsed) != S_OK || !parsed)
+    return false;
+  const bool same_target = absolute.native() == parsed;
+  CoTaskMemFree(parsed);
+  if (!same_target)
+    return false;
+
+  IFileOperation *operation = nullptr;
+  if (CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_INPROC_SERVER,
+                       IID_PPV_ARGS(&operation)) != S_OK)
+    return false;
+  std::unique_ptr<IFileOperation, ReleaseCom> op(operation);
+  std::unique_ptr<RecycleSink, ReleaseCom> sink(new RecycleSink);
+  // Some MinGW headers omit the Windows 8 flag.
+#ifdef FOFX_RECYCLEONDELETE
+  constexpr DWORD recycle = FOFX_RECYCLEONDELETE;
+#else
+  constexpr DWORD recycle = 0x00080000;
+#endif
+  BOOL aborted = TRUE;
+  return op->SetOperationFlags(recycle | FOF_SILENT | FOF_NOERRORUI |
+                               FOF_NO_CONNECTED_ELEMENTS | FOF_WANTNUKEWARNING) == S_OK &&
+         op->DeleteItem(target.get(), sink.get()) == S_OK &&
+         op->PerformOperations() == S_OK &&
+         op->GetAnyOperationsAborted(&aborted) == S_OK && !aborted &&
+         sink->succeeded();
 }
 
 bool path_is_executable(const std::filesystem::path &path) {

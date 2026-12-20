@@ -33,6 +33,7 @@
 #include <QMessageBox>
 #include <QPalette>
 #include <QRegularExpression>
+#include <QScopedValueRollback>
 #include <QSet>
 #include <QTableWidget>
 #include <QTimer>
@@ -44,6 +45,7 @@
 #include <fstream>
 #include <iterator>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <regex>
 #include <set>
 #include <sstream>
@@ -109,6 +111,16 @@
 namespace ui {
 
 namespace {
+
+void apply_scanned_source(ModList *model, const QString &id,
+                          const engine::ScannedMod &mod) {
+  // External separators have the same ownership rules as ordinary mods.
+  if (!mod.content_dir.empty())
+    model->set_content_dir(id, QString::fromStdString(mod.content_dir.string()));
+  if (mod.is_mirrored || !mod.mirror_source_path.empty())
+    model->set_mirror_info(id, mod.is_mirrored, mod.mirror_source_missing,
+                           QString::fromStdString(mod.mirror_source_path));
+}
 
   // Mod row for `id` when it names a real folder-backed mod, else nullptr.
   // Shared by the plugins-tab double-click handlers (Workspace-aon) so Mod
@@ -289,9 +301,8 @@ ModListController::ModListController(MainWindow *w, QObject *parent)
   // A debounced priority write must not be lost on quit.
   connect(qApp, &QCoreApplication::aboutToQuit, this,
           [this]() { sync_priorities_now(); });
-  mod_actions_->set_sync_mod_enable_state([this](const QString &mod_id, bool enabled) {
-    sync_mod_enable_state(mod_id, enabled);
-  });
+  // Bulk actions already emit CheckStateRole through setData. A second sync
+  // callback would retry a rejected toggle after the row has been restored.
   mod_actions_->set_refresh_data_tab([this]() {
     refresh_data_tab();
   });
@@ -452,7 +463,8 @@ void ModListController::setup_mod_list(QVBoxLayout *left_layout) {
             return;
           bool enabled =
               w_->mod_model_->data(topLeft, Qt::CheckStateRole).toInt() == Qt::Checked;
-          sync_mod_enable_state(entries[static_cast<size_t>(row)].id, enabled);
+          if (!updating_checkbox_)
+            sync_mod_enable_state(entries[static_cast<size_t>(row)].id, enabled);
 
           // Update the mod-list counter (enabled / total)
           update_mod_count_label();
@@ -1204,6 +1216,11 @@ void ModListController::set_mod_version(const QString &mod_id, const QString &ve
 }
 
 void ModListController::sync_mod_enable_state(const QString &mod_id, bool enabled) {
+  apply_mod_enable_state(mod_id, enabled, !enabled);
+}
+
+void ModListController::apply_mod_enable_state(const QString &mod_id, bool enabled,
+                                               bool previous_enabled) {
   if (w_->loading_)
     return;
   if (!w_->knowledge_ || w_->current_game_id_.empty() || w_->current_game_dir_.empty())
@@ -1283,44 +1300,31 @@ void ModListController::sync_mod_enable_state(const QString &mod_id, bool enable
   auto mod_folder = w_->resolve_mod_folder(mod_id.toStdString(), mods_subpath,
                                            row_content_dir.toStdString());
 
-  if (enabled) {
-    // enable_mod reports false when the sentinel was already absent, which is
-    // the state the toggle asked for, not a failure - it leaves the reason
-    // empty, and an empty reason clears the badge.
-    std::string reason;
-    if (!engine::ModScanner::enable_mod(*w_->knowledge_, w_->current_game_id_,
-                                        mod_folder, &reason)) {
-      if (reason.empty())
-        engine::Logger::instance().debug("Toggle: '" + mod_id.toStdString() +
-                                         "' had no sentinel to remove in " +
-                                         mod_folder.string());
-      else
-        engine::Logger::instance().warn("Toggle: " + reason);
-    }
-  } else {
-    std::string reason;
-    if (!engine::ModScanner::disable_mod(*w_->knowledge_, w_->current_game_id_,
-                                         mod_folder, &reason)) {
-      // A sentinel that fails to write leaves the row reading disabled while
-      // the mod stays active on disk - a toggle that silently did nothing. For a
-      // game that reads its own sentinel out of the mod folder (Isaac) that is
-      // a lie the user would otherwise act on, so the row is flagged with the
-      // reason rather than the result being dropped. A game with no declared
-      // mechanism only consults the sentinel at deploy time, so there is
-      // nothing for the row to contradict - the log keeps the reason, the row
-      // does not claim one.
-      engine::Logger::instance().warn(
-          "Toggle: " +
-          (reason.empty() ? std::string("could not write the sentinel") : reason) +
-          " for '" + mod_id.toStdString() + "' - the mod is still active on disk");
-      w_->mod_model_->set_toggle_error(
-          mod_id, ui::toggle_badge_reason(engine::game_native_disable_for(
-                                              *w_->knowledge_, w_->current_game_id_),
-                                          reason));
-    } else {
-      w_->mod_model_->set_toggle_error(mod_id, QString());
-    }
+  std::string reason;
+  const bool changed =
+      enabled ? engine::ModScanner::enable_mod(*w_->knowledge_, w_->current_game_id_,
+                                               mod_folder, &reason)
+              : engine::ModScanner::disable_mod(*w_->knowledge_, w_->current_game_id_,
+                                                mod_folder, &reason);
+  // A missing marker already satisfies an enable request.
+  if (!changed && (!enabled || !reason.empty())) {
+    if (reason.empty())
+      reason = "could not write the sentinel";
+    engine::Logger::instance().warn("Toggle: " + mod_id.toStdString() + ": " + reason);
+    if (w_->status_bar_)
+      w_->status_bar_->set_status(tr("Could not change %1: %2")
+                                      .arg(mod_id, QString::fromStdString(reason)));
+
+    // A fresh profile entry starts disabled regardless of the marker. Restore
+    // the scanned state there too. Ordinary toggles leave the profile alone.
+    if (installing_mod_id_ == mod_id && w_->active_profile_)
+      w_->active_profile_->set_mod_enabled(mod_id.toStdString(), previous_enabled);
+    QScopedValueRollback<bool> guard(updating_checkbox_, true);
+    w_->mod_model_->set_mod_enabled(mod_id, previous_enabled);
+    w_->mod_model_->set_toggle_error(mod_id, QString::fromStdString(reason));
+    return;
   }
+  w_->mod_model_->set_toggle_error(mod_id, QString());
 
   // Persist the toggle to the active profile's modlist.txt (the per-profile
   // source of truth for enabled state; the disable.it write above is the
@@ -2030,20 +2034,11 @@ void ModListController::on_mod_scan_finished(ui::ModScanResult result,
       if (mod.is_empty) {
         w_->mod_model_->set_empty(id, true);
       }
-      if (!mod.content_dir.empty()) {
-        w_->mod_model_->set_content_dir(
-            id, QString::fromStdString(mod.content_dir.string()));
-      }
-      // Mirror/backup state (Workspace-0pi5): badge + tooltip. The
-      // source-missing uncheck happens below, after the profile states.
-      if (mod.is_mirrored) {
-        w_->mod_model_->set_mirror_info(id, true, mod.mirror_source_missing,
-                                        QString::fromStdString(mod.mirror_source_path));
-      }
       if (!mod.enabled) {
         w_->mod_model_->toggle_mod(id);
       }
     }
+    apply_scanned_source(w_->mod_model_, id, mod);
   }
 
   // Apply the active profile's modlist.txt enabled state (the per-profile
@@ -2302,8 +2297,11 @@ void ModListController::add_installed_mod(const std::string &folder_name) {
         w_->mod_model_->set_invalid_data(id, true);
       if (mod.no_metadata)
         w_->mod_model_->set_no_metadata(id, true);
-      if (!mod.enabled)
+      if (!mod.enabled) {
+        // Seed the scanned state without treating it as a user toggle.
+        QScopedValueRollback<bool> guard(updating_checkbox_, true);
         w_->mod_model_->toggle_mod(id);
+      }
 
       // Persist the install-time default immediately. apply_profile_mod_states()
       // appends every mod missing from modlist.txt as DISABLED, so a row that
@@ -2330,12 +2328,19 @@ void ModListController::add_installed_mod(const std::string &folder_name) {
       }
 
       const bool enable = Settings::instance().enable_mods_on_install();
-      if (mod.enabled != enable)
-        w_->mod_model_->set_mod_enabled(id, enable);
-      sync_mod_enable_state(id, enable);
+      {
+        // The synchronous checkbox handler must also roll back the new profile
+        // entry if the install default cannot be applied on disk.
+        QScopedValueRollback<QString> installing(installing_mod_id_, id);
+        if (mod.enabled != enable)
+          w_->mod_model_->set_mod_enabled(id, enable);
+        else
+          apply_mod_enable_state(id, enable, mod.enabled);
+      }
       if (w_->active_profile_)
         w_->active_profile_->write_modlist_now();
     }
+    apply_scanned_source(w_->mod_model_, id, mod);
     // Persist the freshly assigned priority (MO2 bottom-of-band) and
     // separator ids, mirroring the full-load tail.
     sync_priorities();
@@ -3291,6 +3296,53 @@ void ModListController::on_data_add_executable(const QString &file_path,
   w_->launch_->save_executables();
 }
 
+void ModListController::update_hidden_flag(const QString &id,
+                                           const std::filesystem::path &folder,
+                                           bool hid_regular_file) {
+  if (hid_regular_file) {
+    hidden_scans_.remove(id);
+    w_->mod_model_->set_hidden_files(id, true);
+    return;
+  }
+
+  auto &scan = hidden_scans_[id];
+  scan = std::make_shared<HiddenScan>(HiddenScan{w_->mod_scan_generation_});
+  std::weak_ptr<HiddenScan> token = scan;
+  QPointer<ModListController> self(this);
+  QThreadPool::globalInstance()->start([self, id, folder, token]() {
+    // Only a complete traversal can prove the last hidden file is gone.
+    std::optional<bool> result;
+    try {
+      std::error_code ec;
+      std::filesystem::recursive_directory_iterator it(folder, ec), end;
+      for (; !ec && it != end; it.increment(ec)) {
+        if (token.expired())
+          return;
+        if (engine::is_hidden_file(it->path()) && it->is_regular_file(ec)) {
+          result = true;
+          break;
+        }
+        if (ec)
+          break;
+      }
+      if (!ec && it == end)
+        result = false;
+    } catch (const std::exception &e) {
+      engine::Logger::instance().warn(std::string("Hidden file scan failed: ") + e.what());
+    }
+    QMetaObject::invokeMethod(
+        qApp, [self, id, token, result]() {
+          const auto active = token.lock();
+          if (!self || !active)
+            return;
+          self->hidden_scans_.remove(id);
+          if (result && active->generation == self->w_->mod_scan_generation_)
+            self->w_->mod_model_->set_hidden_files(id, *result);
+        },
+        Qt::QueuedConnection);
+  });
+}
+
 ui::ModInfoData ModListController::build_mod_info_data(const ModEntry &mod) {
   ui::ModInfoData data;
   data.id                = mod.id;
@@ -3428,19 +3480,11 @@ ui::ModInfoData ModListController::build_mod_info_data(const ModEntry &mod) {
   };
   data.hide_file = [this, mod_id = mod.id, mod_folder](const QString &abs, bool hide) {
     const std::filesystem::path p(abs.toStdString());
-    bool ok = hide ? engine::hide_file(p) : engine::unhide_file(p);
-    if (ok) {
-      bool has_any_hidden = false;
-      std::error_code ec;
-      for (const auto &entry :
-           std::filesystem::recursive_directory_iterator(mod_folder, ec)) {
-        if (entry.is_regular_file() && engine::is_hidden_file(entry.path())) {
-          has_any_hidden = true;
-          break;
-        }
-      }
-      w_->mod_model_->set_hidden_files(mod_id, has_any_hidden);
-    }
+    std::error_code ec;
+    const bool hid_regular_file = hide && std::filesystem::is_regular_file(p, ec);
+    const bool ok = hide ? engine::hide_file(p) : engine::unhide_file(p);
+    if (ok)
+      update_hidden_flag(mod_id, mod_folder, hid_regular_file);
     return ok;
   };
   data.set_mod_color = [this, mod_id = mod.id](const QColor &c) {
@@ -3455,12 +3499,14 @@ ui::ModInfoData ModListController::build_mod_info_data(const ModEntry &mod) {
   data.refresh_conflicts = [this]() {
     recompute_conflicts();
   };
-  data.delete_mod = [this, mod_id = mod.id]() -> bool {
-    const auto result = mod_store_->remove({mod_id});
-    if (!result.all_ok())
-      QMessageBox::warning(w_, QObject::tr("Delete Mod"), result.failed.first().reason);
-    return result.all_ok();
-  };
+  if (!mod.is_separator && ModStore::removal_block_reason(mod).isEmpty()) {
+    data.delete_mod = [this, mod_id = mod.id]() -> bool {
+      const auto result = mod_store_->remove({mod_id});
+      if (!result.all_ok())
+        QMessageBox::warning(w_, QObject::tr("Delete Mod"), result.failed.first().reason);
+      return result.all_ok();
+    };
+  }
 
   // Live Nexus lookup for the Nexus tab's Refresh button. The source id
   // is read from the sidecar AT FETCH TIME, not from the dialog-open

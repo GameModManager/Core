@@ -144,8 +144,17 @@ bool remove_path(const std::filesystem::path &path, bool permanent) {
     return false;
 
   std::error_code ec;
-  if (!std::filesystem::exists(path, ec))
-    return true;  // already gone
+  // Inspect the entry itself, including dangling links. Some libraries also
+  // report not_found for ENOTDIR, which is a lookup failure.
+  const auto status = std::filesystem::symlink_status(path, ec);
+  if (status.type() == std::filesystem::file_type::not_found &&
+      (!ec || ec == std::errc::no_such_file_or_directory))
+    return true;
+  if (ec || !std::filesystem::status_known(status)) {
+    Logger::instance().error("Failed to inspect " + path.string() + ": " +
+                             (ec ? ec.message() : "unknown file status"));
+    return false;
+  }
 
   if (permanent) {
     std::filesystem::remove_all(path, ec);

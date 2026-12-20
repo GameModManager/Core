@@ -8,3 +8,7 @@ add_library(gmm_platform STATIC
 )
 
 target_include_directories(gmm_platform PUBLIC ${PROJECT_SOURCE_DIR}/src)
+
+if(WIN32)
+    target_link_libraries(gmm_platform PRIVATE ole32 shell32 uuid)
+endif()

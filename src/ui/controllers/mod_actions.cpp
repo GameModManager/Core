@@ -6,6 +6,7 @@
 #include "engine/backup/backup_service.h"
 #include "engine/instance/instance_utils.h"
 #include "engine/log/logger.h"
+#include "platform/platform.h"
 #include "engine/mod/meta/categories.h"
 #include "engine/mod/meta/mod_meta.h"
 #include "engine/profile/profile_creation.h"
@@ -24,20 +25,50 @@
 
 #include <QColorDialog>
 #include <QDesktopServices>
+#include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QInputDialog>
 #include <QMessageBox>
 #include <QRegularExpression>
+#include <QSaveFile>
 #include <QSet>
 #include <filesystem>
 #include <fstream>
+#include <vector>
 
 #include "ui/widgets/status_bar.h"
 
 namespace ui {
 
 namespace {
+
+  bool save_selected_separator_color(const std::filesystem::path &mod_dir,
+                                     const QString &color) {
+    std::error_code ec;
+    if (!std::filesystem::is_directory(std::filesystem::symlink_status(mod_dir, ec)))
+      return false;
+
+    const auto path = mod_dir / "meta.ini";
+    const auto status = std::filesystem::symlink_status(path, ec);
+    engine::ModMeta meta;
+    if (status.type() != std::filesystem::file_type::not_found) {
+      if (!std::filesystem::is_regular_file(status))
+        return false;
+      QFile input(path);
+      if (!input.open(QIODevice::ReadOnly))
+        return false;
+      const auto bytes = input.readAll();
+      if (input.error() != QFileDevice::NoError || !meta.parse(bytes.toStdString()))
+        return false;
+    }
+
+    meta.set("General", "color", color.toStdString());
+    const auto content = QByteArray::fromStdString(meta.serialize());
+    QSaveFile output(QFileInfo(path).filePath());
+    return output.open(QIODevice::WriteOnly) &&
+           output.write(content) == content.size() && output.commit();
+  }
 
   bool write_separator_color_file(const std::filesystem::path &mod_dir,
                                   const QString &color) {
@@ -140,14 +171,23 @@ void ModActions::remove_selected_mods() {
     return;
 
   QStringList names;
+  QStringList ids;
+  QStringList skipped;
   for (const auto &idx : sel) {
     int r = to_source_row_cb_ ? to_source_row_cb_(idx) : idx.row();
     if (r < 0 || r >= w_->mod_model_->mods().size())
       continue;
-    if (w_->mod_model_->mods()[r].is_overwrite)
+    const auto &entry = w_->mod_model_->mods()[r];
+    const QString reason = ModStore::removal_block_reason(entry);
+    if (!reason.isEmpty()) {
+      skipped.append(reason);
       continue;
-    names.append(w_->mod_model_->mods()[r].name);
+    }
+    names.append(entry.name);
+    ids.append(entry.id);
   }
+  if (!skipped.isEmpty())
+    QMessageBox::warning(w_, QObject::tr("Remove Mods"), skipped.join("\n\n"));
   if (names.isEmpty())
     return;
 
@@ -155,8 +195,6 @@ void ModActions::remove_selected_mods() {
   configure_remove_mods_dialog(dlg, names);
   if (dlg.exec() != QMessageBox::Yes)
     return;
-
-  const QStringList ids = selected_mod_ids();
 
   const auto result = store_->remove(ids);
   if (!result.all_ok()) {
@@ -510,44 +548,68 @@ void ModActions::restore_hidden_files(const QStringList &mod_ids) {
       return;
   }
 
-  int restored = 0;
-  int failed   = 0;
+  namespace fs = std::filesystem;
+  int restored    = 0;
+  int failed      = 0;
+  bool incomplete = false;
   for (const auto &mod_id : mod_ids) {
-    // The hidden list is derived, not stored: walk the mod folder and strip
-    // the suffix off everything that carries it. Same walk the has_hidden_files
-    // flag itself comes from, so the two can never disagree.
     const auto folder = w_->mods_dir_path() / mod_id.toStdString();
-    std::error_code ec;
-    for (std::filesystem::recursive_directory_iterator it(folder, ec), end; it != end;
-         it.increment(ec)) {
-      if (ec)
-        break;
-      std::error_code file_ec;
-      if (it->is_regular_file(file_ec) && !file_ec && engine::unhide_file(it->path()))
-        ++restored;
-      else if (file_ec)
-        ++failed;
-    }
+    // Finish traversal before changing any directory entries. Configured skip
+    // suffixes affect the row flag but only the two hide markers are reversible.
+    std::vector<fs::path> candidates;
     bool still_hidden = false;
-    std::error_code walk_ec;
-    for (std::filesystem::recursive_directory_iterator it(folder, walk_ec), end;
-         it != end && !still_hidden; it.increment(walk_ec)) {
-      if (walk_ec)
-        break;
-      std::error_code f_ec;
-      if (it->is_regular_file(f_ec) && !f_ec && engine::is_hidden_file(it->path()))
+    bool scan_error   = false;
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(folder, ec), end; !ec && it != end;
+         it.increment(ec)) {
+      const auto &path = it->path();
+      if (!engine::is_hidden_file(path))
+        continue;
+      std::error_code file_ec;
+      if (!it->is_regular_file(file_ec)) {
+        if (file_ec)
+          scan_error = true;
+        continue;
+      }
+      const auto ext = path.extension();
+      if (ext != engine::kGmmHiddenSuffix && ext != engine::kMo2HiddenSuffix) {
         still_hidden = true;
+        continue;
+      }
+      candidates.push_back(path);
     }
-    w_->mod_model_->set_hidden_files(mod_id, still_hidden);
-    // The renames invalidate this mod's cached conflict file list, exactly
+    scan_error = scan_error || ec;
+    incomplete = incomplete || scan_error;
+
+    for (const auto &hidden : candidates) {
+      auto visible = hidden;
+      visible.replace_extension();
+      // Claim the visible name only if it is still free, even on a
+      // filesystem that cannot create hard links.
+      if (!fs::is_regular_file(fs::symlink_status(hidden, ec)) ||
+          engine::rename_no_replace(hidden, visible)) {
+        ++failed;
+        still_hidden = true;
+        continue;
+      }
+      ++restored;
+      still_hidden = still_hidden || engine::is_hidden_file(visible);
+    }
+    // An incomplete walk cannot prove that the last hidden file is gone.
+    if (still_hidden || !scan_error)
+      w_->mod_model_->set_hidden_files(mod_id, still_hidden);
+    // Restores invalidate this mod's cached conflict file list, exactly
     // as a per-file hide does (ModListController::on_data_hide).
     w_->conflict_invalidate_pending_.insert(mod_id.toStdString());
   }
   if (refresh_data_tab_cb_)
     refresh_data_tab_cb_();
-  set_action_status(QObject::tr("Restored %n hidden file(s)", "", restored));
+  QStringList summary{QObject::tr("Restored %n hidden file(s)", "", restored)};
   if (failed)
-    set_action_status(QObject::tr("%1 file(s) could not be restored").arg(failed));
+    summary << QObject::tr("%1 file(s) could not be restored").arg(failed);
+  if (incomplete)
+    summary << QObject::tr("Some mod folders could not be fully scanned");
+  set_action_status(summary.join(QStringLiteral(". ")));
 }
 
 void ModActions::create_mod_backup(const QString &mod_id) {
@@ -618,17 +680,35 @@ QString ModActions::create_separator_named(const QString &name, const QString &c
   if (mods_subpath.empty())
     return {};
 
-  // Guard against duplicate names
-  if (w_->mod_model_->existing_separator_names().contains(name))
+  // CSV names bypass the interactive sanitizer. Reject unsafe components
+  // without rewriting display names, and check the configured suffix too.
+  static const QRegularExpression invalid(R"([/\\:*?"<>|\x00-\x1f\x7f])");
+  const QString id = name + QString::fromStdString(separator_suffix);
+  if (name.trimmed().isEmpty() || name == "." || name == ".." ||
+      id.contains(invalid) || id.endsWith('.') || id.endsWith(' '))
     return {};
 
-  auto folder_name = name.toStdString() + separator_suffix;
-  auto sep_dir     = w_->mods_dir_path() / folder_name;
+  for (const auto &mod : w_->mod_model_->mods()) {
+    if (mod.id.compare(id, Qt::CaseInsensitive) == 0 ||
+        (mod.is_separator && mod.name.compare(name, Qt::CaseInsensitive) == 0))
+      return {};
+  }
 
-  // Create the separator folder
+  const auto mods_dir = w_->mods_dir_path();
   std::error_code ec;
-  std::filesystem::create_directories(sep_dir, ec);
+  std::filesystem::create_directories(mods_dir, ec);
   if (ec)
+    return {};
+
+  // Include unindexed entries even on case-sensitive filesystems.
+  for (std::filesystem::directory_iterator it(mods_dir, ec), end; it != end;
+       it.increment(ec)) {
+    const auto entry = QString::fromStdString(it->path().filename().string());
+    if (entry.compare(id, Qt::CaseInsensitive) == 0)
+      return {};
+  }
+  const auto sep_dir = mods_dir / id.toStdString();
+  if (ec || !std::filesystem::create_directory(sep_dir, ec))
     return {};
 
   // MO2 writes separator metadata into the mod folder's meta.ini; the only
@@ -636,14 +716,21 @@ QString ModActions::create_separator_named(const QString &name, const QString &c
   // the folder name minus the separator suffix (ModList::getDisplayName),
   // so no explicit name key is needed.
   if (!color.isEmpty()) {
-    if (!write_separator_color_file(sep_dir, color)) {
-      std::filesystem::remove_all(sep_dir, ec);
+    engine::ModMeta meta;
+    meta.set("General", "color", color.toStdString());
+    const auto bytes = QByteArray::fromStdString(meta.serialize());
+    const auto write_color = [&] {
+      QSaveFile file(QFileInfo(sep_dir / "meta.ini").filePath());
+      return file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size() &&
+             file.commit();
+    };
+    if (!write_color()) {
+      std::filesystem::remove(sep_dir, ec);
       return {};
     }
   }
 
   // Add to model
-  auto id = QString::fromStdString(folder_name);
   w_->mod_model_->add_separator(id, name, color);
   engine::Logger::instance().debug("Separator created: " + name.toStdString());
   return id;
@@ -1009,15 +1096,26 @@ void ModActions::select_color_for_selected() {
   if (!color.isValid())
     return;
 
-  Settings::instance().set_previous_separator_color(color);
   const QString hex = color.name(QColor::HexArgb);
-
+  QStringList failed;
+  bool saved = false;
   for (const QString &id : ids) {
     const auto *mod = w_->mod_model_->find_mod(id);
     if (!mod || !mod->is_separator)
       continue;
-    write_separator_color_file(w_->mods_dir_path() / id.toStdString(), hex);
+    if (!save_selected_separator_color(w_->mods_dir_path() / id.toStdString(), hex)) {
+      failed << id;
+      continue;
+    }
     w_->mod_model_->set_mod_color(id, color);
+    saved = true;
+  }
+  if (!failed.isEmpty()) {
+    QMessageBox::warning(w_, QObject::tr("Select Color"),
+                         QObject::tr("Could not save the color for:\n\n%1")
+                             .arg(failed.join("\n")));
+  } else if (saved) {
+    Settings::instance().set_previous_separator_color(color);
   }
 }
 
