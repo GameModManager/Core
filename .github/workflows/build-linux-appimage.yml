@@ -39,13 +39,14 @@ jobs:
       - name: Configure and build
         run: |
           cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
-          cmake --build build -j"$(nproc)" --target gamemodmanager
+          cmake --build build -j"$(nproc)" --target gamemodmanager SkyrimSpecialEdition Fallout4 TheBindingOfIsaacRebirth FomodInstaller ANM2 IsaacModSorter EventBusViewer
 
       - name: Assemble AppDir
         run: |
-          mkdir -p AppDir/usr/bin AppDir/usr/lib/gmm-plugins
+          mkdir -p AppDir/usr/bin/plugins AppDir/usr/bin/schemas
           cp build/gamemodmanager AppDir/usr/bin/
-          cp build/plugins/*.so AppDir/usr/lib/gmm-plugins/ 2>/dev/null || true
+          cp build/plugins/{SkyrimSpecialEdition,Fallout4,TheBindingOfIsaacRebirth,FomodInstaller,ANM2,IsaacModSorter,EventBusViewer}.so AppDir/usr/bin/plugins/
+          cp schemas/{manifest,mod,executable,patch,ini,tree}.schema.json AppDir/usr/bin/schemas/
           cp assets/GMM1.png AppDir/gamemodmanager.png
           cat > AppDir/gamemodmanager.desktop <<'EOF'
           [Desktop Entry]
