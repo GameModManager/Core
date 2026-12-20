@@ -1,11 +1,13 @@
 #pragma once
 
 #include <QList>
+#include <QObject>
 #include <QModelIndex>
 #include <QString>
 #include <QStringList>
 #include <filesystem>
 #include <functional>
+#include <utility>
 
 namespace ui {
 
@@ -41,6 +43,9 @@ public:
   // Set callbacks for cross-controller operations that remain in
   // ModListController.
   void set_sync_mod_enable_state(std::function<void(const QString &, bool)> cb);
+  void set_sync_mod_enable_batch(std::function<void(const QStringList &, bool)> cb) {
+    sync_mod_enable_batch_cb_ = std::move(cb);
+  }
   void set_refresh_data_tab(std::function<void()> cb);
   void set_apply_mod_filter(std::function<void()> cb);
   void set_to_source_row(std::function<int(const QModelIndex &)> cb);
@@ -74,14 +79,15 @@ public:
   void toggle_root_override(const QStringList &ids, bool on);
 
   // Mirror/backup for external mods (Workspace-0pi5). mirror_mod copies the
-  // external source folder into instance/mods/ and stamps [Mirror] in both
-  // metas; re-mirroring refreshes the backup when the source mtime moved
-  // past the stored timestamp. unmirror_mod deletes the backup and clears
-  // the source marker. The batch variants run over the current view
+  // external source folder into instance/mods/ and stamps [Mirror] only
+  // in the backup. Re-mirroring compares nested content, excluding root
+  // meta.ini. unmirror_mod deletes the backup and clears any legacy
+  // source marker. The batch variants run over the current view
   // selection and report a single counted status message.
   void mirror_mod(const QString &mod_id);
   void unmirror_mod(const QString &mod_id);
   void mirror_selected_mods();
+  void refresh_selected_mirrors();
   void unmirror_selected_mods();
 
   // Reinstall: re-run the install pipeline on the archive this mod was
@@ -102,6 +108,7 @@ public:
   // name to type.
   void create_mod_backup(const QString &mod_id);
   void restore_mod_backup(const QString &mod_id);
+  void restore_install_backup(const QString &mod_id);
 
   // Resolve the live external source folder for a mod row: content_dir
   // when it is still a directory, else the game's external mods dir.
@@ -126,19 +133,20 @@ public:
   void reset_color_for_selected();
 
 private:
-  // Mirror/backup helpers (Workspace-0pi5). They touch MainWindow's private
-  // model/path members, so they are class members (ModActions is a friend)
-  // rather than file-static free functions.
-  enum class MirrorResult { Mirrored, AlreadyMirrored, Failed };
-  MirrorResult mirror_single(const QString &mod_id);
-  MirrorResult unmirror_single(const QString &mod_id);
+  enum class MirrorAction { Create, Refresh, Remove };
+  void start_mirrors(const QStringList &ids, MirrorAction action);
+  QObject mirror_context_;
+  bool mirror_busy_ = false;
   void set_action_status(const QString &text);
+  void restore_backup_folder(const std::filesystem::path &mods_dir,
+                             const std::filesystem::path &backup_dir,
+                             const QString &restored_name);
 
   MainWindow *w_ = nullptr;
   ModStore *store_ = nullptr;
 
   // Callbacks for cross-controller operations.
-  std::function<void(const QString &, bool)> sync_mod_enable_state_cb_;
+  std::function<void(const QStringList &, bool)> sync_mod_enable_batch_cb_;
   std::function<void()> refresh_data_tab_cb_;
   std::function<void()> apply_mod_filter_cb_;
   std::function<void()> load_mods_from_game_cb_;

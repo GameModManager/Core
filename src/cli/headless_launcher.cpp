@@ -7,10 +7,12 @@
 #include "engine/game/esp/plugin_database.h"
 #include "engine/game/registry/game_knowledge.h"
 #include "engine/profile/profile.h"
+#include "engine/profile/profile_creation.h"
 #include "platform/platform.h"
 
 #include <chrono>
 #include <filesystem>
+#include <map>
 #include <thread>
 
 namespace fs = std::filesystem;
@@ -19,91 +21,65 @@ namespace cli {
 
 namespace {
 
-  // Delayed disable (plugin-declared capability, e.g. Isaac's Direct mode): the
-  // GUI defers disable-sentinel writes until Run and flushes its in-memory
-  // deferred queue before the deploy worker starts (LaunchController::
-  // flush_deferred_disable_queue). The CLI has no queue - the active profile's
-  // modlist.txt is the per-profile source of truth, so reconcile the on-disk
-  // sentinels against it directly. Idempotent (writing an existing sentinel /
-  // removing an absent one is a no-op) and a no-op for games that do not
-  // declare delayed_disable.
-  void reconcile_deferred_disable_sentinels(const HeadlessLauncher::Config &cfg) {
-    if (!cfg.knowledge || cfg.game_id.empty())
-      return;
-    if (!engine::delayed_disable_for(*cfg.knowledge, cfg.game_id))
-      return;
+  bool reconcile_profile(const HeadlessLauncher::Config &cfg,
+                         const engine::Instance &inst, const std::string &name) {
+    if (!cfg.knowledge || cfg.game_id.empty() || cfg.instance_root.empty())
+      return true;
+    const auto dir = inst.path_for(engine::InstanceKind::Profiles) / name;
+    // A legacy instance without a profile still deploys its disk state.
+    if (!fs::exists(dir))
+      return cfg.profile.empty() && inst.info().active_profile.empty();
+    if (!fs::is_directory(dir) || fs::is_symlink(dir))
+      return false;
+    if (!fs::exists(dir / "modlist.txt"))
+      return cfg.profile.empty() && inst.info().active_profile.empty();
 
-    // Resolve the instance's profiles dir (honors the instance.toml override).
-    engine::Instance inst   = engine::Instance::from_root(cfg.instance_root);
-    const auto profiles_dir = inst.path_for(engine::InstanceKind::Profiles);
-    if (!fs::is_directory(profiles_dir))
-      return;
+    // Match the GUI scan. External content takes precedence over an
+    // instance metadata stub. Never build a write path from modlist text.
+    struct InstalledMod {
+      fs::path folder;
+      bool missing_source;
+    };
+    std::map<std::string, InstalledMod> folders;
+    const auto scan = [&](const fs::path &root) {
+      if (root.empty() || !fs::exists(root))
+        return;
+      for (const auto &mod : engine::ModScanner::scan_dir(*cfg.knowledge, cfg.game_id,
+                                                         root)) {
+        const auto &id = mod.folder_name;
+        if (mod.is_game_native || mod.is_separator || mod.is_overwrite ||
+            id == "MERGED" || id == ".merged" || id == "Overwrite")
+          continue;
+        folders[id] = {root / id, mod.mirror_source_missing};
+      }
+    };
+    const auto mods = inst.path_for(engine::InstanceKind::Mods);
+    scan(mods);
+    const auto external = engine::resolve_game_mods_dir(
+        cfg.game_id, cfg.game_dir, *cfg.knowledge, inst.info().game_mods_dir.string());
+    if (external != mods)
+      scan(external);
 
-    // Active profile: "Default" when present, else the first profile dir
-    // (mirrors the GUI's refresh_profiles fallback chain; the CLI has no
-    // "current profile" state).
-    fs::path profile_dir;
-    std::error_code ec;
-    for (const auto &entry : fs::directory_iterator(profiles_dir, ec)) {
-      if (!entry.is_directory())
+    std::vector<std::string> ids;
+    for (const auto &entry : folders)
+      ids.push_back(entry.first);
+    engine::profile::ProfileManager profile(dir);
+    profile.load_for_launch(ids);
+    if (!profile.modlist_ready())
+      return false;
+    for (const auto &entry : profile.mods()) {
+      const auto it = folders.find(entry.mod_id);
+      if (entry.foreign || it == folders.end())
         continue;
-      if (entry.path().filename() == "Default") {
-        profile_dir = entry.path();
-        break;
+      const auto reason = engine::PluginDb::reconcile_mod_sentinel(
+          *cfg.knowledge, cfg.game_id, it->second.folder,
+          entry.enabled && !it->second.missing_source);
+      if (!reason.empty()) {
+        engine::Logger::instance().error(reason);
+        return false;
       }
-      if (profile_dir.empty())
-        profile_dir = entry.path();
     }
-    if (profile_dir.empty()) {
-      engine::Logger::instance().warn("Delayed disable: no profile found under " +
-                                      profiles_dir.string() +
-                                      ", skipping sentinel reconciliation");
-      return;
-    }
-
-    // Read the profile's modlist.txt (the per-profile source of truth for
-    // enabled state). refresh_mod_status({}) loads exactly the file entries -
-    // no known_mods to append.
-    engine::profile::ProfileManager profile(profile_dir);
-    profile.refresh_mod_status({});
-    const auto mods = profile.mods();
-    if (mods.empty())
-      return;
-
-    const auto mods_dir = inst.path_for(engine::InstanceKind::Mods);
-    // Game-native mods dir (Workspace-otx chain): instance.toml override >
-    // plugin-declared "game_mods_dir" hook. Workspace-s3hn removed the
-    // mods_subpath / game_dir fallbacks (mods_subpath is deploy-only) so
-    // for games without an explicit hook or override, native_mods_dir is
-    // empty and the per-folder fallback below is skipped - the only
-    // legitimate location for a mod folder is the instance mods dir.
-    std::string inst_mods_override;
-    if (inst.read_toml())
-      inst_mods_override = inst.info().game_mods_dir.string();
-    const auto native_mods_dir = engine::resolve_game_mods_dir(
-        cfg.game_id, cfg.game_dir, *cfg.knowledge, inst_mods_override);
-
-    int reconciled = 0;
-    for (const auto &m : mods) {
-      if (m.foreign)
-        continue;  // unmanaged (DLC etc.) - never written as +/- toggle
-      auto folder = mods_dir / m.mod_id;
-      if (!native_mods_dir.empty() && !fs::exists(folder)) {
-        auto fallback = native_mods_dir / m.mod_id;
-        if (fs::exists(fallback))
-          folder = fallback;
-      }
-      if (m.enabled) {
-        (void)engine::ModScanner::enable_mod(*cfg.knowledge, cfg.game_id, folder);
-      } else {
-        (void)engine::ModScanner::disable_mod(*cfg.knowledge, cfg.game_id, folder);
-      }
-      ++reconciled;
-    }
-    engine::Logger::instance().debug(
-        "Delayed disable: reconciled " + std::to_string(reconciled) +
-        " sentinel(s) from profile '" + profile_dir.filename().string() +
-        "' before launch");
+    return true;
   }
 
 }  // namespace
@@ -137,6 +113,7 @@ engine::LaunchPrepRequest build_launch_request(const HeadlessLauncher::Config &c
   req.steam_appid    = config.steam_appid;
   req.knowledge.set(req.game_id, "steam_appid", std::to_string(req.steam_appid));
   req.is_windows_exe = config.is_windows_exe;
+  req.profile_name = config.profile;
   req.local_saves_enabled = config.local_saves_enabled;
   req.plugin_profile = config.profile;
   req.plugin_settings = engine::PluginDb::discovery_settings(
@@ -203,7 +180,29 @@ HeadlessLauncher::StartedLaunch HeadlessLauncher::start() {
   // (launch_controller.cpp): req.platform feeds prepare-time resolution
   // (local saves), lparams.platform feeds launch-time Proton/runtime use -
   // prepare_launch_params does not propagate one to the other.
+  engine::Instance inst = engine::Instance::from_root(config_.instance_root);
+  if (!config_.instance_root.empty() && !inst.read_toml()) {
+    engine::Logger::instance().error("Headless: cannot read instance.toml");
+    return started;
+  }
+  std::string active_profile = config_.profile.empty() ? inst.info().active_profile
+                                                        : config_.profile;
+  if (active_profile.empty())
+    active_profile = engine::PluginDb::Database::kDefaultProfile;
+  try {
+    if (!engine::profile::is_valid_profile_name(active_profile) ||
+        fs::path(active_profile).has_root_path() ||
+        !reconcile_profile(config_, inst, active_profile)) {
+      engine::Logger::instance().error("Headless: cannot apply profile " +
+                                       active_profile);
+      return started;
+    }
+  } catch (const fs::filesystem_error &e) {
+    engine::Logger::instance().error(e.what());
+    return started;
+  }
   auto req     = build_launch_request(config_);
+  req.profile_name = active_profile;
   req.platform = platform_;
   auto lparams = engine::prepare_launch_params(req);
   if (lparams.launch_blocked) {

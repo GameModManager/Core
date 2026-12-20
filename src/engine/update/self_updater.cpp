@@ -2,12 +2,13 @@
 #include "engine/update/self_updater_p.h"
 #include "engine/update/install_method.h"
 
-#include <cstdlib>
+#include <QRegularExpression>
+#include <QSysInfo>
+
 #include <string>
 
 #include "engine/github.h"
 #include "engine/log/logger.h"
-#include "engine/network/network_manager.h"
 
 namespace engine::update {
 
@@ -18,6 +19,30 @@ namespace {
   constexpr const char *kFeedOwner = "GameModManager";
   constexpr const char *kFeedRepo  = "GMM";
 
+  bool matches_build_architecture(const std::string &name) {
+    // Match whole labels only. Multiple labels are ambiguous even if one
+    // names our architecture. Keep x86_64 together across its underscore.
+    static const QRegularExpression label(QStringLiteral(
+        "(?:^|[._+-])(x86_64|amd64|x64|arm64|aarch64|x86|i[3-6]86|"
+        "arm[a-z0-9]*|riscv[0-9]+|ppc[0-9a-z]*|s390x|universal2?)"
+        "(?=$|[._+-])"));
+    const auto stem = QString::fromStdString(name).toLower();
+    auto matches = label.globalMatch(stem);
+    if (!matches.hasNext())
+      return false;
+    const auto arch = matches.next().captured(1);
+    if (matches.hasNext())
+      return false;
+
+    const auto build = QSysInfo::buildCpuArchitecture();
+    if (build == QStringLiteral("x86_64"))
+      return arch == QStringLiteral("x86_64") || arch == QStringLiteral("amd64") ||
+             arch == QStringLiteral("x64");
+    if (build == QStringLiteral("arm64"))
+      return arch == QStringLiteral("arm64") || arch == QStringLiteral("aarch64");
+    return false;
+  }
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -26,20 +51,20 @@ namespace {
 
 std::string find_asset_url(const engine::GitHub::Release &release,
                            const std::string &suffix) {
-  // A zero-length suffix is a suffix of every name, so matching it would
-  // return the first asset in the list purely by list order. Refuse it
-  // instead: an update with no asset for this platform has no URL, and
-  // silently picking an arbitrary one is how a .zip gets handed to an
-  // installer.
   if (suffix.empty())
     return {};
+  const GitHub::Asset *candidate = nullptr;
   for (const auto &asset : release.assets) {
-    if (asset.name.size() >= suffix.size() &&
-        asset.name.compare(asset.name.size() - suffix.size(), suffix.size(), suffix) ==
-            0)
-      return asset.download_url;
+    if (!asset.name.ends_with(suffix))
+      continue;
+    const auto stem = asset.name.substr(0, asset.name.size() - suffix.size());
+    if (!matches_build_architecture(stem))
+      continue;
+    if (candidate)
+      return {};
+    candidate = &asset;
   }
-  return {};
+  return candidate ? candidate->download_url : std::string{};
 }
 
 UpdateInfo fetch_update_info(const std::string &asset_suffix,
@@ -48,12 +73,16 @@ UpdateInfo fetch_update_info(const std::string &asset_suffix,
 
   auto release =
       engine::GitHub::latest_release(kFeedOwner, kFeedRepo, include_prereleases);
-  if (!release)
+  if (!release) {
+    info.error_message = "Could not retrieve a release from GitHub.";
     return info;
+  }
 
   const std::string tag = release->tag_name;
-  if (tag.empty())
+  if (tag.empty()) {
+    info.error_message = "The GitHub release has no version tag.";
     return info;
+  }
 
   // GitHub::compare_versions understands a prerelease suffix (v0.6.0-rc1
   // sorts below v0.6.0); the previous full-string regex_match could not
@@ -62,16 +91,13 @@ UpdateInfo fetch_update_info(const std::string &asset_suffix,
   if (engine::GitHub::compare_versions(tag, std::string(VERSION)) <= 0)
     return info;
 
-  info.available    = true;
   info.version      = tag;
   info.changelog    = release->body;
   info.download_url = find_asset_url(*release, asset_suffix);
-  if (info.download_url.empty()) {
-    // The release exists and is newer, but this platform has no asset for it.
-    // Reporting it as available with an empty URL would hand an install path
-    // nothing to fetch.
-    return UpdateInfo{};
-  }
+  info.available    = !info.download_url.empty();
+  if (!info.available)
+    info.error_message =
+        "The release has no unique download for this platform and architecture.";
 
   return info;
 }

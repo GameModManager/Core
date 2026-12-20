@@ -186,6 +186,8 @@ bool ConditionFlagList::deserialize(pugi::xml_node &node) {
 bool File::deserialize(pugi::xml_node &node) {
   source   = node.attribute("source").as_string();
   priority = node.attribute("priority").as_int();
+  alwaysInstall   = node.attribute("alwaysInstall").as_bool();
+  installIfUsable = node.attribute("installIfUsable").as_bool();
   isFolder = std::strcmp(node.name(), "folder") == 0;
   if (auto attr = node.attribute("destination"); attr) {
     destination = attr.as_string();

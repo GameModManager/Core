@@ -31,7 +31,7 @@ public:
     // Settings::local_saves() toggle (default off). Wired through the shared
     // prepare_launch_params path so both CLI and GUI agree.
     bool local_saves_enabled = false;
-    // --profile overrides the instance.toml active profile for plugins.txt.
+    // --profile overrides the instance.toml active profile for deployment and plugins.txt.
     std::string profile;
     // Explicit per-launch overrides from CLI flags (--args/--env/--cwd).
     // Each *_set flag records whether the flag was passed: an explicit flag

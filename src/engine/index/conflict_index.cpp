@@ -3,6 +3,9 @@
 #include "engine/parallel/parallel.h"
 #include "engine/mod/meta/mod_meta.h"
 #include "engine/mod/meta/priority_store.h"
+#include "engine/index/conflict_engine.h"
+#include "engine/profile/profile.h"
+#include "engine/util/fs_utils.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -38,31 +41,22 @@ void ConflictIndex::scan(const std::string &db_path) {
   if (!fs::exists(mods_path_) || !fs::is_directory(mods_path_))
     return;
 
-  // Enumerate mod folders and assign priorities (alphabetical = default
-  // Isaac order). The directory_iterator pass must stay on one thread:
-  // the per-mod name filter is trivial, but starting multiple
-  // directory_iterators over the same parent directory at the same time is
-  // not guaranteed safe on every filesystem.
+  const auto active = profile::ActiveModOrder::for_directory(mods_path_);
+  reversed_ = active && active->reversed;
+  const auto stored = PriorityStore::load(mods_path_);
   std::vector<std::string> mod_folders;
   for (const auto &entry : fs::directory_iterator(mods_path_)) {
-    if (entry.is_directory()) {
-      mod_folders.push_back(entry.path().filename().string());
-    }
+    const auto folder = entry.path().filename().string();
+    if (is_install_scratch(folder) || !entry.is_directory() ||
+        (active && !active->enabled.count(folder)))
+      continue;
+    mod_folders.push_back(folder);
+    priorities_[folder] = active ? active->enabled.at(folder)
+                                 : stored.get(folder, ModMeta::load(mods_path_, folder).priority());
   }
-  const auto stored_priorities = PriorityStore::load(mods_path_);
-  for (int i = 0; i < static_cast<int>(mod_folders.size()); i++) {
-    const auto meta             = ModMeta::load(mods_path_, mod_folders[i]);
-    const int saved             = stored_priorities.get(mod_folders[i], meta.priority());
-    priorities_[mod_folders[i]] = saved >= 0 ? saved : i;
-  }
-  std::sort(mod_folders.begin(), mod_folders.end(),
-            [&](const std::string &a, const std::string &b) {
-              int pa = priorities_.count(a) ? priorities_[a] : 999999;
-              int pb = priorities_.count(b) ? priorities_[b] : 999999;
-              if (pa != pb)
-                return pa < pb;
-              return a < b;
-            });
+  std::sort(mod_folders.begin(), mod_folders.end(), [&](const auto &a, const auto &b) {
+    return conflict_priority_wins(priorities_.at(a), a, priorities_.at(b), b, reversed_);
+  });
 
   // Per-mod work is embarrassingly parallel: each mod's directory is
   // independent, the filesystem read is read-only, and the SQLite cache
@@ -150,23 +144,32 @@ void ConflictIndex::scan(const std::string &db_path) {
 
   // Build conflict index
   for (const auto &[folder, files] : mod_files_) {
-    int priority = priorities_.count(folder) ? priorities_[folder] : 999999;
+    int priority = priorities_.count(folder) ? priorities_[folder] : -1;
     for (const auto &rel_path : files) {
       conflicts_[rel_path].emplace_back(folder, priority);
     }
   }
 
-  // Sort each path's owners by priority (ascending = loads first = wins)
+  // Sort each path's owners winner first
   for (auto &[path, owners] : conflicts_) {
-    std::sort(owners.begin(), owners.end(), [](const auto &a, const auto &b) {
-      return a.second < b.second;
+    std::sort(owners.begin(), owners.end(), [this](const auto &a, const auto &b) {
+      return conflict_priority_wins(a.second, a.first, b.second, b.first, reversed_);
     });
   }
 }
 
 void ConflictIndex::rescan_mod(const std::string &mod_folder,
                                const std::string &db_path) {
+  if (mod_folder.empty())
+    return;
+  if (profile::ActiveModOrder::for_directory(mods_path_)) {
+    // A profile change can alter every owner, including untouched folders.
+    scan(db_path);
+    return;
+  }
   remove_mod(mod_folder);
+  if (is_install_scratch(mod_folder))
+    return;
 
   fs::path mod_path = fs::path(mods_path_) / mod_folder;
   if (!fs::exists(mod_path) || !fs::is_directory(mod_path))
@@ -181,13 +184,15 @@ void ConflictIndex::rescan_mod(const std::string &mod_folder,
   save_cache(db_path, mod_folder, fingerprint_folder(mod_path.string()), sorted_files,
              token);
 
-  int priority = priorities_.count(mod_folder) ? priorities_[mod_folder] : 999999;
+  const int priority = PriorityStore::load(mods_path_).get(
+      mod_folder, ModMeta::load(mods_path_, mod_folder).priority());
+  priorities_[mod_folder] = priority;
   for (const auto &rel_path : files) {
     conflicts_[rel_path].emplace_back(mod_folder, priority);
   }
   for (auto &[path, owners] : conflicts_) {
-    std::sort(owners.begin(), owners.end(), [](const auto &a, const auto &b) {
-      return a.second < b.second;
+    std::sort(owners.begin(), owners.end(), [this](const auto &a, const auto &b) {
+      return conflict_priority_wins(a.second, a.first, b.second, b.first, reversed_);
     });
   }
 }
@@ -199,14 +204,14 @@ void ConflictIndex::remove_mod(const std::string &mod_folder) {
   // Rebuild conflicts from scratch
   ConflictMap rebuilt;
   for (const auto &[folder, files] : mod_files_) {
-    int priority = priorities_.count(folder) ? priorities_[folder] : 999999;
+    int priority = priorities_.count(folder) ? priorities_[folder] : -1;
     for (const auto &rel_path : files) {
       rebuilt[rel_path].emplace_back(folder, priority);
     }
   }
   for (auto &[path, owners] : rebuilt) {
-    std::sort(owners.begin(), owners.end(), [](const auto &a, const auto &b) {
-      return a.second < b.second;
+    std::sort(owners.begin(), owners.end(), [this](const auto &a, const auto &b) {
+      return conflict_priority_wins(a.second, a.first, b.second, b.first, reversed_);
     });
   }
   conflicts_ = std::move(rebuilt);
@@ -242,6 +247,8 @@ ConflictIndex::files_for_mod(const std::string &mod_folder) const {
 
 void ConflictIndex::add_file(const std::string &relative_path,
                              const std::string &mod_id, int priority) {
+  if (mod_id.empty())
+    return;
   priorities_[mod_id] = priority;
   mod_files_[mod_id].insert(relative_path);
   // Maintain the winner incrementally: front() is always the entry with the
@@ -254,12 +261,15 @@ void ConflictIndex::add_file(const std::string &relative_path,
   // for their outputs is unaffected.
   auto &entries = conflicts_[relative_path];
   entries.push_back({mod_id, priority});
-  if (entries.size() > 1 && priority > entries.front().second) {
+  if (entries.size() > 1 &&
+      conflict_priority_wins(priority, mod_id, entries.front().second,
+                             entries.front().first, reversed_)) {
     std::swap(entries.front(), entries.back());
   }
 }
 
 void ConflictIndex::clear() {
+  reversed_ = false;
   mod_files_.clear();
   conflicts_.clear();
   priorities_.clear();

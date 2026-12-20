@@ -3,6 +3,7 @@
 #include "ui/controllers/settings_controller.h"
 
 #include <QDialog>
+#include <QMessageBox>
 #include <QWidget>
 
 #include <utility>
@@ -43,6 +44,8 @@ TabModeController::TabModeController(MainWindow *w, QObject *parent)
               exec->deleteLater();
             } else if (auto *instance_options =
                            qobject_cast<InstanceOptionsWidget *>(page)) {
+              if (instance_options_ == instance_options)
+                instance_options_.clear();
               instance_options->deleteLater();
             } else if (auto *switcher =
                            qobject_cast<InstanceSwitcherContentWidget *>(page)) {
@@ -221,30 +224,74 @@ void TabModeController::route_instance_options() {
   content->set_flush_deferred_disable_queue([this]() {
     w_->launch_->flush_deferred_disable_queue();
   });
-  connect(content, &InstanceOptionsWidget::save_requested, this,
-          [this, key, content, root = params.instance_root,
-           original = params.current_runner]() {
-            const auto runner = content->selected_runner();
-            if (runner != original) {
-              if (root != w_->current_instance_root_) {
-                ui::report_error(tr("Instance Options"), w_,
-                                 tr("The active instance changed. Reopen Instance Options."));
-                return;
-              }
-              auto updated = engine::Instance::from_root(root);
-              if (!updated.write_key("proton_runner", runner)) {
-                ui::report_error(tr("Instance Options"), w_,
-                                 tr("Could not save or reload the Proton runner."));
-                return;
-              }
-              w_->current_instance_ = std::move(updated);
-            }
-            close_tab(key);
-          });
-  connect(content, &InstanceOptionsWidget::cancel_requested, this, [this, key]() {
-    close_tab(key);
+  instance_options_ = content;
+  connect(content, &InstanceOptionsWidget::save_requested, this, [this, content]() {
+    if (instance_options_ == content)
+      save_instance_options();
+  });
+  connect(content, &InstanceOptionsWidget::cancel_requested, this, [this, key, content]() {
+    if (instance_options_ == content)
+      close_tab(key);
   });
   open_in_tab(content, tr("Instance Options"), key);
+}
+
+bool TabModeController::save_instance_options() {
+  if (!instance_options_)
+    return false;
+
+  const auto &root = instance_options_->instance_root();
+  if (root.empty() || root != w_->current_instance_root_) {
+    ui::report_error(tr("Instance Options"), w_,
+                     tr("The active instance changed. Reopen Instance Options."));
+    return false;
+  }
+  if (instance_options_->runner_changed()) {
+    auto write = engine::Instance::from_root(root);
+    const auto runner = instance_options_->selected_runner();
+    if (!write.read_toml() || !write.write_key("proton_runner", runner)) {
+      ui::report_error(tr("Instance Options"), w_,
+                       tr("Could not save or reload the Proton runner."));
+      return false;
+    }
+    w_->current_instance_ = std::move(write);
+  }
+  close_tab(QStringLiteral("instance_options"));
+  return true;
+}
+
+bool TabModeController::close_instance_options_for_switch() {
+  if (!instance_options_)
+    return true;
+
+  if (instance_options_->runner_changed()) {
+    const auto editor = instance_options_;
+    const auto reply = QMessageBox::question(
+        w_, tr("Instance Options"),
+        tr("Save the runner change before switching instances?"),
+        QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel,
+        QMessageBox::Cancel);
+    if (!editor || editor != instance_options_)
+      return false;
+    if (reply == QMessageBox::Save)
+      return save_instance_options();
+    if (reply != QMessageBox::Discard)
+      return false;
+  }
+  close_tab(QStringLiteral("instance_options"));
+  return true;
+}
+
+void TabModeController::bind_instance_switcher(InstanceSwitcherContentWidget *content) {
+  content->set_active_instance_provider([window = w_]() {
+    return window->current_instance_root_;
+  });
+  // A Recent menu switch can leave this tab open. Defer rebuilding the list
+  // so a switch triggered by a row click can finish handling that item first.
+  connect(this, &TabModeController::active_instance_changed, content,
+          [window = w_, content]() {
+            content->set_active_instance(window->current_instance_root_);
+          }, Qt::QueuedConnection);
 }
 
 void TabModeController::route_instance_switcher() {
@@ -268,7 +315,7 @@ void TabModeController::route_instance_switcher() {
   auto instances_dir = engine::default_instances_dir();
   auto *content      = new InstanceSwitcherContentWidget(w_->plugin_loader_, w_);
   content->set_immediate_switch(true);
-  content->set_active_instance(w_->current_instance_root_);
+  bind_instance_switcher(content);
   content->load_instances(instances_dir.string());
   connect(content, &InstanceSwitcherContentWidget::instance_selected, this,
           [this, key](const QString &name) {

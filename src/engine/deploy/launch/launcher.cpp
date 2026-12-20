@@ -537,6 +537,9 @@ static LaunchResult do_launch(const LaunchParams &params) {
   log_graphical_environment("DBUS_SESSION_BUS_ADDRESS");
   log_graphical_environment("SDL_VIDEODRIVER");
 
+  const bool requires_save_mount =
+      !params.bind_mount_source.empty() || !params.bind_mount_target.empty();
+
 #ifdef GMM_PLATFORM_LINUX
   // Priority 1: OverlayFS - kernel VFS level, works for any binary format.
   // Only for overlayfs games (use_overlay): in direct-symlink mode mods are
@@ -616,6 +619,8 @@ static LaunchResult do_launch(const LaunchParams &params) {
     }
     if (requires_merged_view)
       return launch_failure("OverlayFS could not start the game with the staged mods.");
+    if (requires_save_mount)
+      return launch_failure("OverlayFS could not start the game with local saves.");
     Logger::instance().error("OverlayFS launcher returned failure, falling back");
   } else if (params.use_overlay) {
     if (requires_merged_view)
@@ -626,7 +631,7 @@ static LaunchResult do_launch(const LaunchParams &params) {
   // Priority 2: LD_PRELOAD - intercepts libc calls (native binaries only).
   // Overlay games only: it redirects writes into capture_dir, and direct-mode
   // games must write straight to game_dir.
-  if (pid <= 0 && !params.is_windows_exe && params.use_overlay) {
+  if (pid <= 0 && !params.is_windows_exe && params.use_overlay && !requires_save_mount) {
     if (PreloadInterceptor::is_supported()) {
       Logger::instance().debug("PreloadInterceptor: trying LD_PRELOAD launch");
       pid = PreloadInterceptor::launch(exec_path, params.game_dir, capture_dir,
@@ -645,6 +650,9 @@ static LaunchResult do_launch(const LaunchParams &params) {
 #else
   (void)pid;
 #endif
+
+  if (requires_save_mount)
+    return launch_failure("Cannot launch without the requested local saves mount.");
 
   // Fallback: standard runtime launch + post-hoc capture
   {
