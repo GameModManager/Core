@@ -3,7 +3,14 @@
 #include <QObject>
 #include <memory>
 
+class QLocalSocket;
+
 namespace engine {
+
+namespace ipc_detail {
+// Send one newline-terminated request. Legacy peers close without a reply.
+bool send_request(QLocalSocket &socket, const QByteArray &request);
+}  // namespace ipc_detail
 
 // Ensures only one instance of the application runs at a time.
 // Uses QLockFile for instance detection and QLocalServer/QLocalSocket for

@@ -76,17 +76,30 @@ namespace {
   }
 
   std::wstring expand_env(const wchar_t *pattern) {
-    wchar_t buf[MAX_PATH];
-    DWORD len = ExpandEnvironmentStringsW(pattern, buf, MAX_PATH);
-    if (len == 0 || len > MAX_PATH)
-      return {};
-    return buf;
+    DWORD size = ExpandEnvironmentStringsW(pattern, nullptr, 0);
+    while (size != 0) {
+      std::wstring buf(size, L'\0');
+      const DWORD len = ExpandEnvironmentStringsW(pattern, buf.data(), size);
+      if (len != 0 && len <= size) {
+        buf.resize(len - 1);  // Expansion counts the terminator.
+        return buf;
+      }
+      size = len;
+    }
+    return {};
   }
 
   std::filesystem::path env_path(const wchar_t *var) {
-    auto *val = _wgetenv(var);
-    if (val && val[0] != L'\0')
-      return val;
+    DWORD size = GetEnvironmentVariableW(var, nullptr, 0);
+    while (size != 0) {
+      std::wstring buf(size, L'\0');
+      const DWORD len = GetEnvironmentVariableW(var, buf.data(), size);
+      if (len < size) {
+        buf.resize(len);  // A successful read excludes the terminator.
+        return buf;
+      }
+      size = len;
+    }
     return {};
   }
 
@@ -161,15 +174,10 @@ std::filesystem::path WindowsPlatform::find_steam_root() const {
   auto reg_path = registry_read_string(LR"(SOFTWARE\Valve\Steam)", L"SteamPath");
   if (!reg_path.empty()) {
     // Registry stores forward slashes; normalize
-    std::string s = reg_path.string();
-    for (auto &c : s) {
-      if (c == '/')
-        c = '\\';
-    }
-    auto root = std::filesystem::path(s);
-    auto vdf  = root / "steamapps" / "libraryfolders.vdf";
+    reg_path.make_preferred();
+    auto vdf = reg_path / L"steamapps" / L"libraryfolders.vdf";
     if (std::filesystem::exists(vdf))
-      return root;
+      return reg_path;
   }
 
   // 2. Try common Windows install paths
@@ -181,6 +189,8 @@ std::filesystem::path WindowsPlatform::find_steam_root() const {
   };
 
   for (const auto &root : candidates) {
+    if (root.empty())
+      continue;
     auto vdf = root / "steamapps" / "libraryfolders.vdf";
     if (std::filesystem::exists(vdf))
       return root;
@@ -194,23 +204,26 @@ std::filesystem::path WindowsPlatform::find_steam_root() const {
 std::filesystem::path
 WindowsPlatform::registry_read_string(const std::wstring &key_path,
                                       const std::wstring &value_name) {
-  HKEY hkey;
-  LONG result = RegOpenKeyExW(HKEY_CURRENT_USER, key_path.c_str(), 0, KEY_READ, &hkey);
-  if (result != ERROR_SUCCESS)
+  constexpr DWORD flags = RRF_RT_REG_SZ | RRF_NOEXPAND;
+  DWORD bytes = 0;
+  if (RegGetValueW(HKEY_CURRENT_USER, key_path.c_str(), value_name.c_str(),
+                   flags, nullptr, nullptr, &bytes) != ERROR_SUCCESS ||
+      bytes == 0 || bytes % sizeof(wchar_t) != 0)
     return {};
 
-  wchar_t buf[MAX_PATH];
-  DWORD buf_size = sizeof(buf);
-  DWORD type     = REG_SZ;
-
-  result = RegQueryValueExW(hkey, value_name.c_str(), nullptr, &type,
-                            reinterpret_cast<LPBYTE>(buf), &buf_size);
-
-  RegCloseKey(hkey);
-
-  if (result != ERROR_SUCCESS || type != REG_SZ)
+  // RegGetValueW adds a terminator if the stored string lacks one.
+  std::wstring value(bytes / sizeof(wchar_t) + 1, L'\0');
+  bytes = static_cast<DWORD>(value.size() * sizeof(wchar_t));
+  if (RegGetValueW(HKEY_CURRENT_USER, key_path.c_str(), value_name.c_str(),
+                   flags, nullptr, value.data(), &bytes) != ERROR_SUCCESS ||
+      bytes % sizeof(wchar_t) != 0)
     return {};
-  return std::filesystem::path(std::wstring(buf, buf_size / sizeof(wchar_t)));
+  value.resize(bytes / sizeof(wchar_t));
+  if (!value.empty() && value.back() == L'\0')
+    value.pop_back();
+  if (value.find(L'\0') != std::wstring::npos)
+    return {};
+  return value;
 }
 
 // --- Process launch ---
@@ -270,19 +283,13 @@ bool WindowsPlatform::symlinks_available() const {
 // --- Home / temp / thread priority ---
 
 std::filesystem::path WindowsPlatform::home_dir() const {
-  wchar_t buf[MAX_PATH];
-  DWORD len = GetEnvironmentVariableW(L"USERPROFILE", buf, MAX_PATH);
-  if (len > 0 && len <= MAX_PATH)
-    return std::filesystem::path(std::wstring(buf, len));
-  return std::filesystem::temp_directory_path();
+  auto path = env_path(L"USERPROFILE");
+  return path.empty() ? std::filesystem::temp_directory_path() : path;
 }
 
 std::filesystem::path WindowsPlatform::temp_dir() const {
-  wchar_t buf[MAX_PATH];
-  DWORD len = GetEnvironmentVariableW(L"TEMP", buf, MAX_PATH);
-  if (len > 0 && len <= MAX_PATH)
-    return std::filesystem::path(std::wstring(buf, len));
-  return std::filesystem::temp_directory_path();
+  auto path = env_path(L"TEMP");
+  return path.empty() ? std::filesystem::temp_directory_path() : path;
 }
 
 void WindowsPlatform::set_thread_low_priority() const {
@@ -536,6 +543,10 @@ std::filesystem::path find_wine() {
   return WindowsPlatform().find_wine();
 }
 
+DownloadHandlerPolicy download_handler_policy() {
+  return {};
+}
+
 bool register_protocol_handler(ProtocolHandler protocol,
                                const std::filesystem::path &exe_path) {
   return WindowsPlatform().register_protocol_handler(protocol, exe_path);
@@ -772,12 +783,8 @@ std::filesystem::path home_dir_or_empty() {
   // USERPROFILE is what Windows sets for an interactive user; HOME is the
   // fallback some tooling (git bash, MSYS) sets instead. Empty when neither is
   // there, so a caller can tell "no home configured" from "home is temp".
-  const char *profile = std::getenv("USERPROFILE");
-  if (profile && profile[0] != '\0')
-    return std::filesystem::path(profile);
-  const char *home = std::getenv("HOME");
-  return (home && home[0] != '\0') ? std::filesystem::path(home)
-                                   : std::filesystem::path{};
+  auto profile = env_path(L"USERPROFILE");
+  return profile.empty() ? env_path(L"HOME") : profile;
 }
 
 bool path_is_writable(const std::filesystem::path &dir) {

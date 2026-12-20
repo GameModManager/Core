@@ -10,6 +10,8 @@
 
 namespace engine {
 
+void refresh_appimage_handlers();
+
 // Linux platform module - XDG paths, Proton/Wine discovery, FUSE capabilities.
 class LinuxPlatform : public Platform {
 public:

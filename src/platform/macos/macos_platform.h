@@ -12,6 +12,9 @@ namespace engine {
 // macOS platform module - Library paths, Steam discovery, fork+exec launch.
 class MacOSPlatform : public Platform {
 public:
+  // The nxm prompt may repair these schemes only if no other app owns them.
+  [[nodiscard]] static bool needs_secondary_repair(ProtocolHandler protocol);
+
   [[nodiscard]] std::string platform_name() const override { return "macos"; }
 
   [[nodiscard]] std::filesystem::path data_dir() const override;

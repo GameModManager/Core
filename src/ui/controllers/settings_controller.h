@@ -121,6 +121,7 @@ public slots:
   void export_modpack();
 
 private:
+  void offer_nxm_registration(const std::string &runtime_default);
   // Constructs the DebugWindow (parented to MainWindow) and wires the
   // late-bound pointers (game knowledge, profile manager) so the Info tab
   // has the metadata it needs. Centralized so every DebugWindow creation

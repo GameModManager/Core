@@ -2,6 +2,7 @@
 #include "engine/log/logger.h"
 #include "platform/platform.h"
 
+#include <QDeadlineTimer>
 #include <QDir>
 #include <QLocalServer>
 #include <QLocalSocket>
@@ -12,6 +13,8 @@
 #include <system_error>
 
 namespace {
+
+const QByteArray kFocusRequest("focus\n");
 
 std::string lock_dir() {
   std::string base = engine::safe_home_dir().string() + "/.local/share/GameModManager";
@@ -32,6 +35,38 @@ std::string focus_socket_path() {
 
 namespace engine {
 
+bool ipc_detail::send_request(QLocalSocket &socket, const QByteArray &request) {
+  if (socket.write(request) != request.size())
+    return false;
+  QDeadlineTimer write_deadline(1000);
+  while (socket.bytesToWrite() > 0) {
+    if (write_deadline.hasExpired() ||
+        !socket.waitForBytesWritten(static_cast<int>(write_deadline.remainingTime())))
+      return false;
+  }
+
+  // A reply may already be buffered or arrive in pieces. Only a silent
+  // peer close is compatible with legacy senders' delivery semantics.
+  QDeadlineTimer deadline(3000);
+  const QByteArray expected("ok\n");
+  QByteArray reply;
+  for (;;) {
+    if (socket.bytesAvailable())
+      reply += socket.read(expected.size() + 1 - reply.size());
+    if (reply == expected)
+      return true;
+    if (!expected.startsWith(reply))
+      return false;
+    if (socket.state() == QLocalSocket::UnconnectedState)
+      return reply.isEmpty() && socket.error() == QLocalSocket::PeerClosedError;
+    if (deadline.hasExpired())
+      return false;
+    if (!socket.waitForReadyRead(static_cast<int>(deadline.remainingTime())) &&
+        !socket.bytesAvailable() && socket.state() != QLocalSocket::UnconnectedState)
+      return false;
+  }
+}
+
 class MultiProcess::Impl {
 public:
   QLockFile lock_file{QString::fromStdString(lock_file_path())};
@@ -51,11 +86,15 @@ MultiProcess::MultiProcess(QObject *parent)
     auto *sock = impl_->focus_server.nextPendingConnection();
     if (!sock)
       return;
+    connect(sock, &QLocalSocket::disconnected, sock, &QObject::deleteLater);
     connect(sock, &QLocalSocket::readyRead, this, [this, sock]() {
-      auto data = sock->readAll();
-      if (data == "focus\n") {
+      // Leave partial requests in Qt's socket buffer until the line is complete.
+      if (!sock->canReadLine() && sock->bytesAvailable() < kFocusRequest.size())
+        return;
+      if (sock->read(kFocusRequest.size() + 1) == kFocusRequest) {
         Logger::instance().debug("MultiProcess: focus request received");
         emit focusRequested();
+        sock->write("ok\n");
       }
       sock->disconnectFromServer();
     });
@@ -113,9 +152,8 @@ bool MultiProcess::requestFocus() {
     return false;
   }
 
-  socket.write("focus\n");
-  if (!socket.waitForBytesWritten(1000)) {
-    Logger::instance().warn("MultiProcess: failed to send focus request");
+  if (!ipc_detail::send_request(socket, kFocusRequest)) {
+    Logger::instance().warn("MultiProcess: focus request not acknowledged");
     return false;
   }
 

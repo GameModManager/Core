@@ -364,9 +364,6 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     prompt_for_game_path();
   });
 
-  // Start IPC server to receive nxm:// URLs from other GMM processes
-  downloads_->setup_nxm_ipc();
-
   settings_->connect_menu_actions();
   mod_list_->setup_mod_list_context_menu();
 
@@ -468,6 +465,9 @@ void MainWindow::set_game_info(const std::string &game_id,
   // config, app-state restore) lives in SettingsController::set_game_info.
   settings_->set_game_info(game_id, game_display_name, profile_name, game_dir,
                            instance_root);
+  // Only accept links after instance reconciliation and pipeline setup.
+  if (!nxm_ipc_)
+    downloads_->setup_nxm_ipc();
 }
 
 void MainWindow::set_active_profile(

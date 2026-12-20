@@ -1,6 +1,6 @@
 #include "ui/nxm/nxm_ipc.h"
+#include "ui/app/multi_process.h"
 #include "engine/log/logger.h"
-#include "engine/network/network_manager.h"
 #include "platform/platform.h"
 
 #include <QLocalServer>
@@ -59,29 +59,23 @@ NxmIpcServer::NxmIpcServer(QObject *parent) : QObject(parent), impl_(new Impl) {
     auto handle_line = [this, sock](const QByteArray &line) {
       auto url = QString::fromUtf8(line).trimmed();
       if (!url.isEmpty()) {
-        // The nxm:// key= token is in this URL. Redact it before logging.
-        //
-        // argv exposure is inherent to the URL-handler pattern: the desktop
-        // entry launches us as `Exec=... --handle-nxm %u`, so any local user
-        // can read the token from /proc/<pid>/cmdline for the life of the
-        // process. MO2 has the identical exposure and there is no fix short of
-        // redesigning the protocol handler. What is ours to remove is the
-        // persistent copy on disk - which is why every log of this URL is
-        // redacted rather than written whole.
-        Logger::instance().debug(
-            "[NXM-IPC] Received URL: " +
-            engine::network::redaction::redact_url(url.toStdString()));
+        // Acknowledge receipt before a handler can enter a modal dialog.
+        // Never log a link, including nested percent-encoded credentials.
+        if (sock->state() == QLocalSocket::ConnectedState) {
+          sock->write("ok\n");
+          sock->flush();
+        }
         emit urlReceived(url);
         emit nxmUrlReceived(url);
-        sock->write("ok\n");
       }
     };
     connect(sock, &QLocalSocket::readyRead, this, [sock, buffer, handle_line]() {
       buffer->append(sock->readAll());
       qsizetype nl;
       while ((nl = buffer->indexOf('\n')) >= 0) {
-        handle_line(buffer->left(nl));
+        const auto line = buffer->left(nl);
         buffer->remove(0, nl + 1);
+        handle_line(line);
       }
     });
     // A sender that closes without a trailing newline (older GMM versions)
@@ -155,14 +149,7 @@ bool send_url_to_running_instance(const QString &url) {
     return false;
   }
 
-  socket.write(url.toUtf8() + "\n");
-  if (!socket.waitForBytesWritten(1000))
-    return false;
-  // Wait for the server's "ok": exiting right after the write let a slow
-  // instance see the connection drop before it had read the URL. An older
-  // server never acks and just closes; that also counts as delivered.
-  if (!socket.waitForReadyRead(3000) &&
-      socket.state() == QLocalSocket::ConnectedState) {
+  if (!ipc_detail::send_request(socket, url.toUtf8() + "\n")) {
     Logger::instance().warn("Running GMM instance did not acknowledge the URL");
     return false;
   }

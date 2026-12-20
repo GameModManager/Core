@@ -3,6 +3,7 @@
 #include "ui/controllers/launch_controller.h"
 #include "ui/controllers/mod_list_controller.h"
 #include "ui/controllers/tab_mode_controller.h"
+#include "ui/settings/source_pages.h"
 #include "ui/widgets/error_popup.h"
 
 #include <QApplication>
@@ -102,6 +103,7 @@
 #ifdef GMM_PLATFORM_LINUX
 #include "engine/deploy/launch/overlay_launcher.h"
 #endif
+#include <QPointer>
 
 namespace ui {
 
@@ -1213,23 +1215,28 @@ void SettingsController::ensure_nxm_handler_default() {
     return;
   w_->nxm_handler_check_done_ = true;
 
-  // Respect a permanent "don't ask again" choice
-  if (Settings::instance().nxm_handler_check() == "dont_ask")
+  // Legacy "dont_ask" also meant an explicit refusal. Never infer consent.
+  const auto preference = Settings::instance().nxm_handler_check();
+  if (preference == "dont_ask")
     return;
 
-  // Self-heal: if we're still the default handler, nothing to do
-  if (engine::is_protocol_handler_registered(engine::ProtocolHandler::Nxm)) {
-    engine::Logger::instance().debug(
-        "nxm:// handler check: GameModManager is the default");
-    return;
-  }
+  const auto policy = engine::download_handler_policy();
+  QPointer<SettingsController> self(this);
+  run_download_handler_task([self, preference, policy]() -> HandlerCompletion {
+    if (policy.refresh_owned && (preference == "registered" || preference == "registered_ask"))
+      policy.refresh_owned();
+    if (preference == "registered" ||
+        engine::is_protocol_handler_registered(engine::ProtocolHandler::Nxm))
+      return {};
+    const auto handler = engine::current_protocol_handler(engine::ProtocolHandler::Nxm);
+    return [self, preference, handler] {
+      if (self && Settings::instance().nxm_handler_check() == preference)
+        self->offer_nxm_registration(handler);
+    };
+  });
+}
 
-  auto app_path =
-      std::filesystem::path(QCoreApplication::applicationFilePath().toStdString());
-
-  // Get the current runtime default handler for display
-  std::string runtime_default =
-      engine::current_protocol_handler(engine::ProtocolHandler::Nxm);
+void SettingsController::offer_nxm_registration(const std::string &runtime_default) {
   QString current_handler = QString::fromStdString(runtime_default);
   if (current_handler.isEmpty())
     current_handler = tr("unknown");
@@ -1253,10 +1260,15 @@ void SettingsController::ensure_nxm_handler_default() {
   msg.exec();
 
   if (msg.clickedButton() == yes) {
-    (void)engine::register_protocol_handler(engine::ProtocolHandler::Nxm, app_path);
-    (void)engine::register_protocol_handler(engine::ProtocolHandler::Gmm, app_path);
-    (void)engine::register_protocol_handler(engine::ProtocolHandler::Modl, app_path);
-    engine::Logger::instance().info("nxm:// handler registered: GameModManager");
+    QPointer<SettingsController> self(this);
+    register_download_handlers(true, [self](const QString &warnings) {
+      if (!self)
+        return;
+      if (warnings.isEmpty())
+        engine::Logger::instance().info("nxm:// handler registered: GameModManager");
+      else
+        QMessageBox::warning(self->w_, tr("Download Link Registration"), warnings);
+    });
   } else if (msg.clickedButton() == dont_show) {
     Settings::instance().set_nxm_handler_check("dont_ask");
     engine::Logger::instance().debug(

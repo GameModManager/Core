@@ -181,8 +181,8 @@ public:
   // HKCU\Software\Classes registry, LaunchServices), so the UI goes through
   // these and never through a concrete adaptor.
 
-  // Point `protocol` at the manager binary `exe_path`. False when the OS
-  // refused the registration.
+  // Point `protocol` at the manager binary `exe_path`. False on incomplete
+  // registration, even if another association path made it effective.
   [[nodiscard]] virtual bool
   register_protocol_handler(ProtocolHandler protocol,
                             const std::filesystem::path &exe_path) const = 0;
@@ -251,6 +251,15 @@ public:
 // pointer here, so these forward to the virtuals above exactly like
 // find_steam_root() does - same forwarding, same "one implementation per OS"
 // guarantee. They exist so the UI never names LinuxPlatform/WindowsPlatform.
+// Secondary schemes can accompany explicit association, be repaired only
+// when unclaimed or ours, or be left alone during a startup prompt.
+struct DownloadHandlerPolicy {
+  void (*refresh_owned)() = nullptr;
+  bool (*needs_secondary_repair)(ProtocolHandler) = nullptr;
+  bool include_secondary_at_startup = true;
+};
+[[nodiscard]] DownloadHandlerPolicy download_handler_policy();
+
 [[nodiscard]] bool register_protocol_handler(ProtocolHandler protocol,
                                              const std::filesystem::path &exe_path);
 [[nodiscard]] bool unregister_protocol_handler(ProtocolHandler protocol);
