@@ -169,6 +169,7 @@ public slots:
   // profile does not list is disabled, per MO2; the sentinel is read first and
   // only a mod whose state actually moved is written. See the definition.
   void apply_profile_deploy_state();
+  [[nodiscard]] bool reconcile_profile_for_launch();
   // Plugin-DB preload (THREADING.md §3.5, P8.5/T6).
   void launch_plugin_db_preload();
   void on_plugin_db_preloaded(engine::PluginDb::Database db, quint64 generation);

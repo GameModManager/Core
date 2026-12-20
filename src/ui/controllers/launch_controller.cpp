@@ -65,7 +65,6 @@
 #include "engine/util/fs_utils.h"
 #include "engine/deploy/interface.h"
 #include "engine/deploy/launch/proton_tools.h"
-#include "engine/game/detect/mod_scanner.h"
 #include "engine/game/esp/plugin_database.h"
 #include "engine/game/registry/game_knowledge.h"
 #include "engine/mod/meta/mod_meta.h"
@@ -679,6 +678,21 @@ void LaunchController::launch_with_executable(
     }
   }
 
+  if (w_->active_profile_ && !w_->active_profile_->settings_readable()) {
+    trace.end_flow("launch", false, "Cannot read profile settings");
+    QMessageBox::warning(w_, tr("Launch"), tr("Cannot read the selected profile's settings.ini."));
+    return;
+  }
+  if (w_->loading_ ||
+      (w_->active_profile_ && !w_->current_instance_root_.empty() &&
+       engine::profile::profile_needs_recreate(
+           w_->active_profile_.get(), w_->profiles_dir_path() / w_->current_profile_name_))) {
+    trace.end_flow("launch", false, "Mod profile not ready");
+    QMessageBox::information(w_, tr("Launch"),
+                             tr("Wait for the mod scan to finish before launching."));
+    return;
+  }
+
   // Show the lock overlay before launching - the game must not outrun it
   auto binary_name = QString::fromStdString(exec_path.filename().string());
   show_game_lock_overlay(binary_name, 0);
@@ -688,12 +702,26 @@ void LaunchController::launch_with_executable(
   w_->mod_list_->sync_priorities_now();
   trace.end_stage("launch", true, "Disk order matches UI");
 
-  // Delayed disable (plugin-declared capability): apply any deferred
-  // disable/enable operations to disk NOW, synchronously on the UI thread,
-  // before the DeployWorker starts. The deploy reads on-disk sentinels, so it
-  // must see the reconciled state; the flush completing before the worker
-  // starts means there is no concurrency issue.
-  flush_deferred_disable_queue();
+  // Pin the same profile for deployment and subsequent plugin discovery.
+  launch_profile_ = w_->active_profile_ ? w_->active_profile_->name()
+                                        : engine::PluginDb::Database::kDefaultProfile;
+  if (w_->active_profile_) {
+    w_->active_profile_->write_modlist_now();
+    if (!w_->mod_list_->reconcile_profile_for_launch()) {
+      trace.end_flow("launch", false, "Cannot apply profile mod state");
+      hide_game_lock_overlay();
+      QMessageBox::warning(w_, tr("Launch"),
+                           tr("Could not apply the selected profile. Check the mod "
+                              "list and log before retrying."));
+      return;
+    }
+    w_->deferred_disable_queue_.clear();
+  } else if (!apply_deferred_queue()) {
+    trace.end_flow("launch", false, "Cannot apply deferred mod changes");
+    hide_game_lock_overlay();
+    QMessageBox::warning(w_, tr("Launch"), tr("Could not apply deferred mod changes."));
+    return;
+  }
 
   // Read steam_appid from game plugin hooks - 0 if not registered. A
   // per-executable override (MO2 Executable::steamAppID) wins over it; a
@@ -728,7 +756,15 @@ void LaunchController::launch_with_executable(
   req.game_id             = w_->current_game_id_;
   req.steam_appid         = steam_appid;
   req.is_windows_exe      = engine::is_windows_executable(exec_path);
-  req.local_saves_enabled = Settings::instance().local_saves();
+  if (w_->active_profile_) {
+    req.profile_dir = w_->active_profile_->directory();
+    req.local_saves_enabled = w_->active_profile_->local_saves();
+  } else {
+    req.local_saves_enabled = Settings::instance().local_saves();
+  }
+  req.profile_name = launch_profile_;
+  pending_profile_dir_ = req.profile_dir;
+  pending_instance_root_ = req.instance_root;
   req.platform            = w_->platform_;
 
   // Per-executable config (Issue #34): args/cwd/env ride on the launch-prep
@@ -760,59 +796,35 @@ void LaunchController::launch_with_executable(
 }
 
 void LaunchController::flush_deferred_disable_queue() {
+  (void)apply_deferred_queue();
+}
+
+bool LaunchController::apply_deferred_queue() {
   if (w_->deferred_disable_queue_.empty())
-    return;
+    return true;
   if (!w_->knowledge_ || w_->current_game_id_.empty() || w_->current_game_dir_.empty())
-    return;
+    return false;
 
-  auto mods_subpath = w_->knowledge_->get(w_->current_game_id_, "mods_subpath", "");
-  if (mods_subpath.empty()) {
-    engine::Logger::instance().warn(
-        "Cannot flush deferred disable queue: mods_subpath is empty");
-    w_->deferred_disable_queue_.clear();
-    return;
-  }
-
-  engine::Logger::instance().debug("Flushing " +
-                                   std::to_string(w_->deferred_disable_queue_.size()) +
-                                   " deferred disable/enable operations before launch");
-
-  // Apply the queued toggles (latest state per mod wins - already deduplicated
-  // by sync_mod_enable_state / switch_profile). The deploy worker starts only
-  // after this returns, so it reads the reconciled on-disk sentinels.
+  bool ok = true;
   for (const auto &op : w_->deferred_disable_queue_) {
-    auto mod_folder = w_->resolve_mod_folder(op.mod_id, mods_subpath, op.content_dir);
-    std::string reason;
-    const bool ok =
-        op.enabled
-            ? engine::ModScanner::enable_mod(*w_->knowledge_, w_->current_game_id_,
-                                             mod_folder, &reason)
-            : engine::ModScanner::disable_mod(*w_->knowledge_, w_->current_game_id_,
-                                              mod_folder, &reason);
-    if (ok || reason.empty()) {
-      // ok, or the sentinel was already in the requested state - a false
-      // return with no reason, so it is not worth a warning.
-      w_->mod_model_->set_toggle_error(QString::fromStdString(op.mod_id), QString());
-      if (!ok)
-        engine::Logger::instance().debug("Deferred toggle: '" + op.mod_id +
-                                         "' had no sentinel to remove in " +
-                                         mod_folder.string());
-    } else {
-      // A sentinel that fails to write here ships to the deploy worker as a
-      // mod that is still active, which is the state the queue asked to undo.
-      engine::Logger::instance().warn("Deferred toggle: " + reason + " for '" +
-                                      op.mod_id +
-                                      "' - the mod is still active on disk");
-      w_->mod_model_->set_toggle_error(
-          QString::fromStdString(op.mod_id),
-          ui::toggle_badge_reason(
-              engine::game_native_disable_for(*w_->knowledge_, w_->current_game_id_),
-              reason));
+    const auto folder = op.content_dir.empty()
+                            ? w_->mods_dir_path() / op.mod_id
+                            : std::filesystem::path(op.content_dir);
+    const auto reason = engine::PluginDb::reconcile_mod_sentinel(
+        *w_->knowledge_, w_->current_game_id_, folder, op.enabled);
+    if (!reason.empty()) {
+      ok = false;
+      engine::Logger::instance().warn("Deferred toggle: " + reason);
     }
+    w_->mod_model_->set_toggle_error(
+        QString::fromStdString(op.mod_id),
+        ui::toggle_badge_reason(
+            engine::game_native_disable_for(*w_->knowledge_, w_->current_game_id_),
+            reason));
   }
-
-  w_->deferred_disable_queue_.clear();
-  engine::Logger::instance().debug("Deferred disable queue flushed");
+  if (ok)
+    w_->deferred_disable_queue_.clear();
+  return ok;
 }
 
 void LaunchController::on_deploy_progress(int files_done, int files_total) {
@@ -836,10 +848,14 @@ void LaunchController::on_launch_params_prepared(engine::LaunchParams lparams) {
   // The user may have switched instances while the deploy ran: the staging
   // tree belongs to the OLD instance. Drop the stale result - never launch
   // into the wrong game.
-  if (lparams.game_dir != w_->current_game_dir_) {
+  const auto current_profile_dir =
+      w_->active_profile_ ? w_->active_profile_->directory() : std::filesystem::path{};
+  if (lparams.game_dir != w_->current_game_dir_ ||
+      pending_instance_root_ != w_->current_instance_root_ ||
+      pending_profile_dir_ != current_profile_dir) {
     engine::Logger::instance().warn(
-        "Launch abandoned - instance changed while mods were deploying");
-    trace.end_flow("launch", false, "Instance changed mid-deploy");
+        "Launch abandoned - instance or profile changed while mods were deploying");
+    trace.end_flow("launch", false, "Instance or profile changed mid-deploy");
     hide_game_lock_overlay();
     return;
   }
@@ -861,13 +877,25 @@ void LaunchController::on_launch_params_prepared(engine::LaunchParams lparams) {
   // the instance profile) right before launch. No-op for games without
   // plugin support (no localappdata_folder hook).
   trace.begin_stage("launch", "Sync plugin order");
-  engine::PluginDb::Database::write_plugins_txt_for_launch(
-      w_->current_game_dir_, w_->current_instance_root_, w_->current_game_id_,
-      lparams.steam_appid, w_->knowledge_ ? *w_->knowledge_ : engine::GameKnowledge(),
-      w_->platform_,
-      w_->active_profile_ ? w_->active_profile_->name()
-                          : engine::PluginDb::Database::kDefaultProfile);
-  trace.end_stage("launch", true, "Plugin order synced");
+  auto instance = engine::Instance::from_root(w_->current_instance_root_);
+  const bool explicit_target =
+      instance.read_toml() && !instance.info().plugins_txt_path.empty();
+  const bool sync_plugins = explicit_target ||
+      (w_->knowledge_ &&
+       !w_->knowledge_->get(w_->current_game_id_, "localappdata_folder", "").empty());
+  if (sync_plugins && !engine::PluginDb::Database::write_plugins_txt_for_launch(
+          w_->current_game_dir_, w_->current_instance_root_, w_->current_game_id_,
+          lparams.steam_appid, w_->knowledge_ ? *w_->knowledge_ : engine::GameKnowledge(),
+          w_->platform_, launch_profile_)) {
+    trace.end_stage("launch", false, "Plugin order sync failed");
+    trace.end_flow("launch", false, "Plugin order sync failed");
+    hide_game_lock_overlay();
+    ui::report_error(tr("Launch blocked"), w_,
+                     tr("Could not sync Plugins.txt. Check the prefix and destination "
+                        "permissions, then retry launch."));
+    return;
+  }
+  trace.end_stage("launch", true, sync_plugins ? "Plugin order synced" : "No plugin list");
 
   // Output-to-mod: capture into a per-launch scratch dir, relay on exit.
   // Empty output_mod_dir_ = default Overwrite capture (toolbar shortcuts).

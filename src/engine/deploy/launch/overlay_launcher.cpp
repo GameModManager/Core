@@ -580,21 +580,13 @@ int64_t OverlayFsLauncher::launch(
           _exit(10);
         }
 
-        // Optional extra bind mount (e.g. per-profile local saves): mount the
-        // real source dir over the game-facing target dir so the game's writes
-        // to the target land in the source. Best-effort - a missing source or a
-        // mount failure logs to stderr but does not abort the launch (the game
-        // runs with plain (non-local) saves in that case).
-        if (ca->bind_mount_source[0] != '\0' && ca->bind_mount_target[0] != '\0') {
-          if (access(ca->bind_mount_source, R_OK | W_OK) == 0) {
-            if (mount(ca->bind_mount_source, ca->bind_mount_target, "", MS_BIND,
-                      NULL) != 0) {
-              write_err("Overlay: bind mount (local saves) failed, errno=", errno);
-            } else {
-              write_str("Overlay: bind mount (local saves) installed\n");
-            }
-          } else {
-            write_str("Overlay: bind mount (local saves) source missing, skipping\n");
+        // A requested save bind is mandatory. Never exec into an unbound target.
+        if (ca->bind_mount_source[0] || ca->bind_mount_target[0]) {
+          if (access(ca->bind_mount_source, R_OK | W_OK | X_OK) != 0 ||
+              mount(ca->bind_mount_source, ca->bind_mount_target, "", MS_BIND,
+                    NULL) != 0) {
+            write_err("Overlay: bind mount (local saves) failed, errno=", errno);
+            return 17;
           }
         }
 
@@ -684,6 +676,9 @@ int64_t OverlayFsLauncher::launch(
         break;
       case 15:
         reason = "mkdtemp(/tmp/gmm_orig_XXXXXX) failed";
+        break;
+      case 17:
+        reason = "bind mount for local saves failed";
         break;
       case 16:
         reason = "mount(bind original game_dir to temp) failed";

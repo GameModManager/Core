@@ -11,6 +11,8 @@
 #include "engine/game/registry/game_features/game_feature_registry.h"
 #include "engine/game/registry/game_knowledge.h"
 #include "engine/game/saves/local_saves.h"
+#include "engine/game/esp/plugin_database.h"
+#include "engine/profile/profile.h"
 #include "platform/platform.h"
 
 #include <algorithm>
@@ -966,6 +968,64 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
     return params;
   }
 
+  const auto &override_path = inst.info().plugins_txt_path;
+  if (override_path.empty() &&
+      !req.knowledge.get(req.game_id, "localappdata_folder", "").empty() &&
+      PluginDb::Database::resolve_plugins_txt_target(
+          req.knowledge, req.game_id, req.steam_appid, req.platform, {}).empty()) {
+    params.launch_blocked = true;
+    params.launch_block_reason =
+        "Cannot locate Plugins.txt. Check the Steam AppID and initialize the Proton "
+        "prefix by running the game once through Steam, then retry launch to sync "
+        "plugins. Alternatively, configure an explicit Plugins.txt path.";
+    return params;
+  }
+
+  LocalSavesConfig saves;
+  if (req.is_windows_exe) {
+    auto dir = req.profile_dir;
+    bool enabled = req.local_saves_enabled;
+    if (dir.empty()) {
+      auto name = req.profile_name.empty() ? inst.info().active_profile : req.profile_name;
+      if (name.empty())
+        name = PluginDb::Database::kDefaultProfile;
+      if (!profile::is_valid_profile_name(name) || fs::path(name).has_root_path()) {
+        params.launch_blocked = true;
+        params.launch_block_reason = "Invalid launch profile name.";
+        return params;
+      }
+      dir = inst.path_for(InstanceKind::Profiles) / name;
+      const profile::ProfileManager selected(dir);
+      if (!selected.settings_readable()) {
+        params.launch_blocked = true;
+        params.launch_block_reason = "Cannot read profile settings: " + dir.string();
+        return params;
+      }
+      enabled = enabled || selected.local_saves();
+    }
+    const auto feature =
+        Game::Features::Registry::instance().resolve_feature<LocalSavegamesFeature>(
+            req.game_id);
+    if (enabled && (!use_overlay || !feature || !req.platform)) {
+      params.launch_blocked = true;
+      params.launch_block_reason =
+          "Local saves require OverlayFS and a supported game. Select OverlayFS "
+          "or disable local saves for this profile.";
+      return params;
+    }
+    if (feature && req.platform) {
+      const auto mygames =
+          resolve_mygames_dir(req.game_id, req.knowledge, req.platform, true);
+      saves = resolve_profile_saves(mygames, dir, feature->ini_file(), enabled);
+      if (enabled && (!saves.enabled || !fs::is_directory(dir, ec))) {
+        params.launch_blocked = true;
+        params.launch_block_reason =
+            "Cannot locate the selected profile or game INI for local saves.";
+        return params;
+      }
+    }
+  }
+
   // Deploy parameters are gathered once via deploy_config_for so the
   // launch-time deploy and the UI's "Deploy management" actions use the exact
   // same values (knowledge keys + GMM_CASE_SENSITIVE override included).
@@ -1052,49 +1112,21 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
                              deploy_cfg.deploy_target().string());
   }
 
-  // Per-profile local saves (P4): when enabled for a Windows game with a
-  // registered local_savegames feature, rewrite the game INI to save under
-  // __MO_Saves and install the profile-saves bind mount into the launch
-  // namespace. Reuses MO2's GamebryoLocalSavegames prepareProfile semantics
-  // (backup/restore via savepath.ini), so the game keeps isolated saves per
-  // instance profile.
-  //
-  // Only applies when the overlay launcher is in use (a bind mount needs the
-  // mount namespace) and we can resolve the game's My Games folder from the
-  // platform + a registered feature. Otherwise this is a silent no-op.
-  if (use_overlay && req.local_saves_enabled && req.is_windows_exe && req.platform) {
-    params.bind_mount_source = std::filesystem::path();
-    params.bind_mount_target = std::filesystem::path();
-    const auto feature =
-        Game::Features::Registry::instance().resolve_feature<LocalSavegamesFeature>(
-            req.game_id);
-    const std::string ini_file = feature ? feature->ini_file() : std::string();
-    // Single My Games resolver: Proton games land inside the prefix,
-    // native games under the host Documents dir. Empty = unresolvable.
-    const auto mygames = resolve_mygames_dir(req.game_id, req.knowledge, req.platform,
-                                             req.is_windows_exe);
-    if (feature && !ini_file.empty() && !mygames.empty()) {
-      // mygames resolution + ini name come from the knowledge hooks rather
-      // than the plugin's per-instance registers; use the feature's
-      // ini_file. The saves subpath is where the game reads/writes saves
-      // under My Games - currently only the platform Documents dir is
-      // needed for the mount path.
-      auto cfg =
-          resolve_local_saves(mygames, req.instance_root, "Default", ini_file, true);
-      const bool applied = apply_local_saves(cfg);
-      (void)applied;
-      auto m                   = local_saves_mount(cfg);
-      params.bind_mount_source = m.first;
-      params.bind_mount_target = m.second;
-      if (!m.first.empty())
-        Logger::instance().debug("Launch: local saves bind " + m.first.string() +
-                                 " -> " + m.second.string());
-    } else {
-      Logger::instance().debug(
-          "Launch: local saves requested but no local_savegames feature, "
-          "ini_file or resolvable My Games dir for " +
-          req.game_id);
+  if (!params.launch_blocked && !saves.ini_path.empty()) {
+    std::string recovery;
+    if (prepare_local_saves(saves, req.instance_root, recovery) == LocalSavesResult::Error) {
+      params.launch_blocked = true;
+      params.launch_block_reason = "Could not prepare save directories or update " +
+                                   saves.ini_path.string() + " for profile " +
+                                   saves.profile_saves_dir.parent_path().string();
+      if (!recovery.empty())
+        params.launch_block_reason = recovery;
+      return params;
     }
+    // Even an unchanged INI needs a fresh bind in this launch namespace.
+    const auto mount = local_saves_mount(saves);
+    params.bind_mount_source = mount.first;
+    params.bind_mount_target = mount.second;
   }
 
   return params;

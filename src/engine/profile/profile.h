@@ -146,6 +146,7 @@ public:
   // (read-before-write - never overwrite a shared config with a partial
   // view).
 
+  [[nodiscard]] bool settings_readable() const { return settings_readable_; }
   [[nodiscard]] bool local_saves() const;
   void set_local_saves(bool value);
 
@@ -171,11 +172,20 @@ public:
   // directory; foreign_mods is the subset that is unmanaged (DLC etc.).
   // Mods in the file keep their file order (first line = highest priority).
   // Mods NOT in the file are appended: foreign mods get the lowest
-  // priorities, managed (new) mods the highest, both enabled by default.
+  // priorities, managed (new) mods the highest, only foreign mods enabled.
+  // Unavailable entries retain their priority and choices for reinstalls.
   // When new mods are added the file is rewritten (delayed, batched) so the
   // on-disk state converges - MO2's refreshModStatus behavior.
   void refresh_mod_status(const std::vector<std::string> &known_mods,
                           const std::vector<std::string> &foreign_mods = {});
+
+  // Headless deployment needs the same import rules without scheduling
+  // a rewrite of the selected profile.
+  void load_for_launch(const std::vector<std::string> &known_mods);
+
+  // False after a failed read/write or ambiguous case import. Launch must
+  // not apply an uncertain profile to the installed mods.
+  [[nodiscard]] bool modlist_ready() const;
 
   // Mods sorted by priority ascending (index 0 = lowest priority). Returns
   // a copy: the live collection is protected by mods_mutex_ and must never
@@ -245,8 +255,10 @@ public:
   }
 
 private:
-  // Runs on the DelayedFileWriter thread; serialized with the UI thread via
-  // mods_mutex_.
+  void import_modlist(const std::vector<std::string> &known_mods,
+                      const std::vector<std::string> &foreign_mods, bool persist);
+
+  // The writer is destroyed first so its final callback can still use all state.
   void do_write_modlist();
 
   // --- settings.ini helpers (INI model) ---
@@ -257,12 +269,16 @@ private:
 
   std::filesystem::path directory_;
 
-  // Ordered INI model of settings.ini (see IniSection above).
-  std::vector<IniSection> ini_;
+  // Edit only root values in place, retaining all other bytes.
+  std::string ini_;
+  bool settings_readable_ = true;
 
   // Mod list state - protected by mods_mutex_ (UI thread mutates,
   // DelayedFileWriter thread reads).
+  std::mutex modlist_io_mutex_;
   mutable std::mutex mods_mutex_;
+  bool modlist_loaded_ = false;
+  bool write_failed_ = false;
   std::vector<ModListEntry> mods_;
 
   DelayedFileWriter modlist_writer_;
