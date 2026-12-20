@@ -6,8 +6,10 @@
 #include "engine/pipeline/registry/stage_registry.h"
 #include "engine/tools/external_tool.h"
 
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -34,6 +36,46 @@ struct ImageDiffProvider {
 #define GMM_ABI_VERSION 1
 
 namespace engine {
+
+class Instance;
+class ConflictIndex;
+class ProfileModel;
+
+// Only the innermost native stage on the calling thread can resolve tokens.
+namespace stage_handles {
+  Mod *mod(const void *token);
+  Instance *instance(const void *token);
+  ConflictIndex *conflict(const void *token);
+  ProfileModel *profile(const void *token);
+}
+
+// Enter before taking a registry snapshot. Unload removes registrations first,
+// then waits for snapshots (including ABI result copying) to leave scope.
+// Registry clears themselves never wait, so a callback may unregister itself.
+class PluginCallbackScope {
+public:
+  PluginCallbackScope() {
+    std::lock_guard lock(mutex_);
+    ++active_;
+  }
+  PluginCallbackScope(const PluginCallbackScope &) = delete;
+  PluginCallbackScope &operator=(const PluginCallbackScope &) = delete;
+
+  ~PluginCallbackScope() {
+    std::lock_guard lock(mutex_);
+    if (--active_ == 0)
+      idle_.notify_all();
+  }
+
+  // Serialize callbacks returning reusable ABI buffers through the last copy.
+  static std::unique_lock<std::recursive_mutex> lock_results();
+  static void wait_until_idle();
+
+private:
+  inline static std::mutex mutex_;
+  inline static std::condition_variable idle_;
+  inline static size_t active_ = 0;
+};
 
 namespace PluginDb {
   class Database;

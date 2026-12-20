@@ -164,10 +164,14 @@ GmmPluginRequirement *py_requirements_bridge(size_t *out_count, void *user_data)
           message     = py::cast<std::string>(t[2]);
         } else if (py::isinstance<py::dict>(item)) {
           py::dict d = py::cast<py::dict>(item);
-          type       = py::cast<std::string>(d["type"]);
-          name       = py::cast<std::string>(d["name"]);
-          message    = py::cast<std::string>(d["message"]);
+          if (d.contains("type"))
+            type = py::cast<std::string>(d["type"]);
+          if (d.contains("name"))
+            name = py::cast<std::string>(d["name"]);
+          if (d.contains("message"))
+            message = py::cast<std::string>(d["message"]);
         } else {
+          engine::Logger::instance().warn("Malformed Python requirement entry");
           continue;
         }
         p->owned.push_back(std::move(type));
@@ -288,12 +292,11 @@ GmmDiagnosticProblem *py_diag_v2_bridge(size_t *out_count, void *user_data) {
   try {
     py::object result = p->fn();
     p->array.clear();
+    p->owned.clear();
     if (py::isinstance<py::list>(result)) {
       py::list items = py::cast<py::list>(result);
-      // 2 owned strings per item; reserve the upper bound so push_back never
-      // reallocates and invalidates pointers already stored in p->array
-      // (heap-use-after-free, Workspace-olrt).
-      p->owned.reserve(p->owned.size() + static_cast<size_t>(py::len(items)) * 2);
+      // Keep string addresses stable until the registry copies this batch.
+      p->owned.reserve(static_cast<size_t>(py::len(items)) * 2);
       for (auto item : items) {
         std::string short_desc, full_desc;
         int has_fix = 0;
@@ -327,7 +330,7 @@ GmmDiagnosticProblem *py_diag_v2_bridge(size_t *out_count, void *user_data) {
         prob.short_description = p->owned[p->owned.size() - 2].c_str();
         prob.full_description  = p->owned[p->owned.size() - 1].c_str();
         prob.has_guided_fix    = has_fix;
-        if (has_fix && !fix_fn.is_none() && py::isinstance<py::function>(fix_fn)) {
+        if (has_fix && fix_fn && !fix_fn.is_none() && py::isinstance<py::function>(fix_fn)) {
           auto fix              = std::make_unique<PyGuidedFixProvider>();
           fix->fn               = fix_fn;
           prob.start_guided_fix = py_guided_fix_bridge;
@@ -369,12 +372,11 @@ GmmFileMapping *py_file_mapper_bridge(size_t *out_count, void *user_data) {
   try {
     py::object result = p->fn();
     p->array.clear();
+    p->owned.clear();
     if (py::isinstance<py::list>(result)) {
       py::list items = py::cast<py::list>(result);
-      // 2 owned strings per item; reserve the upper bound so push_back never
-      // reallocates and invalidates pointers already stored in p->array
-      // (heap-use-after-free, Workspace-olrt).
-      p->owned.reserve(p->owned.size() + static_cast<size_t>(py::len(items)) * 2);
+      // Keep string addresses stable until the registry copies this batch.
+      p->owned.reserve(static_cast<size_t>(py::len(items)) * 2);
       for (auto item : items) {
         std::string source, target;
         if (py::isinstance<py::tuple>(item) && py::len(item) >= 2) {
@@ -979,10 +981,10 @@ public:
     std::string gid = game_id.empty() ? plugin_->game_id : game_id;
     engine::DiagnosticsRegistry::instance().register_provider(
         plugin_->game_id, py_diag_v1_bridge, user_data);
-    engine::DiagnoseRegistry::instance().register_diagnostics(gid, py_diag_v2_bridge,
-                                                              user_data, plugin_->path);
-    engine::Logger::instance().debug("Python plugin registered diagnostics for game=" +
-                                     gid);
+    // Keep the batch's PluginInfo and the live registry in sync.
+    engine::RegistrationSink sink(*loader_, *plugin_);
+    sink.diagnostics_register(gid.c_str(), reinterpret_cast<void *>(py_diag_v2_bridge),
+                              user_data);
     return *this;
   }
 
@@ -1889,6 +1891,10 @@ bool engine::python_load_plugin(PluginLoader *loader, const std::string &path) {
     info.abi_version       = 0;
     info.loaded            = true;
 
+    // A registration may throw after publishing callbacks. Include partial
+    // registrations in shutdown cleanup before any provider can be destroyed.
+    g_loaded_plugin_paths.push_back(path);
+
     // Create context
     PyRegistrationContext ctx(loader, &info);
 
@@ -2027,7 +2033,6 @@ bool engine::python_load_plugin(PluginLoader *loader, const std::string &path) {
     const std::string game_id      = info.game_id;
     const uint32_t steam_appid     = info.steam_appid;
     loader->add_loaded_plugin(std::move(info));
-    g_loaded_plugin_paths.push_back(path);
 
     Logger::instance().debug("Python plugin registered: " + display_name + " (" + path +
                              ", game=" + game_id +
@@ -2041,6 +2046,37 @@ bool engine::python_load_plugin(PluginLoader *loader, const std::string &path) {
     Logger::instance().error("Failed to load Python plugin: " + path + " - " +
                              e.what());
     return false;
+  }
+}
+
+std::unique_lock<std::recursive_mutex> engine::PluginCallbackScope::lock_results() {
+  // A provider can reenter another registry or temporarily release the GIL.
+  // Never wait with the GIL held while the current provider may need it.
+  static std::recursive_mutex results;
+  std::unique_lock lock(results, std::try_to_lock);
+  if (lock.owns_lock())
+    return lock;
+  if (s_interpreter && PyGILState_Check()) {
+    py::gil_scoped_release release;
+    lock.lock();
+  } else {
+    lock.lock();
+  }
+  return lock;
+}
+
+void engine::PluginCallbackScope::wait_until_idle() {
+  // Both loader teardown and interpreter shutdown may enter with the GIL.
+  // A selected Python provider can still be waiting to acquire it.
+  const auto wait = [] {
+    std::unique_lock lock(mutex_);
+    idle_.wait(lock, [] { return active_ == 0; });
+  };
+  if (s_interpreter && PyGILState_Check()) {
+    py::gil_scoped_release release;
+    wait();
+  } else {
+    wait();
   }
 }
 
@@ -2065,6 +2101,7 @@ void engine::python_shutdown() {
       PluginToolRegistry::instance().clear_plugin(p);
       SaveParserRegistry::instance().clear_plugin(p);
     }
+    PluginCallbackScope::wait_until_idle();
     g_loaded_plugin_paths.clear();
     g_py_providers.clear();
     g_py_handlers.clear();
