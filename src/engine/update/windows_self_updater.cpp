@@ -2,12 +2,7 @@
 
 #ifdef _WIN32
 
-#include <Windows.h>
-#include <shellapi.h>
-
-#include <cstdlib>
-#include <filesystem>
-
+#include "engine/log/logger.h"
 #include "engine/update/self_updater_p.h"
 
 namespace engine::update {
@@ -23,6 +18,10 @@ UpdateInfo WindowsSelfUpdater::check_for_update() {
 InstallResult WindowsSelfUpdater::install_update(
     const UpdateInfo &info, std::function<void(float)> /*progress_cb*/) {
   InstallResult result;
+  if (!info.error_message.empty()) {
+    result.error_message = info.error_message;
+    return result;
+  }
   if (!info.available || info.download_url.empty()) {
     result.error_message = "No update available or download URL missing.";
     return result;
@@ -36,13 +35,8 @@ InstallResult WindowsSelfUpdater::install_update(
 }
 
 void WindowsSelfUpdater::restart() {
-  // The installer is expected to have placed the new binary. Exit and let
-  // the user re-launch, or attempt to re-execute the current binary path.
-  const auto exe = std::filesystem::current_path() / "gamemodmanager.exe";
-  if (std::filesystem::exists(exe)) {
-    ShellExecuteA(nullptr, "open", exe.string().c_str(), nullptr, nullptr, SW_SHOW);
-  }
-  std::exit(0);
+  Logger::instance().warn("SelfUpdater: restart is unsupported because automatic "
+                          "installation is disabled.");
 }
 
 }  // namespace engine::update

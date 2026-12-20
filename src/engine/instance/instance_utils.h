@@ -259,6 +259,12 @@ struct DeployConfig {
                                              const GameKnowledge &knowledge,
                                              const std::string &game_id);
 
+// Repoint only verified deployed links belonging to a renamed mod. A false
+// result requires deployment reconciliation before playing outside the manager.
+[[nodiscard]] bool retarget_deployed_mod(const DeployConfig &config,
+                                          const std::filesystem::path &old_path,
+                                          const std::filesystem::path &new_path);
+
 // Effective deploy strategy for an instance: the per-instance
 // "deploy_strategy" override in instance.toml when set, else the game plugin's
 // knowledge default (deploy_strategy_for). The single source of truth both the

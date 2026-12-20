@@ -287,7 +287,17 @@ void SaveInfoDialog::build_plugin_list(QListWidget *target) const {
 
   // Set the header label created in the ctor.
   if (plugin_header_) {
-    plugin_header_->setText(tr("<b>Plugins (%1)</b>").arg(count));
+    auto label = tr("<b>Plugins (%1)</b>").arg(count);
+    // A legacy overlay can only see the first fixed-size array of each
+    // kind. The copied lists include all entries from a counted parser.
+    if (!save_.light_plugins.empty() || !save_.medium_plugins.empty()) {
+      label += tr("<br>%1 regular, %2 light, %3 medium")
+                   .arg(save_.plugins.size())
+                   .arg(save_.light_plugins.size())
+                   .arg(save_.medium_plugins.size());
+      plugin_header_->setWordWrap(true);
+    }
+    plugin_header_->setText(label);
   }
 
   if (count == 0) {
