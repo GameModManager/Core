@@ -878,7 +878,6 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
   LaunchParams params;
   params.executable     = req.executable;
   params.game_dir       = req.game_dir;
-  params.overwrite_dir  = req.instance_root / "overwrite";
   params.steam_appid    = req.steam_appid;
   params.is_windows_exe = req.is_windows_exe;
   params.environment    = req.environment;
@@ -939,9 +938,8 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
     return params;
   }
 
-  // Ensure overwrite dir exists (belt-and-suspenders - instance setup should
-  // have created it)
   std::error_code ec;
+  params.overwrite_dir = inst.path_for(InstanceKind::Overwrite);
   fs::create_directories(params.overwrite_dir, ec);
 
   // Per-game deploy strategy: symlink (default) deploys mods straight into
