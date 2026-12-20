@@ -4,7 +4,6 @@
 #include "engine/log/logger.h"
 #include "engine/util/fs_utils.h"
 #include "engine/profile/safe_write_file.h"
-#include "engine/game/registry/game_features/game_feature_registry.h"
 #include "platform/platform.h"
 
 #include <algorithm>
@@ -323,20 +322,6 @@ InstanceRegistry::validate(const Entry &entry) const {
   auto tbl = parse_instance_toml(toml_path);
   if (!tbl)
     return ValidationStatus::CorruptedToml;
-
-  // 4. Check if game_id is recognized by Game::Features::Registry
-  // Note: This check may return UnregisteredGame for new games not yet
-  // registered by plugins. This is a soft warning, not a hard error.
-  if (!entry.game_id.empty()) {
-    auto &registry = Game::Features::Registry::instance();
-    auto features  = registry.features_for(entry.game_id, "mod_data_checker");
-    if (features.empty()) {
-      // Also check for any feature type for this game
-      auto any_features = registry.features_for(entry.game_id, "");
-      if (any_features.empty())
-        return ValidationStatus::UnregisteredGame;
-    }
-  }
 
   return ValidationStatus::Valid;
 }

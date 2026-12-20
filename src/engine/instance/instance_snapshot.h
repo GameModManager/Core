@@ -37,7 +37,7 @@ struct ExecutableEntry {
 };
 
 // One deployed-file manifest entry: game-relative target -> absolute source.
-// Mirrors one row of the <instance>/.gmm_deploy_ledger TSV (target\t source).
+// Paths alone do not prove ownership of a deployed file.
 struct DeployedFile {
   std::string target;
   std::string source;
@@ -84,13 +84,16 @@ struct InstanceSnapshot {
   // Executables from instance.toml [[executables]].
   std::vector<ExecutableEntry> executables;
 
-  // Deployed file manifest (<instance>/.gmm_deploy_ledger TSV rows).
+  // Portable path pairs without machine-local deployment metadata.
   std::vector<DeployedFile> deployed_files;
 
-  // Capture all tracked state from an instance on disk.
+  // Capture all tracked state from an instance on disk. Throws on read,
+  // enumeration or locked priority errors so callers cannot export partial state.
   [[nodiscard]] static InstanceSnapshot capture(const Instance &instance);
 
   // Apply snapshot state to an instance on disk.
+  // A nonempty manifest must match local entries with known deployment kinds
+  // or apply fails before writing. The local ledger is always preserved.
   // Writes instance.toml, mod_state.json, and all profile files.
   // Missing profile directories are created; existing ones are overwritten.
   [[nodiscard]] bool apply(const Instance &instance) const;

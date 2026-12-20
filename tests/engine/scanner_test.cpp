@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <random>
 #include <string>
 #include <thread>
 
@@ -915,4 +916,76 @@ TEST_CASE("set_priority writes the game-native name prefix", "[engine]") {
           "set_priority never creates a metadata.xml it did not find");
 
   fs::remove_all(root);
+}
+
+TEST_CASE("mod state distinguishes empty state from failed loads", "[engine]") {
+  const auto root = fs::temp_directory_path() /
+                    ("gmm_mod_state_" + std::to_string(std::random_device{}()));
+  REQUIRE(fs::create_directory(root));
+  struct Cleanup {
+    fs::path dir;
+    ~Cleanup() {
+      std::error_code ec;
+      fs::remove_all(dir, ec);
+    }
+  } cleanup{root};
+
+  const auto path = root / "mod_state.json";
+  engine::ModStateTracker tracker(root);
+  tracker.set_hidden("Existing", true);
+
+  bool expect_empty = false;
+  std::string bad;
+  SECTION("missing file starts empty and can be created") {
+    expect_empty = true;
+  }
+  SECTION("legacy null entries represent an empty map") {
+    write_file(path, R"({"entries":null})");
+    expect_empty = true;
+  }
+  SECTION("wrong field type") {
+    bad = R"({"entries":{"A":{},"B":{"hidden":"false"}}})";
+  }
+  SECTION("install order exceeds uint32") {
+    bad = R"({"entries":{"B":{"install_order":4294967296}}})";
+  }
+  SECTION("unsupported version") {
+    bad = R"({"version":2,"entries":{}})";
+  }
+  SECTION("state path is a directory") {
+    REQUIRE(fs::create_directory(path));
+  }
+
+  if (expect_empty) {
+    REQUIRE(tracker.load());
+    REQUIRE(tracker.all_entries().empty());
+    REQUIRE(tracker.save());
+    REQUIRE(fs::is_regular_file(path));
+    return;
+  }
+  if (!bad.empty())
+    write_file(path, bad);
+  REQUIRE_FALSE(tracker.load());
+  REQUIRE_FALSE(tracker.save());
+  REQUIRE(tracker.all_entries().size() == 1);
+  REQUIRE(tracker.all_entries().at("Existing").hidden);
+  if (bad.empty()) {
+    REQUIRE(fs::is_directory(path));
+    REQUIRE(fs::remove(path));
+  } else {
+    REQUIRE_FALSE(engine::ModStateTracker(root).save());
+    std::ifstream in(path, std::ios::binary);
+    const std::string bytes(std::istreambuf_iterator<char>{in}, {});
+    REQUIRE(bytes == bad);
+  }
+
+  write_file(path, R"({"version":1,"entries":{"Restored":{"depth":2}}})");
+  REQUIRE(tracker.load());
+  REQUIRE(tracker.all_entries().size() == 1);
+  REQUIRE(tracker.all_entries().at("Restored").depth == 2);
+  tracker.set_disabled("Restored", true);
+  REQUIRE(tracker.save());
+  engine::ModStateTracker back(root);
+  REQUIRE(back.load());
+  REQUIRE(back.all_entries().at("Restored").disabled);
 }

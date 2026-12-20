@@ -345,30 +345,24 @@ seed_executable_candidates(const std::filesystem::path &game_dir,
   return names;
 }
 
-void LaunchController::save_executables() {
-  if (w_->current_instance_root_.empty())
-    return;
+bool LaunchController::save_executables() {
+  if (w_->current_instance_root_.empty()) {
+    QMessageBox::warning(w_, tr("Executables"), tr("No instance selected."));
+    return false;
+  }
 
-  auto toml_path = w_->current_instance_root_ / "instance.toml";
-
-  // Read-modify-write: preserve every other key in the file.
-  auto tbl = engine::parse_instance_toml(toml_path);
-  if (!tbl)
-    tbl = toml::table{};
-
-  // Collect JSON objects from the combo
-  auto entries = w_->right_panel_->exec_controls()->executable_entries();
-  auto arr     = toml::array{};
-  for (const auto &e : entries)
-    arr.push_back(exec_entry_to_toml(e));
-  tbl->insert_or_assign("executables", std::move(arr));
-
-  std::ofstream out(toml_path);
-  if (!out)
-    return;
-  out << engine::serialize_instance_toml(*tbl);
-  out.flush();
-  engine::invalidate_instance_toml_cache(toml_path);
+  const auto toml_path = w_->current_instance_root_ / "instance.toml";
+  const bool saved = engine::mutate_instance_toml(toml_path, [&](toml::table &tbl) {
+    toml::array arr;
+    for (const auto &e : w_->right_panel_->exec_controls()->executable_entries())
+      arr.push_back(exec_entry_to_toml(e));
+    tbl.insert_or_assign("executables", std::move(arr));
+  });
+  if (!saved)
+    QMessageBox::warning(w_, tr("Executables"),
+                         tr("Could not confirm saving executables. Check that "
+                            "instance.toml is valid and writable."));
+  return saved;
 }
 
 void LaunchController::load_executables() {
@@ -440,8 +434,8 @@ void LaunchController::populate_executables() {
       staging);
 
   // Persist immediately on first run so future launches use the saved list
-  if (w_->saved_executables_.empty())
-    save_executables();
+  if (w_->saved_executables_.empty() && !save_executables())
+    return;
 
   // Toolbar shortcuts reference executables by path (Issue #34): pins that
   // have no matching entry yet get a minimal entry materialized so the
@@ -471,7 +465,8 @@ void LaunchController::materialize_toolbar_shortcuts() {
         e.icon_path = lit.value();
         changed     = true;
       }
-      pending_toolbar_icons_.erase(lit);
+      if (lit != pending_toolbar_icons_.end())
+        pending_toolbar_icons_.erase(lit);
       break;
     }
     if (!found) {
@@ -498,7 +493,8 @@ void LaunchController::materialize_toolbar_shortcuts() {
     bar->add_entry(e);
   if (!prev.isEmpty())
     bar->select_executable(prev);
-  save_executables();
+  if (!save_executables())
+    return;
   engine::Logger::instance().debug(
       "Toolbar shortcuts: materialized executable entries from pins");
 }

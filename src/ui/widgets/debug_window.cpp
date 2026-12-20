@@ -712,6 +712,17 @@ void DebugWindow::populate_info() {
       created_at  = QString::fromStdString(entry->created_at);
       last_used   = QString::fromStdString(entry->last_used_at);
       auto status = reg->validate(*entry);
+      // Game registration is independent of optional features. Defer the
+      // warning until the loader has populated its game list.
+      if (status == engine::InstanceRegistry::ValidationStatus::Valid &&
+          plugin_loader_ && !entry->game_id.empty()) {
+        const auto games = plugin_loader_->game_plugins();
+        if (!games.empty() &&
+            std::none_of(games.begin(), games.end(), [&](const auto &game) {
+              return game.game_id == entry->game_id;
+            }))
+          status = engine::InstanceRegistry::ValidationStatus::UnregisteredGame;
+      }
       switch (status) {
       case engine::InstanceRegistry::ValidationStatus::Valid:
         validation = tr("Valid");

@@ -4752,53 +4752,48 @@ void ModListController::save_order() {
   if (w_->current_instance_root_.empty())
     return;
 
-  // Save the ordered list of folder names (including separators) to
-  // instance.toml
-  auto toml_path = w_->current_instance_root_ / "instance.toml";
-
-  // Read-modify-write: preserve every other key in the file.
-  auto tbl = engine::parse_instance_toml(toml_path);
-  if (!tbl)
-    tbl = toml::table{};
-
-  // Remove old mod_order / folded_separators / folded_mods / mod_parents /
-  // toolbar_shortcut_icons keys. The three UI-state keys
-  // (folded_separators/folded_mods/mod_parents) are no longer written - per-mod
-  // fold/parent state lives in the manager sidecar (Issue #35) - but legacy
-  // keys are stripped here so the next save heals old instance.toml files.
-  // The icons key is only stripped for backward compat with pre-#34 files; it
-  // is no longer written either.
-  for (const char *legacy : {"mod_order", "folded_separators", "folded_mods",
-                             "mod_parents", "toolbar_shortcut_icons"}) {
-    tbl->erase(legacy);
-  }
-
-  // Toolbar shortcuts (Issue #34): game-relative executable paths referencing
-  // the executables list. The icon, args/cwd/env, output mod and title are
-  // inherited from the referenced Executables::Entry - no per-shortcut config
-  // is duplicated here anymore. toolbar_shortcut_icons was removed with the
-  // schema change (legacy files are migrated on load).
-  auto ts = toml::array{};
-  for (const auto &path : w_->toolbar_shortcut_paths_)
-    ts.push_back(path.toStdString());
-  tbl->insert_or_assign("toolbar_shortcuts", std::move(ts));
-
-  std::ofstream out(toml_path);
-  if (!out)
+  const auto toml_path = w_->current_instance_root_ / "instance.toml";
+  // A repaired file may contain pins and legacy state we never loaded.
+  if (toml_path == failed_order_load_)
     return;
-  out << engine::serialize_instance_toml(*tbl);
-  out.flush();
-  engine::invalidate_instance_toml_cache(toml_path);
+
+  const bool saved = engine::mutate_instance_toml(toml_path, [&](toml::table &tbl) {
+    // Priorities and fold/parent state now live in per-mod metadata.
+    for (const char *legacy : {"mod_order", "folded_separators", "folded_mods",
+                               "mod_parents", "toolbar_shortcut_icons"}) {
+      tbl.erase(legacy);
+    }
+
+    // Pins reference executables by game-relative path (Issue #34).
+    toml::array shortcuts;
+    for (const auto &path : w_->toolbar_shortcut_paths_)
+      shortcuts.push_back(path.toStdString());
+    tbl.insert_or_assign("toolbar_shortcuts", std::move(shortcuts));
+  });
+  if (!saved)
+    engine::Logger::instance().error("Failed to save mod list settings to " +
+                                     toml_path.string());
 }
 
 void ModListController::load_order() {
   if (w_->current_instance_root_.empty())
     return;
 
-  auto toml_path = w_->current_instance_root_ / "instance.toml";
-  auto tbl       = engine::parse_instance_toml(toml_path);
-  if (!tbl)
-    return;
+  const auto toml_path = w_->current_instance_root_ / "instance.toml";
+  auto tbl = engine::parse_instance_toml(toml_path);
+  failed_order_load_.clear();
+  if (!tbl) {
+    std::error_code ec;
+    if (std::filesystem::symlink_status(toml_path, ec).type() !=
+        std::filesystem::file_type::not_found) {
+      failed_order_load_ = toml_path;
+      engine::Logger::instance().error(
+          "Cannot read mod list settings. Repair and reload before saving: " +
+          toml_path.string());
+    }
+    // Still restore priorities, folds and parent links from per-mod metadata.
+    tbl.emplace();
+  }
 
   std::vector<std::string> order;  // migrated from mod_order (for backward compat)
   std::vector<std::string> folded_names;
