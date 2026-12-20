@@ -187,6 +187,13 @@ bool create_empty_file(const std::filesystem::path &path, std::error_code &ec) {
 }
 
 bool remove_path(const std::filesystem::path &path, bool permanent) {
+  std::filesystem::path recovery;
+  return remove_path_with_recovery(path, permanent, recovery);
+}
+
+bool remove_path_with_recovery(const std::filesystem::path &path, bool permanent,
+                               std::filesystem::path &recovery) {
+  recovery.clear();
   if (path.empty())
     return false;
 
@@ -213,10 +220,14 @@ bool remove_path(const std::filesystem::path &path, bool permanent) {
     return true;
   }
 
-  if (move_to_recycle_bin(path))
+  if (recycle_with_recovery(path, recovery))
     return true;
 
-  Logger::instance().error("Failed to move " + path.string() + " to the trash");
+  if (!recovery.empty())
+    Logger::instance().error("Incomplete cleanup of " + path.string() +
+                             ". Recover from " + recovery.string());
+  else
+    Logger::instance().error("Failed to move " + path.string() + " to the trash");
   return false;
 }
 

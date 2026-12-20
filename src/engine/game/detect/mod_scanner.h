@@ -9,6 +9,13 @@ namespace engine {
 
 class GameKnowledge;
 
+// An interrupted activation can leave either side of the swap in Mods.
+// Discovery and deployment must agree even before the next install runs.
+inline bool is_mod_scratch(const std::string &folder) {
+  return folder.starts_with(".gmm_") || folder.ends_with(".gmm_new") ||
+         folder.ends_with(".gmm_old");
+}
+
 struct ScannedMod {
   std::string folder_name;   // directory name on disk
   std::string display_name;  // from metadata, normalized (no priority prefix)

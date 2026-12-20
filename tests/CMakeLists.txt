@@ -212,6 +212,9 @@ endif()
 # Negative redaction tests at the log call sites: a signed URL or an
 # unparseable env entry must not reach gamemodmanager.log with its secret.
 gmm_catch2_test(redaction_callsite_test engine/redaction_callsite_test.cpp)
+# A recursive lock on a cold Workshop lookup must fail within a bounded time.
+gmm_catch2_test(workshop_client_test engine/workshop_client_test.cpp
+    PROPERTIES TIMEOUT 15)
 gmm_catch2_test(conflict_test engine/conflict_test.cpp)
 # Redirects XDG_DATA_HOME with setenv()/unsetenv().
 if(UNIX)

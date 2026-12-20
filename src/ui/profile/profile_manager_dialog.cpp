@@ -99,12 +99,23 @@ ProfileManagerDialog::ProfileManagerDialog(const std::filesystem::path &profiles
     if (name.isEmpty()) {
       return;
     }
-    engine::profile::ProfileManager profile(profiles_dir_ / name.toStdString());
+    const auto dir = profiles_dir_ / name.toStdString();
+    std::string error;
+    if (!engine::profile::profile_settings_readable(dir, &error)) {
+      show_error(this, tr("Profile Settings"), error);
+      load_settings_for(name);
+      return;
+    }
+    engine::profile::ProfileManager profile(dir);
     profile.set_local_saves(settings_widget_->local_saves());
     profile.set_local_settings(settings_widget_->local_settings());
     profile.set_automatic_archive_invalidation(
         settings_widget_->archive_invalidation());
-    profile.save_settings();
+    if (!profile.save_settings()) {
+      QMessageBox::warning(this, tr("Profile Settings"),
+                           tr("Could not save profile settings."));
+      load_settings_for(name);
+    }
   });
 
   refresh_list();
@@ -125,7 +136,10 @@ void ProfileManagerDialog::refresh_list() {
   const auto names = engine::profile::list_profiles(profiles_dir_);
   for (const auto &name : names) {
     const QString qname = QString::fromStdString(name);
-    QString label       = qname;
+    // A lossy conversion could redirect a subsequent delete or rename.
+    if (qname.toStdString() != name)
+      continue;
+    QString label = qname;
     if (qname == active_profile_) {
       label += tr("  (active)");
     } else if (qname == default_profile_) {
@@ -205,7 +219,11 @@ void ProfileManagerDialog::on_rename() {
   if (old_name.isEmpty()) {
     return;
   }
-  if (old_name == active_profile_) {
+  std::error_code ec;
+  if (old_name == active_profile_ ||
+      (!active_profile_.isEmpty() &&
+       std::filesystem::equivalent(profiles_dir_ / old_name.toStdString(),
+                                   profiles_dir_ / active_profile_.toStdString(), ec))) {
     QMessageBox::warning(this, tr("Renaming active profile"),
                          tr("The active profile cannot be renamed. Please switch to a "
                             "different profile first."));
@@ -240,8 +258,8 @@ void ProfileManagerDialog::on_rename() {
   std::string error;
   if (!engine::profile::rename_profile(profiles_dir_, old_name.toStdString(),
                                        fixed.toStdString(), &error)) {
+    // A settings sync failure can leave the renamed directory in place.
     show_error(this, tr("Rename Profile"), error);
-    return;
   }
   refresh_list();
   emit profiles_changed();
@@ -343,7 +361,14 @@ void ProfileManagerDialog::on_select() {
   if (name.isEmpty()) {
     return;
   }
-  selected_ = name;
+  std::string error;
+  const auto dir = engine::profile::resolve_profile_directory(
+      profiles_dir_, name.toStdString(), &error);
+  if (dir.empty() || !engine::profile::profile_state_readable(dir, &error)) {
+    show_error(this, tr("Switch Profile"), error);
+    return;
+  }
+  selected_ = QString::fromStdString(dir.filename().string());
   accept();
 }
 
@@ -361,8 +386,15 @@ void ProfileManagerDialog::on_selection_changed() {
 void ProfileManagerDialog::load_settings_for(const QString &name) {
   // The widget blocks its own signals while loading, so this never triggers
   // the save-on-toggle handler.
-  settings_widget_->set_profile(name.isEmpty() ? std::filesystem::path{}
-                                               : profiles_dir_ / name.toStdString());
+  const auto dir = profiles_dir_ / name.toStdString();
+  std::string error;
+  if (name.isEmpty() || !engine::profile::profile_settings_readable(dir, &error)) {
+    settings_widget_->set_profile({});
+    settings_widget_->setToolTip(QString::fromStdString(error));
+    return;
+  }
+  settings_widget_->setToolTip({});
+  settings_widget_->set_profile(dir);
 }
 
 }  // namespace ui

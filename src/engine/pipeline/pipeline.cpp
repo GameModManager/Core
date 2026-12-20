@@ -19,7 +19,10 @@ bool PipelineContext::cleanup_extraction_scratch() {
   std::error_code ec;
   if (!scratch_matches) {
     // Standalone stages can register their own single cleanup tree.
-    std::filesystem::remove_all(extraction_scratch, ec);
+    if (!payload_matches || payload_matches(extraction_scratch))
+      std::filesystem::remove_all(extraction_scratch, ec);
+    else
+      ec = std::make_error_code(std::errc::state_not_recoverable);
   } else {
     // Never recursively sweep siblings or a replacement left after a move.
     if (payload_matches) {

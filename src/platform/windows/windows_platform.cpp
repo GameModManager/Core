@@ -16,17 +16,21 @@
 // Windows headers
 #include <cerrno>
 #include <fcntl.h>
-#include <memory>
 #include <io.h>
 #include <optional>
 #include <process.h>
 #include <shellapi.h>
 #include <sys/stat.h>
 #include <windows.h>
+#include <sddl.h>
 #include <shobjidl.h>
 #include <versionhelpers.h>
 
 namespace engine {
+
+std::filesystem::path application_data_dir() {
+  return safe_home_dir() / ".local/share/GameModManager";
+}
 
 // --- Helper: expand environment variables ---
 
@@ -619,6 +623,51 @@ bool atomic_replace(const std::filesystem::path &from,
                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
 }
 
+namespace {
+  std::shared_ptr<void> open_directory(const std::filesystem::path &path,
+                                       BY_HANDLE_FILE_INFORMATION &info) {
+    HANDLE handle = ::CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                  nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS |
+                                                              FILE_FLAG_OPEN_REPARSE_POINT,
+                                  nullptr);
+    if (handle == INVALID_HANDLE_VALUE)
+      return {};
+    std::shared_ptr<void> held(handle, ::CloseHandle);
+    if (!::GetFileInformationByHandle(handle, &info) ||
+        !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+      return {};
+    return held;
+  }
+}  // namespace
+
+DirectoryMatch pin_directory(const std::filesystem::path &path) {
+  BY_HANDLE_FILE_INFORMATION expected{};
+  auto held = open_directory(path, expected);
+  if (!held)
+    return {};
+  return [held, expected](const std::filesystem::path &candidate) {
+    BY_HANDLE_FILE_INFORMATION actual{};
+    return held && open_directory(candidate, actual) &&
+           actual.dwVolumeSerialNumber == expected.dwVolumeSerialNumber &&
+           actual.nFileIndexHigh == expected.nFileIndexHigh &&
+           actual.nFileIndexLow == expected.nFileIndexLow;
+  };
+}
+
+bool create_private_directory(const std::filesystem::path &path) {
+  // Protected DACL with an inheritable full-access ACE for the owner.
+  PSECURITY_DESCRIPTOR descriptor = nullptr;
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+          L"D:P(A;OICI;FA;;;OW)", SDDL_REVISION_1, &descriptor, nullptr))
+    return false;
+  SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), descriptor, FALSE};
+  const bool created = CreateDirectoryW(path.c_str(), &attributes) != FALSE;
+  LocalFree(descriptor);
+  return created;
+}
+
 std::FILE *open_archive_input(const std::filesystem::path &path) {
   return _wfopen(path.c_str(), L"rb");
 }
@@ -631,34 +680,6 @@ int64_t seek_archive_input(std::FILE *file, int64_t offset, int origin) {
   if (_fseeki64(file, offset, origin) != 0)
     return -1;
   return _ftelli64(file);
-}
-
-DirectoryMatch pin_directory(const std::filesystem::path &path) {
-  auto open_directory = [](const std::filesystem::path &name) -> std::shared_ptr<void> {
-    HANDLE handle = ::CreateFileW(name.c_str(), FILE_READ_ATTRIBUTES,
-                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                  nullptr, OPEN_EXISTING,
-                                  FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-                                  nullptr);
-    if (handle == INVALID_HANDLE_VALUE)
-      return {};
-    return {handle, ::CloseHandle};
-  };
-  auto handle = open_directory(path);
-  BY_HANDLE_FILE_INFORMATION pinned{};
-  if (!handle || !::GetFileInformationByHandle(handle.get(), &pinned) ||
-      !(pinned.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
-      (pinned.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
-    return {};
-  return [handle, pinned, open_directory](const std::filesystem::path &candidate) {
-    auto other = open_directory(candidate);
-    BY_HANDLE_FILE_INFORMATION current{};
-    return handle && other && ::GetFileInformationByHandle(other.get(), &current) &&
-           !(current.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
-           current.dwVolumeSerialNumber == pinned.dwVolumeSerialNumber &&
-           current.nFileIndexHigh == pinned.nFileIndexHigh &&
-           current.nFileIndexLow == pinned.nFileIndexLow;
-  };
 }
 
 std::error_code rename_no_replace(const std::filesystem::path &from,

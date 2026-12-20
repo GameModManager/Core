@@ -250,6 +250,13 @@ struct PipelineContext {
   // ArchiveExtractor::extract. Defaults to true (most users want this).
   bool low_priority_extraction = true;
 
+  // Per-fetch outcomes. Metadata-only providers never own a partial archive.
+  bool metadata_only = false;
+  bool download_auth_rejected = false;
+
+  // Empty selects the instance or the legacy sibling of mods_dir.
+  std::filesystem::path downloads_dir_override;
+
   // Only ExtractStage can establish ownership, after creating a fresh directory.
   // mod.files also contains caller-owned paths and conveys no cleanup rights.
   // FOMOD may swap the payload, but the enclosing reservation stays put.
@@ -258,6 +265,14 @@ struct PipelineContext {
   std::function<bool(const std::filesystem::path &)> payload_matches;
   bool owns_payload() const;
   bool cleanup_extraction_scratch();
+
+  bool case_sensitive = true;
+  // Look up the final folder after any Rename. No verdict preserves disk state.
+  std::function<std::optional<bool>(const std::string &)> profile_enabled;
+
+  // Per-run result of hashing alongside extraction. Empty means the archive
+  // changed or could not be verified and must not be used for an exact pin.
+  std::function<std::string(const std::string &, std::uintmax_t)> archive_digest;
 };
 
 class Pipeline {

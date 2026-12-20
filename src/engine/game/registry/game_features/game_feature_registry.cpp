@@ -3,6 +3,7 @@
 #include "engine/log/logger.h"
 #include "engine/util/fs_utils.h"
 
+#include <algorithm>
 #include <sstream>
 #include <utility>
 
@@ -24,7 +25,7 @@ namespace Game {
     bool Registry::register_feature(const std::string &game_id,
                                     const std::string &feature_type, int priority,
                                     std::shared_ptr<GameFeature> feature,
-                                    const std::string &source) {
+                                    const std::string &source, const void *owner) {
       if (feature_type.empty() || !feature) {
         Logger::instance().warn(
             "Registry: refused registration with empty type/null feature");
@@ -35,6 +36,7 @@ namespace Game {
       entry.feature_type = feature_type;
       entry.priority     = priority;
       entry.source       = source;
+      entry.owner        = owner;
       entry.feature      = std::move(feature);
       features_.push_back(std::move(entry));
       return true;
@@ -98,6 +100,12 @@ namespace Game {
         out.push_back(entry);
       }
       return out;
+    }
+
+    void Registry::clear_owner(const void *owner) {
+      if (owner)
+        std::erase_if(features_,
+                      [owner](const auto &entry) { return entry.owner == owner; });
     }
 
     void Registry::clear() {
@@ -363,7 +371,7 @@ data_checker_for(const GameKnowledge &knowledge, const std::string &game_id) {
 bool register_game_feature_data(
     const std::string &game_id, const std::string &feature_type, int priority,
     const std::vector<std::pair<std::string, std::string>> &kv,
-    const std::string &source) {
+    const std::string &source, const void *owner) {
   if (game_id.empty() || feature_type.empty()) {
     Logger::instance().warn(
         "register_game_feature_data: empty game_id/feature_type - ignored");
@@ -437,7 +445,7 @@ bool register_game_feature_data(
   }
 
   return Game::Features::Registry::instance().register_feature(
-      game_id, feature_type, priority, std::move(feature), source);
+      game_id, feature_type, priority, std::move(feature), source, owner);
 }
 
 }  // namespace engine

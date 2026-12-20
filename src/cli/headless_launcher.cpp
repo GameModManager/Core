@@ -247,10 +247,15 @@ HeadlessLauncher::StartedLaunch HeadlessLauncher::start() {
     active_profile = config_.profile;
   else if (inst.read_toml() && !inst.info().active_profile.empty())
     active_profile = inst.info().active_profile;
-  engine::PluginDb::Database::write_plugins_txt_for_launch(
+  std::string plugin_error;
+  const bool synced = engine::PluginDb::Database::write_plugins_txt_for_launch(
       config_.game_dir, config_.instance_root, config_.game_id, config_.steam_appid,
       config_.knowledge ? *config_.knowledge : engine::GameKnowledge(), platform_,
-      active_profile);
+      active_profile, &plugin_error);
+  if (!synced && !plugin_error.empty()) {
+    engine::Logger::instance().error("Headless: launch blocked: " + plugin_error);
+    return started;
+  }
 
   started.launch_time = fs::file_time_type::clock::now();
   auto result         = engine::launch_game(lparams);
@@ -274,21 +279,23 @@ HeadlessLauncher::StartedLaunch HeadlessLauncher::start() {
   return started;
 }
 
-int HeadlessLauncher::finish(const StartedLaunch &started) {
-  int status = 0;
+int HeadlessLauncher::finish(const StartedLaunch &started,
+                             std::optional<int> polled_status) {
 #ifndef _WIN32
-  int ret = 0;
-  if (started.pid > 0) {
+  int status = polled_status.value_or(-1);
+  if (!polled_status && started.pid > 0) {
+    pid_t ret;
     do {
       ret = waitpid(static_cast<pid_t>(started.pid), &status, 0);
     } while (ret == -1 && errno == EINTR);
+    if (ret <= 0)
+      status = -1;
   }
   // Remove the launch cgroup now that every process has exited (best-effort;
   // empty cgroup v2 dirs otherwise accumulate).
   engine::cgroup_remove({started.cgroup_path});
 #else
-  int ret = 0;
-  (void)status;
+  (void)polled_status;
 #endif
 
   engine::Logger::instance().info(
@@ -307,7 +314,7 @@ int HeadlessLauncher::finish(const StartedLaunch &started) {
 
   engine::Logger::instance().debug("Headless: done");
 #ifndef _WIN32
-  return (ret > 0 && WIFEXITED(status)) ? WEXITSTATUS(status) : 1;
+  return (status != -1 && WIFEXITED(status)) ? WEXITSTATUS(status) : 1;
 #else
   return 0;
 #endif

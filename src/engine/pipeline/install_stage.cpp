@@ -1,4 +1,5 @@
 #include "engine/pipeline/install_stage.h"
+#include "engine/game/detect/mod_scanner.h"
 #include "engine/instance/instance.h"
 #include "engine/log/logger.h"
 #include "engine/mod/meta/mod_meta.h"
@@ -90,12 +91,31 @@ namespace Source {
     return entries;
   }
 
-  // Copy a directory tree. When `on_progress` is set, it is called with the
-  // percent of files copied (0-100). Files are counted in a cheap first pass so
-  // the bar shows a real percent. An unreadable subtree fails the copy.
+  // Index the existing spelling once. Recursive traversal visits parents
+  // before children, so new entries can reuse their resolved parent. An
+  // ambiguous existing tree or two incoming files with the same folded name
+  // must never silently pick a winner based on directory iteration order.
+  using MergePaths = std::map<std::string, std::filesystem::path>;
+
+  static bool index_merge_paths(const std::filesystem::path &root, MergePaths &paths) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    for (auto it = fs::recursive_directory_iterator(root, ec);
+         !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+      const auto status = it->symlink_status(ec);
+      if (ec || (!fs::is_regular_file(status) && !fs::is_directory(status)))
+        return false;
+      const auto relative = it->path().lexically_relative(root);
+      if (!paths.emplace(toLower(path_to_utf8(relative)), it->path()).second)
+        return false;
+    }
+    return !ec;
+  }
+
   static bool copy_recursive(const std::filesystem::path &src,
                              const std::filesystem::path &dst,
-                             const std::function<void(int percent)> &on_progress = {}) {
+                             const std::function<void(int percent)> &on_progress = {},
+                             bool fold_merge = false) {
     std::error_code ec;
     std::filesystem::create_directories(dst, ec);
     if (ec)
@@ -105,19 +125,38 @@ namespace Source {
     // Reject it before enumeration could descend into our own copy.
     if (contains_path(src, dst))
       return false;
-    std::vector<std::filesystem::path> files;
-    for (auto it = std::filesystem::recursive_directory_iterator(src, ec);
-         !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+
+    namespace fs = std::filesystem;
+    MergePaths paths;
+    if (fold_merge && !index_merge_paths(dst, paths))
+      return false;
+    std::set<std::string> incoming;
+    std::vector<std::pair<fs::path, fs::path>> files;
+    for (auto it = fs::recursive_directory_iterator(src, ec);
+         !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
       const auto status = it->symlink_status(ec);
       if (ec)
         return false;
       const auto relative = it->path().lexically_relative(src);
-      if (std::filesystem::is_directory(status)) {
-        std::filesystem::create_directories(dst / relative, ec);
+      auto target = dst / relative;
+      if (fold_merge) {
+        const auto key = toLower(path_to_utf8(relative));
+        if (!incoming.insert(key).second)
+          return false;
+        if (relative.has_parent_path()) {
+          const auto parent = paths.find(toLower(path_to_utf8(relative.parent_path())));
+          if (parent == paths.end())
+            return false;
+          target = parent->second / relative.filename();
+        }
+        target = paths.emplace(key, target).first->second;
+      }
+      if (fs::is_directory(status)) {
+        fs::create_directory(target, ec);
         if (ec)
           return false;
-      } else if (std::filesystem::is_regular_file(status)) {
-        files.push_back(relative);
+      } else if (fs::is_regular_file(status)) {
+        files.emplace_back(it->path(), target);
       } else {
         return false;
       }
@@ -125,14 +164,12 @@ namespace Source {
     if (ec)
       return false;
     size_t done = 0;
-    for (const auto &relative : files) {
-      const auto target = dst / relative;
-      if (!std::filesystem::copy_file(src / relative, target,
-                                     std::filesystem::copy_options::overwrite_existing, ec))
+    for (const auto &[source, target] : files) {
+      if (!fs::copy_file(source, target, fs::copy_options::overwrite_existing, ec))
         return false;
-      const auto time = std::filesystem::last_write_time(src / relative, ec);
+      const auto time = fs::last_write_time(source, ec);
       if (!ec)
-        std::filesystem::last_write_time(target, time, ec);
+        fs::last_write_time(target, time, ec);
       if (ec)
         return false;
       if (on_progress)
@@ -232,13 +269,22 @@ namespace Source {
     return false;
   }
 
-  // Reserve the backup before copying. A dangling symlink also occupies a name.
+  // Keep copies beside the canonical mods root, never among deployable mods.
+  // Reserve each name exclusively, including when a dangling link occupies it.
   static std::filesystem::path reserve_backup(const std::filesystem::path &dir) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    auto root = fs::canonical(dir.parent_path(), ec);
+    if (ec || root == root.root_path())
+      return {};
+    root += ".backups";
+    fs::create_directory(root, ec);
+    if (ec || !fs::is_directory(fs::symlink_status(root, ec)) || ec)
+      return {};
     for (size_t i = 0;; ++i) {
-      auto candidate = dir;
+      auto candidate = root / dir.filename();
       candidate += "_backup" + (i ? std::to_string(i) : "");
-      std::error_code ec;
-      if (std::filesystem::create_directory(candidate, ec))
+      if (fs::create_directory(candidate, ec))
         return candidate;
       if (ec && ec != std::errc::file_exists)
         return {};
@@ -246,6 +292,11 @@ namespace Source {
   }
 
   bool InstallationManager::execute(Mod &mod, PipelineContext &ctx) {
+    // Honor cancellation before preparing the installation.
+    if (ctx.should_abort && ctx.should_abort()) {
+      ctx.canceled = true;
+      return false;
+    }
     // Standalone callers can supply a borrowed tree. Only freshly extracted
     // scratch may be moved or removed.
     auto staging_dir = ctx.extraction_scratch;
@@ -314,7 +365,7 @@ namespace Source {
     }
 
     folder_name = sanitize_mod_folder(folder_name);
-    if (folder_name.empty()) {
+    if (folder_name.empty() || is_mod_scratch(folder_name)) {
       Logger::instance().error("InstallStage: mod folder name is unsafe");
       ctx.error_message =
           "the mod name is empty or unsafe, so it cannot be used as a folder name";
@@ -330,6 +381,27 @@ namespace Source {
       Logger::instance().error("InstallStage: no mods directory in context");
       ctx.error_message = "this instance has no mods directory configured, so "
                           "there is nowhere to install the mod";
+      return false;
+    }
+
+    // Finish the worker's read before any overwrite. Keep the identity of
+    // the extracted input even if Downloads changes while a dialog is open.
+    std::uintmax_t archive_size = 0;
+    std::string archive_hash;
+    if (!mod.files.empty()) {
+      const auto &archive = mod.files.front().relative_path;
+      std::error_code size_ec;
+      const auto size = std::filesystem::file_size(archive, size_ec);
+      if (!size_ec && size > 0) {
+        if (ctx.on_stage_progress)
+          ctx.on_stage_progress(-1, "Checking " + mod.archive_filename + "…");
+        archive_hash = ctx.archive_digest ? ctx.archive_digest(archive, size)
+                                          : Source::compute_file_sha256(archive);
+        archive_size = size;
+      }
+    }
+    if (ctx.archive_digest && archive_hash.empty()) {
+      ctx.error_message = "the archive changed or could not be verified during extraction";
       return false;
     }
 
@@ -448,10 +520,10 @@ namespace Source {
 
       if (decision.action == OverwriteAction::Rename) {
         decision.new_name = sanitize_mod_folder(decision.new_name);
-        if (decision.new_name.empty()) {
+        if (decision.new_name.empty() || is_mod_scratch(decision.new_name)) {
           Logger::instance().error(
-              "InstallStage: rename produced an empty folder name");
-          ctx.error_message = "the new mod name from the overwrite dialog is empty, "
+              "InstallStage: rename produced an unsafe folder name");
+          ctx.error_message = "the new mod name is empty or unsafe, "
                               "so there is no folder to install into";
           return false;
         }
@@ -589,25 +661,37 @@ namespace Source {
         (!moved && !copy_recursive(staging_dir, candidate, [&](int percent) {
           if (ctx.on_stage_progress)
             ctx.on_stage_progress(percent, install_status);
-        }))) {
+        }, merge && !ctx.case_sensitive))) {
       ctx.error_message = "could not stage the files for " + folder_name;
       return false;
     }
 
-    // Put the disable sentinel back, if the folder we deleted had one. The
-    // user's deliberate "off" is not a property of the CONTENT being updated -
-    // it is a property of the mod, and updating a mod must not be a way to
-    // turn it back on. Written before the metadata block below so a failure
-    // here still leaves the mod disabled rather than half-restored.
-    if (replaced_disabled && !ctx.disable_mechanism.empty()) {
-      if (create_empty_file(candidate / ctx.disable_mechanism, ec)) {
-        Logger::instance().debug(
-            "InstallStage: '" + folder_name +
-            "' was disabled before the update and stays disabled (" +
-            ctx.disable_mechanism + " carried across)");
-      } else {
-        ctx.error_message = "could not restore the disabled state of " + folder_name;
-        return false;
+    // A rename uses the final folder's verdict. Without a profile entry,
+    // preserve the existing marker (including a disabled Replace).
+    if (!ctx.disable_mechanism.empty()) {
+      const auto enabled = ctx.profile_enabled ? ctx.profile_enabled(folder_name)
+                                               : std::nullopt;
+      if (enabled || replaced_disabled) {
+        namespace fs = std::filesystem;
+        const fs::path name(ctx.disable_mechanism);
+        if (name.has_parent_path() || name == "." || name == "..") {
+          ctx.error_message = "invalid disable marker name";
+          return false;
+        }
+        const auto marker = candidate / name;
+        std::error_code marker_ec;
+        const auto status = fs::symlink_status(marker, marker_ec);
+        const bool absent = status.type() == fs::file_type::not_found &&
+                            (!marker_ec || marker_ec == std::errc::no_such_file_or_directory);
+        if (absent)
+          marker_ec.clear();
+        const bool enable = enabled.value_or(false);
+        if ((!absent && (marker_ec || !fs::is_regular_file(status))) ||
+            (enable && !absent && !fs::remove(marker, marker_ec)) ||
+            (!enable && absent && !create_empty_file(marker, marker_ec))) {
+          ctx.error_message = "could not apply the disabled state of " + folder_name;
+          return false;
+        }
       }
     }
 
@@ -702,17 +786,11 @@ namespace Source {
       // archive's size and sha256, and neither is recoverable from the
       // installed folder afterwards (that is exactly the state this used to
       // be in, which is why every exported pack came out "latest").
-      if (!mod.files.empty()) {
-        const std::string archive = mod.files.front().relative_path;
-        std::error_code size_ec;
-        const auto size = std::filesystem::file_size(archive, size_ec);
-        if (!size_ec && size > 0) {
-          const std::string hash = Source::compute_file_sha256(archive);
-          if (!hash.empty()) {
-            meta.set("GameModManager", "download_size", std::to_string(size));
-            meta.set("GameModManager", "download_sha256", hash);
-          }
-        }
+      meta.unset("GameModManager", "download_size");
+      meta.unset("GameModManager", "download_sha256");
+      if (!archive_hash.empty()) {
+        meta.set("GameModManager", "download_size", std::to_string(archive_size));
+        meta.set("GameModManager", "download_sha256", archive_hash);
       }
 
       // Everything else the row's own meta.ini held, copied across key by key.
@@ -726,31 +804,19 @@ namespace Source {
       // the install knows the archive, not what the user did to the mod row.
       // Hybrid games (Isaac-style): only managed (non-Workshop) mods must
       // never carry rootOverride. Determine workshop status from the install
-      // source and the meta on disk (old + new) plus Isaac's trailing-digit
-      // folder-name convention.
-      bool is_workshop =
-          mod.download_source_type == "steam" ||
-          mod.download_source_type == "steam_workshop" ||
-          !meta.get("SteamWorkshop", "workshop_id").empty() ||
-          !replaced_meta.get("SteamWorkshop", "workshop_id").empty() ||
-          meta.get("GameModManager", "source_type") == "steam" ||
-          meta.get("GameModManager", "source_type") == "steam_workshop" ||
-          replaced_meta.get("GameModManager", "source_type") == "steam" ||
-          replaced_meta.get("GameModManager", "source_type") == "steam_workshop";
-      if (!is_workshop) {
-        const std::string &fn = folder_name;
-        auto us               = fn.rfind('_');
-        if (us != std::string::npos && us + 1 < fn.size()) {
-          bool all_digits = true;
-          for (size_t k = us + 1; k < fn.size(); ++k)
-            if (!std::isdigit(static_cast<unsigned char>(fn[k]))) {
-              all_digits = false;
-              break;
-            }
-          if (all_digits)
-            is_workshop = true;
-        }
-      }
+      // source and provider metadata. A numeric folder suffix is also
+      // common on ordinary managed mods and is never proof of provenance.
+      const auto workshop_source = [](const std::string &type) {
+        return type == "steam" || type == "steam_workshop";
+      };
+      const auto workshop_meta = [&](const ModMeta &record) {
+        const auto id = record.get("SteamWorkshop", "workshop_id");
+        return workshop_source(record.source_type()) ||
+               (!id.empty() && id.front() != '0' &&
+                id.find_first_not_of("0123456789") == std::string::npos);
+      };
+      const bool is_workshop = workshop_source(mod.download_source_type) ||
+                               workshop_meta(meta) || workshop_meta(replaced_meta);
 
       // Dropping rootOverride is the expensive one - deploy_utils reads
       // [General] rootOverride to send the mod to the GAME ROOT instead of the

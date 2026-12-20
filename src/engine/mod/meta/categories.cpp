@@ -1,46 +1,347 @@
 #include "engine/mod/meta/categories.h"
 
+#include <QByteArray>
+#include <QCryptographicHash>
+#include <QDebug>
+#include <QFile>
+#include <QLockFile>
+#include <QSaveFile>
+#include <QUuid>
+
 #include <algorithm>
-#include <fstream>
+#include <charconv>
 #include <sstream>
+#include <string_view>
 #include <unordered_map>
+#include <utility>
 
 namespace engine {
 
-namespace {
+namespace category_io {
 
-  // Splits on '|' and trims each cell. Returns false when the row does not have
-  // at least `min_cells` non-empty cells.
-  bool split_row(const std::string &line, int min_cells,
-                 std::vector<std::string> &out) {
-    out.clear();
-    std::stringstream ss(line);
-    std::string cell;
-    while (std::getline(ss, cell, '|')) {
-      size_t b = cell.find_first_not_of(" \t\r");
-      size_t e = cell.find_last_not_of(" \t\r");
-      if (b == std::string::npos) {
-        out.emplace_back();
-      } else {
-        out.push_back(cell.substr(b, e - b + 1));
+  // Comments are ignored by legacy readers. Only decode escapes in marked
+  // files, so existing names containing literal escape sequences stay intact.
+  constexpr std::string_view header = "# GMM escaped names v1 ";
+  constexpr auto footer = "# GMM end";
+
+  std::string escape_name(const std::string &name) {
+    std::string result;
+    for (char c : name) {
+      switch (c) {
+      case '%': result += "%25"; break;
+      case '|': result += "%7C"; break;
+      case '\r': result += "%0D"; break;
+      case '\n': result += "%0A"; break;
+      default: result += c;
       }
     }
-    return static_cast<int>(out.size()) >= min_cells;
+    return result;
   }
 
-  std::vector<std::string> read_lines(const std::filesystem::path &path) {
-    std::vector<std::string> lines;
-    std::ifstream in(path);
+  std::string_view trim(std::string_view cell) {
+    const auto first = cell.find_first_not_of(" \t\r");
+    if (first == cell.npos)
+      return {};
+    return cell.substr(first, cell.find_last_not_of(" \t\r") - first + 1);
+  }
+
+  bool parse_id(std::string_view cell, int &id) {
+    cell = trim(cell);
+    if (cell.empty())
+      return false;
+    const auto end = cell.data() + cell.size();
+    const auto result = std::from_chars(cell.data(), end, id);
+    return result.ec == std::errc{} && result.ptr == end && id >= 0;
+  }
+
+  template <typename Add>
+  bool read_rows(const std::string &bytes, bool mappings,
+                 std::string &generation, Add add) {
+    std::istringstream in(bytes);
+    if (bytes.find('\0') != bytes.npos)
+      return false;
     std::string line;
+    bool escaped = false, complete = false, have_rows = false;
     while (std::getline(in, line)) {
       if (!line.empty() && line.back() == '\r')
         line.pop_back();
-      lines.push_back(line);
+      if (line.empty())
+        continue;
+      if (complete)
+        return false;
+      if (line.starts_with(header)) {
+        if (have_rows || escaped || line.size() != header.size() + 36)
+          return false;
+        generation = line.substr(header.size());
+        const QUuid uuid(QString::fromStdString(generation));
+        if (uuid.isNull() ||
+            uuid.toString(QUuid::WithoutBraces).toStdString() != generation)
+          return false;
+        escaped = true;
+        continue;
+      }
+      if (escaped && line == footer) {
+        complete = true;
+        continue;
+      }
+      if (line.starts_with("# GMM escaped names") || line == footer ||
+          (escaped && line.front() == '#'))
+        return false;
+      if (line.front() == '#')
+        continue;
+
+      std::string_view row(line);
+      const auto first = row.find('|'), last = row.rfind('|');
+      int left, right;
+      if (first == last || !parse_id(row.substr(0, first), left) ||
+          !parse_id(row.substr(last + 1), right))
+        return false;
+      auto name = row.substr(first + 1, last - first - 1);
+      std::vector<int> inline_ids;
+      const auto extra = name.find('|');
+      if (extra != name.npos) {
+        // Legacy id|name|nexusIds|parentId.
+        if (mappings || name.find('|', extra + 1) != name.npos)
+          return false;
+        auto ids = trim(name.substr(extra + 1));
+        while (!ids.empty()) {
+          const auto comma = ids.find(',');
+          int nexus;
+          if (!parse_id(ids.substr(0, comma), nexus) || nexus == 0)
+            return false;
+          inline_ids.push_back(nexus);
+          if (comma == ids.npos)
+            break;
+          ids.remove_prefix(comma + 1);
+          if (escaped && ids.empty())
+            return false;
+        }
+        name = name.substr(0, extra);
+      }
+      std::string decoded;
+      if (escaped) {
+        decoded = QByteArray::fromPercentEncoding(QByteArray(name.data(), name.size()))
+                      .toStdString();
+        if (decoded.find('\0') != decoded.npos || escape_name(decoded) != name)
+          return false;
+      } else {
+        decoded = trim(name);
+      }
+      if (!add(left, decoded, right, std::move(inline_ids)))
+        return false;
+      have_rows = true;
     }
-    return lines;
+    return in.eof() && !in.bad() && (escaped ? complete : mappings || have_rows);
   }
 
-}  // namespace
+  // Walk each chain iteratively so deeply nested input cannot exhaust the stack.
+  bool valid_tree(const std::map<int, int> &entries) {
+    std::map<int, bool> finished;
+    for (const auto &entry : entries) {
+      const int id = entry.first;
+      if (id <= 0)
+        return false;
+      int current = id;
+      while (current != 0) {
+        const auto it = entries.find(current);
+        if (it == entries.end())
+          return false;
+        auto [state, inserted] = finished.emplace(current, false);
+        if (!inserted) {
+          if (!state->second)
+            return false;
+          break;
+        }
+        current = it->second;
+      }
+      current = id;
+      while (current && !finished.at(current)) {
+        finished.at(current) = true;
+        current = entries.at(current);
+      }
+    }
+    return true;
+  }
+
+  bool stage(QSaveFile &file, const std::string &rows) {
+    const auto size = static_cast<qint64>(rows.size());
+    return file.open(QIODevice::WriteOnly) && file.write(rows.data(), size) == size &&
+           file.flush();
+  }
+
+  struct Files {
+    std::string rows;
+    std::string mappings;
+  };
+
+  bool parse(const Files &files, Pair &out, std::string &generation,
+             std::string &mapping_generation) {
+    Pair data;
+    std::map<int, int> parents;
+    const auto category = [&](int id, const std::string &name, int parent,
+                              std::vector<int> ids) {
+      if (!parents.emplace(id, parent).second)
+        return false;
+      data.categories.push_back({id, name, std::move(ids), parent, false});
+      return true;
+    };
+    const auto mapping = [&](int local, const std::string &name, int nexus,
+                             std::vector<int>) {
+      return nexus > 0 &&
+             data.mappings.emplace(nexus, Categories::NexusCat{name, nexus, local}).second;
+    };
+    if (!read_rows(files.rows, false, generation, category) || !valid_tree(parents) ||
+        !read_rows(files.mappings, true, mapping_generation, mapping))
+      return false;
+    out = std::move(data);
+    return true;
+  }
+
+  QString filename(const std::filesystem::path &path) {
+    return QString::fromStdU16String(path.u16string());
+  }
+
+  bool read_file(const std::filesystem::path &path, std::string &bytes, bool &present) {
+    std::error_code ec;
+    const auto status = std::filesystem::symlink_status(path, ec);
+    present = status.type() != std::filesystem::file_type::not_found;
+    if (!present)
+      return ec == std::errc::no_such_file_or_directory || !ec;
+    if (ec || !std::filesystem::is_regular_file(status))
+      return false;
+
+    QFile file(filename(path));
+    if (!file.open(QIODevice::ReadOnly))
+      return false;
+    const auto contents = file.readAll();
+    if (file.error() != QFileDevice::NoError || contents.size() != file.size())
+      return false;
+    bytes = contents.toStdString();
+    return true;
+  }
+
+  // Bind the recovery copy to the exact intermediate state. No file name
+  // supplied by the database is ever opened. NUL is forbidden in both files.
+  std::string digest(const std::string &bytes) {
+    return QCryptographicHash::hash(QByteArray::fromStdString(bytes),
+                                    QCryptographicHash::Sha256).toHex().toStdString();
+  }
+
+  std::string recovery_name(const Files &intermediate) {
+    return ".gmm-categories-" +
+           digest(intermediate.rows + '\0' + intermediate.mappings) + ".bak";
+  }
+
+  bool current(const std::filesystem::path &path, Files &files, Pair &out,
+               std::string *live_mappings = nullptr) {
+    bool categories_present, mappings_present;
+    if (!read_file(path, files.rows, categories_present) ||
+        !read_file(path.parent_path() / "nexuscatmap.dat", files.mappings,
+                   mappings_present))
+      return false;
+    if (live_mappings)
+      *live_mappings = files.mappings;
+    if (!categories_present)
+      return !mappings_present;
+
+    std::string generation, mapping_generation;
+    if (!parse(files, out, generation, mapping_generation))
+      return false;
+    if (generation == mapping_generation)
+      return true;
+    if (generation.empty())
+      return false;
+
+    std::string backup;
+    bool present;
+    const auto name = recovery_name(files);
+    if (!read_file(path.parent_path() / name, backup, present) || !present ||
+        backup.size() < 65 || backup.substr(0, 64) != digest(name + backup.substr(64)))
+      return false;
+    const auto split = backup.find('\0', 64);
+    if (split == backup.npos)
+      return false;
+    files = {backup.substr(64, split - 64), backup.substr(split + 1)};
+    generation.clear();
+    mapping_generation.clear();
+    return parse(files, out, generation, mapping_generation) &&
+           generation == mapping_generation;
+  }
+
+  bool load(const std::filesystem::path &path, Pair &out) {
+    Files files;
+    Pair data;
+    if (!current(path, files, data) || files.rows.empty())
+      return false;
+    out = std::move(data);
+    return true;
+  }
+
+  bool write_pair(const std::filesystem::path &path, const Files &next) {
+    std::error_code ec;
+    if (!path.parent_path().empty())
+      std::filesystem::create_directories(path.parent_path(), ec);
+    const auto sibling = path.parent_path() / "nexuscatmap.dat";
+    if (ec || filename(path).compare(filename(sibling), Qt::CaseInsensitive) == 0)
+      return false;
+
+    QLockFile lock(filename(path.parent_path() / ".gmm-categories.lock"));
+    Files previous;
+    Pair checked;
+    // A retry can recover a different mapping than the one still on disk.
+    Files intermediate{next.rows, {}};
+    if (!lock.tryLock() || !current(path, previous, checked, &intermediate.mappings))
+      return false;
+    QSaveFile rows(filename(path)), mappings(filename(sibling));
+    if (!stage(rows, next.rows) || !stage(mappings, next.mappings))
+      return false;
+
+    // First save has no previous pair, so allow it to roll forward instead.
+    const auto &safe = previous.rows.empty() ? next : previous;
+    const auto payload = safe.rows + '\0' + safe.mappings;
+    const auto name = recovery_name(intermediate);
+    const auto bytes = digest(name + payload) + payload;
+    QFile backup(filename(path.parent_path() / name));
+    if (!backup.open(QIODevice::WriteOnly | QIODevice::NewOnly))
+      return false;
+    const auto size = static_cast<qint64>(bytes.size());
+    if (backup.write(bytes.data(), size) != size || !backup.flush())
+      return false;
+    backup.close();
+    if (backup.error() != QFileDevice::NoError || !rows.commit() ||
+        !mappings.commit())
+      return false;
+    backup.remove();
+    return true;
+  }
+
+  void save(const std::filesystem::path &path, const Pair &data) {
+    std::string marker(header);
+    marker += QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString() + '\n';
+    Files next{marker, marker};
+    for (const auto &cat : data.categories) {
+      if (cat.id == 0)
+        continue;
+      next.rows += std::to_string(cat.id) + '|' + escape_name(cat.name) + '|';
+      for (size_t i = 0; i < cat.nexus_ids.size(); ++i) {
+        next.rows += std::to_string(cat.nexus_ids[i]);
+        next.rows += i + 1 == cat.nexus_ids.size() ? '|' : ',';
+      }
+      next.rows += std::to_string(cat.parent_id) + '\n';
+    }
+    for (const auto &[id, map] : data.mappings)
+      next.mappings += std::to_string(map.category_id) + '|' + escape_name(map.name) +
+                       '|' + std::to_string(id) + '\n';
+    next.rows += footer;
+    next.mappings += footer;
+
+    Pair checked;
+    std::string generation, mapping_generation;
+    if (!parse(next, checked, generation, mapping_generation) ||
+        generation != mapping_generation || !write_pair(path, next))
+      qWarning() << "Failed to save categories or Nexus mappings" << filename(path);
+  }
+}  // namespace category_io
 
 void Categories::seed_default() {
   categories_.clear();
@@ -168,32 +469,18 @@ void Categories::seed_default() {
 }
 
 Categories Categories::load(const std::filesystem::path &instance_root) {
-  Categories cats;  // seeded; replaced below when the file exists
-  const auto cat_path = instance_root / "categories.dat";
-  if (std::filesystem::exists(cat_path)) {
-    cats.categories_.clear();
-    cats.nexus_map_.clear();
-    cats.load_from_lines(read_lines(cat_path));
-    cats.load_nexus_map(read_lines(instance_root / "nexuscatmap.dat"));
-    cats.rebuild_tree();
+  Categories cats;
+  category_io::Pair data;
+  if (category_io::load(instance_root / "categories.dat", data)) {
+    cats.categories_.swap(data.categories);
+    cats.nexus_map_.swap(data.mappings);
+    cats.update_has_children();
   }
   return cats;
 }
 
 void Categories::save(const std::filesystem::path &instance_root) const {
-  std::error_code ec;
-  std::filesystem::create_directories(instance_root, ec);
-
-  std::ofstream cat_file(instance_root / "categories.dat");
-  for (const auto &c : categories_) {
-    if (c.id == 0)
-      continue;  // "None" is implicit (MO2 skips it)
-    cat_file << c.id << '|' << c.name << '|' << c.parent_id << '\n';
-  }
-
-  std::ofstream map_file(instance_root / "nexuscatmap.dat");
-  for (const auto &[nexus_id, cat] : nexus_map_)
-    map_file << cat.category_id << '|' << cat.name << '|' << nexus_id << '\n';
+  category_io::save(instance_root / "categories.dat", {categories_, nexus_map_});
 }
 
 bool Categories::contains(int id) const {
@@ -280,69 +567,15 @@ void Categories::rebuild_tree() {
 }
 
 void Categories::update_has_children() {
-  for (auto &c : categories_)
+  std::unordered_map<int, Category *> by_id;
+  for (auto &c : categories_) {
     c.has_children = false;
-  for (const auto &c : categories_)
-    for (auto &o : categories_)
-      if (o.id == c.parent_id && c.id != c.parent_id) {
-        o.has_children = true;
-        break;
-      }
-}
-
-void Categories::load_from_lines(const std::vector<std::string> &lines) {
-  std::unordered_map<int, int> last_index;  // id -> vector index
-  for (const auto &line : lines) {
-    if (line.empty() || line[0] == '#')
-      continue;
-
-    std::vector<std::string> cells;
-    if (!split_row(line, 3, cells))
-      continue;
-
-    int id = 0, parent = 0;
-    try {
-      id     = std::stoi(cells[0]);
-      parent = std::stoi(cells[cells.size() - 1]);
-    } catch (...) {
-      continue;
-    }
-
-    Category cat;
-    cat.id        = id;
-    cat.name      = cells[1];
-    cat.parent_id = parent;
-
-    // 4-cell form: id|name|nexusIds|parentId
-    if (cells.size() == 4 && !cells[2].empty()) {
-      std::stringstream ns(cells[2]);
-      std::string nid;
-      while (std::getline(ns, nid, ',')) {
-        try {
-          cat.nexus_ids.push_back(std::stoi(nid));
-        } catch (...) {
-        }
-      }
-    }
-    categories_.push_back(std::move(cat));
+    by_id.emplace(c.id, &c);
   }
-}
-
-void Categories::load_nexus_map(const std::vector<std::string> &lines) {
-  for (const auto &line : lines) {
-    if (line.empty() || line[0] == '#')
-      continue;
-    std::vector<std::string> cells;
-    if (!split_row(line, 3, cells))
-      continue;
-    try {
-      NexusCat cat;
-      cat.category_id          = std::stoi(cells[0]);
-      cat.name                 = cells[1];
-      cat.nexus_id             = std::stoi(cells[2]);
-      nexus_map_[cat.nexus_id] = std::move(cat);
-    } catch (...) {
-    }
+  for (const auto &c : categories_) {
+    const auto parent = by_id.find(c.parent_id);
+    if (parent != by_id.end() && c.id != c.parent_id)
+      parent->second->has_children = true;
   }
 }
 
