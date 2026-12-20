@@ -42,6 +42,7 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -2070,7 +2071,7 @@ std::optional<DownloadMeta> read_download_meta(const std::filesystem::path &meta
   meta.source        = s.value("repository").toString().toStdString();
   meta.page_url      = s.value("url").toString().toStdString();
   meta.parent_mod_id = s.value("modID").toString().toStdString();
-  meta.file_id       = s.value("fileID").toInt();
+  meta.file_id       = s.value("fileID").toString().toInt();
   meta.nexus_domain  = s.value("gameName").toString().toStdString();
   meta.category      = s.value("category").toString().toStdString();
   meta.total_size    = static_cast<int64_t>(s.value("totalSize").toLongLong());
@@ -2467,8 +2468,12 @@ void DownloadsTab::deserialize(const std::string &json,
           "marked failed");
       state = DownloadState::Failed;
     } else if (state == DownloadState::Paused) {
+      const auto *end = parent_mod_id.data() + parent_mod_id.size();
+      int64_t mod_id = 0;
+      const auto parsed = std::from_chars(parent_mod_id.data(), end, mod_id);
       const bool nexus_rebuildable =
-          !parent_mod_id.empty() && file_id > 0 && !nexus_domain.empty();
+          parsed.ec == std::errc{} && parsed.ptr == end && mod_id > 0 &&
+          file_id > 0 && !nexus_domain.empty();
       if (!nexus_rebuildable && direct_url.empty()) {
         engine::Logger::instance().warn(
             "downloads: '" + id +
