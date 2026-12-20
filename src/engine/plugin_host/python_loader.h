@@ -16,7 +16,13 @@ bool python_init();
 // Returns true on success.
 bool python_load_plugin(PluginLoader *loader, const std::string &path);
 
-// Shut down the embedded Python interpreter.
+// Remove path-scoped callbacks before releasing Python references.
+bool python_release_plugin(PluginLoader &loader, const std::string &path);
+
+// UI thread only. Release the wrapper after rejection or widget destruction.
+void release_python_preview(void *widget);
+
+// Call on the initializing thread after stopping callback producers and joining workers.
 void python_shutdown();
 
 }  // namespace engine

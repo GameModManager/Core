@@ -382,6 +382,11 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
 // SettingsController, LaunchController, ...) are destroyed here, where every
 // controller header is included (complete types are available).
 MainWindow::~MainWindow() {
+  // Application exit can bypass closeEvent. Keep controllers and session
+  // state alive until all blocking pipeline callbacks have returned.
+  draining_pipeline_ = true;
+  if (pipeline_thread_)
+    pipeline_thread_->stop();
   // The EventBus is a process-wide singleton, so this subscription would
   // outlive the window and fire into freed memory if a game-finished event
   // landed during shutdown.
@@ -628,7 +633,7 @@ void MainWindow::set_drop_overlay_visible(bool visible) {
 }
 
 ui::PipelineWorker *MainWindow::pipeline_worker() const {
-  return pipeline_thread_ ? pipeline_thread_->worker() : nullptr;
+  return pipeline_thread_ && !draining_pipeline_ ? pipeline_thread_->worker() : nullptr;
 }
 
 bool MainWindow::lock_ui(LockReason reason) {
@@ -655,6 +660,10 @@ void MainWindow::switch_profile(const QString &profile) {
 }
 
 void MainWindow::closeEvent(QCloseEvent *event) {
+  if (draining_pipeline_) {
+    event->ignore();
+    return;
+  }
   // Minimize-to-tray is decided before anything destructive runs: the app
   // keeps running, so the manifest, settings and mod order must not be written
   // and the pipeline must not be stopped.
@@ -664,6 +673,14 @@ void MainWindow::closeEvent(QCloseEvent *event) {
   if (action == ui::tray::TrayAction::HideToTray) {
     event->ignore();
     hide();
+    return;
+  }
+
+  // A tray quit can arrive inside a blocking install dialog's exec().
+  // Let that invocation return before waiting for its caller to drain.
+  if (auto *modal = QApplication::activeModalWidget()) {
+    close_after_modal_ = modal;
+    event->ignore();
     return;
   }
 
@@ -683,15 +700,13 @@ void MainWindow::closeEvent(QCloseEvent *event) {
     return;
   }
 
-  downloads_->save_download_manifest();
-  settings_->save_app_state();
-
-  // Disconnect pipeline signals to prevent callbacks on a partially-destroyed
-  // MainWindow
-  if (pipeline_thread_) {
+  draining_pipeline_ = true;
+  if (pipeline_thread_ && pipeline_thread_->worker()) {
     disconnect(pipeline_thread_->worker(), nullptr, this, nullptr);
     pipeline_thread_->stop();
   }
+  downloads_->save_download_manifest();
+  settings_->save_app_state();
 
   // Save mod order before closing
   if (!loading_) {
@@ -707,6 +722,11 @@ void MainWindow::closeEvent(QCloseEvent *event) {
 }
 
 bool MainWindow::eventFilter(QObject *obj, QEvent *event) {
+  // Progress dialogs can hide without emitting QDialog::finished.
+  if (obj == close_after_modal_ && event->type() == QEvent::Hide) {
+    close_after_modal_.clear();
+    QTimer::singleShot(0, this, [this] { close(); });
+  }
   if (settings_->handle_global_event(obj, event))
     return true;
 

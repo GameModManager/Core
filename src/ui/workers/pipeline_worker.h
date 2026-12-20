@@ -44,7 +44,7 @@ public:
   // worker thread (dispatch selects free slots, fetch_finished frees them).
   std::atomic_bool &busy() { return busy_; }
 
-  // quit() the slot thread and wait (bounded) for the in-flight transfer to
+  // quit() the slot thread and wait for the in-flight transfer to
   // abort. Called from the worker's destructor / stop path.
   void stop();
 
@@ -90,6 +90,8 @@ public:
 
   explicit PipelineWorker(QObject *parent = nullptr);
   ~PipelineWorker();
+  void request_stop();
+  void drain_fetches();
 
   void set_pipeline(std::unique_ptr<engine::Pipeline> pipeline);
   void set_context(engine::PipelineContext ctx);
@@ -232,6 +234,7 @@ private:
   // ids of Nexus downloads currently in flight (source_type == "nexus").
   // Worker-thread-only, same as running_. Drives the one-at-a-time rule.
   std::unordered_set<std::string> nexus_in_flight_;
+  std::atomic_bool stopping_{false};
   // Settings mirror (Settings::nexus_queue_downloads), pushed by the owner.
   // Defaults ON so a pool used without an explicit push still queues.
   std::atomic_bool nexus_queue_downloads_{true};
