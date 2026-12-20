@@ -474,6 +474,8 @@ private:
   engine::Instance
       current_instance_;  // loaded per-folder overrides for the active instance
   QPointer<ui::ModInfoDialog> modinfo_dialog_;  // alive while the dialog is open
+  // Keep the validated directories together across metadata-only TOML reloads.
+  engine::Instance::Paths instance_paths_;
   // --- Path helpers (inlined: the composer stays thin, Issue #16) ---
   // NOTE: per-mod meta.ini lives in-folder at mods/{folder}/meta.ini
   // (MO2-compatible); there is no meta_dir_path() anymore.
@@ -482,7 +484,7 @@ private:
       return {};
     // MO2-style: mods managed from instance root (even if mods_subpath is set)
     if (!current_instance_root_.empty())
-      return current_instance_.path_for(engine::InstanceKind::Mods);
+      return instance_paths_.mods;
     auto subpath =
         knowledge_ ? knowledge_->get(current_game_id_, "mods_subpath", "") : "";
     if (!subpath.empty())
@@ -492,27 +494,27 @@ private:
   std::filesystem::path downloads_dir_path() const {
     if (current_instance_root_.empty())
       return {};
-    return current_instance_.path_for(engine::InstanceKind::Downloads);
+    return instance_paths_.downloads;
   }
   std::filesystem::path cache_dir_path() const {
     if (current_instance_root_.empty())
       return {};
-    return current_instance_.path_for(engine::InstanceKind::Cache);
+    return instance_paths_.cache;
   }
   std::filesystem::path cache_thumbnails_dir_path() const {
     if (current_instance_root_.empty())
       return {};
-    return current_instance_.path_for(engine::InstanceKind::CacheThumbnails);
+    return instance_paths_.cache / "thumbnails";
   }
   std::filesystem::path profiles_dir_path() const {
     if (current_instance_root_.empty())
       return {};
-    return current_instance_.path_for(engine::InstanceKind::Profiles);
+    return instance_paths_.profiles;
   }
   std::filesystem::path overwrite_dir_path() const {
     if (current_instance_root_.empty())
       return {};
-    return current_instance_.path_for(engine::InstanceKind::Overwrite);
+    return instance_paths_.overwrite;
   }
   // Game's My Games folder (MO2's documentsDirectory): native games resolve
   // under the host Documents dir, Proton games inside the prefix. Empty when

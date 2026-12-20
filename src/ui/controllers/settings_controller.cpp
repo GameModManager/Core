@@ -111,6 +111,34 @@
 namespace ui {
 
 namespace {
+  std::optional<engine::Instance::Paths> checked_paths(QWidget *parent,
+                                                       const engine::Instance &inst) {
+    auto paths = inst.resolved_paths();
+    if (!paths)
+      QMessageBox::warning(parent, QObject::tr("Invalid instance paths"),
+                           QObject::tr("Cannot resolve the folder overrides in %1. "
+                                       "Check the paths and environment variables.")
+                               .arg(QString::fromStdString(inst.toml_path().string())));
+    return paths;
+  }
+
+  bool load_paths(QWidget *parent, engine::Instance &inst,
+                  engine::Instance::Paths &paths) {
+    // A new instance can use defaults before its first configuration is written.
+    std::error_code ec;
+    if (!inst.read_toml() && (std::filesystem::exists(inst.toml_path(), ec) || ec)) {
+      QMessageBox::warning(parent, QObject::tr("Error"),
+                           QObject::tr("Failed to read %1")
+                               .arg(QString::fromStdString(inst.toml_path().string())));
+      return false;
+    }
+    auto resolved = checked_paths(parent, inst);
+    if (!resolved)
+      return false;
+    paths = std::move(*resolved);
+    return true;
+  }
+
   // Key holding "the user changed a column's visibility from this tab's header
   // menu", beside that tab's saved header blob. Suffixing the tab text keeps it
   // out of the tab-name keys save_app_state() writes; the restore loop only ever
@@ -225,6 +253,11 @@ void SettingsController::set_game_info(const std::string &game_id,
                                        const std::string &profile_name,
                                        const std::filesystem::path &game_dir,
                                        const std::filesystem::path &instance_root) {
+  auto instance = engine::Instance::from_root(instance_root);
+  engine::Instance::Paths paths;
+  if (!instance_root.empty() && !load_paths(w_, instance, paths))
+    return;
+
   // Clear previous instance state before switching
   w_->console_->clear();
   w_->downloads_->hide_install_progress();
@@ -252,6 +285,9 @@ void SettingsController::set_game_info(const std::string &game_id,
   w_->current_profile_name_  = profile_name;
   w_->current_game_dir_      = game_dir;
   w_->current_instance_root_ = instance_root;
+  w_->current_instance_      = std::move(instance);
+  w_->instance_paths_        = std::move(paths);
+  w_->conflict_cache_path_.clear();
   if (!instance_root.empty()) {
     // Per-instance category registry (categories.dat): user edits made in the
     // Categories dialog persist here.
@@ -272,11 +308,7 @@ void SettingsController::set_game_info(const std::string &game_id,
       engine::Category::Factory::instance().load(dat_path);
     else
       engine::Category::Factory::instance().save(dat_path);
-    w_->current_instance_ = engine::Instance::from_root(instance_root);
-    w_->current_instance_.read_toml();
-    w_->conflict_cache_path_ =
-        w_->current_instance_.path_for(engine::InstanceKind::Cache) /
-        "conflict_cache.json";
+    w_->conflict_cache_path_ = w_->cache_dir_path() / "conflict_cache.json";
   }
 
   // The Overwrite folder may carry CI-duplicate directories (Meshes/ +
@@ -286,7 +318,7 @@ void SettingsController::set_game_info(const std::string &game_id,
   // idempotent, a clean Overwrite costs one listing).
   if (!instance_root.empty() && w_->knowledge_ &&
       w_->knowledge_->get(w_->current_game_id_, "case_sensitive", "true") == "false") {
-    auto ow = w_->current_instance_.path_for(engine::InstanceKind::Overwrite);
+    auto ow = w_->overwrite_dir_path();
     QTimer::singleShot(0, this, [this, ow]() {
       if (engine::normalize_overwrite_casing(ow) > 0) {
         engine::Logger::instance().debug(
@@ -300,7 +332,7 @@ void SettingsController::set_game_info(const std::string &game_id,
   // mapping root <overwrite>/<mods_subpath> so the game's first write finds
   // its target dir already present. Deferred + idempotent, never blocks load.
   if (!instance_root.empty() && w_->knowledge_) {
-    auto ow_root    = w_->current_instance_.path_for(engine::InstanceKind::Overwrite);
+    auto ow_root    = w_->overwrite_dir_path();
     auto ow_subpath = w_->knowledge_->get(w_->current_game_id_, "mods_subpath", "");
     if (!ow_subpath.empty()) {
       auto mapping_root = ow_root / ow_subpath;
@@ -1368,8 +1400,11 @@ void SettingsController::show_settings_dialog() {
 void SettingsController::apply_settings_changes() {
   // Per-folder path overrides may have changed in the dialog.
   if (!w_->current_instance_root_.empty()) {
-    w_->current_instance_ = engine::Instance::from_root(w_->current_instance_root_);
-    w_->current_instance_.read_toml();
+    auto instance = engine::Instance::from_root(w_->current_instance_root_);
+    if (!load_paths(w_, instance, w_->instance_paths_))
+      return;
+    w_->current_instance_ = std::move(instance);
+    w_->conflict_cache_path_ = w_->cache_dir_path() / "conflict_cache.json";
     // Re-bind the live Instance on any open debug window so the Paths tab
     // reflects the new overrides without waiting for the next instance
     // switch.
@@ -1618,7 +1653,7 @@ bool SettingsController::create_instance_wizard(const GameEntry *preselected) {
   // Switch to the new instance (live, matching quick create).
   auto inst =
       engine::Instance::from_root(engine::resolve_instance_path(created.toStdString()));
-  if (!inst.read_toml())
+  if (inst.info().root.empty() || !inst.read_toml() || !checked_paths(w_, inst))
     return false;
 
   engine::write_last_instance(inst.info().root.filename().string());
@@ -1681,13 +1716,19 @@ void SettingsController::import_modpack(const QString &preset_file) {
   if (select_dialog.exec() != QDialog::Accepted ||
       select_dialog.mode() == ModpackInstanceDialog::Mode::Cancelled)
     return;
-  // Target instance folder for Workspace-on1c (wizard step content).
-  (void)select_dialog.selected_folder();
-
-  const auto wizard_mode = select_dialog.mode() == ModpackInstanceDialog::Mode::Append
-                               ? ModpackInstallWizard::Mode::Append
-                               : ModpackInstallWizard::Mode::CreateNew;
-  ModpackInstallWizard wizard(std::move(pack), wizard_mode, w_);
+  if (select_dialog.mode() == ModpackInstanceDialog::Mode::Append) {
+    const auto root = engine::resolve_instance_path(select_dialog.selected_folder());
+    auto target = engine::Instance::from_root(root);
+    if (root.empty() || !target.read_toml() || target.info().game_id != game_id) {
+      QMessageBox::warning(w_, tr("Error"),
+                           tr("Cannot load the selected instance for this game."));
+      return;
+    }
+    install_pack_into(std::move(pack), target, /*create_new=*/false);
+    return;
+  }
+  ModpackInstallWizard wizard(std::move(pack), ModpackInstallWizard::Mode::CreateNew,
+                              w_);
   wizard.exec();
 }
 
@@ -1792,7 +1833,8 @@ void SettingsController::handle_collection_link(const engine::Uri::NxmLink &link
   }
 
   auto target = engine::Instance::from_root(engine::resolve_instance_path(target_folder));
-  if (!target.read_toml() || target.info().game_id != game_id) {
+  if (target.info().root.empty() || !target.read_toml() ||
+      target.info().game_id != game_id) {
     QMessageBox::warning(w_, tr("Nexus Collection"),
                          tr("\"%1\" is not an instance of this game, so the "
                             "collection was not installed.")
@@ -1814,6 +1856,9 @@ SettingsController::fetch_collection_pack(const std::string &url) {
 void SettingsController::install_pack_into(engine::gmmpack::Gmmpack pack,
                                            const engine::Instance &target,
                                            bool create_new) {
+  const auto paths = checked_paths(w_, target);
+  if (!paths)
+    return;
   ModpackInstallWizard wizard(std::move(pack),
                               create_new ? ModpackInstallWizard::Mode::CreateNew
                                          : ModpackInstallWizard::Mode::Append,
@@ -1823,9 +1868,9 @@ void SettingsController::install_pack_into(engine::gmmpack::Gmmpack pack,
   // the process's working directory.
   wizard.set_paths(
       QString::fromStdString(target.info().root.string()),
-      QString::fromStdString(target.path_for(engine::InstanceKind::Mods).string()),
-      QString::fromStdString(target.path_for(engine::InstanceKind::Downloads).string()),
-      QString::fromStdString(target.path_for(engine::InstanceKind::Profiles).string()));
+      QString::fromStdString(paths->mods.string()),
+      QString::fromStdString(paths->downloads.string()),
+      QString::fromStdString(paths->profiles.string()));
   wizard.exec();
 }
 
@@ -1836,6 +1881,9 @@ void SettingsController::export_modpack() {
     return;
   }
   auto inst = engine::Instance::from_root(w_->current_instance_root_);
+  engine::Instance::Paths paths;
+  if (!load_paths(w_, inst, paths))
+    return;
   engine::InstanceSnapshot snapshot;
   try {
     snapshot = engine::InstanceSnapshot::capture(inst);
@@ -1845,13 +1893,11 @@ void SettingsController::export_modpack() {
                              .arg(QString::fromUtf8(e.what())));
     return;
   }
-  auto mods_dir = w_->mods_dir_path();
   // The packer validates its own output against the shipped schemas, and
   // derives an exact version pin from the archive that was actually downloaded.
   const auto schema_dir = engine::gmmpack::find_schema_dir(
       QCoreApplication::applicationDirPath().toStdString());
-  ui::ExportWizard wizard(std::move(snapshot), mods_dir,
-                          inst.path_for(engine::InstanceKind::Downloads), schema_dir,
+  ui::ExportWizard wizard(std::move(snapshot), paths.mods, paths.downloads, schema_dir,
                           w_);
   wizard.exec();
 }
@@ -1881,6 +1927,8 @@ bool SettingsController::switch_to_instance(const QString &name) {
     return false;
   }
 
+  if (!checked_paths(w_, inst))
+    return false;
   auto &info = inst.info();
   if (info.game_id.empty()) {
     QMessageBox::warning(w_, tr("Error"),

@@ -21,8 +21,13 @@
 #include <shellapi.h>
 #include <sys/stat.h>
 #include <windows.h>
+#include <sddl.h>
 
 namespace engine {
+
+std::filesystem::path application_data_dir() {
+  return safe_home_dir() / ".local/share/GameModManager";
+}
 
 // --- Helper: expand environment variables ---
 
@@ -646,6 +651,18 @@ DirectoryMatch pin_directory(const std::filesystem::path &path) {
            actual.nFileIndexHigh == expected.nFileIndexHigh &&
            actual.nFileIndexLow == expected.nFileIndexLow;
   };
+}
+
+bool create_private_directory(const std::filesystem::path &path) {
+  // Protected DACL with an inheritable full-access ACE for the owner.
+  PSECURITY_DESCRIPTOR descriptor = nullptr;
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+          L"D:P(A;OICI;FA;;;OW)", SDDL_REVISION_1, &descriptor, nullptr))
+    return false;
+  SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), descriptor, FALSE};
+  const bool created = CreateDirectoryW(path.c_str(), &attributes) != FALSE;
+  LocalFree(descriptor);
+  return created;
 }
 
 std::error_code rename_no_replace(const std::filesystem::path &from,
