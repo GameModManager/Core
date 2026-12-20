@@ -2,6 +2,7 @@
 #include "engine/deploy/deploy_utils.h"
 #include "engine/index/conflict_engine.h"
 #include "engine/log/logger.h"
+#include "engine/instance/instance_utils.h"
 #include "engine/util/fs_utils.h"
 #include "engine/vfs/path_resolver_registry.h"
 #include "engine/deploy/interface.h"
@@ -21,6 +22,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <exception>
 #include <mutex>
@@ -29,6 +31,7 @@
 #include <unordered_set>
 
 namespace engine {
+namespace fs = std::filesystem;
 
 // Pull Deploy:: names into engine:: for internal use (short names).
 using Deploy::OverlayFsDeploy;
@@ -162,7 +165,9 @@ namespace {
         });
       }
     } catch (...) {
-      first_error = std::current_exception();
+      std::lock_guard<std::mutex> lock(error_mutex);
+      if (!first_error)
+        first_error = std::current_exception();
     }
     for (auto &th : pool)
       if (th.joinable())
@@ -236,8 +241,6 @@ namespace {
   std::mutex g_failures_mutex;
   std::vector<DeployFailure> g_failures;
 
-  namespace fs = std::filesystem;
-
   // Walk only directories, never the artifact itself. A missing suffix can
   // be recreated for restore. Reject redirected parents (including junctions)
   // even when they lead to another location inside the same tree.
@@ -259,7 +262,7 @@ namespace {
       expected /= part;
       const auto st = fs::symlink_status(current, ec);
       if (st.type() == fs::file_type::not_found)
-        return true;
+        return !ec || ec == std::errc::no_such_file_or_directory;
       if (ec || !fs::is_directory(st))
         return false;
       const auto resolved = fs::canonical(current, ec);
@@ -269,158 +272,231 @@ namespace {
     return true;
   }
 
-  bool backup_original(
-      const std::filesystem::path &target, const std::filesystem::path &deploy_root,
-      const std::filesystem::path &backup_root,
-      std::filesystem::path &parked, std::string *why) {
+  bool safe_parent(const path &root, const path &file) {
+    if (root.empty() || !file.has_filename() || file.filename() == "." ||
+        std::find(file.begin(), file.end(), "..") != file.end() ||
+        !is_within(file, root))
+      return false;
+    return safe_cleanup_dir(root, file.lexically_relative(root).parent_path());
+  }
+
+  bool reserved_target(const path &target, const path &file, const path &backup) {
+    const auto normalized = target.lexically_normal();
+    auto journal = file.lexically_normal();
+    journal += ".pending";
+    return normalized == file.lexically_normal() || normalized == journal ||
+           (!backup.empty() && (normalized == backup.lexically_normal() ||
+                                is_within(normalized, backup.lexically_normal())));
+  }
+
+  bool absent(const path &file) {
     std::error_code ec;
-    const auto rel = target.lexically_relative(deploy_root);
-    if (backup_root.empty() || is_within(target, backup_root) ||
-        !is_within(target, deploy_root)) {
-      *why = "no safe backup location for the existing file";
-      return false;
-    }
-    if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(target, ec))) {
-      *why = "original changed before backup";
-      return false;
-    }
-    const auto original = backup_root / rel;
-    auto backup = original;
-    for (size_t attempt = 0;; ++attempt) {
-      if (!safe_cleanup_dir(backup_root, backup.parent_path().lexically_relative(backup_root))) {
-        *why = "cannot verify the backup directory";
+    return fs::symlink_status(file, ec).type() == fs::file_type::not_found &&
+           (!ec || ec == std::errc::no_such_file_or_directory);
+  }
+
+  path pending_path(path ledger) {
+    ledger += ".pending";
+    return ledger;
+  }
+
+  // Never infer a new root from a common suffix. Only rebase a recorded
+  // relative target if the old location vanished and the new artifact verifies.
+  bool align_root(DeployLedger &ledger, const path &root, const path &backup) {
+    DeployLedger::Map aligned;
+    for (auto &[target, entry] : ledger.entries) {
+      const auto &previous = entry.root.empty() ? root : entry.root;
+      if (!safe_parent(previous, target))
         return false;
+      auto current = target;
+      if (previous != root) {
+        current = root / target.lexically_relative(previous);
+        if (!safe_parent(root, current) ||
+            DeployLedger::state_of(target, entry) != TargetState::Missing ||
+            DeployLedger::state_of(current, entry) != TargetState::Ours)
+          return false;
       }
-      std::filesystem::create_directories(backup.parent_path(), ec);
-      if (ec) {
-        if (why)
-          *why = "could not create the backup folder " + backup.parent_path().string() +
-                 ": " + ec.message();
+      if (!entry.backup_root.empty() && entry.backup_root != backup) {
+        if (previous == root || backup.empty() ||
+            entry.backup_root.lexically_relative(previous) != backup.lexically_relative(root))
+          return false;
+      }
+      if (!entry.parked.empty()) {
+        if (entry.parked.has_root_path() || backup.empty())
+          return false;
+        const auto rel = current.lexically_relative(root);
+        const auto parked = backup / entry.parked;
+        if (!safe_parent(backup, parked))
+          return false;
+        if (entry.parked != rel) {
+          const auto drift = entry.parked.begin();
+          if (*drift != "_drift" || std::distance(drift, entry.parked.end()) < 3 ||
+              entry.parked.lexically_relative(*drift / *std::next(drift)) != rel)
+            return false;
+        }
+      }
+      entry.root = root;
+      entry.backup_root = backup;
+      if (!aligned.emplace(current, entry).second)
         return false;
-      }
-      ec = rename_no_replace(target, backup);
-      if (ec != std::errc::file_exists)
-        break;
-      const auto suffix = attempt == 0 ? std::string{} : "-" + std::to_string(attempt);
-      backup = backup_root / "_drift" / (drift_stamp() + suffix) / rel;
     }
-    if (ec) {
-      Logger::instance().error("deploy: failed to back up original " + target.string() +
-                               " to " + backup.string() + ": " + ec.message());
-      if (why)
-        *why = "could not move the original file to " + backup.string() + ": " +
-               ec.message();
-      return false;
-    }
-    parked = backup;
+    ledger.entries.swap(aligned);
     return true;
   }
 
-  // Deduplicate only after publication. Rollback must move the exact file
-  // parked by this attempt, never consume an earlier recovery copy.
-  void finish_backup(const path &target, const path &original, const path &parked) {
-    if (parked == original)
+  void journal_restore(DeployLedger &pending, const path &target, const LedgerEntry &entry) {
+    if (entry.backup_root.empty() || (!entry.owner.empty() && entry.parked.empty()))
       return;
-    std::error_code ec;
-    if (!duplicate_original(parked, original) || !std::filesystem::remove(parked, ec))
-      Logger::instance().warn("deploy: an original for " + target.string() +
-                              " is already parked; the current file is kept in " +
-                              parked.string());
+    const auto rel = entry.parked.empty() ? target.lexically_relative(entry.root) : entry.parked;
+    const auto backup = entry.backup_root / rel;
+    if (!safe_parent(entry.backup_root, backup))
+      return;
+    auto original = DeployLedger::describe(backup, backup);
+    if (original.kind != LedgerEntry::Kind::Copy)
+      return;
+    original.root = entry.root;
+    original.backup_root = entry.backup_root;
+    original.parked = rel;
+    pending.entries.emplace(target, std::move(original));
   }
 
-  // Build away from the live name. Only an unrecorded regular original
-  // goes into Original_Files. A recorded artifact must match both before
-  // and after parking, and publication must never clobber a racing writer.
-  bool place_artifact(Deploy::Interface &strategy, const path &source,
-                      const path &target, const path &root, const path &backup_root,
-                      const LedgerEntry *old, LedgerEntry &created, std::string &why) {
-    namespace fs = std::filesystem;
-    std::error_code ec;
-    const auto rel = target.lexically_relative(root);
-    if (!is_within(target, root) || std::find(rel.begin(), rel.end(), "..") != rel.end() ||
-        !safe_cleanup_dir(root, rel.parent_path()) ||
-        (!backup_root.empty() && (target == backup_root || is_within(target, backup_root)))) {
-      why = "cannot verify the deployment directory";
+  bool recover(DeployLedger &ledger, const path &file, const path &root,
+               const path &backup) {
+    const auto journal = pending_path(file);
+    auto pending = DeployLedger::load(journal);
+    if (!ledger.valid() || !pending.valid() || !align_root(ledger, root, backup))
       return false;
+    // Journal records always have an explicit root. A restore describes
+    // the parked file itself, never a mod source or an inferred legacy row.
+    for (const auto &row : pending.entries) {
+      const auto &entry = row.second;
+      if (entry.root.empty() || (!entry.parked.empty() && entry.backup_root.empty()) ||
+          (entry.staged.empty() && (!entry.owner.empty() ||
+                                    entry.source != entry.backup_root / entry.parked)))
+        return false;
     }
-    const auto st = fs::symlink_status(target, ec);
-    const bool occupied = st.type() != fs::file_type::not_found;
-    if (occupied && (ec || (old ? DeployLedger::state_of(target, *old) != TargetState::Ours
-                                : !fs::is_regular_file(st) || backup_root.empty()))) {
-      why = "cannot verify ownership of the existing target; left untouched";
+    if (!align_root(pending, root, backup))
       return false;
+    for (const auto &[target, entry] : ledger.entries) {
+      if (!entry.staged.empty() || reserved_target(target, file, backup))
+        return false;
     }
-
-    fs::create_directories(target.parent_path(), ec);
-    static std::atomic<std::uint64_t> next{0};
-    path dir;
-    while (!ec) {
-      dir = target.parent_path() / (".gmm-place-" + std::to_string(next++));
-      if (dir == target)
+    if (pending.entries.empty())
+      return absent(journal);
+    std::vector<std::pair<path, LedgerEntry>> unpublished;
+    for (auto &[target, entry] : pending.entries) {
+      if (reserved_target(target, file, backup) ||
+          entry.kind == LedgerEntry::Kind::Unknown ||
+          (entry.kind == LedgerEntry::Kind::Copy && entry.digest.empty()))
+        return false;
+      const auto state = DeployLedger::state_of(target, entry);
+      std::error_code ec;
+      const auto stage = root / entry.staged;
+      if (entry.staged.empty()) {
+        if (entry.parked.empty() || entry.kind != LedgerEntry::Kind::Copy)
+          return false;
+        // A restored original is no longer a deployed artifact. Never
+        // adopt it as one, even if its bytes match the mod.
+        const auto original = backup / entry.parked;
+        if (absent(original)) {
+          if (state != TargetState::Ours)
+            return false;
+          ledger.entries.erase(target);
+        } else {
+          const auto old = ledger.entries.find(target);
+          if (old == ledger.entries.end() ||
+              DeployLedger::state_of(original, entry) != TargetState::Ours ||
+              DeployLedger::state_of(target, old->second) == TargetState::Changed)
+            return false;
+        }
         continue;
-      if (fs::create_directory(dir, ec))
-        break;
-      if (ec == std::errc::file_exists)
-        ec.clear();
+      }
+      const auto dir = entry.staged.parent_path().string();
+      const auto leaf = entry.staged.filename().string();
+      const std::string prefix = ".gmm-pending-";
+      if (!safe_parent(root, stage) || dir.rfind(prefix, 0) != 0 ||
+          dir.size() == prefix.size() ||
+          dir.find_first_not_of("0123456789", prefix.size()) != std::string::npos ||
+          leaf.empty() || leaf.find_first_not_of("0123456789") != std::string::npos ||
+          stage == target || ledger.entries.count(stage) || pending.entries.count(stage))
+        return false;
+      if (!absent(stage)) {
+        if (DeployLedger::state_of(stage, entry) != TargetState::Ours)
+          return false;
+        unpublished.emplace_back(stage, entry);
+        // A remaining stage proves this attempt did not publish. Keep the
+        // old record unless we must remember a newly displaced original.
+        if (const auto old = ledger.entries.find(target); old != ledger.entries.end()) {
+          if (DeployLedger::state_of(target, old->second) == TargetState::Changed)
+            return false;
+          continue;
+        }
+        if (entry.parked.empty()) {
+          if (state != TargetState::Missing)
+            return false;
+          continue;
+        }
+        if (state != TargetState::Missing) {
+          if (!absent(backup / entry.parked))
+            return false;  // Both live and parked originals need inspection.
+          continue;
+        }
+      } else if (state != TargetState::Ours) {
+        return false;
+      }
+      if (!entry.parked.empty() &&
+          (!fs::is_regular_file(fs::symlink_status(backup / entry.parked, ec)) || ec))
+        return false;
+      entry.staged.clear();
+      ledger.entries[target] = entry;
+    }
+    std::error_code ec;
+    if (!ledger.save(file) || !fs::remove(journal, ec) || ec)
+      return false;
+    for (const auto &[stage, entry] : unpublished) {
+      if (safe_parent(root, stage) && DeployLedger::state_of(stage, entry) == TargetState::Ours &&
+          fs::remove(stage, ec))
+        fs::remove(stage.parent_path(), ec);  // only if empty
+    }
+    return true;
+  }
+
+  // Choose the actual backup before journaling. A collision after this
+  // point must fail publication instead of silently choosing a different path.
+  path plan_backup(const path &root, const path &relative) {
+    path candidate = relative;
+    for (size_t attempt = 0;; ++attempt) {
+      std::error_code ec;
+      if (!safe_parent(root, root / candidate))
+        return {};
+      if (fs::symlink_status(root / candidate, ec).type() == fs::file_type::not_found &&
+          (!ec || ec == std::errc::no_such_file_or_directory))
+        return candidate;
+      if (ec)
+        return {};
+      const auto suffix = attempt == 0 ? std::string{} : "-" + std::to_string(attempt);
+      candidate = path("_drift") / (drift_stamp() + suffix) / relative;
+    }
+  }
+
+  bool backup_original(const path &target, const path &root, const path &backup_root,
+                       const path &backup, path &parked, std::string &why) {
+    std::error_code ec;
+    fs::create_directories(backup.parent_path(), ec);
+    if (!ec) {
+      if (!safe_parent(root, target) || !safe_parent(backup_root, backup) ||
+          !fs::is_regular_file(fs::symlink_status(target, ec)) || ec) {
+        why = "original changed before backup";
+        return false;
+      }
+      ec = rename_no_replace(target, backup);
     }
     if (ec) {
-      why = "could not create staging folder: " + ec.message();
+      why = "could not back up original to " + backup.string() + ": " + ec.message();
       return false;
     }
-    const auto staged = dir / "new";
-    path parked;
-    bool ok = strategy.deploy(source, staged);
-    if (ok) {
-      created = DeployLedger::describe(staged, source);
-      ok = created.kind != LedgerEntry::Kind::Unknown &&
-           DeployLedger::state_of(staged, created) == TargetState::Ours;
-    }
-    if (!ok) {
-      why = "could not stage and verify the mod file";
-    } else if (occupied && old) {
-      ec = rename_no_replace(target, dir / "old");
-      if (ec) {
-        why = "could not park deployed file: " + ec.message();
-        ok = false;
-      } else {
-        parked = dir / "old";
-        ok = DeployLedger::state_of(parked, *old) == TargetState::Ours;
-        if (!ok)
-          why = "target changed during replacement";
-      }
-    } else if (occupied) {
-      ok = backup_original(target, root, backup_root, parked, &why);
-      if (ok && !fs::is_regular_file(fs::symlink_status(parked, ec))) {
-        why = "original changed during backup";
-        ok = false;
-      }
-    }
-    if (ok && DeployLedger::state_of(staged, created) != TargetState::Ours) {
-      why = "staged file changed before publication";
-      ok = false;
-    }
-    if (ok) {
-      ec = rename_no_replace(staged, target);
-      ok = !ec;
-      if (!ok)
-        why = "could not publish staged file: " + ec.message();
-    }
-    if (!ok && !parked.empty()) {
-      if (auto restore = rename_no_replace(parked, target))
-        why += ". Could not restore " + parked.string() + ": " + restore.message();
-    } else if (ok && !old && !parked.empty()) {
-      finish_backup(target, backup_root / target.lexically_relative(root), parked);
-    } else if (ok && old && !parked.empty()) {
-      if (DeployLedger::state_of(parked, *old) != TargetState::Ours ||
-          !fs::remove(parked, ec))
-        Logger::instance().warn("deploy: retained previous entry at " + parked.string());
-    }
-    if (!ok && created.kind != LedgerEntry::Kind::Unknown &&
-        DeployLedger::state_of(staged, created) == TargetState::Ours)
-      fs::remove(staged, ec);
-    if (!fs::remove(dir, ec) && ec)
-      Logger::instance().warn("deploy: inspect recovery folder " + dir.string());
-    return ok;
+    parked = backup;
+    return fs::is_regular_file(fs::symlink_status(parked, ec)) && !ec;
   }
 
   // Remove a deployed artifact (symlink or copied executable) and, when an
@@ -430,7 +506,7 @@ namespace {
   bool remove_and_restore(const std::filesystem::path &target,
                           const std::filesystem::path &deploy_root,
                           const std::filesystem::path &backup_root,
-                          const LedgerEntry &recorded) {
+                          const LedgerEntry &recorded, const DeployLedger &journal) {
     if (deploy_root.empty() || !target.has_filename() || target.filename() == "." ||
         std::find(target.begin(), target.end(), "..") != target.end())
       return false;
@@ -442,12 +518,11 @@ namespace {
 
     std::error_code ec;
     path backup;
-    if (!backup_root.empty()) {
-      if (target.lexically_normal() == backup_root.lexically_normal() ||
-          is_within(target.lexically_normal(), backup_root.lexically_normal()) ||
-          !safe_cleanup_dir(backup_root, rel.parent_path()))
+    const auto restore = journal.entries.find(target);
+    if (!backup_root.empty() && (recorded.owner.empty() || !recorded.parked.empty())) {
+      const auto candidate = backup_root / (recorded.parked.empty() ? rel : recorded.parked);
+      if (!safe_parent(backup_root, candidate))
         return false;
-      const auto candidate = backup_root / rel;
       const auto st = fs::symlink_status(candidate, ec);
       if (ec && ec != std::errc::no_such_file_or_directory)
         return false;
@@ -460,9 +535,12 @@ namespace {
               "and retry cleanup before restoring it manually.");
           return false;
         }
-        if (!fs::is_regular_file(st))
+        if (!fs::is_regular_file(st) || restore == journal.entries.end() ||
+            DeployLedger::state_of(candidate, restore->second) != TargetState::Ours)
           return false;
         backup = candidate;
+      } else if (!recorded.parked.empty() || restore != journal.entries.end()) {
+        return false;
       }
     }
     // Only remove what the ledger says we deployed and that is still exactly
@@ -475,6 +553,8 @@ namespace {
       return false;
     }
     if (state == TargetState::Ours) {
+      if (!safe_parent(deploy_root, target))
+        return false;
       std::filesystem::remove(target, ec);
       if (ec) {
         Logger::instance().error("deploy: failed to remove " + target.string() + ": " +
@@ -493,7 +573,8 @@ namespace {
       return false;
     }
     if (!safe_cleanup_dir(deploy_root, rel.parent_path()) ||
-        !safe_cleanup_dir(backup_root, rel.parent_path()))
+        !safe_parent(backup_root, backup) ||
+        DeployLedger::state_of(backup, restore->second) != TargetState::Ours)
       return false;
     rec = rename_no_replace(backup, target);
     if (rec) {
@@ -640,20 +721,28 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
                  const std::string &disable_mechanism, bool case_sensitive,
                  Deploy::Interface &strategy, const path &ledger_file,
                  bool add_ci_aliases, const path &backup_root, unsigned int num_threads,
-                 const DeployProgressFn &progress, bool conflict_reversed) {
+                 const DeployProgressFn &progress, bool conflict_reversed,
+                 const std::string &excluding = {}) {
+  auto fail = [&](const path &target, const std::string &why) {
+    Logger::instance().error("deploy: " + target.string() + ": " + why);
+    std::lock_guard<std::mutex> lock(g_failures_mutex);
+    g_failures = {{target, {}, why}};
+    return false;
+  };
+  auto old_full = DeployLedger::load(ledger_file);
+  if (!recover(old_full, ledger_file, deploy_root, backup_root))
+    return fail(ledger_file, "Cannot verify the previous deployment or its location.");
+  auto affected = [&](const LedgerEntry &entry) {
+    return excluding.empty() || entry.owner == excluding ||
+           is_within(entry.source, mods_dir / excluding);
+  };
+  if (!excluding.empty() && std::none_of(old_full.entries.begin(), old_full.entries.end(),
+      [&](const auto &row) { return affected(row.second); }))
+    return true;
   std::error_code ec;
   if (!std::filesystem::is_directory(mods_dir, ec)) {
     Logger::instance().warn("deploy_all_enabled_mods: mods_dir not found: " +
                             mods_dir.string());
-    return false;
-  }
-
-  const DeployLedger old_full = DeployLedger::load(ledger_file);
-  if (old_full.read_failed()) {
-    Logger::instance().error("deploy: failed to read deployment ledger " +
-                             ledger_file.string());
-    std::lock_guard<std::mutex> lock(g_failures_mutex);
-    g_failures = {{ledger_file, {}, "could not read the deployment ledger"}};
     return false;
   }
 
@@ -664,12 +753,14 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
   const auto stored_priorities = PriorityStore::load(mods_dir);
   for (const auto &entry : std::filesystem::directory_iterator(mods_dir, ec)) {
     if (ec)
-      break;
+      return fail(mods_dir, ec.message());
     std::error_code entry_ec;
     if (!entry.is_directory(entry_ec) || entry_ec)
       continue;
 
     auto folder = entry.path().filename().string();
+    if (folder == excluding)
+      continue;
 
     // Skip the special overwrite dir and merged dir
     if (is_install_scratch(folder) || folder == "Overwrite" || folder == "MERGED" ||
@@ -728,6 +819,9 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
     }
     mods.push_back({folder, root_override, priority, {}});
   }
+
+  if (ec)
+    return fail(mods_dir, ec.message());
 
   // Visit winners first so both target matching modes keep the first source.
   const bool reversed = active ? active->reversed : conflict_reversed;
@@ -795,7 +889,22 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
     return false;
   }
   auto target_base = deploy_root / deploy_prefix;
-  std::filesystem::create_directories(target_base, ec);
+  if (!safe_parent(deploy_root, target_base / ".gmmprobe"))
+    return fail(target_base, "Cannot verify the deployment prefix.");
+  // Probe before even preparing the case-insensitive directory tree.
+  const auto probe = [&] {
+    return probe_file_symlink(deploy_root) ||
+           fail(deploy_root, "Cannot create file symlinks here. Enable Windows Developer "
+                             "Mode or run elevated, and check folder permissions.");
+  };
+  if (excluding.empty() && std::any_of(mods.begin(), mods.end(), [](const auto &mod) {
+        return std::any_of(mod.files.begin(), mod.files.end(), [](const auto &file) {
+          return !is_executable_binary(file.second);
+        });
+      }) && !probe())
+    return false;
+  if (excluding.empty())
+    std::filesystem::create_directories(target_base, ec);
 
   auto deploy_root_for = [&](const ModSnapshot &m) -> std::filesystem::path {
     return m.root_override
@@ -844,6 +953,10 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
       // it. The resolved directory is the merged on-disk casing.
       auto rel_p    = p.lexically_relative(deploy_root);
       auto resolved = resolver.resolve_dir((rel_p / ".gmmprobe").string());
+      if (!excluding.empty())
+        continue;  // removal only updates existing target paths
+      if (!safe_parent(deploy_root, resolved / ".gmmprobe"))
+        return fail(resolved, "Cannot verify the deployment directory.");
       std::filesystem::create_directories(resolved, ec);
     }
     // CI-equal filenames (0_Master.hxk vs 0_master.hxk) must collapse to
@@ -865,6 +978,26 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
     }
   }
 
+  // Removal is a restricted redeploy. Keep unrelated entries verbatim,
+  // even when the current on-disk enabled set differs from the last launch.
+  if (!excluding.empty()) {
+    std::map<path, path> replacements;
+    const auto key = [&](const path &target) {
+      return case_sensitive ? target.string() : resolver.normalize(target.string());
+    };
+    std::map<std::string, path> by_name;
+    for (const auto &[target, source] : winners)
+      by_name.emplace(key(target), source);
+    for (const auto &[target, entry] : old_full.entries) {
+      if (!affected(entry))
+        continue;
+      auto it = by_name.find(key(target));
+      if (it != by_name.end())
+        replacements.emplace(target, it->second);
+    }
+    winners.swap(replacements);
+  }
+
   // --- Phase C: diff winners against the persisted ledger (O(Δ) redeploy).
   // Entries whose winner and staged file still match the ledger are
   // skipped; entries that are new, re-pointed or missing are re-deployed;
@@ -876,6 +1009,9 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
     bool remove;
     bool succeeded = false;
     LedgerEntry created{};
+    std::string error{};
+    bool retain_journal = false;
+    path duplicate{};
   };
   std::vector<WorkItem> work;
   const auto old_ledger = old_full.sources();
@@ -895,19 +1031,104 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
                             .time_since_epoch().count() == entry.mtime && !src_ec;
       }
     }
+    if (unchanged && old_full.entries.at(target).kind == LedgerEntry::Kind::Unknown)
+      old_full.entries.at(target).kind = LedgerEntry::Kind::Link;
     if (!unchanged)
       work.push_back({target, source, false});
   }
   for (const auto &[target, src] : old_ledger) {
     (void)src;
-    if (winners.find(target) == winners.end())
+    if (affected(old_full.entries.at(target)) && winners.find(target) == winners.end())
       work.push_back({target, {}, true});
   }
 
+  // Stage before publishing. The same-volume rename preserves the exact
+  // fingerprint in the write-ahead journal, including copy timestamps.
+  if (!excluding.empty() && std::any_of(work.begin(), work.end(), [](const WorkItem &w) {
+        return !w.remove && !is_executable_binary(w.source);
+      }) && !probe())
+    return false;
+
+  DeployLedger pending;
+  path batch;
+  if (std::any_of(work.begin(), work.end(), [](const WorkItem &w) { return !w.remove; })) {
+    static std::atomic<unsigned long> sequence{0};
+    do {
+      batch = deploy_root / (".gmm-pending-" + std::to_string(sequence++));
+      if (fs::create_directory(batch, ec))
+        break;
+      if (ec && ec != std::errc::file_exists)
+        return fail(batch, ec.message());
+    } while (true);
+    run_parallel(work.size(), num_threads, [&](size_t i) {
+      auto &w = work[i];
+      if (w.remove)
+        return;
+      if (!safe_parent(deploy_root, w.target) ||
+          reserved_target(w.target, ledger_file, backup_root) ||
+          w.target.lexically_normal() == batch.lexically_normal() ||
+          is_within(w.target.lexically_normal(), batch.lexically_normal())) {
+        w.error = "unsafe deployment target";
+        return;
+      }
+      const auto staged = batch / std::to_string(i);
+      if (!safe_parent(deploy_root, staged) || !strategy.deploy(w.source, staged)) {
+        w.error = "could not stage the mod file";
+        return;
+      }
+      auto &entry = w.created;
+      entry = DeployLedger::describe(staged, w.source);
+      if (entry.kind == LedgerEntry::Kind::Unknown ||
+          DeployLedger::state_of(staged, entry) != TargetState::Ours) {
+        w.error = "could not verify the staged mod file";
+        return;
+      }
+      entry.root = deploy_root;
+      entry.backup_root = backup_root;
+      entry.staged = staged.lexically_relative(deploy_root);
+      const auto rel = w.source.lexically_relative(mods_dir);
+      if (!rel.empty())
+        entry.owner = rel.begin()->string();
+      if (auto old = old_full.entries.find(w.target); old != old_full.entries.end()) {
+        entry.parked = old->second.parked;
+        if (!backup_root.empty() && (old->second.owner.empty() || !entry.parked.empty())) {
+          const auto previous = entry.parked.empty() ? w.target.lexically_relative(deploy_root)
+                                                     : entry.parked;
+          const auto original = backup_root / previous;
+          std::error_code backup_ec;
+          if (!safe_parent(backup_root, original)) {
+            w.error = "cannot verify the backup directory";
+          } else if (fs::is_regular_file(fs::symlink_status(original, backup_ec)) && !backup_ec) {
+            entry.parked = previous;
+          } else if (!entry.parked.empty() || !absent(original)) {
+            w.error = "cannot verify the original at " + original.string() +
+                      ". Inspect the backup and recover it manually.";
+          }
+        }
+      } else if (!absent(w.target)) {
+        std::error_code stat_ec;
+        if (backup_root.empty() || !fs::is_regular_file(fs::symlink_status(w.target, stat_ec)) ||
+            stat_ec) {
+          w.error = "cannot verify the existing target";
+        } else {
+          entry.parked = plan_backup(backup_root, w.target.lexically_relative(deploy_root));
+          if (entry.parked.empty())
+            w.error = "could not choose an original backup location";
+        }
+      }
+    });
+    for (const auto &w : work)
+      if (!w.remove && w.error.empty())
+        pending.entries.emplace(w.target, w.created);
+  }
+  for (const auto &w : work)
+    if (w.remove)
+      journal_restore(pending, w.target, old_full.entries.at(w.target));
+  if (!pending.entries.empty() && !pending.save(pending_path(ledger_file)))
+    return fail(ledger_file, "Cannot record pending deployment changes.");
+
   // --- Phase D: parallel link/unlink over the work list.
   int work_failed = 0;
-  std::map<std::filesystem::path, std::filesystem::path> failed_removals;
-  std::mutex failed_removals_mutex;
   std::mutex failures_mutex;
   std::vector<DeployFailure> failures;
   if (!work.empty()) {
@@ -924,13 +1145,80 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
         // of leaving a hole).
         const auto old_it = old_full.entries.find(w.target);
         ok = old_it != old_full.entries.end() &&
-             remove_and_restore(w.target, deploy_root, backup_root, old_it->second);
+             remove_and_restore(w.target, deploy_root, backup_root, old_it->second, pending);
       } else {
-        std::string why;
+        auto &why = w.error;
+        const auto staged = deploy_root / w.created.staged;
         const auto old = old_full.entries.find(w.target);
-        ok = place_artifact(strategy, w.source, w.target, deploy_root, backup_root,
-                            old == old_full.entries.end() ? nullptr : &old->second,
-                            w.created, why);
+        std::error_code err;
+        const auto status = fs::symlink_status(w.target, err);
+        const bool occupied = status.type() != fs::file_type::not_found;
+        ok = why.empty() && safe_parent(deploy_root, w.target) &&
+             (!err || (!occupied && err == std::errc::no_such_file_or_directory)) &&
+             (old != old_full.entries.end() || occupied == !w.created.parked.empty()) &&
+             (!occupied || (!err && (old != old_full.entries.end()
+                 ? DeployLedger::state_of(w.target, old->second) == TargetState::Ours
+                 : !backup_root.empty() && fs::is_regular_file(status))));
+        if (!ok && why.empty())
+          why = "cannot verify the existing target";
+        path parked;
+        if (ok) {
+          fs::create_directories(w.target.parent_path(), err);
+          ok = !err && safe_parent(deploy_root, w.target) &&
+               safe_parent(deploy_root, staged) &&
+               DeployLedger::state_of(staged, w.created) == TargetState::Ours;
+        }
+        if (ok && occupied && old != old_full.entries.end()) {
+          const auto previous = batch / ("old-" + std::to_string(i));
+          err = rename_no_replace(w.target, previous);
+          ok = !err;
+          if (ok) {
+            parked = previous;
+            ok = DeployLedger::state_of(previous, old->second) == TargetState::Ours;
+          }
+        } else if (ok && occupied) {
+          ok = !w.created.parked.empty() &&
+               safe_parent(backup_root, backup_root / w.created.parked) &&
+               backup_original(w.target, deploy_root, backup_root,
+                               backup_root / w.created.parked, parked, why);
+        }
+        if (ok)
+          ok = safe_parent(deploy_root, w.target) && safe_parent(deploy_root, staged) &&
+               DeployLedger::state_of(staged, w.created) == TargetState::Ours;
+        if (ok) {
+          err = rename_no_replace(staged, w.target);
+          ok = !err;
+        }
+        if (!ok) {
+          if (why.empty())
+            why = err ? err.message() : "artifact changed during placement";
+          if (!parked.empty() &&
+              (!safe_parent(deploy_root, w.target) ||
+               !safe_parent(old == old_full.entries.end() ? backup_root : deploy_root, parked) ||
+               rename_no_replace(parked, w.target))) {
+            w.retain_journal = true;
+            why += ". Inspect the retained file at " + parked.string();
+          }
+        } else {
+          w.created.staged.clear();
+          if (!parked.empty() && old != old_full.entries.end()) {
+            if (!safe_parent(deploy_root, parked) ||
+                DeployLedger::state_of(parked, old->second) != TargetState::Ours ||
+                !fs::remove(parked, err))
+              Logger::instance().warn("deploy: retained previous entry at " + parked.string());
+          } else if (!parked.empty()) {
+            const auto rel = w.target.lexically_relative(deploy_root);
+            const auto original = backup_root / rel;
+            if (parked != original && safe_parent(backup_root, original) &&
+                safe_parent(backup_root, parked) && duplicate_original(parked, original)) {
+              // Keep the exact rollback copy until the canonical path is committed.
+              w.created.parked = rel;
+              w.duplicate = parked;
+            } else if (parked != original) {
+              Logger::instance().warn("deploy: retained original at " + parked.string());
+            }
+          }
+        }
         if (!ok) {
           std::lock_guard<std::mutex> lock(failures_mutex);
           failures.push_back({w.target, w.source, why});
@@ -938,8 +1226,6 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
       }
       w.succeeded = ok;
       if (!ok && w.remove) {
-        std::lock_guard<std::mutex> lock(failed_removals_mutex);
-        failed_removals[w.target] = w.source;
         std::lock_guard<std::mutex> lock2(failures_mutex);
         failures.push_back({w.target, w.source, "could not remove the deployed file"});
       }
@@ -954,36 +1240,47 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
     progress(0, 0);
   }
 
-  // --- Phase E: persist the ledger of what's now deployed. Entries the deploy
-  // did not touch this run keep their recorded entry (so a copy that changed
-  // on disk stays recognisable as changed); entries it just created are
-  // recorded from staging, never from a later occupant of the live name.
-  std::map<path, const WorkItem *> placements;
+  // Commit only verified publications. An exception above leaves the
+  // journal intact for both cleanup and the next deployment.
   for (const auto &w : work)
-    if (!w.remove)
-      placements.emplace(w.target, &w);
-  DeployLedger new_ledger;
-  for (const auto &[target, source] : winners) {
-    const auto old_it = old_full.entries.find(target);
-    const auto placement = placements.find(target);
-    if (placement != placements.end() && placement->second->succeeded) {
-      new_ledger.entries.emplace(target, placement->second->created);
-    } else if (old_it != old_full.entries.end()) {
-      auto entry = old_it->second;
-      if (placement == placements.end() && entry.kind == LedgerEntry::Kind::Unknown)
-        entry.kind = LedgerEntry::Kind::Link;  // only links can verify without metadata
-      new_ledger.entries.emplace(target, std::move(entry));
+    if (w.retain_journal)
+      return fail(w.target, w.error);
+  auto new_ledger = old_full;
+  for (const auto &w : work) {
+    if (!w.succeeded)
+      continue;
+    if (w.remove)
+      new_ledger.entries.erase(w.target);
+    else
+      new_ledger.entries[w.target] = w.created;
+  }
+  // A concurrent edit can invalidate a placement between publication and
+  // commit. Keep its original fingerprint and surface the conflict.
+  for (const auto &w : work) {
+    if (w.succeeded && !w.remove &&
+        DeployLedger::state_of(w.target, w.created) != TargetState::Ours) {
+      failures.push_back({w.target, w.source, "published file changed during deployment"});
+      ++work_failed;
     }
   }
-  for (const auto &[target, source] : failed_removals) {
-    (void)source;
-    if (auto it = old_full.entries.find(target); it != old_full.entries.end())
-      new_ledger.entries[target] = it->second;
+  if (!new_ledger.save(ledger_file))
+    return fail(ledger_file, "Could not commit the deployment ledger.");
+  if (!pending.entries.empty() && !fs::remove(pending_path(ledger_file), ec))
+    return fail(ledger_file, "Could not retire the pending deployment journal.");
+  for (const auto &w : work) {
+    if (!w.duplicate.empty()) {
+      const auto original = backup_root / w.created.parked;
+      if (!safe_parent(backup_root, original) || !safe_parent(backup_root, w.duplicate) ||
+          !duplicate_original(w.duplicate, original) || !fs::remove(w.duplicate, ec))
+        Logger::instance().warn("deploy: retained original at " + w.duplicate.string());
+    }
+    if (!w.created.staged.empty() && safe_parent(deploy_root, deploy_root / w.created.staged) &&
+        DeployLedger::state_of(deploy_root / w.created.staged, w.created) == TargetState::Ours)
+      fs::remove(deploy_root / w.created.staged, ec);
   }
-  if (!new_ledger.save(ledger_file)) {
-    failures.push_back({ledger_file, {}, "could not save the deployment ledger"});
-    work_failed++;
-  }
+  if (!batch.empty() && safe_parent(deploy_root, batch / ".gmmprobe") &&
+      !fs::remove(batch, ec) && ec)
+    Logger::instance().warn("deploy: inspect recovery folder " + batch.string());
 
   // --- Phase F: case-insensitive alias pass (overlay mode, Windows games
   // only). The overlay mount is case-sensitive, but the game resolves paths
@@ -1073,12 +1370,22 @@ bool deploy_all_enabled_mods_direct(const path &mods_dir, const path &game_dir,
                      conflict_reversed);
 }
 
+bool reconcile_mod_removal(const DeployConfig &cfg, const std::string &folder) {
+  if (folder.empty() || cfg.deploy_target().empty() || cfg.mods_dir.empty())
+    return false;
+  Symlink strategy(cfg.case_sensitive);
+  return deploy_impl(cfg.mods_dir, cfg.deploy_target(), cfg.deploy_prefix,
+                     cfg.deploy_include_mod_id, cfg.disable_mechanism,
+                     cfg.case_sensitive, strategy, cfg.ledger_file, false,
+                     cfg.backup_root, 0, {}, cfg.conflict_reversed, folder);
+}
+
 bool remove_deployed_files(const path &game_dir, const path &backup_root,
                            const path &ledger_file, unsigned int num_threads,
                            const DeployProgressFn &progress) {
-  const DeployLedger ledger = DeployLedger::load(ledger_file);
-  if (ledger.read_failed()) {
-    Logger::instance().error("undeploy: failed to read deployment ledger " +
+  auto ledger = DeployLedger::load(ledger_file);
+  if (!recover(ledger, ledger_file, game_dir, backup_root)) {
+    Logger::instance().error("undeploy: cannot verify deployment ledger or journal " +
                              ledger_file.string());
     return false;
   }
@@ -1089,16 +1396,20 @@ bool remove_deployed_files(const path &game_dir, const path &backup_root,
   }
 
   std::vector<std::pair<path, const LedgerEntry *>> targets;
+  DeployLedger journal;
   targets.reserve(ledger.entries.size());
   for (const auto &[target, entry] : ledger.entries) {
     targets.push_back({target, &entry});
+    journal_restore(journal, target, entry);
   }
+  if (!journal.entries.empty() && !journal.save(pending_path(ledger_file)))
+    return false;
 
   std::atomic<int> done{0};
   std::vector<unsigned char> unresolved(targets.size());
   const int total = static_cast<int>(targets.size());
   run_parallel(targets.size(), num_threads, [&](size_t i) {
-    if (!remove_and_restore(targets[i].first, game_dir, backup_root, *targets[i].second))
+    if (!remove_and_restore(targets[i].first, game_dir, backup_root, *targets[i].second, journal))
       unresolved[i] = 1;
     int d = done.fetch_add(1, std::memory_order_relaxed) + 1;
     if (progress)
@@ -1119,16 +1430,20 @@ bool remove_deployed_files(const path &game_dir, const path &backup_root,
     // re-evaluates from scratch (and re-backs-up restored originals).
     std::error_code ec;
     std::filesystem::remove(ledger_file, ec);
-    if (!ec)
-      return true;
-    Logger::instance().error("deploy: failed to remove ledger " + ledger_file.string() +
-                             ": " + ec.message());
-  } else if (pending.entries.size() != ledger.entries.size() &&
-             !pending.save(ledger_file)) {
+    if (ec) {
+      Logger::instance().error("deploy: failed to remove ledger " + ledger_file.string() +
+                               ": " + ec.message());
+      return false;
+    }
+  } else if (pending.entries.size() != ledger.entries.size() && !pending.save(ledger_file)) {
     Logger::instance().error("deploy: failed to save pending removals to " +
                              ledger_file.string());
+    return false;
   }
-  return false;
+  std::error_code ec;
+  if (!journal.entries.empty() && !fs::remove(pending_path(ledger_file), ec))
+    return false;
+  return pending.entries.empty();
 }
 
 bool deploy_all_enabled_mods(const path &mods_dir, const path &staging_dir,

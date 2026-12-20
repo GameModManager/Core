@@ -268,11 +268,27 @@ bool WindowsPlatform::is_elevated() const {
 
 // --- Symlink availability ---
 
+bool probe_file_symlink(const std::filesystem::path &directory) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  for (int attempt = 0; attempt < 16; ++attempt) {
+    const auto probe = directory / (".gmm-probe-" + std::to_string(GetCurrentProcessId()) +
+                                    "-" + std::to_string(attempt));
+    const auto destination = probe.filename().string() + ".target";
+    fs::create_symlink(destination, probe, ec);
+    if (ec == std::errc::file_exists)
+      continue;
+    if (ec || fs::read_symlink(probe, ec) != destination || ec)
+      return false;
+    return fs::remove(probe, ec) && !ec;
+  }
+  return false;
+}
+
 bool WindowsPlatform::symlinks_available() const {
-  // Symlinks on Windows require either:
-  // - SeCreateSymbolicLinkPrivilege (admin or Developer Mode enabled)
-  // - The process is elevated
-  return is_elevated();
+  std::error_code ec;
+  const auto dir = std::filesystem::temp_directory_path(ec);
+  return !ec && probe_file_symlink(dir);
 }
 
 // --- Home / temp / thread priority ---

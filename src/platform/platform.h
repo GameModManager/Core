@@ -343,6 +343,12 @@ inline void apply_archive_metadata(
 // Maximum filename length in native path units, or zero when unknown.
 [[nodiscard]] std::size_t filename_limit(const std::filesystem::path &directory);
 
+#ifdef _WIN32
+[[nodiscard]] bool probe_file_symlink(const std::filesystem::path &directory);
+#else
+inline bool probe_file_symlink(const std::filesystem::path &) { return true; }
+#endif
+
 // Atomically rename a file or directory on the same filesystem. An existing
 // destination (even a dangling symlink) blocks the move. On failure, including
 // lack of native support, leave the source in place.

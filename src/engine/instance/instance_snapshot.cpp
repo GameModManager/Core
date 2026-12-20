@@ -52,12 +52,6 @@ namespace {
 
   namespace fs = std::filesystem;
 
-  bool valid_profile(const std::string &name) {
-    return profile::is_valid_profile_name(name) &&
-           name.find(':') == std::string::npos && name.back() != '.' &&
-           name.back() != ' ';
-  }
-
   // Apply runs with exclusive access to the instance. Journal only files
   // owned by the snapshot, never entire profiles or deployment records.
   class RestoreJournal {
@@ -441,7 +435,7 @@ InstanceSnapshot InstanceSnapshot::capture(const Instance &instance) {
         continue;
       ProfileSnapshot ps;
       ps.name = entry.path().filename().string();
-      if (!valid_profile(ps.name))
+      if (!profile::is_valid_profile_name(ps.name))
         throw std::runtime_error("Invalid profile name: " + ps.name);
 
       // modlist.txt
@@ -478,12 +472,15 @@ InstanceSnapshot InstanceSnapshot::capture(const Instance &instance) {
     throw std::runtime_error("Cannot load " + inst.toml_path().string());
   snap.executables = parse_executables_from_toml(*tbl);
 
-  // Export paths only. Ownership metadata stays with the local deployment.
+  // Preserve the exact identity without granting imported records ownership.
   const auto ledger_path = info.root / kDeployLedgerFileName;
   read_file_text(ledger_path, Input::Optional);
   const auto ledger = DeployLedger::load(ledger_path);
+  if (!ledger.valid() || std::filesystem::exists(ledger_path.string() + ".pending"))
+    throw std::runtime_error("Cannot snapshot an incomplete deployment");
   for (const auto &[target, entry] : ledger.entries)
-    snap.deployed_files.push_back({target.string(), entry.source.string()});
+    snap.deployed_files.push_back({target.string(), entry.source.string(),
+                                   DeployLedger::record(entry)});
 
   return snap;
 }
@@ -495,24 +492,41 @@ InstanceSnapshot InstanceSnapshot::capture(const Instance &instance) {
 bool InstanceSnapshot::apply(const Instance &instance) const try {
   std::unordered_set<std::string> names;
   for (const auto &ps : profiles) {
-    if (!valid_profile(ps.name) || !names.insert(ps.name).second)
+    if (!profile::is_valid_profile_name(ps.name) || !names.insert(ps.name).second)
       return false;
   }
   const auto &root = instance.info().root;
+
+  if (!root.is_absolute() || root.native().find(fs::path::value_type{}) != fs::path::string_type::npos ||
+      !fs::is_directory(fs::symlink_status(root)) ||
+      !fs::is_regular_file(fs::symlink_status(instance.toml_path())))
+    return false;
+  auto current = Instance::from_root(root);
+  if (!current.read_toml())
+    return false;
+  const auto paths = current.resolved_paths();
+  if (!paths || !paths->profiles.is_absolute())
+    return false;
+  ModStateTracker tracker(root);
+  if (!tracker.load())
+    return false;
 
   // A portable manifest cannot establish ownership. Compare strings only,
   // before any writes, and leave the local ledger untouched even when the
   // snapshot omits deployment data.
   if (!deployed_files.empty()) {
     const auto ledger = DeployLedger::load(root / kDeployLedgerFileName);
-    std::unordered_map<std::string, std::string> local;
+    if (!ledger.valid() || std::filesystem::exists((root / kDeployLedgerFileName).string() + ".pending"))
+      return false;
+    std::unordered_map<std::string, const LedgerEntry *> local;
     for (const auto &[target, entry] : ledger.entries) {
       if (entry.kind != LedgerEntry::Kind::Unknown)
-        local.emplace(target.string(), entry.source.string());
+        local.emplace(target.string(), &entry);
     }
     const auto matches_local = [&](const DeployedFile &file) {
       auto it = local.find(file.target);
-      if (it == local.end() || it->second != file.source)
+      if (it == local.end() || it->second->source.string() != file.source ||
+          (!file.record.empty() && file.record != DeployLedger::record(*it->second)))
         return false;
       local.erase(it);  // Reject duplicate targets regardless of order.
       return true;
@@ -526,13 +540,23 @@ bool InstanceSnapshot::apply(const Instance &instance) const try {
   }
 
   RestoreJournal journal;
-  const auto profiles_dir = instance.path_for(InstanceKind::Profiles);
+  const auto &profiles_dir = paths->profiles;
   if (!profiles.empty() && !journal.ensure_directory(profiles_dir))
     return false;
+  // Distinct names may resolve to the same directory on this filesystem.
+  std::vector<fs::path> destinations;
   for (const auto &ps : profiles) {
     const auto dir = profiles_dir / ps.name;
     if (!journal.ensure_directory(dir))
       return false;
+    for (const auto &other : destinations) {
+      if (fs::equivalent(dir, other))
+        return false;
+    }
+    destinations.push_back(dir);
+  }
+  for (const auto &ps : profiles) {
+    const auto dir = profiles_dir / ps.name;
 
     // modlist.txt
     if (!journal.write(dir / "modlist.txt", serialize_modlist(ps.mods)))
@@ -569,8 +593,7 @@ bool InstanceSnapshot::apply(const Instance &instance) const try {
     }
   }
 
-  ModStateTracker tracker(root);
-  if (!tracker.load() || !journal.remember(root / "mod_state.json"))
+  if (!journal.remember(root / "mod_state.json"))
     return false;
   tracker.set_all_entries(mod_entries);
   if (!tracker.save())
@@ -606,7 +629,7 @@ bool InstanceSnapshot::apply(const Instance &instance) const try {
           tbl.insert_or_assign("executables", executables_to_toml(executables));
         else
           tbl.erase("executables");
-      }))
+      }, MissingInstanceFile::Reject))
     return false;
   journal.commit();
   return true;
@@ -728,6 +751,8 @@ nlohmann::json InstanceSnapshot::to_json() const {
     nlohmann::json dj;
     dj["target"] = d.target;
     dj["source"] = d.source;
+    if (!d.record.empty())
+      dj["record"] = d.record;
     deployed_arr.push_back(std::move(dj));
   }
   j["deployed_files"] = std::move(deployed_arr);
@@ -766,7 +791,7 @@ namespace {
 
 }  // namespace
 
-InstanceSnapshot InstanceSnapshot::from_json(const nlohmann::json &j) try {
+std::optional<InstanceSnapshot> InstanceSnapshot::from_json(const nlohmann::json &j) try {
   InstanceSnapshot snap;
   int version = 0;
   if (!read_integer(j.at("version"), version) || version != 1)
@@ -807,10 +832,11 @@ InstanceSnapshot InstanceSnapshot::from_json(const nlohmann::json &j) try {
     snap.mod_entries[key] = std::move(e);
   }
 
+  std::unordered_set<std::string> names;
   for (const auto &pj : snapshot_array(j, "profiles")) {
     ProfileSnapshot ps;
     pj.at("name").get_to(ps.name);
-    if (!valid_profile(ps.name))
+    if (!profile::is_valid_profile_name(ps.name) || !names.insert(ps.name).second)
       return {};
     for (const auto &mj : snapshot_array(pj, "mods")) {
       profile::ModListEntry m;
@@ -857,6 +883,7 @@ InstanceSnapshot InstanceSnapshot::from_json(const nlohmann::json &j) try {
     DeployedFile d;
     dj.at("target").get_to(d.target);
     dj.at("source").get_to(d.source);
+    d.record = dj.value("record", "");
     if (d.target.empty() || d.source.empty())
       return {};
     snap.deployed_files.push_back(std::move(d));
@@ -871,34 +898,19 @@ InstanceSnapshot InstanceSnapshot::from_json(const nlohmann::json &j) try {
 // InstanceSnapshot::save / load
 // ---------------------------------------------------------------------------
 
-bool InstanceSnapshot::save(const std::filesystem::path &path) const {
-  auto j   = to_json();
-  auto tmp = path;
-  tmp += ".tmp";
-  std::ofstream out(tmp);
-  if (!out)
-    return false;
-  out << j.dump(2) << "\n";
-  if (!out.good()) {
-    std::error_code ec;
-    std::filesystem::remove(tmp, ec);
-    return false;
-  }
-  out.close();
-  std::error_code ec;
-  std::filesystem::rename(tmp, path, ec);
-  return !ec;
+bool InstanceSnapshot::save(const std::filesystem::path &path) const try {
+  return profile::safe_write_file(path, to_json().dump(2) + "\n");
+} catch (const std::exception &) {
+  return false;
 }
 
-InstanceSnapshot InstanceSnapshot::load(const std::filesystem::path &path) {
-  std::ifstream in(path);
-  if (!in)
-    return {};
-  try {
-    return from_json(nlohmann::json::parse(in));
-  } catch (const nlohmann::json::exception &) {
-    return {};
-  }
+std::optional<InstanceSnapshot> InstanceSnapshot::load(const std::filesystem::path &path) try {
+  const auto bytes = read_file_text(path);
+  if (bytes.find('\0') != std::string::npos)
+    return std::nullopt;
+  return from_json(nlohmann::json::parse(bytes));
+} catch (const std::exception &) {
+  return std::nullopt;
 }
 
 }  // namespace engine

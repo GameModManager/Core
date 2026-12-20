@@ -13,6 +13,7 @@
 // File format (UTF-8 text, one entry per line, tab separated):
 //   #gmm-ledger<TAB>2
 //   <target><TAB><source><TAB><kind L|C|?><TAB><size><TAB><mtime>
+// Optional suffix: digest, owner, deploy root, backup root, parked and staged paths.
 // Backslash, tab and newline inside paths are escaped as \\ \t \n. Version 1
 // files (just "<target><TAB><source>", unescaped) still load; their entries
 // have kind '?' and are upgraded the next time the deploy touches them.
@@ -31,6 +32,13 @@ struct LedgerEntry {
   Kind kind           = Kind::Unknown;
   std::uintmax_t size = 0;  // Copy: size of the deployed copy
   std::int64_t mtime  = 0;  // Copy: last-write time of the deployed copy (ticks)
+  // Optional trailing v2 fields. Parked paths are relative to backup_root.
+  std::string digest;
+  std::string owner;
+  std::filesystem::path root;
+  std::filesystem::path backup_root;
+  std::filesystem::path parked;
+  std::filesystem::path staged;  // only in the pending journal
 };
 
 // What is at a target right now, compared with its ledger entry.
@@ -64,6 +72,8 @@ public:
   // target -> source view for callers that only need the mapping.
   [[nodiscard]] std::map<std::filesystem::path, std::filesystem::path> sources() const;
 
+  [[nodiscard]] static std::string record(const LedgerEntry &entry);
+  [[nodiscard]] bool valid() const { return !read_failed_; }
   Map entries;
 
 private:
