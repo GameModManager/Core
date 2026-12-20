@@ -682,6 +682,15 @@ int64_t seek_archive_input(std::FILE *file, int64_t offset, int origin) {
   return _ftelli64(file);
 }
 
+std::size_t filename_limit(const std::filesystem::path &directory) {
+  wchar_t root[MAX_PATH];
+  DWORD limit = 0;
+  if (!GetVolumePathNameW(directory.c_str(), root, MAX_PATH) ||
+      !GetVolumeInformationW(root, nullptr, 0, nullptr, &limit, nullptr, nullptr, 0))
+    return 0;
+  return limit;
+}
+
 std::error_code rename_no_replace(const std::filesystem::path &from,
                                   const std::filesystem::path &to) {
   if (::MoveFileExW(from.c_str(), to.c_str(), 0))

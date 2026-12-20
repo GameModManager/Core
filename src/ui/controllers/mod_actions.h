@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QList>
+#include <QObject>
 #include <QModelIndex>
 #include <QString>
 #include <QStringList>
@@ -78,14 +79,15 @@ public:
   void toggle_root_override(const QStringList &ids, bool on);
 
   // Mirror/backup for external mods (Workspace-0pi5). mirror_mod copies the
-  // external source folder into instance/mods/ and stamps [Mirror] in both
-  // metas; re-mirroring refreshes the backup when the source mtime moved
-  // past the stored timestamp. unmirror_mod deletes the backup and clears
-  // the source marker. The batch variants run over the current view
+  // external source folder into instance/mods/ and stamps [Mirror] only
+  // in the backup. Re-mirroring compares nested content, excluding root
+  // meta.ini. unmirror_mod deletes the backup and clears any legacy
+  // source marker. The batch variants run over the current view
   // selection and report a single counted status message.
   void mirror_mod(const QString &mod_id);
   void unmirror_mod(const QString &mod_id);
   void mirror_selected_mods();
+  void refresh_selected_mirrors();
   void unmirror_selected_mods();
 
   // Reinstall: re-run the install pipeline on the archive this mod was
@@ -130,12 +132,10 @@ public:
   void reset_color_for_selected();
 
 private:
-  // Mirror/backup helpers (Workspace-0pi5). They touch MainWindow's private
-  // model/path members, so they are class members (ModActions is a friend)
-  // rather than file-static free functions.
-  enum class MirrorResult { Mirrored, AlreadyMirrored, Failed };
-  MirrorResult mirror_single(const QString &mod_id);
-  MirrorResult unmirror_single(const QString &mod_id);
+  enum class MirrorAction { Create, Refresh, Remove };
+  void start_mirrors(const QStringList &ids, MirrorAction action);
+  QObject mirror_context_;
+  bool mirror_busy_ = false;
   void set_action_status(const QString &text);
 
   MainWindow *w_ = nullptr;

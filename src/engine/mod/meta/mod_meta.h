@@ -100,14 +100,8 @@ public:
   // --- Mirror/backup tracking (Workspace-0pi5) ---
   // External mods (e.g. Steam Workshop) can vanish without user consent.
   // Mirroring copies the source folder into instance/mods/ as a backup.
-  // The [Mirror] section records the backup's source: sourcePath is the
-  // absolute path of the original mod folder, sourceTimestamp is that
-  // folder's mtime at mirror time. Re-mirroring compares the live source
-  // mtime against sourceTimestamp and refreshes the backup on mismatch.
-  // The section lives in BOTH the source meta and the backup meta: the
-  // source copy drives the mirrored badge while the source is present,
-  // the backup copy drives source-missing detection and the prune skip
-  // after the source is gone.
+  // Only the instance backup receives [Mirror]. Refresh compares the
+  // content tree, retaining sourceTimestamp for legacy readers.
   [[nodiscard]] bool is_mirrored() const;
   [[nodiscard]] std::string mirror_source_path() const;
   [[nodiscard]] int64_t mirror_source_timestamp() const;
@@ -212,6 +206,10 @@ private:
 struct ManagerMetadata {
   std::filesystem::path source;
   std::filesystem::path target;
+  // Resolve the external record even while a backup shadows it.
+  static ManagerMetadata external(const std::filesystem::path &instance_root,
+                                  const std::string &folder,
+                                  const std::filesystem::path &content_dir);
   static ManagerMetadata resolve(const std::filesystem::path &mods_dir,
                                  const std::filesystem::path &instance_root,
                                  const std::string &folder,

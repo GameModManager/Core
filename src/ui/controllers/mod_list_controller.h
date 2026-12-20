@@ -13,6 +13,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "engine/source/nexus/update_check.h"
@@ -266,6 +267,10 @@ private:
   std::shared_ptr<int> refresh_ticket_;
 
   void sync_mod_enable_batch(const QStringList &ids, bool enabled);
+
+  void load_mod_metadata(QVector<ModEntry> mods);
+  std::unordered_map<std::string, std::vector<std::string>> conflict_paths_by_owner_;
+
   // Recomputes the enabled-mod count and updates the mod-list QLCDNumber
   // (w_->mod_count_enabled_). Called on dataChanged (toggles) and
   // mod_list_changed (add/remove/move/load).

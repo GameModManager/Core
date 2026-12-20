@@ -821,10 +821,13 @@ bool ModMeta::write_game_metadata(const std::filesystem::path &mod_dir,
   if (mod_dir.empty())
     return false;
 
+  std::error_code ec;
   if (metadata_file.empty() || metadata_file == "meta.ini") {
     auto meta_ini = mod_dir / "meta.ini";
-    if (std::filesystem::exists(meta_ini))
-      return true;
+    if (std::filesystem::exists(meta_ini, ec))
+      return std::filesystem::is_regular_file(meta_ini, ec);
+    if (ec)
+      return false;
     std::ostringstream mf;
     // `nexus_mod_id` is the Nexus mod id when the mod came from Nexus
     // and an empty string for every other source (Steam workshop id,
@@ -857,8 +860,10 @@ bool ModMeta::write_game_metadata(const std::filesystem::path &mod_dir,
   }
 
   auto metadata_path = mod_dir / metadata_file;
-  if (std::filesystem::exists(metadata_path))
-    return true;
+  if (std::filesystem::exists(metadata_path, ec))
+    return std::filesystem::is_regular_file(metadata_path, ec);
+  if (ec)
+    return false;
   std::ostringstream mf;
   std::string name = display_name.empty() ? mod_dir.filename().string() : display_name;
   mf << "<?xml version=\"1.0\"?>\n"
@@ -872,13 +877,18 @@ bool ModMeta::write_game_metadata(const std::filesystem::path &mod_dir,
   return mf.good() && profile::safe_write_file(metadata_path, mf.str());
 }
 
+static bool valid_metadata_folder(const std::string &folder) {
+  const std::filesystem::path name(folder);
+  return !folder.empty() && folder != "." && folder != ".." &&
+         folder.find('\0') == std::string::npos && name.filename() == name;
+}
+
 ManagerMetadata ManagerMetadata::resolve(const std::filesystem::path &mods_dir,
                                          const std::filesystem::path &root,
                                          const std::string &folder,
                                          const std::filesystem::path &content) {
   namespace fs = std::filesystem;
-  if (mods_dir.empty() || folder.empty() || folder == "." || folder == ".." ||
-      fs::path(folder).filename() != fs::path(folder))
+  if (mods_dir.empty() || !valid_metadata_folder(folder))
     return {};
   std::error_code ec;
   const auto local  = mods_dir / folder;
@@ -890,17 +900,32 @@ ManagerMetadata ManagerMetadata::resolve(const std::filesystem::path &mods_dir,
   if (status.type() != fs::file_type::not_found || content.empty() ||
       !fs::is_directory(content, ec))
     return {};
-  const auto legacy = content / "meta.ini";
+  return external(root, folder, content);
+}
+
+ManagerMetadata ManagerMetadata::external(const std::filesystem::path &root,
+                                          const std::string &folder,
+                                          const std::filesystem::path &content) {
+  namespace fs = std::filesystem;
+  if (!valid_metadata_folder(folder))
+    return {};
+  std::error_code ec;
+  const auto legacy = content.empty() ? fs::path{} : content / "meta.ini";
   if (root.empty())
     return {legacy, {}};
   const auto directory = root / "external-meta";
-  if (fs::is_symlink(fs::symlink_status(directory, ec)))
+  const auto status = fs::symlink_status(directory, ec);
+  if ((ec && ec != std::errc::no_such_file_or_directory) ||
+      (!fs::is_directory(status) && status.type() != fs::file_type::not_found))
     return {};
   const auto target = directory / (folder + ".ini");
-  const bool exists = fs::exists(target, ec);
-  if (ec)
+  const auto file = fs::symlink_status(target, ec);
+  if (file.type() == fs::file_type::not_found &&
+      (!ec || ec == std::errc::no_such_file_or_directory))
+    return {legacy, target};
+  if (ec || !fs::is_regular_file(file))
     return {};
-  return {exists ? target : legacy, target};
+  return {target, target};
 }
 
 bool ManagerMetadata::read(ModMeta &meta, std::string *original) const {

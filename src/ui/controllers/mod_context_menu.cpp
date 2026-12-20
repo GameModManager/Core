@@ -316,6 +316,7 @@ void ModContextMenu::setup_mod_list_context_menu() {
             bool any_off        = false;
             bool any_mirrorable = false;
             bool any_mirrored   = false;
+            bool any_refreshable = false;
             for (const QString &sid : sel_ids) {
               const auto *mp = w_->mod_model_->find_mod(sid);
               if (!mp)
@@ -328,9 +329,11 @@ void ModContextMenu::setup_mod_list_context_menu() {
                 any_on = true;
               else
                 any_off = true;
-              if (m.is_mirrored)
+              if (m.is_mirrored) {
                 any_mirrored = true;
-              else if (has_live_external_source(w_, m))
+                if (has_live_external_source(w_, m))
+                  any_refreshable = true;
+              } else if (has_live_external_source(w_, m))
                 any_mirrorable = true;
             }
             auto *tweaks = menu.addMenu(
@@ -349,6 +352,9 @@ void ModContextMenu::setup_mod_list_context_menu() {
                                 [this]() {
                                   actions_->mirror_selected_mods();
                                 });
+            if (any_refreshable)
+              tweaks->addAction(QObject::tr("Refresh selected mirror backups"), w_,
+                                [this]() { actions_->refresh_selected_mirrors(); });
             if (any_mirrored)
               tweaks->addAction(QObject::tr("Un-mirror selected mods from instance"),
                                 w_, [this]() {
@@ -632,6 +638,9 @@ void ModContextMenu::setup_mod_list_context_menu() {
                                  entry.is_merged || entry.is_game_native;
           if (!is_pseudo &&
               (entry.is_mirrored || has_live_external_source(w_, entry))) {
+            if (entry.is_mirrored && has_live_external_source(w_, entry))
+              tweaks->addAction(QObject::tr("Refresh mirror backup"), w_,
+                                [this, mod_id]() { actions_->mirror_mod(mod_id); });
             auto *mirror_act = tweaks->addAction(QObject::tr("Mirror to instance"));
             mirror_act->setCheckable(true);
             mirror_act->setChecked(entry.is_mirrored);
