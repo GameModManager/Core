@@ -44,8 +44,10 @@ class DeployLedger {
 public:
   using Map = std::map<std::filesystem::path, LedgerEntry>;
 
-  // Missing or unreadable file -> empty ledger.
+  // A missing file is a valid empty ledger. Check read_failed() before mutating targets.
   [[nodiscard]] static DeployLedger load(const std::filesystem::path &file);
+
+  [[nodiscard]] bool read_failed() const { return read_failed_; }
 
   // Atomic (engine::profile::safe_write_file): a crash leaves either the old
   // ledger or the new one, never a truncated file.
@@ -63,6 +65,9 @@ public:
   [[nodiscard]] std::map<std::filesystem::path, std::filesystem::path> sources() const;
 
   Map entries;
+
+private:
+  bool read_failed_ = false;
 };
 
 }  // namespace engine

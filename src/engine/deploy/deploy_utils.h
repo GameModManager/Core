@@ -103,11 +103,10 @@ resolve_registry_file(const std::filesystem::path &mods_dir, const std::string &
 // than a symlink. Executables and scripts resolve sibling files relative to
 // their own location; a symlinked lowerdir inode resolves through to the mod
 // folder (/proc/self/exe, Wine path canonicalization), so skse64_loader.exe
-// would look for SkyrimSE.exe in the mod folder and fail. Detection is
-// deliberate: only things that RUN from within the merged view are copied -
-// .exe (PE via Proton/Wine), .elf, .sh, and extensionless files that are
-// either ELF binaries or #! scripts. Everything else (meshes, textures, DDS,
-// .bin blobs, plugins) stays symlinked - it is only ever read, never run.
+// would look for SkyrimSE.exe in the mod folder and fail. Copy known launcher
+// extensions and check extensionless files and selected launcher suffixes
+// for ELF, Mach-O executables or shebangs. Libraries and archives do not
+// qualify by extension.
 [[nodiscard]] bool is_executable_binary(const std::filesystem::path &path);
 
 // Deploy all enabled (non-disabled) mods from instance_root/mods/ to the
@@ -126,6 +125,13 @@ resolve_registry_file(const std::filesystem::path &mods_dir, const std::string &
                                            bool deploy_include_mod_id,
                                            const std::string &disable_mechanism,
                                            bool case_sensitive = true);
+[[nodiscard]] bool deploy_all_enabled_mods(const path &mods_dir,
+                                           const path &staging_dir,
+                                           const std::string &deploy_prefix,
+                                           bool deploy_include_mod_id,
+                                           const std::string &disable_mechanism,
+                                           bool case_sensitive,
+                                           bool conflict_reversed);
 
 // Parallel variant of deploy_all_enabled_mods (PLAN §13.3, P8.4): the same
 // contract, but the per-mod tree walks and the per-file link/unlink operations
@@ -133,10 +139,8 @@ resolve_registry_file(const std::filesystem::path &mods_dir, const std::string &
 // embarrassingly parallel across independent paths, so the first-ever full
 // deploy of a large modlist scales with the available cores.
 //
-// Determinism: a contested target (two enabled mods shipping the same relative
-// path) is won by the LAST mod in lexicographic folder order, replacing the
-// directory_iterator order the sequential version depended on (which is
-// arbitrary filesystem order, so the winner was never well-defined).
+// Higher priority numbers win unless conflict_reversed is set. Unranked
+// mods come last and ties go to the lexicographically first folder.
 //
 // Incremental O(Δ) redeploys: the executor persists a ledger of what's staged
 // (target -> source) as <staging_dir>/.gmm_deploy_ledger. On a re-run, entries
@@ -166,6 +170,11 @@ struct DeployFailure {
     bool deploy_include_mod_id, const std::string &disable_mechanism,
     bool case_sensitive = true, unsigned int num_threads = 0,
     const DeployProgressFn &progress = {});
+[[nodiscard]] bool deploy_all_enabled_mods_parallel(
+    const path &mods_dir, const path &staging_dir, const std::string &deploy_prefix,
+    bool deploy_include_mod_id, const std::string &disable_mechanism,
+    bool case_sensitive, unsigned int num_threads,
+    const DeployProgressFn &progress, bool conflict_reversed);
 
 // Direct-symlink variant (the "deploy_strategy = symlink" default): mods are
 // deployed straight into the game's own directory tree (game_dir), not a
@@ -199,6 +208,12 @@ struct DeployFailure {
     bool deploy_include_mod_id, const std::string &disable_mechanism,
     bool case_sensitive, const path &ledger_file, const path &backup_root = {},
     unsigned int num_threads = 0, const DeployProgressFn &progress = {});
+[[nodiscard]] bool deploy_all_enabled_mods_direct(
+    const path &mods_dir, const path &game_dir, const std::string &deploy_prefix,
+    bool deploy_include_mod_id, const std::string &disable_mechanism,
+    bool case_sensitive, const path &ledger_file, const path &backup_root,
+    unsigned int num_threads, const DeployProgressFn &progress,
+    bool conflict_reversed);
 
 // Directory name (inside the game's root) where direct-symlink deploys park
 // original game files that a mod overrides. Everything there is a restore
@@ -223,7 +238,7 @@ load_deploy_ledger(const std::filesystem::path &ledger_file);
 // deploy created inside backup_root are pruned; game_dir is only touched at
 // deployed targets. On full success the ledger is dropped so the next deploy
 // re-evaluates from scratch (and re-backs-up restored originals); on partial
-// failure it is preserved so a later deploy re-checks everything.
+// failure only unresolved entries are retained for retry.
 //
 // num_threads/progress behave as in deploy_all_enabled_mods_parallel.
 [[nodiscard]] bool remove_deployed_files(const path &game_dir, const path &backup_root,
