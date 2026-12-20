@@ -15,9 +15,8 @@
 # sandboxes QSettings (IniFormat + process-unique temp dir + XDG_CONFIG_HOME)
 # before QApplication exists, so no test can read or write the user's real
 # config. Linking it instead of Catch2WithMain is what makes the isolation
-# automatic - see tests/support/test_main.cpp. A test that must exercise
-# NativeFormat opts in with GMM_TEST_NATIVE_QSETTINGS=1 in its CTest
-# ENVIRONMENT (documented there); none does today.
+# automatic - see tests/support/test_main.cpp.
+# Native backend tests would require a separate, explicitly isolated runner.
 # Qt6::Core is PRIVATE: test sources still cannot include Qt headers unless
 # they link Qt themselves (gmm_ui / Qt6::Core in LIBS), so the Qt-free engine
 # tests stay Qt-free at compile time.
@@ -690,24 +689,7 @@ gmm_catch2_test(instance_options_environment_test
 # per-dialog geometry keys the dialogs restore from, not the unrelated
 # center_dialogs boolean that shared the group it used to remove.
 
-# Workspace-2zm: QSettings isolation. Two halves of the same proof.
-#   qsettings_sandbox_test       - the production QSettings objects land in a
-#     temp ini when the shared runner has flipped the default format, and
-#     cannot touch the user's real config.
-#   qsettings_native_format_test - the same production objects with the sandbox
-#     opted out (GMM_TEST_NATIVE_QSETTINGS=1), i.e. the real native store, and
-#     the constructor they replaced reads back everything they wrote.
-# Both are non-UI (no widget, no event loop).
-#
-# The native target WRITES, so it must not be able to reach a real config. It
-# relocates the native store root itself, with QSettings::setPath, before it
-# constructs anything - see ui/qsettings_native_format_test.cpp. It is NOT done
-# with a fake HOME env var here: ENVIRONMENT_MODIFICATION takes a ';' list, and
-# an escaped list does not survive catch_discover_tests' -D hand-off (the values
-# arrive as separate arguments and become bogus property names - the same
-# failure mode as the ENVIRONMENT note above), while a single HOME override
-# would not be enough anyway: a developer machine with XDG_CONFIG_HOME set
-# resolves the native store from that, not from HOME.
+# Workspace-2zm: verify production settings use the shared runner's temp INI.
 gmm_catch2_test(qsettings_sandbox_test ui/qsettings_sandbox_test.cpp
     LIBS gmm_ui Qt6::Core)
 
