@@ -144,12 +144,11 @@ PathResolver::walk_to_absolute(PathResolver::Impl &self, const std::string &rel)
 // scanned. Unlike walk_to_absolute, a component that does not exist on disk is
 // kept at its requested spelling (the caller will create it) instead of
 // failing, and the final filename component is never matched. Returns the
-// resolved directory absolute path. On Windows this is a lexical normalize +
-// exists() with no scan.
+// resolved directory absolute path. Windows needs no directory scan.
 std::filesystem::path PathResolver::walk_to_dir(PathResolver::Impl &self,
                                                 const std::string &rel) {
 #ifdef _WIN32
-  return (self.root / std::filesystem::path(rel)).lexically_normal();
+  return (self.root / std::filesystem::path(rel)).lexically_normal().parent_path();
 #else
   std::unique_lock<std::shared_mutex> lock(self.index_mu);
 
