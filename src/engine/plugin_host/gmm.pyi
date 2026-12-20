@@ -261,7 +261,12 @@ class RegistrationContext:
         """Register an animation file parser for the UI preview widget.
 
         ``fn(file_path, base_dir)`` returns a dict that the engine
-        converts into animation data (frames, layers, canvas size). The
+        converts into animation data, or None to decline. Supply positive
+        canvas_width and canvas_height and a nonempty frames list. Each layer
+        needs width, height and exactly width * height * 4 RGBA bytes (bytes
+        or a sequence of integers in 0..255). Dimensions are limited to 16384,
+        with at most 10000 frames, 65536 total layers and 256 MiB combined
+        layer and composited canvas storage per animation.
         ``extension`` is a documentation breadcrumb: the
         Game::Features::Registry keys this feature as
         ``(game_id, "animation_parser")`` with no extension discriminator,
@@ -286,12 +291,13 @@ class RegistrationContext:
 
     def register_diagnostics(
         self,
+        fn: Callable[..., str | list[str] | list[object]],
         game_id: str = "",
-        fn: Callable[[], str | list[str] | list[object]] | None = None,
     ) -> Self:
         """Register a diagnostics provider.
 
-        ``fn()`` is called with no arguments and returns either:
+        The v1 tab calls ``fn(plugin_name)`` and v2 calls ``fn()``. Use an
+        optional parameter to support both. Return either:
           - a string / list[str] of short problem messages, or
           - a list of problems, each a (short, full) tuple or a dict with
             keys "short_description", "full_description",
@@ -433,14 +439,16 @@ class RegistrationContext:
         ...
 
     def register_preview(
-        self, extension: str, fn: Callable[[str], int]
+        self, extension: str, fn: Callable[[str], int | tuple[int, object] | None]
     ) -> Self:
         """Register a file preview generator.
 
-        ``fn(file_path)`` returns the raw QWidget* (e.g. obtained via
-        shiboken6.getCppPointer(widget)[0] when building the widget with
-        PySide6). The engine embeds the widget in the preview panel
-        exactly like a C plugin. Registered into the UI Registry.
+        Return a new unparented QWidget as (address, owner), e.g.
+        ``(shiboken6.getCppPointer(widget)[0], widget)``. The host keeps
+        that owner alive until destruction and adopts and deletes the widget.
+        Never reuse or delete an adopted widget. With a bare integer address
+        the plugin must retain its wrapper until the widget is destroyed.
+        Return None or 0 to decline.
         """
         ...
 

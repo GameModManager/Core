@@ -36,6 +36,7 @@
 #include "engine/game/detect/game_detector.h"
 #include "engine/network/network_manager.h"
 #include "engine/plugin_host/plugin_loader.h"
+#include "engine/plugin_host/python_loader.h"
 #include "engine/source/game_catalog.h"
 #include "engine/source/loverslab/provider.h"
 #include "engine/source/modpub/provider.h"
@@ -426,6 +427,10 @@ Application::Application(int &argc, char **argv)
 }
 
 Application::~Application() {
+  // run() has destroyed the windows and joined their workers. Drop loader
+  // callbacks before releasing Python providers on the startup thread.
+  plugin_loader_.reset();
+  engine::python_shutdown();
   ui::FileDialogMemory::save();
   engine::CrashHandler::uninstall();
 }

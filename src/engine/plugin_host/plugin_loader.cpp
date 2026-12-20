@@ -1710,7 +1710,7 @@ bool PluginLoader::load_directory(const std::string &dir_path) {
     }
 #endif
 
-    // Python plugins - always attempted regardless of OS
+    // The Python loader checks for a registration entry before execution.
     if (ext == ".py") {
       if (is_disabled(path.filename().string())) {
         Logger::instance().debug("Plugin disabled in settings, skipping: " +
@@ -1761,7 +1761,8 @@ bool PluginLoader::load_directory(const std::string &dir_path) {
 
 bool PluginLoader::is_loaded(const std::string &path) const {
   for (const auto &p : plugins_) {
-    if (p.path == path)
+    std::error_code ec;
+    if (p.path == path || std::filesystem::equivalent(p.path, path, ec))
       return true;
   }
   return false;
@@ -1785,6 +1786,11 @@ void PluginLoader::collect_diagnostics(const std::string &game_id,
 }
 
 void PluginLoader::unload_all() {
+  // Removing Python claims copies surviving native handlers. Keep their
+  // libraries loaded until all such registry updates have finished.
+  std::erase_if(plugins_, [this](const PluginInfo &p) {
+    return !p.handle && python_release_plugin(*this, p.path);
+  });
   for (auto &p : plugins_) {
     // Drop this plugin's event subscriptions BEFORE dlclose so no bus
     // callback can ever run against unloaded .so code.
