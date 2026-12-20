@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <system_error>
@@ -289,6 +290,14 @@ enum class ExclusiveWriteResult { Written, Exists, Failed };
 [[nodiscard]] bool atomic_replace(const std::filesystem::path &from,
                                   const std::filesystem::path &to);
 
+// Keep a real directory open so its identity cannot be recycled during a
+// confirmation dialog. An empty predicate means the directory was unsafe.
+using DirectoryMatch = std::function<bool(const std::filesystem::path &)>;
+[[nodiscard]] DirectoryMatch pin_directory(const std::filesystem::path &path);
+
+// Exclusively create a staging directory with owner-only access from creation.
+[[nodiscard]] bool create_private_directory(const std::filesystem::path &path);
+
 // Native paths and large-file offsets for archive readers and writers.
 // The caller owns the returned stream and closes it with std::fclose.
 [[nodiscard]] std::FILE *open_archive_input(const std::filesystem::path &path);
@@ -330,11 +339,6 @@ inline void apply_archive_metadata(
         path, std::chrono::time_point_cast<fs::file_time_type::duration>(time), ec);
   }
 }
-
-// Keep the directory open so its identity cannot be recycled during a move.
-// An empty predicate means the directory could not be pinned safely.
-using DirectoryMatch = std::function<bool(const std::filesystem::path &)>;
-[[nodiscard]] DirectoryMatch pin_directory(const std::filesystem::path &path);
 
 // Atomically rename a file or directory on the same filesystem. An existing
 // destination (even a dangling symlink) blocks the move. On failure, including
@@ -460,8 +464,9 @@ spawn_detached_process(const std::filesystem::path &executable,
                        const std::filesystem::path &stderr_log_path = {});
 
 // Non-blocking reap check for a detached child: true once it has exited and
-// been reaped, with its wait status in `status`. Terminate asks a child to
-// stop. Both live here so callers outside src/platform/ carry no OS headers.
+// been reaped, with its wait status in `status`. On POSIX an invalid PID or
+// ECHILD ends polling with status -1. Terminate asks a child to stop.
+// Both live here so callers outside src/platform/ carry no OS headers.
 [[nodiscard]] bool poll_process_exit(std::int64_t pid, int &status);
 void terminate_process(std::int64_t pid);
 
@@ -580,6 +585,10 @@ void unload_shared_library(void *handle) noexcept;
 // reports as "not installed by the installer", which is a visible report rather
 // than a silent wrong answer.
 [[nodiscard]] std::filesystem::path recorded_install_location();
+
+// Shared by instance storage and the Workshop cache, including headless startup.
+// Keeps existing installations in place without migrating files.
+[[nodiscard]] std::filesystem::path application_data_dir();
 
 // Centralized home dir lookup for code paths without a Platform pointer.
 inline std::filesystem::path safe_home_dir() {

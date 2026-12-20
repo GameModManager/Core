@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <random>
 #include <sstream>
 #include <catch2/catch_test_macros.hpp>
 
@@ -1011,4 +1012,82 @@ TEST_CASE("custom instance root discovery and delete", "[engine]") {
   REQUIRE(def.info().root == default_instances / "Default Inst");
 
   fs::remove_all(base, ec);
+}
+
+TEST_CASE("instance writers recheck existing settings before replacing them", "[engine]") {
+  const auto root = fs::temp_directory_path() /
+                    ("gmm_settings_" + std::to_string(std::random_device{}()));
+  REQUIRE(fs::create_directory(root));
+  struct Cleanup {
+    fs::path dir;
+    ~Cleanup() {
+      std::error_code ec;
+      fs::remove_all(dir, ec);
+    }
+  } cleanup{root};
+
+  const auto path = root / "instance.toml";
+  auto inst = engine::Instance::from_root(root);
+  auto read_bytes = [&] {
+    std::ifstream in(path, std::ios::binary);
+    std::ostringstream bytes;
+    bytes << in.rdbuf();
+    return bytes.str();
+  };
+  auto seed = [&](const std::string &bytes) {
+    std::ofstream out(path, std::ios::binary);
+    out << bytes;
+    out.close();
+    REQUIRE(out.good());
+  };
+
+  auto exercise = [&](auto write) {
+    REQUIRE(write());
+    REQUIRE(fs::is_regular_file(path));
+
+    const std::string valid = "name = 'Cached'\n";
+    seed(valid);
+    REQUIRE(inst.read_toml());
+    REQUIRE(inst.info().display_name == "Cached");
+    const auto stamp = fs::last_write_time(path);
+    auto broken = valid;
+    broken[broken.size() - 2] = ' ';  // Unterminated string, same cache metadata.
+    seed(broken);
+    fs::last_write_time(path, stamp);
+    REQUIRE_FALSE(write());
+    REQUIRE(read_bytes() == broken);
+
+    seed("[unrelated]\nsetting = 'keep-me'\n");
+    REQUIRE(write());
+    auto back = engine::Instance::from_root(root);
+    REQUIRE(back.read_toml());
+    REQUIRE(back.info().display_name == "Updated");
+    const auto saved = read_bytes();
+    REQUIRE(saved.find("[unrelated]") != std::string::npos);
+    REQUIRE(saved.find("keep-me") != std::string::npos);
+  };
+
+  SECTION("write_toml") {
+    exercise([&] {
+      inst.info().display_name = "Updated";
+      return inst.write_toml();
+    });
+  }
+  SECTION("write_key") {
+    exercise([&] { return inst.write_key("name", "Updated"); });
+  }
+  SECTION("neither writer replaces a symlink or changes its target") {
+    const auto target = root / "target.toml";
+    const std::string original = "name = 'Original'\n";
+    seed(original);
+    fs::rename(path, target);
+    std::error_code ec;
+    fs::create_symlink(target, path, ec);
+    if (ec)
+      SKIP("Cannot create symlink: " << ec.message());
+    REQUIRE_FALSE(inst.write_toml());
+    REQUIRE_FALSE(inst.write_key("name", "Updated"));
+    REQUIRE(fs::is_symlink(path));
+    REQUIRE(read_bytes() == original);
+  }
 }

@@ -36,6 +36,7 @@ struct RegisteredGameFeature {
   int priority = 0;
   std::string source;  // plugin path, for diagnostics/logging
   std::shared_ptr<GameFeature> feature;
+  const void *owner = nullptr;  // Optional identity for selective unload.
 };
 
 namespace Game {
@@ -50,7 +51,7 @@ namespace Game {
       // see resolve() for the priority + replace rules.
       bool register_feature(const std::string &game_id, const std::string &feature_type,
                             int priority, std::shared_ptr<GameFeature> feature,
-                            const std::string &source = "");
+                            const std::string &source = "", const void *owner = nullptr);
 
       // Highest-priority feature for (game_id, type), else nullptr. Equal
       // priority: the LAST registered wins (a later plugin registering the same
@@ -93,7 +94,9 @@ namespace Game {
       [[nodiscard]] std::vector<RegisteredGameFeature>
       features_for(const std::string &game_id, const std::string &feature_type) const;
 
-      // Drop all registrations (Python shutdown path, test teardown).
+      void clear_owner(const void *owner);
+
+      // Drop all registrations (test teardown).
       void clear();
 
     private:
@@ -157,6 +160,6 @@ data_checker_for(const GameKnowledge &knowledge, const std::string &game_id);
 register_game_feature_data(const std::string &game_id, const std::string &feature_type,
                            int priority,
                            const std::vector<std::pair<std::string, std::string>> &kv,
-                           const std::string &source = "");
+                           const std::string &source = "", const void *owner = nullptr);
 
 }  // namespace engine

@@ -2,10 +2,12 @@
 #include "engine/profile/safe_write_file.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <fstream>
 #include <iomanip>
+#include <mutex>
 #include <sstream>
 #include <unordered_set>
 
@@ -676,11 +678,44 @@ ModMeta ModMeta::load(const std::filesystem::path &mods_dir,
   return meta;  // empty meta - caller checks has_section("General")
 }
 
+// Bound the lock table even as mods are installed and removed. Collisions
+// only serialize short local writes to otherwise unrelated folders.
+static std::mutex &metadata_mutex(const std::filesystem::path &file) {
+  static std::array<std::mutex, 128> locks;
+  std::error_code ec;
+  auto dir = std::filesystem::weakly_canonical(file.parent_path(), ec);
+  if (ec)
+    dir = file.parent_path().lexically_normal();
+  return locks[std::filesystem::hash_value(dir) % locks.size()];
+}
+
 bool ModMeta::save(const std::filesystem::path &mods_dir,
                    const std::string &folder_name) const {
-  auto dir      = mods_dir / folder_name;
-  auto filepath = dir / "meta.ini";
-  return profile::safe_write_file(filepath, serialize());
+  return save_file(mods_dir / folder_name / "meta.ini");
+}
+
+bool ModMeta::update_existing(const std::filesystem::path &mods_dir,
+                              const std::string &folder_name,
+                              const std::function<bool(ModMeta &)> &merge) {
+  if (mods_dir.empty() || folder_name.empty())
+    return false;
+  const auto file = mods_dir / folder_name / "meta.ini";
+  std::lock_guard lock(metadata_mutex(file));
+  // A delayed response must never recreate a removed mod from a sidecar
+  // or replace a file whose contents could only be partially parsed.
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(file, ec)))
+    return false;
+  std::ifstream in(file);
+  if (!in)
+    return false;
+  std::string content((std::istreambuf_iterator<char>(in)),
+                      std::istreambuf_iterator<char>());
+  in.close();
+  ModMeta current;
+  if (in.fail() || !current.parse(content) || !merge(current))
+    return false;
+  return profile::safe_write_file(file, current.serialize());
 }
 
 ModMeta ModMeta::load_file(const std::filesystem::path &ini_file) {
@@ -695,6 +730,7 @@ ModMeta ModMeta::load_file(const std::filesystem::path &ini_file) {
 }
 
 bool ModMeta::save_file(const std::filesystem::path &ini_file) const {
+  std::lock_guard lock(metadata_mutex(ini_file));
   return profile::safe_write_file(ini_file, serialize());
 }
 
