@@ -6,6 +6,7 @@
 #include "engine/game/detect/mod_scanner.h"
 #include "engine/game/esp/plugin_database.h"
 #include "engine/game/registry/game_knowledge.h"
+#include "engine/mod/overwrite/overwrite_utils.h"
 #include "engine/profile/profile.h"
 #include "engine/profile/profile_creation.h"
 #include "platform/platform.h"
@@ -250,9 +251,10 @@ HeadlessLauncher::StartedLaunch HeadlessLauncher::start() {
     return started;
   }
 
-  started.pid         = result.pid;
-  started.cgroup_path = result.cgroup_path;
-  started.params      = std::move(lparams);
+  started.overlay_launched = result.overlay_launched;
+  started.pid              = result.pid;
+  started.cgroup_path      = result.cgroup_path;
+  started.params           = std::move(lparams);
   started.case_insensitive =
       config_.knowledge &&
       config_.knowledge->get(config_.game_id, "case_sensitive", "true") == "false";
@@ -298,12 +300,12 @@ int HeadlessLauncher::finish(const StartedLaunch &started,
       "Headless: game exited, waiting 3s for delayed writes");
   std::this_thread::sleep_for(std::chrono::seconds(3));
 
-  // Post-hoc capture. Only for overlay-capable sessions: an OverlayFS launch
-  // already wrote into the upperdir (capture is a no-op), and the plain
-  // fallback needs the harvest. Direct-symlink games write straight into
-  // game_dir and must NOT be harvested - capture would move the game's own
-  // files out of game_dir into Overwrite.
-  if (started.params.use_overlay) {
+  // Only a plain fallback needs a scan. A successful overlay already
+  // captured its writes, and direct deployments keep writes in game_dir.
+  if (started.overlay_launched) {
+    if (started.case_insensitive)
+      engine::normalize_overwrite_casing(started.params.overwrite_dir);
+  } else if (started.params.use_overlay) {
     engine::capture_overwrite(config_.game_dir, started.params.overwrite_dir,
                               started.launch_time, started.case_insensitive);
   }

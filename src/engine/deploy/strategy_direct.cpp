@@ -27,7 +27,7 @@ bool Direct::deploy_all(const engine::DeployProgressFn &progress) {
       config_.mods_dir, config_.game_dir, config_.deploy_prefix,
       config_.deploy_include_mod_id, config_.disable_mechanism, config_.case_sensitive,
       config_.ledger_file, config_.backup_root,
-      /*num_threads=*/0, progress, config_.conflict_reversed);
+      /*num_threads=*/0, progress, config_.conflict_reversed, config_.game_id);
 }
 
 // Undeploy: wraps remove_deployed_files with owned config.

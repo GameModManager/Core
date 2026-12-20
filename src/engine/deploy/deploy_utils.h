@@ -179,7 +179,8 @@ struct DeployConfig;
     const path &mods_dir, const path &staging_dir, const std::string &deploy_prefix,
     bool deploy_include_mod_id, const std::string &disable_mechanism,
     bool case_sensitive, unsigned int num_threads,
-    const DeployProgressFn &progress, bool conflict_reversed);
+    const DeployProgressFn &progress, bool conflict_reversed,
+    const std::string &game_id = {});
 
 // Direct-symlink variant (the "deploy_strategy = symlink" default): mods are
 // deployed straight into the game's own directory tree (game_dir), not a
@@ -218,7 +219,7 @@ struct DeployConfig;
     bool deploy_include_mod_id, const std::string &disable_mechanism,
     bool case_sensitive, const path &ledger_file, const path &backup_root,
     unsigned int num_threads, const DeployProgressFn &progress,
-    bool conflict_reversed);
+    bool conflict_reversed, const std::string &game_id = {});
 
 // Directory name (inside the game's root) where direct-symlink deploys park
 // original game files that a mod overrides. Everything there is a restore

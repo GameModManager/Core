@@ -12,6 +12,7 @@
 #include "engine/mod/filetree/dir_file_tree.h"
 #include "engine/mod/meta/mod_meta.h"
 #include "engine/mod/meta/priority_store.h"
+#include "engine/plugin_host/hook_registry.h"
 #include "engine/profile/profile.h"
 #include "platform/platform.h"
 
@@ -683,6 +684,7 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
                  Deploy::Interface &strategy, const path &ledger_file,
                  bool add_ci_aliases, const path &backup_root, unsigned int num_threads,
                  const DeployProgressFn &progress, bool conflict_reversed,
+                 const std::string &game_id,
                  const std::string &excluding = {}) {
   auto fail = [&](const path &target, const std::string &why) {
     Logger::instance().error("deploy: " + target.string() + ": " + why);
@@ -783,6 +785,11 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
 
   if (ec)
     return fail(mods_dir, ec.message());
+
+  // One notification per full deployment, after resolving profile membership.
+  // Reconciling an individual removal does not start a new deployment.
+  if (excluding.empty())
+    ::HookRegistry::instance().dispatch_event("before_deploy", game_id, mods.size());
 
   // Visit winners first so both target matching modes keep the first source.
   const bool reversed = active ? active->reversed : conflict_reversed;
@@ -1296,13 +1303,13 @@ bool deploy_all_enabled_mods_parallel(const path &mods_dir, const path &staging_
                                       const std::string &disable_mechanism,
                                       bool case_sensitive, unsigned int num_threads,
                                       const DeployProgressFn &progress,
-                                      bool conflict_reversed) {
+                                      bool conflict_reversed, const std::string &game_id) {
   OverlayFsDeploy strategy(staging_dir, case_sensitive);
   return deploy_impl(mods_dir, staging_dir, deploy_prefix, deploy_include_mod_id,
                      disable_mechanism, case_sensitive, strategy,
                      ledger_path(staging_dir),
                      /*add_ci_aliases=*/!case_sensitive,
-                     /*backup_root=*/{}, num_threads, progress, conflict_reversed);
+                     /*backup_root=*/{}, num_threads, progress, conflict_reversed, game_id);
 }
 
 bool deploy_all_enabled_mods_direct(const path &mods_dir, const path &game_dir,
@@ -1324,12 +1331,12 @@ bool deploy_all_enabled_mods_direct(const path &mods_dir, const path &game_dir,
                                     bool case_sensitive, const path &ledger_file,
                                     const path &backup_root, unsigned int num_threads,
                                     const DeployProgressFn &progress,
-                                    bool conflict_reversed) {
+                                    bool conflict_reversed, const std::string &game_id) {
   Symlink strategy(case_sensitive);
   return deploy_impl(mods_dir, game_dir, deploy_prefix, deploy_include_mod_id,
                      disable_mechanism, case_sensitive, strategy, ledger_file,
                      /*add_ci_aliases=*/false, backup_root, num_threads, progress,
-                     conflict_reversed);
+                     conflict_reversed, game_id);
 }
 
 bool reconcile_mod_removal(const DeployConfig &cfg, const std::string &folder) {
@@ -1339,7 +1346,7 @@ bool reconcile_mod_removal(const DeployConfig &cfg, const std::string &folder) {
   return deploy_impl(cfg.mods_dir, cfg.deploy_target(), cfg.deploy_prefix,
                      cfg.deploy_include_mod_id, cfg.disable_mechanism,
                      cfg.case_sensitive, strategy, cfg.ledger_file, false,
-                     cfg.backup_root, 0, {}, cfg.conflict_reversed, folder);
+                     cfg.backup_root, 0, {}, cfg.conflict_reversed, cfg.game_id, folder);
 }
 
 bool remove_deployed_files(const path &game_dir, const path &backup_root,

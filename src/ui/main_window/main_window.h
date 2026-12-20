@@ -407,6 +407,8 @@ private:
   int running_root_wait_status_ = -1;
   QTimer *process_watch_timer_ = nullptr;
   bool overlay_launched_       = false;
+  bool capture_overlay_        = false;  // requested strategy, before fallback
+  std::filesystem::path capture_instance_;
   std::string
       cgroup_path_;  // cgroup v2 path for process tracking (empty = unavailable)
   std::filesystem::file_time_type launch_time_;

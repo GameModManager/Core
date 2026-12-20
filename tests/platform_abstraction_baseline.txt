@@ -2,12 +2,6 @@ engine/deploy/launch/launcher.cpp	include:dirent.h	1
 engine/deploy/launch/launcher.cpp	include:unistd.h	1
 engine/deploy/launch/launcher.cpp	osbranch	5
 engine/deploy/launch/launcher.cpp	pathlit:/proc/	2
-engine/deploy/launch/overlay_intercept.c	include:dirent.h	1
-engine/deploy/launch/overlay_intercept.c	include:dlfcn.h	1
-engine/deploy/launch/overlay_intercept.c	include:fcntl.h	1
-engine/deploy/launch/overlay_intercept.c	include:sys/stat.h	1
-engine/deploy/launch/overlay_intercept.c	include:sys/types.h	1
-engine/deploy/launch/overlay_intercept.c	include:unistd.h	1
 engine/deploy/launch/overlay_launcher.cpp	include:fcntl.h	1
 engine/deploy/launch/overlay_launcher.cpp	include:sched.h	1
 engine/deploy/launch/overlay_launcher.cpp	include:sys/mount.h	1

@@ -151,7 +151,7 @@ endif()
 # LD_PRELOAD intercept libraries - Linux-only, C, built as shared libs
 # ---------------------------------------------------------------------------
 if(UNIX AND NOT APPLE)
-    add_library(gmm_overlay_intercept SHARED engine/deploy/launch/overlay_intercept.c)
+    add_library(gmm_overlay_intercept SHARED platform/linux/overlay_intercept.c)
     target_include_directories(gmm_overlay_intercept PRIVATE ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(gmm_overlay_intercept PRIVATE dl)
     set_target_properties(gmm_overlay_intercept PROPERTIES

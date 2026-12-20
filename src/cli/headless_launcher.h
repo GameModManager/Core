@@ -57,6 +57,7 @@ public:
     engine::LaunchParams params;
     std::filesystem::file_time_type launch_time;
     bool case_insensitive = false;
+    bool overlay_launched = false;
   };
 
   explicit HeadlessLauncher(const Config &config, engine::Platform *platform = nullptr);

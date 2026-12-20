@@ -271,6 +271,7 @@ struct DeployConfig {
   std::filesystem::path backup_root;
   bool conflict_reversed = false;
   std::string error;  // Nonempty means deployment must not proceed.
+  std::string game_id;
 
   // Effective deploy root for direct/symlink strategies: the override when
   // set, else game_dir. The single resolution point every deploy consumer

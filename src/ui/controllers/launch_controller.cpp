@@ -586,10 +586,9 @@ void LaunchController::launch_with_executable(
                                 "launching again."));
     return;
   }
-  // A previous launch's deploy is still running (P8.4: the deploy now runs
-  // on the worker thread). The continuation will launch or clean up.
-  if (w_->launch_prep_pending_) {
-    engine::Logger::instance().debug("Launch skipped - deploy already in progress");
+  // PID zero covers synchronous setup and the gap between worker callbacks.
+  if (w_->launch_prep_pending_ || w_->locked_pid_ == 0) {
+    engine::Logger::instance().debug("Launch skipped - launch already in progress");
     return;
   }
 
@@ -698,6 +697,9 @@ void LaunchController::launch_with_executable(
     trace.end_flow("launch", false, "Unsaved plugin changes");
     return;
   }
+
+  // Invalidate any delayed capture before replacing the previous session's paths.
+  w_->capture_instance_.clear();
 
   // Show the lock overlay before launching - the game must not outrun it
   auto binary_name = QString::fromStdString(exec_path.filename().string());
@@ -930,6 +932,12 @@ void LaunchController::on_launch_params_prepared(engine::LaunchParams lparams) {
                                        ec.message());
       w_->output_session_scratch_.clear();
       w_->output_mod_dir_.clear();
+      trace.end_flow("launch", false, "Cannot prepare output capture");
+      hide_game_lock_overlay();
+      ui::report_error(tr("Launch blocked"), w_,
+                       tr("Could not create the output directory for the selected mod. "
+                          "Check the cache directory permissions and retry."));
+      return;
     } else {
       lparams.output_capture_dir = w_->output_session_scratch_;
       engine::Logger::instance().debug("Output-to-mod: capturing to " +
@@ -937,7 +945,10 @@ void LaunchController::on_launch_params_prepared(engine::LaunchParams lparams) {
     }
   }
 
-  if (!lparams.extra_lowerdirs.empty())
+  // A failed overlay launch may have left its staging path in the window.
+  // Never validate or clean a direct launch against that previous session.
+  w_->staging_dir_.clear();
+  if (lparams.use_overlay && !lparams.extra_lowerdirs.empty())
     w_->staging_dir_ = lparams.extra_lowerdirs.back();
 
   // Merged-view existence check, AFTER deploy so staging is populated: the
@@ -964,6 +975,8 @@ void LaunchController::on_launch_params_prepared(engine::LaunchParams lparams) {
   }
   trace.end_stage("launch", true, "Overlay/staging paths ready");
 
+  w_->capture_instance_ = w_->current_instance_root_;
+  w_->capture_overlay_  = lparams.use_overlay;
   trace.begin_stage("launch", "Launch executable");
   w_->launch_time_ = std::filesystem::file_time_type::clock::now();
   if (!engine::uses_launch_supervisor) {
@@ -1040,6 +1053,11 @@ void LaunchController::finish_launch(const std::filesystem::path &exec_path,
                                             {"exe", exec_path.string()},
                                             {"args", ""},
                                         }));
+
+  // Unlock and Kill become available once there is a tracked process.
+  w_->locked_pid_ = lresult.pid;
+  w_->unlock_button_->setEnabled(true);
+  w_->kill_button_->setEnabled(true);
 
   // Update overlay with actual PID now that we have it
   w_->game_lock_label_->setText(
@@ -1284,7 +1302,15 @@ void LaunchController::refresh_process_tree() {
 
 void LaunchController::do_capture_overwrite(
     std::filesystem::file_time_type capture_time) {
-  if (w_->current_instance_root_.empty() || w_->current_game_dir_.empty())
+  // A delayed callback must never harvest a newer launch or another instance.
+  if (capture_time != w_->launch_time_ || w_->launch_prep_pending_ ||
+      w_->capture_instance_ != w_->current_instance_root_ ||
+      w_->current_instance_root_.empty() || w_->current_game_dir_.empty())
+    return;
+
+  // Direct deployments keep game writes in place unless the executable
+  // explicitly routes output to a mod.
+  if (!w_->capture_overlay_ && w_->output_session_scratch_.empty())
     return;
 
   bool case_insensitive =
@@ -1871,9 +1897,14 @@ void LaunchController::create_game_lock_overlay() {
 }
 
 void LaunchController::show_game_lock_overlay(const QString &binary_name, int64_t pid) {
+  // MainWindow creates the overlay and its controls before wiring Run.
+  Q_ASSERT(w_->game_lock_overlay_);
   w_->locked_pid_       = pid;
   w_->had_lock_overlay_ = true;
+  // The exit handler owns queued toggles. Showing the overlay is presentation only.
   w_->queue_->update_queue_label();
+  w_->unlock_button_->setEnabled(pid > 0);
+  w_->kill_button_->setEnabled(pid > 0);
   if (pid > 0) {
     w_->game_lock_label_->setText(
         tr("The game is running: %1 (%2)").arg(binary_name).arg(pid));
@@ -1884,18 +1915,19 @@ void LaunchController::show_game_lock_overlay(const QString &binary_name, int64_
   w_->game_lock_overlay_->setGeometry(w_->rect());
   w_->game_lock_overlay_->raise();
   w_->game_lock_overlay_->show();
-  // Grab keyboard focus so Space/Enter can't re-activate the still-focused
-  // Run button while the game is starting. The overlay covers the mouse but
-  // not the keyboard without this.
+  // The launch guard handles repeated Run even where grabs are unsupported.
   w_->game_lock_overlay_->setFocus();
-  w_->game_lock_overlay_->grabKeyboard();
+  if (!QApplication::platformName().startsWith(QStringLiteral("wayland")))
+    w_->game_lock_overlay_->grabKeyboard();
   if (pid > 0 && w_->process_tree_checkbox_ && w_->process_tree_checkbox_->isChecked())
     refresh_process_tree();
 }
 
 void LaunchController::hide_game_lock_overlay() {
   w_->locked_pid_ = -1;
-  if (w_->game_lock_overlay_ && w_->game_lock_overlay_->isVisible())
+  if (!w_->game_lock_overlay_)
+    return;
+  if (QWidget::keyboardGrabber() == w_->game_lock_overlay_)
     w_->game_lock_overlay_->releaseKeyboard();
   w_->game_lock_overlay_->hide();
   // had_lock_overlay_ stays latched until the game-finished dispatch

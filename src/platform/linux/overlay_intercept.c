@@ -4,6 +4,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -308,18 +309,28 @@ static int copy_up(const char *source, const char *destination) {
     real_unlink = (real_unlink_t)dlsym(RTLD_NEXT, "unlink");
   if (ensure_parent_dir(destination) != 0)
     return -1;
+
+  /* Publish only a complete copy. Concurrent writers must never see a
+   * partial file or have their successful writes removed by our cleanup. */
+  char temporary[PATH_MAX];
+  const char *leaf = strrchr(destination, '/');
+  if (!leaf || snprintf(temporary, sizeof(temporary), "%.*s/.gmm-copy-XXXXXX",
+                        (int)(leaf - destination), destination) >= PATH_MAX) {
+    errno = ENAMETOOLONG;
+    return -1;
+  }
   gmm_recursing++;
-  int src = real_open(source, O_RDONLY, 0);
+  int src = real_open(source, O_RDONLY | O_CLOEXEC, 0);
   if (src < 0) {
     gmm_recursing--;
     return -1;
   }
-  int dst = real_open(destination, O_WRONLY | O_CREAT | O_EXCL, 0644);
+  int dst = mkostemp(temporary, O_CLOEXEC);
   if (dst < 0) {
+    int saved = errno;
     close(src);
     gmm_recursing--;
-    if (errno == EEXIST)
-      return 0;
+    errno = saved;
     return -1;
   }
   char buffer[8192];
@@ -330,6 +341,8 @@ static int copy_up(const char *source, const char *destination) {
     while (written < count) {
       ssize_t n = write(dst, buffer + written, (size_t)(count - written));
       if (n <= 0) {
+        if (n == 0)
+          errno = EIO;
         result = -1;
         break;
       }
@@ -340,41 +353,120 @@ static int copy_up(const char *source, const char *destination) {
   }
   if (count < 0)
     result = -1;
+  int saved = errno;
   close(src);
-  if (close(dst) != 0)
+  if (close(dst) != 0 && result == 0) {
     result = -1;
-  if (result != 0)
-    real_unlink(destination);
+    saved = errno;
+  }
+  if (result != 0 || renameat2(AT_FDCWD, temporary, AT_FDCWD, destination,
+                               RENAME_NOREPLACE) != 0) {
+    if (result == 0) {
+      saved = errno;
+      struct stat st;
+      if (saved != EEXIST || real_lstat(destination, &st) != 0 ||
+          !S_ISREG(st.st_mode))
+        result = -1;
+    }
+    real_unlink(temporary);
+  }
   gmm_recursing--;
+  errno = saved;
   return result;
 }
 
-static void copy_up_if_regular(const char *orig_path, const char *rw_path) {
+/* Never turn a failed copy into an empty O_CREAT/append file. */
+static int prepare_write(const char *source, const char *destination, int flags) {
   ensure_real_stat();
-  gmm_recursing++;
+  if (!real_lstat)
+    real_lstat = (real_stat_t)dlsym(RTLD_NEXT, "lstat");
   struct stat st;
-  struct stat rwst;
-  if (real_stat(rw_path, &rwst) != 0 && errno == ENOENT &&
-      real_stat(orig_path, &st) == 0 && S_ISREG(st.st_mode)) {
-    copy_up(orig_path, rw_path);
+  if (real_lstat(destination, &st) == 0) {
+    if (S_ISLNK(st.st_mode)) {
+      errno = (flags & O_CREAT) && (flags & O_EXCL) ? EEXIST : ELOOP;
+      return -1;
+    }
+    return 0;
   }
-  gmm_recursing--;
+  if (errno != ENOENT)
+    return -1;
+
+  int exclusive = (flags & O_CREAT) && (flags & O_EXCL);
+  int nofollow = exclusive || (flags & O_NOFOLLOW);
+  if ((nofollow ? real_lstat : real_stat)(source, &st) != 0) {
+    if (errno != ENOENT || !(flags & O_CREAT))
+      return -1;
+    return ensure_parent_dir(destination);
+  }
+  if (exclusive || S_ISLNK(st.st_mode)) {
+    errno = exclusive ? EEXIST : ELOOP;
+    return -1;
+  }
+  if (!S_ISREG(st.st_mode)) {
+    errno = S_ISDIR(st.st_mode) ? EISDIR : EOPNOTSUPP;
+    return -1;
+  }
+  if (flags & O_DIRECTORY) {
+    errno = ENOTDIR;
+    return -1;
+  }
+  if ((flags & (O_CREAT | O_TRUNC)) == (O_CREAT | O_TRUNC))
+    return ensure_parent_dir(destination);
+  return copy_up(source, destination);
+}
+
+/* Resolve relative names against the descriptor, never the process cwd.
+ * A directory opened through the upper layer can still have lower children. */
+static int open_source(int dirfd, const char *path, char *source) {
+  struct stat st;
+  if (fstat(dirfd, &st) != 0)
+    return -1;
+  if (!S_ISDIR(st.st_mode)) {
+    errno = ENOTDIR;
+    return -1;
+  }
+  char proc[64], base[PATH_MAX + 1];
+  snprintf(proc, sizeof(proc), "/proc/self/fd/%d", dirfd);
+  if (!real_readlink)
+    real_readlink = (real_readlink_t)dlsym(RTLD_NEXT, "readlink");
+  ssize_t n = real_readlink(proc, base, PATH_MAX);
+  if (n < 0)
+    return -1;
+  base[n] = '\0';
+  int upper = !strncmp(base, gmm_overwrite_dir, gmm_overwrite_dir_len) &&
+              (base[gmm_overwrite_dir_len] == '/' ||
+               base[gmm_overwrite_dir_len] == '\0');
+  if (n == PATH_MAX ||
+      snprintf(source, PATH_MAX, "%s%s/%s", upper ? gmm_game_dir : base,
+               upper ? base + gmm_overwrite_dir_len : "", path) >= PATH_MAX) {
+    errno = ENAMETOOLONG;
+    return -1;
+  }
+  return 0;
 }
 
 static int handle_open_common(real_open_t open_fn, real_openat_t openat_fn,
                               int use_at, int dirfd, const char *path,
                               int flags, mode_t mode) {
-  char *rw = intercept_path(path);
+  char absolute[PATH_MAX];
+  const char *source = path;
+  if (use_at && dirfd != AT_FDCWD && !gmm_recursing && gmm_game_dir &&
+      path && *path && *path != '/') {
+    if (open_source(dirfd, path, absolute) != 0)
+      return -1;
+    source = absolute;
+  }
+  char *rw = intercept_path(source);
   if (!rw) {
     return use_at ? openat_fn(dirfd, path, flags, mode)
                   : open_fn(path, flags, mode);
   }
 
-  int is_write = (flags & (O_CREAT | O_WRONLY | O_RDWR));
-  if (is_write) {
-    ensure_parent_dir(rw);
-    if (!(flags & O_TRUNC) && (flags & (O_WRONLY | O_RDWR)))
-      copy_up_if_regular(path, rw);
+  if (!(flags & O_PATH) && (flags & (O_CREAT | O_WRONLY | O_RDWR | O_TRUNC))) {
+    if (prepare_write(source, rw, flags) != 0) {
+      free(rw);
+      return -1;
+    }
     gmm_recursing++;
     int ret = use_at ? openat_fn(AT_FDCWD, rw, flags, mode)
                      : open_fn(rw, flags, mode);
@@ -400,7 +492,7 @@ static int handle_open_common(real_open_t open_fn, real_openat_t openat_fn,
     return -1;
   }
   gmm_recursing++;
-  ret = use_at ? openat_fn(AT_FDCWD, path, flags, mode)
+  ret = use_at ? openat_fn(AT_FDCWD, source, flags, mode)
                : open_fn(path, flags, mode);
   gmm_recursing--;
   gmm_log("R %s -> original (fd=%d)", path, ret);
@@ -443,9 +535,6 @@ int openat(int dirfd, const char *path, int flags, ...) {
   mode_t mode = (flags & O_CREAT) ? (mode_t)va_arg(ap, int) : 0;
   va_end(ap);
 
-  if (dirfd != AT_FDCWD)
-    return real_openat(dirfd, path, flags, mode);
-
   return handle_open_common(NULL, real_openat, 1, dirfd, path, flags, mode);
 }
 
@@ -461,9 +550,6 @@ int openat64(int dirfd, const char *path, int flags, ...) {
   mode_t mode = (flags & O_CREAT) ? (mode_t)va_arg(ap, int) : 0;
   va_end(ap);
 
-  if (dirfd != AT_FDCWD)
-    return real_openat64(dirfd, path, flags, mode);
-
   return handle_open_common(NULL, real_openat64, 1, dirfd, path, flags, mode);
 }
 
@@ -472,7 +558,10 @@ int creat(const char *path, mode_t mode) {
     real_creat = (real_creat_t)dlsym(RTLD_NEXT, "creat");
   char *rw = intercept_path(path);
   if (rw) {
-    ensure_parent_dir(rw);
+    if (prepare_write(path, rw, O_CREAT | O_TRUNC) != 0) {
+      free(rw);
+      return -1;
+    }
     gmm_recursing++;
     int ret = real_creat(rw, mode);
     gmm_recursing--;
@@ -491,7 +580,10 @@ int creat64(const char *path, mode_t mode) {
   }
   char *rw = intercept_path(path);
   if (rw) {
-    ensure_parent_dir(rw);
+    if (prepare_write(path, rw, O_CREAT | O_TRUNC) != 0) {
+      free(rw);
+      return -1;
+    }
     gmm_recursing++;
     int ret = real_creat64(rw, mode);
     gmm_recursing--;
@@ -502,32 +594,6 @@ int creat64(const char *path, mode_t mode) {
   return real_creat64(path, mode);
 }
 
-static int fopen_mode_is_write(const char *mode, int *needs_copy_up) {
-  *needs_copy_up = 0;
-  if (!mode)
-    return 0;
-  int has_r = 0;
-  int has_w = 0;
-  int has_a = 0;
-  int has_plus = 0;
-  for (const char *p = mode; *p; ++p) {
-    if (*p == 'r')
-      has_r = 1;
-    else if (*p == 'w')
-      has_w = 1;
-    else if (*p == 'a')
-      has_a = 1;
-    else if (*p == '+')
-      has_plus = 1;
-  }
-  if (has_w || has_a || has_plus) {
-    if (has_a || (has_r && has_plus))
-      *needs_copy_up = 1;
-    return 1;
-  }
-  return 0;
-}
-
 static FILE *handle_fopen_common(real_fopen_t fopen_fn,
                                  real_freopen_t freopen_fn, const char *path,
                                  const char *mode, FILE *stream) {
@@ -535,11 +601,20 @@ static FILE *handle_fopen_common(real_fopen_t fopen_fn,
   if (!rw)
     return stream ? freopen_fn(path, mode, stream) : fopen_fn(path, mode);
 
-  int needs_copy_up = 0;
-  if (fopen_mode_is_write(mode, &needs_copy_up)) {
-    ensure_parent_dir(rw);
-    if (needs_copy_up)
-      copy_up_if_regular(path, rw);
+  if (mode && (*mode == 'w' || *mode == 'a' || strchr(mode, '+'))) {
+    int flags = *mode == 'r' ? O_RDWR : O_CREAT;
+    if (*mode == 'w')
+      flags |= O_TRUNC;
+    if (strchr(mode, 'x'))
+      flags |= O_EXCL;
+    if (prepare_write(path, rw, flags) != 0) {
+      int saved = errno;
+      if (stream)
+        fclose(stream);
+      free(rw);
+      errno = saved;
+      return NULL;
+    }
     gmm_recursing++;
     FILE *ret = stream ? freopen_fn(rw, mode, stream) : fopen_fn(rw, mode);
     gmm_recursing--;
@@ -716,7 +791,10 @@ int truncate(const char *path, off_t length) {
     real_truncate = (real_truncate_t)dlsym(RTLD_NEXT, "truncate");
   char *rw = intercept_path(path);
   if (rw) {
-    copy_up_if_regular(path, rw);
+    if (prepare_write(path, rw, 0) != 0) {
+      free(rw);
+      return -1;
+    }
     gmm_recursing++;
     int ret = real_truncate(rw, length);
     gmm_recursing--;
@@ -735,7 +813,10 @@ int truncate64(const char *path, off64_t length) {
   }
   char *rw = intercept_path(path);
   if (rw) {
-    copy_up_if_regular(path, rw);
+    if (prepare_write(path, rw, 0) != 0) {
+      free(rw);
+      return -1;
+    }
     gmm_recursing++;
     int ret = real_truncate64(rw, length);
     gmm_recursing--;
@@ -1084,7 +1165,10 @@ int chmod(const char *path, mode_t mode) {
   char *rw = intercept_path(path);
   if (!rw)
     return real_chmod(path, mode);
-  copy_up_if_regular(path, rw);
+  if (prepare_write(path, rw, 0) != 0) {
+    free(rw);
+    return -1;
+  }
   gmm_recursing++;
   int ret = real_chmod(rw, mode);
   gmm_recursing--;
@@ -1100,7 +1184,10 @@ int fchmodat(int dirfd, const char *path, mode_t mode, int flags) {
   char *rw = intercept_path(path);
   if (!rw)
     return real_fchmodat(dirfd, path, mode, flags);
-  copy_up_if_regular(path, rw);
+  if (prepare_write(path, rw, 0) != 0) {
+    free(rw);
+    return -1;
+  }
   gmm_recursing++;
   int ret = real_fchmodat(AT_FDCWD, rw, mode, flags);
   gmm_recursing--;
@@ -1117,7 +1204,10 @@ int utimensat(int dirfd, const char *path, const struct timespec times[2],
   char *rw = intercept_path(path);
   if (!rw)
     return real_utimensat(dirfd, path, times, flags);
-  copy_up_if_regular(path, rw);
+  if (prepare_write(path, rw, 0) != 0) {
+    free(rw);
+    return -1;
+  }
   gmm_recursing++;
   int ret = real_utimensat(AT_FDCWD, rw, times, flags);
   gmm_recursing--;
