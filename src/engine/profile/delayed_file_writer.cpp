@@ -19,24 +19,13 @@ DelayedFileWriter::~DelayedFileWriter() {
     thread_.join();
   }
 
-  // The writer thread may have exited without flushing (e.g. it was still
-  // inside the debounce delay when shutdown was requested). Flush anything
-  // still pending so pending changes are never silently lost.
-  bool flush = false;
-  {
-    std::lock_guard lock(mutex_);
-    flush    = pending_;
-    pending_ = false;
-  }
-  if (flush) {
-    try {
-      fn_();
-    } catch (const std::exception &e) {
-      Logger::instance().error(std::string("DelayedFileWriter flush failed: ") +
-                               e.what());
-    } catch (...) {
-      Logger::instance().error("DelayedFileWriter flush failed: unknown exception");
-    }
+  // Skip the debounce on shutdown, including requests queued by a callback.
+  std::unique_lock lock(mutex_);
+  cv_.wait(lock, [this] {
+    return active_writer_ == std::thread::id{};
+  });
+  while (pending_) {
+    flush_pending(lock);
   }
 }
 
@@ -50,38 +39,44 @@ void DelayedFileWriter::write() {
 }
 
 void DelayedFileWriter::write_immediately() {
-  // Flush synchronously on the caller's thread: when this returns the write
-  // has happened (MO2's writeImmediately semantics). The pending flag is
-  // cleared under the lock so the writer thread cannot double-flush; if the
-  // thread is mid-flush, pending_ is already false and this is a no-op.
-  bool do_flush = false;
-  {
-    std::lock_guard lock(mutex_);
-    if (!pending_) {
-      return;
-    }
-    pending_ = false;
-    do_flush = true;
+  std::unique_lock lock(mutex_);
+  if (active_writer_ == std::this_thread::get_id()) {
+    return;  // A callback cannot wait for itself. Leave new requests queued.
   }
-  cv_.notify_all();
-  if (do_flush) {
-    try {
-      fn_();
-    } catch (const std::exception &e) {
-      Logger::instance().error(
-          std::string("DelayedFileWriter immediate write failed: ") + e.what());
-    } catch (...) {
-      Logger::instance().error(
-          "DelayedFileWriter immediate write failed: unknown exception");
-    }
+  cv_.wait(lock, [this] {
+    return active_writer_ == std::thread::id{};
+  });
+  if (pending_) {
+    flush_pending(lock);
   }
 }
 
 void DelayedFileWriter::cancel() {
-  {
-    std::lock_guard lock(mutex_);
-    pending_ = false;
+  std::unique_lock lock(mutex_);
+  pending_ = false;
+  cv_.notify_all();
+  if (active_writer_ != std::this_thread::get_id()) {
+    cv_.wait(lock, [this] {
+      return active_writer_ == std::thread::id{};
+    });
   }
+}
+
+void DelayedFileWriter::flush_pending(std::unique_lock<std::mutex> &lock) {
+  // Claim the request before unlocking. A write() during fn_ schedules the next one.
+  pending_       = false;
+  active_writer_ = std::this_thread::get_id();
+  lock.unlock();
+  try {
+    fn_();
+  } catch (const std::exception &e) {
+    Logger::instance().error(std::string("DelayedFileWriter callback failed: ") +
+                             e.what());
+  } catch (...) {
+    Logger::instance().error("DelayedFileWriter callback failed: unknown exception");
+  }
+  lock.lock();
+  active_writer_ = {};
   cv_.notify_all();
 }
 
@@ -99,30 +94,19 @@ void DelayedFileWriter::run() {
     // Debounce: wait out the delay, but restart it if a new write() lands
     // while we wait (generation changes).
     const uint64_t gen = generation_;
-    cv_.wait_for(lock, delay_, [this, gen] {
+    const auto interrupted = [this, gen] {
       return stop_ || !pending_ || generation_ != gen;
+    };
+    if (cv_.wait_for(lock, delay_, interrupted)) {
+      continue;
+    }
+    // An immediate write may still be running when the delay expires.
+    cv_.wait(lock, [&] {
+      return interrupted() || active_writer_ == std::thread::id{};
     });
-    if (stop_) {
-      break;
+    if (!interrupted()) {
+      flush_pending(lock);
     }
-    if (!pending_) {
-      continue;  // cancelled (or flushed synchronously) while waiting
-    }
-    if (generation_ != gen) {
-      continue;  // a newer write() arrived -> restart the delay
-    }
-
-    pending_ = false;
-    lock.unlock();
-    try {
-      fn_();
-    } catch (const std::exception &e) {
-      Logger::instance().error(std::string("DelayedFileWriter callback failed: ") +
-                               e.what());
-    } catch (...) {
-      Logger::instance().error("DelayedFileWriter callback failed: unknown exception");
-    }
-    lock.lock();
   }
 }
 

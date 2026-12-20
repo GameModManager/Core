@@ -17,12 +17,12 @@ namespace engine::profile {
 //   - write()            schedules a write ~delay after the LAST call
 //                        (calling write() again restarts the delay)
 //   - write_immediately() forces a flush of any pending write now
-//   - cancel()           discards a pending write (no-op if none pending)
+//   - cancel()           discards pending work and waits for an active write
 //   - ~DelayedFileWriter flushes anything still pending (changes are never
 //                        silently lost)
 //
-// The callback runs on the writer thread; it must be thread-safe with respect
-// to the state it reads (the Profile serializes its mod list with a mutex).
+// Callbacks run serially on the worker or flushing caller. Shared state still
+// needs synchronization (Profile protects its mod list with a mutex).
 // Exceptions thrown by the callback are caught and logged so the writer
 // thread never dies via std::terminate.
 class DelayedFileWriter {
@@ -42,15 +42,17 @@ public:
   // delay window collapse into a single write.
   void write();
 
-  // Flush a pending write now, synchronously: when this returns the write
-  // has completed. No-op when nothing is pending.
+  // Wait for any active callback, then flush pending work synchronously.
+  // From inside the callback, leave pending work queued to avoid self-wait.
   void write_immediately();
 
-  // Discard a pending write. No-op when nothing is pending.
+  // Discard pending work and wait for an active callback unless called by it.
+  // Neither blocking operation may be called while holding locks the callback needs.
   void cancel();
 
 private:
   void run();
+  void flush_pending(std::unique_lock<std::mutex> &lock);
 
   WriteFn fn_;
   std::chrono::milliseconds delay_;
@@ -60,6 +62,7 @@ private:
   bool pending_        = false;  // a write is scheduled
   bool stop_           = false;  // thread shutdown requested
   uint64_t generation_ = 0;      // bumped on every write() to restart the delay
+  std::thread::id active_writer_{};
   std::thread thread_;
 };
 
