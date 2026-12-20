@@ -496,13 +496,28 @@ bool open_with_default_handler(const std::filesystem::path &path) {
          0;
 }
 
+bool filesystem_is_case_insensitive(const std::filesystem::path &root) {
+  if (root.empty())
+    return false;
+
+  auto path = root;
+  for (;;) {
+    errno = 0;
+    const auto sensitive = ::pathconf(path.c_str(), _PC_CASE_SENSITIVE);
+    if (sensitive != -1)
+      return sensitive == 0;
+    // Only missing components justify trying a different path. An unsupported
+    // query or access failure tells us nothing about this volume.
+    if (errno != ENOENT || path == path.root_path() || path == ".")
+      return false;
+    path = path.has_parent_path() ? path.parent_path() : ".";
+  }
+}
+
 bool filesystem_is_case_insensitive() {
-  // APFS (and HFS+) fold case by default. A case-SENSITIVE APFS volume exists,
-  // and this build cannot tell one from the other without probing the mount, so
-  // the answer is the conservative one for a path index: a case-sensitive
-  // index still resolves every path it can see on a case-insensitive volume,
-  // while the reverse silently misses files.
-  return false;
+  std::error_code ec;
+  const auto temp = std::filesystem::temp_directory_path(ec);
+  return !ec && filesystem_is_case_insensitive(temp);
 }
 
 std::string machine_id() {
