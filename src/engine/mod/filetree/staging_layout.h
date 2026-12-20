@@ -41,6 +41,10 @@ struct StagingNormalizeResult {
   // archive into the manual layout dialog. It says the engine cannot vouch for
   // the root, NOT that the content is wrong.
   bool needs_review = false;
+  // True when a peel/merge could not move every entry. Nothing was deleted: the
+  // wrapper keeps whatever was not moved, and needs_review is set so the user
+  // gets the manual layout dialog instead of a mod with files missing.
+  bool incomplete = false;
   // Name of the first peeled single-dir wrapper ("" when nothing was peeled).
   // Callers may use it as a name hint - never for a data-named wrapper.
   std::string peeled_folder_hint;

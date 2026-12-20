@@ -5,6 +5,8 @@
 #include "engine/game/registry/game_features/game_feature.h"
 #include "engine/game/registry/game_features/mod_data_checker.h"
 
+#include <cctype>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace engine {
@@ -127,6 +129,76 @@ LayoutVerdict layout_verdict(const std::filesystem::path &content_root,
                                          : LayoutVerdict::Invalid;
 }
 
+namespace {
+
+std::string lower_ascii(std::string s) {
+  for (auto &c : s)
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return s;
+}
+
+// Move every child of `src` into `dst`, merging instead of failing:
+//  - a child that does not exist in `dst` is renamed over;
+//  - a directory that exists in `dst` under ANY casing (Meshes vs meshes) is
+//    merged into recursively, so the two never collide with ENOTEMPTY;
+//  - a file that exists in `dst` is replaced (the archive's inner data is the
+//    real content, same as MO2's merge);
+//  - a file/directory clash cannot be merged and fails.
+// Children are collected before anything moves, and `src` is only removed by
+// the caller when this returned true, so a failure can never delete files that
+// were not moved yet.
+bool move_children_into(const std::filesystem::path &src,
+                        const std::filesystem::path &dst) {
+  std::error_code ec;
+  std::vector<std::filesystem::path> children;
+  for (auto it = std::filesystem::directory_iterator(src, ec);
+       it != std::filesystem::directory_iterator(); it.increment(ec)) {
+    if (ec)
+      return false;
+    children.push_back(it->path());
+  }
+  if (ec)
+    return false;
+
+  std::unordered_map<std::string, std::filesystem::path> existing;
+  for (auto it = std::filesystem::directory_iterator(dst, ec);
+       it != std::filesystem::directory_iterator(); it.increment(ec)) {
+    if (ec)
+      return false;
+    existing.emplace(lower_ascii(it->path().filename().string()), it->path());
+  }
+
+  bool ok = true;
+  for (const auto &child : children) {
+    const auto found = existing.find(lower_ascii(child.filename().string()));
+    const bool child_dir = std::filesystem::is_directory(child, ec);
+    if (found == existing.end()) {
+      std::filesystem::rename(child, dst / child.filename(), ec);
+      if (ec)
+        ok = false;
+      continue;
+    }
+    const auto &target   = found->second;
+    const bool target_dir = std::filesystem::is_directory(target, ec);
+    if (child_dir && target_dir) {
+      if (move_children_into(child, target)) {
+        std::filesystem::remove_all(child, ec);  // emptied by the merge
+      } else {
+        ok = false;
+      }
+    } else if (!child_dir && !target_dir) {
+      std::filesystem::rename(child, target, ec);  // replaces the file
+      if (ec)
+        ok = false;
+    } else {
+      ok = false;  // file vs directory
+    }
+  }
+  return ok;
+}
+
+}  // namespace
+
 StagingNormalizeResult
 normalize_staging_root(const std::filesystem::path &staging_root,
                        const std::string &data_folder_name,
@@ -159,44 +231,33 @@ normalize_staging_root(const std::filesystem::path &staging_root,
   // root, then drop the wrapper (MO2's install() detach+merge, on disk).
   for (const auto &wrapper_name : result.peel_chain) {
     const auto wrapper = staging_root / wrapper_name;
-    std::vector<std::filesystem::path> children;
-    for (auto it = std::filesystem::directory_iterator(wrapper, ec);
-         it != std::filesystem::directory_iterator(); it.increment(ec)) {
-      if (ec)
-        break;
-      children.push_back(it->path());
-    }
-    bool move_failed = ec.value() != 0;
-    for (const auto &child : children) {
-      ec.clear();
-      std::filesystem::rename(child, staging_root / child.filename(), ec);
-      if (ec) {
-        move_failed = true;
-        break;
-      }
-    }
-    if (!move_failed)
+    if (move_children_into(wrapper, staging_root)) {
       std::filesystem::remove_all(wrapper, ec);
+    } else {
+      result.incomplete   = true;
+      result.needs_review = true;
+      break;  // deeper levels are relative to a root that did not form
+    }
   }
 
   // Merge a DataText data dir (<root>/<data_folder_name>/* -> <root>).
-  if (result.merged_data_dir) {
+  if (result.merged_data_dir && !result.incomplete) {
+    std::filesystem::path data_dir;
     for (auto it = std::filesystem::directory_iterator(staging_root, ec);
          it != std::filesystem::directory_iterator(); it.increment(ec)) {
       if (ec)
         break;
       if (it->is_directory(ec) && name_matches_ci(it->path(), data_folder_name)) {
-        const auto data_dir = it->path();
-        for (auto c = std::filesystem::directory_iterator(data_dir, ec);
-             c != std::filesystem::directory_iterator(); c.increment(ec)) {
-          if (ec)
-            break;
-          std::filesystem::rename(c->path(), staging_root / c->path().filename(), ec);
-          if (ec)
-            break;
-        }
-        std::filesystem::remove_all(data_dir, ec);
+        data_dir = it->path();
         break;
+      }
+    }
+    if (!data_dir.empty()) {
+      if (move_children_into(data_dir, staging_root)) {
+        std::filesystem::remove_all(data_dir, ec);
+      } else {
+        result.incomplete   = true;
+        result.needs_review = true;
       }
     }
   }

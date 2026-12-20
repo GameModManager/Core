@@ -864,6 +864,28 @@ TEST_CASE("pipeline", "[engine]") {
           "PASS: normalize merges a lone Data+readme top layer into the root\n");
     }
 
+    // (d2) Data merged up into a root that already has the same folder under
+    // another casing: both trees survive (this used to rename-fail with
+    // ENOTEMPTY and then delete the unmoved rest of Data/).
+    {
+      TempDir env;
+      auto root = env.root / "staging";
+      std::filesystem::create_directories(root / "textures");
+      std::filesystem::create_directories(root / "Data" / "Textures");
+      std::filesystem::create_directories(root / "Data" / "meshes");
+      std::ofstream(root / "textures" / "a.dds") << "a";
+      std::ofstream(root / "Data" / "Textures" / "b.dds") << "b";
+      std::ofstream(root / "Data" / "meshes" / "m.nif") << "m";
+      std::ofstream(root / "readme.txt") << "readme";
+      auto r = normalize_staging_root(root, "Data");
+      REQUIRE_FALSE(r.incomplete);
+      REQUIRE(std::filesystem::exists(root / "textures" / "a.dds"));
+      REQUIRE(std::filesystem::exists(root / "textures" / "b.dds"));
+      REQUIRE(std::filesystem::exists(root / "meshes" / "m.nif"));
+      REQUIRE(!std::filesystem::exists(root / "Data"));
+      std::printf("PASS: normalize merges Data/ into same-named folders without loss\n");
+    }
+
     // (e) FOMOD archives are never reshaped
     {
       TempDir env;
