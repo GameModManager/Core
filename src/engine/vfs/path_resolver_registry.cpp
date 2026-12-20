@@ -13,16 +13,21 @@ PathResolver &PathResolverRegistry::resolver(const std::filesystem::path &root,
                                              NameCompare cmp) {
   const std::string key =
       root.string() + "|" + (cmp == NameCompare::CaseInsensitive ? "ci" : "cs");
-  auto it = resolvers_.find(key);
-  if (it != resolvers_.end())
-    return it->second;
-  auto [ins, _] = resolvers_.emplace(key, PathResolver(root, cmp));
-  return ins->second;
+  std::lock_guard<std::mutex> lock(mutex_);
+  return resolvers_.try_emplace(key, root, cmp).first->second;
 }
 
 void PathResolverRegistry::invalidate_all() {
-  for (auto &[key, r] : resolvers_)
-    r.invalidate_all();
+  // Entries are never erased, so we can take index locks after releasing mutex_.
+  std::vector<PathResolver *> snapshot;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    snapshot.reserve(resolvers_.size());
+    for (auto &entry : resolvers_)
+      snapshot.push_back(&entry.second);
+  }
+  for (auto *resolver : snapshot)
+    resolver->invalidate_all();
 }
 
 PathResolverRegistry::PathResolverRegistry() {

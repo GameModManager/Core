@@ -9,7 +9,6 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
-#include <cctype>
 #include <filesystem>
 #include <map>
 #include <set>
@@ -19,35 +18,51 @@
 namespace engine {
 namespace {
 
-  // Letters + digits, lowercased. Same rule (and same intent) as the
-  // normalised() helper in ui/widgets/status_bar.cpp, which already matches a
-  // plugin's declared `download_sources` name against a provider's
-  // display_name()/source_type(). Kept ASCII on purpose: every source name GMM
-  // ships is ASCII, and a locale-dependent isalnum here would make the document
-  // machine-dependent.
+  // Fold ASCII letters and ignore ASCII separators independently of locale.
+  // Preserve UTF-8 bytes so distinct non-ASCII names stay distinct.
   std::string normalize(const std::string &text) {
     std::string out;
     out.reserve(text.size());
     for (const unsigned char c : text) {
-      if (std::isalnum(c))
-        out.push_back(static_cast<char>(std::tolower(c)));
+      if (c >= 'A' && c <= 'Z')
+        out.push_back(static_cast<char>(c - 'A' + 'a'));
+      else if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c >= 0x80)
+        out.push_back(static_cast<char>(c));
     }
     return out;
   }
 
-  // The provider a plugin's declared source name means, or null when GMM has no
-  // provider under either spelling. A null result is reported as a null
-  // `source_id` rather than a guessed one - a wrong id would send a consumer to
-  // a source that does not exist.
+  // Prefer an exact id, then an exact display name. A fallback must identify
+  // a single source id regardless of provider registration order.
   const Source::Interface *provider_for(const Source::Registry &registry,
                                         const std::string &declared_name) {
     const std::string key = normalize(declared_name);
-    for (const auto *provider : registry.providers()) {
-      if (normalize(provider->display_name()) == key ||
-          normalize(provider->source_type()) == key)
-        return provider;
+    if (key.empty())
+      return nullptr;
+    if (const auto *exact = registry.provider_for(declared_name))
+      return exact;
+
+    const auto providers = registry.providers();
+    const Source::Interface *match = nullptr;
+    for (const auto *provider : providers) {
+      if (provider->display_name() != declared_name)
+        continue;
+      if (match && match->source_type() != provider->source_type())
+        return nullptr;
+      match = provider;
     }
-    return nullptr;
+    if (match)
+      return match;
+
+    for (const auto *provider : providers) {
+      if (normalize(provider->display_name()) != key &&
+          normalize(provider->source_type()) != key)
+        continue;
+      if (match && match->source_type() != provider->source_type())
+        return nullptr;
+      match = provider;
+    }
+    return match;
   }
 
   // null rather than absent: a consumer reads one shape, not two, so an
@@ -96,15 +111,14 @@ namespace {
     // already gave us a handle, and the download_sources list names it again.
     // That is one fact, so it is reported once. A candidate is a duplicate when
     // it names the same known source id and either claims no handle or claims
-    // the same one; when the id could not be resolved the display name decides.
+    // the same one. Compare unresolved declarations by their exact spelling.
     bool already(const SourceEntry &candidate) const {
       for (const auto &existing : sources) {
-        if (!existing.id.empty() && existing.id == candidate.id &&
-            (candidate.identifier.empty() ||
-             candidate.identifier == existing.identifier))
-          return true;
-        if (existing.id.empty() &&
-            normalize(existing.name) == normalize(candidate.name))
+        if (existing.id != candidate.id ||
+            (!candidate.identifier.empty() &&
+             candidate.identifier != existing.identifier))
+          continue;
+        if (!candidate.id.empty() || existing.name == candidate.name)
           return true;
       }
       return false;

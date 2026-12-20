@@ -40,6 +40,8 @@
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
+#include "engine/profile/profile.h"
+#include "engine/profile/profile_creation.h"
 #include <iterator>
 #include <sstream>
 #include <thread>
@@ -345,30 +347,24 @@ seed_executable_candidates(const std::filesystem::path &game_dir,
   return names;
 }
 
-void LaunchController::save_executables() {
-  if (w_->current_instance_root_.empty())
-    return;
+bool LaunchController::save_executables() {
+  if (w_->current_instance_root_.empty()) {
+    QMessageBox::warning(w_, tr("Executables"), tr("No instance selected."));
+    return false;
+  }
 
-  auto toml_path = w_->current_instance_root_ / "instance.toml";
-
-  // Read-modify-write: preserve every other key in the file.
-  auto tbl = engine::parse_instance_toml(toml_path);
-  if (!tbl)
-    tbl = toml::table{};
-
-  // Collect JSON objects from the combo
-  auto entries = w_->right_panel_->exec_controls()->executable_entries();
-  auto arr     = toml::array{};
-  for (const auto &e : entries)
-    arr.push_back(exec_entry_to_toml(e));
-  tbl->insert_or_assign("executables", std::move(arr));
-
-  std::ofstream out(toml_path);
-  if (!out)
-    return;
-  out << engine::serialize_instance_toml(*tbl);
-  out.flush();
-  engine::invalidate_instance_toml_cache(toml_path);
+  const auto toml_path = w_->current_instance_root_ / "instance.toml";
+  const bool saved = engine::mutate_instance_toml(toml_path, [&](toml::table &tbl) {
+    toml::array arr;
+    for (const auto &e : w_->right_panel_->exec_controls()->executable_entries())
+      arr.push_back(exec_entry_to_toml(e));
+    tbl.insert_or_assign("executables", std::move(arr));
+  });
+  if (!saved)
+    QMessageBox::warning(w_, tr("Executables"),
+                         tr("Could not confirm saving executables. Check that "
+                            "instance.toml is valid and writable."));
+  return saved;
 }
 
 void LaunchController::load_executables() {
@@ -440,8 +436,8 @@ void LaunchController::populate_executables() {
       staging);
 
   // Persist immediately on first run so future launches use the saved list
-  if (w_->saved_executables_.empty())
-    save_executables();
+  if (w_->saved_executables_.empty() && !save_executables())
+    return;
 
   // Toolbar shortcuts reference executables by path (Issue #34): pins that
   // have no matching entry yet get a minimal entry materialized so the
@@ -471,7 +467,8 @@ void LaunchController::materialize_toolbar_shortcuts() {
         e.icon_path = lit.value();
         changed     = true;
       }
-      pending_toolbar_icons_.erase(lit);
+      if (lit != pending_toolbar_icons_.end())
+        pending_toolbar_icons_.erase(lit);
       break;
     }
     if (!found) {
@@ -498,7 +495,8 @@ void LaunchController::materialize_toolbar_shortcuts() {
     bar->add_entry(e);
   if (!prev.isEmpty())
     bar->select_executable(prev);
-  save_executables();
+  if (!save_executables())
+    return;
   engine::Logger::instance().debug(
       "Toolbar shortcuts: materialized executable entries from pins");
 }
@@ -863,13 +861,25 @@ void LaunchController::on_launch_params_prepared(engine::LaunchParams lparams) {
   // the instance profile) right before launch. No-op for games without
   // plugin support (no localappdata_folder hook).
   trace.begin_stage("launch", "Sync plugin order");
-  engine::PluginDb::Database::write_plugins_txt_for_launch(
+  std::string plugin_error;
+  const bool synced = engine::PluginDb::Database::write_plugins_txt_for_launch(
       w_->current_game_dir_, w_->current_instance_root_, w_->current_game_id_,
       lparams.steam_appid, w_->knowledge_ ? *w_->knowledge_ : engine::GameKnowledge(),
       w_->platform_,
       w_->active_profile_ ? w_->active_profile_->name()
-                          : engine::PluginDb::Database::kDefaultProfile);
-  trace.end_stage("launch", true, "Plugin order synced");
+                          : engine::PluginDb::Database::kDefaultProfile,
+      &plugin_error);
+  if (!synced && !plugin_error.empty()) {
+    engine::Logger::instance().error("Launch blocked: " + plugin_error);
+    trace.end_flow("launch", false, plugin_error);
+    w_->output_mod_dir_.clear();
+    hide_game_lock_overlay();
+    w_->had_lock_overlay_ = false;
+    ui::report_error(tr("Launch blocked"), w_, QString::fromStdString(plugin_error));
+    return;
+  }
+  trace.end_stage("launch", true,
+                  synced ? "Plugin order synced" : "No plugin list required");
 
   // Output-to-mod: capture into a per-launch scratch dir, relay on exit.
   // Empty output_mod_dir_ = default Overwrite capture (toolbar shortcuts).
@@ -1709,6 +1719,67 @@ QVector<QPair<QString, QString>> LaunchController::output_mod_list() const {
 }
 
 void LaunchController::apply_exec_entries(const QVector<Executables::Entry> &entries) {
+  (void)apply_exec_entries_checked(entries);
+}
+
+// Update only saved output references. Rebuilding the array from the combo
+// would discard entries not currently displayed and unrecognized fields.
+bool LaunchController::prepare_output_rename(const engine::profile::ModRename &rename,
+                                             engine::profile::ModRenamePlan &plan) const {
+  namespace fs = std::filesystem;
+  const auto path = w_->current_instance_root_ / "instance.toml";
+  std::error_code ec;
+  const auto status = fs::symlink_status(path, ec);
+  if (status.type() == fs::file_type::not_found)
+    return true;
+  if (ec || !fs::is_regular_file(status))
+    return false;
+  const auto size = fs::file_size(path, ec);
+  if (ec || size > 16 * 1024 * 1024)
+    return false;
+  std::ifstream input(path, std::ios::binary);
+  std::string bytes(size, '\0');
+  if (!input.read(bytes.data(), static_cast<std::streamsize>(size)) ||
+      input.peek() != std::char_traits<char>::eof() || input.bad())
+    return false;
+  auto table = engine::parse_instance_toml_content(bytes);
+  if (!table)
+    return false;
+  auto *entries = (*table)["executables"].as_array();
+  if (!entries)
+    return !table->contains("executables");
+  bool changed = false;
+  for (auto &entry : *entries) {
+    auto *item = entry.as_table();
+    if (!item)
+      continue;
+    const auto output = (*item)["mod"].value<std::string>();
+    if (!output)
+      continue;
+    const auto match = rename.match(*output);
+    if (match == engine::profile::ModRename::Match::Conflict)
+      return false;
+    if (match == engine::profile::ModRename::Match::Source) {
+      item->insert_or_assign("mod", rename.to);
+      changed = true;
+    }
+  }
+  if (changed) {
+    std::fstream writable(path, std::ios::in | std::ios::out | std::ios::binary);
+    auto after = engine::serialize_instance_toml(*table);
+    if (!writable || after.empty() || !engine::parse_instance_toml_content(after))
+      return false;
+    plan.edits.push_back({path, std::move(bytes), std::move(after)});
+  }
+  return true;
+}
+
+bool LaunchController::apply_exec_entries_checked(const QVector<Executables::Entry> &entries) {
+  publish_exec_entries(entries);
+  return save_executables();
+}
+
+void LaunchController::publish_exec_entries(const QVector<Executables::Entry> &entries) {
   // Replace the entire combo content, then re-apply the selection the user
   // had before opening the editor. Editing must not move the combo to the
   // first or last entry - the selection follows the user until app close.
@@ -1720,7 +1791,6 @@ void LaunchController::apply_exec_entries(const QVector<Executables::Entry> &ent
   }
   if (!prev_selection.isEmpty())
     bar->select_executable(prev_selection);
-  save_executables();
 }
 
 void LaunchController::create_game_lock_overlay() {

@@ -11,6 +11,7 @@
 // promised.
 
 #include <cstddef>
+#include <cstdint>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -34,9 +35,24 @@ class PluginToolRegistry {
 public:
   static PluginToolRegistry &instance();
 
-  // Register (or replace) a plugin-provided tool callback.
+  // Only the owning plugin path may update a tool until it is removed.
   void register_tool(const std::string &tool_id, const std::string &kind,
                      ToolInvokeFn fn, void *user_data, const std::string &plugin_path);
+
+  // Only V3 providers for the same binding in one loader compete by priority.
+  struct V3Binding {
+    const class PluginLoader *loader;
+    std::string game_id;
+    int32_t priority;
+  };
+
+  // Claim the ID before publishing a menu entry. Menu-only registrations
+  // (v1 and Python without a callback) do not add a v2 callback.
+  [[nodiscard]] bool try_register_tool(const std::string &tool_id,
+                                       const std::string &kind, ToolInvokeFn fn,
+                                       void *user_data, const std::string &plugin_path,
+                                       bool callback_registry,
+                                       std::optional<V3Binding> binding = std::nullopt);
 
   // Invoke a registered tool by id. Returns false if unknown or fn is null.
   bool invoke(const std::string &tool_id) const;
