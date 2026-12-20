@@ -8,6 +8,7 @@
 #include "engine/game/registry/game_knowledge.h"
 
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -18,7 +19,7 @@ class Platform;
 
 namespace engine {
 
-// Canonical instances directory: ~/.local/share/GameModManager/instances/
+// Defaults to the instances subdirectory of application_data_dir().
 [[nodiscard]] std::filesystem::path default_instances_dir();
 
 // Override the canonical instances directory (from app Settings at startup).
@@ -44,7 +45,7 @@ void write_last_instance(const std::string &name);
 // the default is ignored.
 void register_instance_root(const std::filesystem::path &root);
 
-// True when `root` is one of instance_roots().
+// True for a registered root or its direct child after canonicalization.
 [[nodiscard]] bool is_allowed_instance_root(const std::filesystem::path &root);
 
 // Sanitize a user-chosen instance name into a filesystem-safe folder name
@@ -53,8 +54,7 @@ void register_instance_root(const std::filesystem::path &root);
 // The existence check goes through the filesystem, so it is case-aware on
 // case-insensitive volumes (macOS). Degenerate names ("...", "") fall back
 // to "New Instance". Never returns empty.
-// The creation dialog calls this for live validation; create_instance_for_game
-// calls it before creating the directory.
+// Advisory only. Creation reserves the directory independently.
 [[nodiscard]] std::string
 unique_instance_name(const std::string &display_name,
                      const std::filesystem::path &instances_root);
@@ -84,24 +84,33 @@ instance_display_name(const std::filesystem::path &instance_root);
 // Clone an instance: copy its root folder to a new folder named from
 // `new_display_name`, with a fresh display name. External override folders are
 // NOT cloned - the clone gets default paths under its own root. Returns an
-// Instance with empty game_id on failure.
+// Instance with empty root on failure. The clone retains the pack identity,
+// game installation, deployment target and symlink contents.
 [[nodiscard]] Instance clone_instance(const std::string &source_name,
-                                     const std::string &new_display_name);
+                                      const std::string &new_display_name);
+// Cancellation leaves error empty unless cleanup fails.
+[[nodiscard]] Instance clone_instance(
+    const std::string &source_name, const std::string &new_display_name,
+    const std::function<bool()> &cancelled, std::string *error = nullptr);
 
 // Resolve an instance path from a short name or absolute path.
-// If name_or_path is absolute, checks if instance.toml exists at that path.
-// If relative, checks under default_instances_dir()/name_or_path.
+// If name_or_path is absolute, checks for a regular instance.toml there.
+// If relative, searches all registered roots in order.
 // Returns empty path if not found.
 [[nodiscard]] std::filesystem::path
 resolve_instance_path(const std::string &name_or_path);
+
+// Use the same leaf for previews, duplicate checks, cloning and creation.
+// Empty means the requested name cannot be used as an instance folder.
+[[nodiscard]] std::string instance_folder_name(const std::string &display_name);
 
 // Create an instance for a detected game under the given instances root.
 // Returns the fully initialized Instance (dirs created, toml written).
 // Returns an Instance with empty game_id on failure.
 //
 // display_name (Workspace-4fu): user-chosen instance name. It is sanitized
-// with sanitize_directory_name() (spaces preserved) and becomes the folder
-// name; creation fails when an instance with that folder already exists.
+// with instance_folder_name() (spaces preserved) and becomes the folder
+// name. Creation requires a new folder of at most 255 bytes.
 // An empty or dot-only display_name is refused (returns an Instance with
 // empty game_id).
 [[nodiscard]] Instance
@@ -143,7 +152,7 @@ struct InstanceCreationOptions {
     const std::string &display_name, const InstanceCreationOptions &options);
 
 // Legacy form: no custom name - folder derived from the game name via
-// Instance::to_instance_name (spaces folded to underscores).
+// Instance::to_instance_name (internal spaces preserved), numbered on collision.
 [[nodiscard]] Instance
 create_instance_for_game(const DetectedGame &game,
                          const std::filesystem::path &instances_root);
@@ -259,6 +268,12 @@ struct DeployConfig {
                                              const std::filesystem::path &game_dir,
                                              const GameKnowledge &knowledge,
                                              const std::string &game_id);
+
+// Repoint only verified deployed links belonging to a renamed mod. A false
+// result requires deployment reconciliation before playing outside the manager.
+[[nodiscard]] bool retarget_deployed_mod(const DeployConfig &config,
+                                          const std::filesystem::path &old_path,
+                                          const std::filesystem::path &new_path);
 
 // Effective deploy strategy for an instance: the per-instance
 // "deploy_strategy" override in instance.toml when set, else the game plugin's

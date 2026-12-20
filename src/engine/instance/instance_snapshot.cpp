@@ -4,10 +4,12 @@
 #include "engine/deploy/deploy_ledger.h"
 #include "engine/log/logger.h"
 #include "engine/profile/safe_write_file.h"
+#include "engine/profile/profile_creation.h"
 
 #include <algorithm>
 #include <charconv>
 #include <fstream>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <toml++/toml.hpp>
@@ -48,9 +50,83 @@ namespace {
     return content;
   }
 
-  bool write_file_atomic(const std::filesystem::path &p, const std::string &content) {
-    return profile::safe_write_file(p, content);
-  }
+  namespace fs = std::filesystem;
+
+  // Apply runs with exclusive access to the instance. Journal only files
+  // owned by the snapshot, never entire profiles or deployment records.
+  class RestoreJournal {
+    struct File {
+      fs::path path;
+      std::optional<std::string> previous;
+    };
+    std::vector<File> files_;
+    std::vector<fs::path> created_;
+
+  public:
+    bool ensure_directory(const fs::path &path) {
+      const auto status = fs::symlink_status(path);
+      if (fs::exists(status))
+        return fs::is_directory(status);
+      if (path.empty() || path == path.parent_path() ||
+          (!path.parent_path().empty() && !ensure_directory(path.parent_path())))
+        return false;
+      if (!fs::create_directory(path))
+        return false;
+      created_.push_back(path);
+      return true;
+    }
+
+    bool remember(const fs::path &path) {
+      const auto status = fs::symlink_status(path);
+      if (!fs::exists(status))
+        files_.push_back({path, std::nullopt});
+      else if (fs::is_regular_file(status))
+        files_.push_back({path, read_file_text(path)});
+      else
+        return false;
+      return true;
+    }
+
+    bool write(const fs::path &path, const std::string &content) {
+      if (!remember(path))
+        return false;
+      const auto result = profile::safe_write_file_result(path, content);
+      if (result == profile::SafeWriteResult::NotReplaced)
+        files_.pop_back();
+      return result == profile::SafeWriteResult::Replaced;
+    }
+
+    void commit() {
+      files_.clear();
+      created_.clear();
+    }
+
+    ~RestoreJournal() {
+      for (auto it = files_.rbegin(); it != files_.rend(); ++it) {
+        try {
+          // A checked writer can fail after replacement during directory sync.
+          const auto status = fs::symlink_status(it->path);
+          if (!it->previous) {
+            if (!fs::exists(status) || (fs::is_regular_file(status) && fs::remove(it->path)))
+              continue;
+          } else if (fs::is_regular_file(status) &&
+                     (read_file_text(it->path) == *it->previous ||
+                      profile::safe_write_file(it->path, *it->previous))) {
+            continue;
+          }
+        } catch (const std::exception &) {
+          // Still attempt every other rollback.
+        }
+        Logger::instance().error("Snapshot rollback failed for " + it->path.string());
+      }
+      for (auto it = created_.rbegin(); it != created_.rend(); ++it) {
+        std::error_code ec;
+        fs::remove(*it, ec);  // empty directories only
+        if (ec)
+          Logger::instance().error("Snapshot rollback could not remove " + it->string());
+      }
+    }
+  };
 
   std::string trim(const std::string &s) {
     auto b = s.find_first_not_of(" \t\r\n");
@@ -149,14 +225,13 @@ namespace {
     return lines;
   }
 
-  bool write_lines(const std::filesystem::path &path,
-                   const std::vector<std::string> &lines) {
+  std::string serialize_lines(const std::vector<std::string> &lines) {
     std::string content;
     for (const auto &line : lines) {
       content += line;
       content += '\n';
     }
-    return write_file_atomic(path, content);
+    return content;
   }
 
   // ---------------------------------------------------------------------------
@@ -186,13 +261,12 @@ namespace {
     return result;
   }
 
-  bool write_locked_order(const std::filesystem::path &path,
-                          const std::vector<profile::LockedPlugin> &locked) {
+  std::string serialize_locked_order(const std::vector<profile::LockedPlugin> &locked) {
     std::string content;
     for (const auto &e : locked) {
       content += e.name + "|" + std::to_string(e.priority) + "\n";
     }
-    return write_file_atomic(path, content);
+    return content;
   }
 
   // ---------------------------------------------------------------------------
@@ -361,6 +435,8 @@ InstanceSnapshot InstanceSnapshot::capture(const Instance &instance) {
         continue;
       ProfileSnapshot ps;
       ps.name = entry.path().filename().string();
+      if (!profile::is_valid_profile_name(ps.name))
+        throw std::runtime_error("Invalid profile name: " + ps.name);
 
       // modlist.txt
       ps.mods = parse_modlist(read_file_text(entry.path() / "modlist.txt"));
@@ -413,8 +489,27 @@ InstanceSnapshot InstanceSnapshot::capture(const Instance &instance) {
 // InstanceSnapshot::apply
 // ---------------------------------------------------------------------------
 
-bool InstanceSnapshot::apply(const Instance &instance) const {
+bool InstanceSnapshot::apply(const Instance &instance) const try {
+  std::unordered_set<std::string> names;
+  for (const auto &ps : profiles) {
+    if (!profile::is_valid_profile_name(ps.name) || !names.insert(ps.name).second)
+      return false;
+  }
   const auto &root = instance.info().root;
+
+  if (!root.is_absolute() || root.native().find(fs::path::value_type{}) != fs::path::string_type::npos ||
+      !fs::is_directory(fs::symlink_status(root)) ||
+      !fs::is_regular_file(fs::symlink_status(instance.toml_path())))
+    return false;
+  auto current = Instance::from_root(root);
+  if (!current.read_toml())
+    return false;
+  const auto paths = current.resolved_paths();
+  if (!paths || !paths->profiles.is_absolute())
+    return false;
+  ModStateTracker tracker(root);
+  if (!tracker.load())
+    return false;
 
   // A portable manifest cannot establish ownership. Compare strings only,
   // before any writes, and leave the local ledger untouched even when the
@@ -444,88 +539,43 @@ bool InstanceSnapshot::apply(const Instance &instance) const {
     }
   }
 
-  // 1. Write instance.toml (config + executables).
-  // Read-modify-write: machine-local keys the snapshot does not own
-  // (game_dir, per-folder overrides, plugins_txt_path, last_tab, ...) must
-  // survive a restore. A missing/unparseable file starts from empty.
-  toml::table tbl;
-  if (auto existing = parse_instance_toml(instance.toml_path()))
-    tbl = std::move(*existing);
-  tbl.insert_or_assign("game_id", game_id);
-  tbl.insert_or_assign("name", display_name);
-  tbl.insert_or_assign("portable", portable);
-  if (steam_appid > 0)
-    tbl.insert_or_assign("steam_appid", static_cast<int64_t>(steam_appid));
-  else
-    tbl.erase("steam_appid");
-  if (!deploy_strategy.empty())
-    tbl.insert_or_assign("deploy_strategy", deploy_strategy);
-  else
-    tbl.erase("deploy_strategy");
-  if (!modpack_id.empty())
-    tbl.insert_or_assign("modpack_id", modpack_id);
-  else
-    tbl.erase("modpack_id");
-  if (modpack_revision > 0)
-    tbl.insert_or_assign("modpack_revision", modpack_revision);
-  else
-    tbl.erase("modpack_revision");
-  if (!proton_runner.empty())
-    tbl.insert_or_assign("proton_runner", proton_runner);
-  else
-    tbl.erase("proton_runner");
-  if (!executables.empty())
-    tbl.insert_or_assign("executables", executables_to_toml(executables));
-  else
-    tbl.erase("executables");
-
-  {
-    std::ofstream out(instance.toml_path());
-    if (!out)
-      return false;
-    out << serialize_instance_toml(tbl);
-    if (!out.good())
-      return false;
-  }
-  invalidate_instance_toml_cache(instance.toml_path());
-
-  // 2. Write mod_state.json.
-  ModStateTracker tracker(root);
-  tracker.set_all_entries(mod_entries);
-  if (!tracker.save())
+  RestoreJournal journal;
+  const auto &profiles_dir = paths->profiles;
+  if (!profiles.empty() && !journal.ensure_directory(profiles_dir))
     return false;
-
-  // 3. Write profile directories.
-  auto profiles_dir = instance.path_for(InstanceKind::Profiles);
-  std::error_code ec;
-  std::filesystem::create_directories(profiles_dir, ec);
-  if (ec)
-    return false;
-
+  // Distinct names may resolve to the same directory on this filesystem.
+  std::vector<fs::path> destinations;
   for (const auto &ps : profiles) {
-    auto dir = profiles_dir / ps.name;
-    std::filesystem::create_directories(dir, ec);
-    if (ec)
+    const auto dir = profiles_dir / ps.name;
+    if (!journal.ensure_directory(dir))
       return false;
+    for (const auto &other : destinations) {
+      if (fs::equivalent(dir, other))
+        return false;
+    }
+    destinations.push_back(dir);
+  }
+  for (const auto &ps : profiles) {
+    const auto dir = profiles_dir / ps.name;
 
     // modlist.txt
-    if (!write_file_atomic(dir / "modlist.txt", serialize_modlist(ps.mods)))
+    if (!journal.write(dir / "modlist.txt", serialize_modlist(ps.mods)))
       return false;
 
     // plugins.txt
-    if (!write_lines(dir / "plugins.txt", ps.plugins))
+    if (!journal.write(dir / "plugins.txt", serialize_lines(ps.plugins)))
       return false;
 
     // loadorder.txt
-    if (!write_lines(dir / "loadorder.txt", ps.load_order))
+    if (!journal.write(dir / "loadorder.txt", serialize_lines(ps.load_order)))
       return false;
 
     // lockedorder.txt
-    if (!write_locked_order(dir / "lockedorder.txt", ps.locked_order))
+    if (!journal.write(dir / "lockedorder.txt", serialize_locked_order(ps.locked_order)))
       return false;
 
     // archives.txt
-    if (!write_lines(dir / "archives.txt", ps.archives))
+    if (!journal.write(dir / "archives.txt", serialize_lines(ps.archives)))
       return false;
 
     // settings.ini
@@ -533,17 +583,59 @@ bool InstanceSnapshot::apply(const Instance &instance) const {
     settings.local_saves               = ps.local_saves;
     settings.local_settings            = ps.local_settings;
     settings.auto_archive_invalidation = ps.auto_archive_invalidation;
-    if (!write_file_atomic(dir / "settings.ini", serialize_settings_ini(settings)))
+    if (!journal.write(dir / "settings.ini", serialize_settings_ini(settings)))
       return false;
 
     // initweaks.ini (only when non-empty, matching ProfileManager behavior)
     if (!ps.tweaked_ini.empty()) {
-      if (!write_file_atomic(dir / "initweaks.ini", ps.tweaked_ini))
+      if (!journal.write(dir / "initweaks.ini", ps.tweaked_ini))
         return false;
     }
   }
 
+  if (!journal.remember(root / "mod_state.json"))
+    return false;
+  tracker.set_all_entries(mod_entries);
+  if (!tracker.save())
+    return false;
+
+  // Preserve machine-local settings and reject unreadable or malformed TOML.
+  if (!journal.remember(instance.toml_path()) ||
+      !mutate_instance_toml(instance.toml_path(), [&](toml::table &tbl) {
+        tbl.insert_or_assign("game_id", game_id);
+        tbl.insert_or_assign("name", display_name);
+        tbl.insert_or_assign("portable", portable);
+        if (steam_appid > 0)
+          tbl.insert_or_assign("steam_appid", static_cast<int64_t>(steam_appid));
+        else
+          tbl.erase("steam_appid");
+        if (!deploy_strategy.empty())
+          tbl.insert_or_assign("deploy_strategy", deploy_strategy);
+        else
+          tbl.erase("deploy_strategy");
+        if (!modpack_id.empty())
+          tbl.insert_or_assign("modpack_id", modpack_id);
+        else
+          tbl.erase("modpack_id");
+        if (modpack_revision > 0)
+          tbl.insert_or_assign("modpack_revision", modpack_revision);
+        else
+          tbl.erase("modpack_revision");
+        if (!proton_runner.empty())
+          tbl.insert_or_assign("proton_runner", proton_runner);
+        else
+          tbl.erase("proton_runner");
+        if (!executables.empty())
+          tbl.insert_or_assign("executables", executables_to_toml(executables));
+        else
+          tbl.erase("executables");
+      }, MissingInstanceFile::Reject))
+    return false;
+  journal.commit();
   return true;
+} catch (const std::exception &error) {
+  Logger::instance().error("Snapshot restore failed: " + std::string(error.what()));
+  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -699,7 +791,7 @@ namespace {
 
 }  // namespace
 
-InstanceSnapshot InstanceSnapshot::from_json(const nlohmann::json &j) try {
+std::optional<InstanceSnapshot> InstanceSnapshot::from_json(const nlohmann::json &j) try {
   InstanceSnapshot snap;
   int version = 0;
   if (!read_integer(j.at("version"), version) || version != 1)
@@ -740,10 +832,11 @@ InstanceSnapshot InstanceSnapshot::from_json(const nlohmann::json &j) try {
     snap.mod_entries[key] = std::move(e);
   }
 
+  std::unordered_set<std::string> names;
   for (const auto &pj : snapshot_array(j, "profiles")) {
     ProfileSnapshot ps;
     pj.at("name").get_to(ps.name);
-    if (ps.name.empty())
+    if (!profile::is_valid_profile_name(ps.name) || !names.insert(ps.name).second)
       return {};
     for (const auto &mj : snapshot_array(pj, "mods")) {
       profile::ModListEntry m;
@@ -805,34 +898,19 @@ InstanceSnapshot InstanceSnapshot::from_json(const nlohmann::json &j) try {
 // InstanceSnapshot::save / load
 // ---------------------------------------------------------------------------
 
-bool InstanceSnapshot::save(const std::filesystem::path &path) const {
-  auto j   = to_json();
-  auto tmp = path;
-  tmp += ".tmp";
-  std::ofstream out(tmp);
-  if (!out)
-    return false;
-  out << j.dump(2) << "\n";
-  if (!out.good()) {
-    std::error_code ec;
-    std::filesystem::remove(tmp, ec);
-    return false;
-  }
-  out.close();
-  std::error_code ec;
-  std::filesystem::rename(tmp, path, ec);
-  return !ec;
+bool InstanceSnapshot::save(const std::filesystem::path &path) const try {
+  return profile::safe_write_file(path, to_json().dump(2) + "\n");
+} catch (const std::exception &) {
+  return false;
 }
 
-InstanceSnapshot InstanceSnapshot::load(const std::filesystem::path &path) {
-  std::ifstream in(path);
-  if (!in)
-    return {};
-  try {
-    return from_json(nlohmann::json::parse(in));
-  } catch (const nlohmann::json::exception &) {
-    return {};
-  }
+std::optional<InstanceSnapshot> InstanceSnapshot::load(const std::filesystem::path &path) try {
+  const auto bytes = read_file_text(path);
+  if (bytes.find('\0') != std::string::npos)
+    return std::nullopt;
+  return from_json(nlohmann::json::parse(bytes));
+} catch (const std::exception &) {
+  return std::nullopt;
 }
 
 }  // namespace engine

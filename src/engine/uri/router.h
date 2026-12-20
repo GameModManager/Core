@@ -40,12 +40,12 @@ struct NxmLink {
   bool is_collection = false;       // a collections/ link, not a mods/ link
   std::string collection_id;        // collection slug (Nexus's own name for it)
   int64_t collection_revision = 0;  // revision number, 0 = not pinned
-  std::string key;                  // download key
+  std::string key;                  // decoded download key
   int64_t expire  = 0;              // key expiry timestamp
   int64_t user_id = 0;              // Nexus user ID
-  std::string full_url;             // original URL for logging
+  std::string full_url;             // original URL, may contain credentials
 
-  [[nodiscard]] bool valid() const { return !nexus_domain.empty(); }
+  [[nodiscard]] bool valid() const;
 };
 
 // Parsed components of a modl:// URL (mod.pub / anywhere-else download

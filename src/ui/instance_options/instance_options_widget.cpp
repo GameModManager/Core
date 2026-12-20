@@ -133,6 +133,7 @@ InstanceOptionsWidget::InstanceOptionsWidget(
   root->addWidget(buttons);
 
   refresh_runners();
+  initial_runner_ = selected_runner();
   load_recommended_packages();
   refresh_environment_view();
 }

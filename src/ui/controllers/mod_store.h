@@ -7,6 +7,7 @@
 namespace ui {
 
 class MainWindow;
+struct ModEntry;
 
 // The one place that changes which mods exist.
 //
@@ -34,6 +35,8 @@ public:
     [[nodiscard]] bool all_ok() const { return failed.isEmpty(); }
   };
 
+  // Empty only for rows owned by the instance. Rechecked at removal time.
+  [[nodiscard]] static QString removal_block_reason(const ModEntry &entry);
   [[nodiscard]] RemoveResult remove(const QStringList &ids);
 
 private:

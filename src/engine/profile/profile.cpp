@@ -3,6 +3,8 @@
 #include "engine/log/logger.h"
 #include "engine/profile/safe_write_file.h"
 
+#include <QString>
+
 #include <algorithm>
 #include <fstream>
 #include <sstream>
@@ -219,6 +221,35 @@ namespace {
 // ProfileManager
 // ---------------------------------------------------------------------------
 
+namespace {
+  // The dialog knows the directory, while the controller owns the active writer.
+  // Keep managers alive for the duration of a path-based flush.
+  struct WriterState {
+    bool crlf = true;
+    bool failed = false;
+  };
+
+  struct LiveProfiles {
+    // Registration and path-based flushes hold lifetime. A delayed writer
+    // must still be able to look up its state while a flush waits for it.
+    std::mutex lifetime;
+    std::mutex lookup;
+    std::unordered_map<ProfileManager *, WriterState> managers;
+
+    // References survive rehash. The destructor drains the writer before
+    // erasing its entry. The manager's mods_mutex_ guards the flags.
+    WriterState &state(ProfileManager *manager) {
+      std::lock_guard lock(lookup);
+      return managers.at(manager);
+    }
+  };
+
+  LiveProfiles &live_profiles() {
+    static LiveProfiles profiles;
+    return profiles;
+  }
+}  // namespace
+
 ProfileManager::ProfileManager(std::filesystem::path directory,
                                std::chrono::milliseconds modlist_delay)
     : directory_(std::move(directory)), modlist_writer_(
@@ -233,9 +264,37 @@ ProfileManager::ProfileManager(std::filesystem::path directory,
       ini_ = parse_ini(content);
     }
   }
+  auto &profiles = live_profiles();
+  std::lock_guard lock(profiles.lifetime);
+  std::lock_guard guard(profiles.lookup);
+  profiles.managers.try_emplace(this);
 }
 
-ProfileManager::~ProfileManager() = default;
+ProfileManager::~ProfileManager() {
+  auto &profiles = live_profiles();
+  std::lock_guard lock(profiles.lifetime);
+  write_modlist_now();
+  std::lock_guard guard(profiles.lookup);
+  profiles.managers.erase(this);
+}
+
+bool ProfileManager::flush_for_copy(const std::filesystem::path &directory) {
+  auto &profiles = live_profiles();
+  std::lock_guard lock(profiles.lifetime);
+  for (auto &[profile, state] : profiles.managers) {
+    std::error_code ec;
+    if (!std::filesystem::equivalent(profile->directory_, directory, ec)) {
+      if (ec && ec != std::errc::no_such_file_or_directory)
+        return false;
+      continue;
+    }
+    profile->write_modlist_now();
+    std::lock_guard mods_lock(profile->mods_mutex_);
+    if (state.failed)
+      return false;
+  }
+  return true;
+}
 
 bool profile_needs_recreate(const ProfileManager *active,
                             const std::filesystem::path &expected_directory) {
@@ -402,6 +461,22 @@ bool ProfileManager::save_settings() {
 
 // --- modlist.txt -----------------------------------------------------------
 
+std::string folded_mod_id(const std::string &id) {
+  return QString::fromStdString(id).normalized(QString::NormalizationForm_C)
+      .toCaseFolded().toStdString();
+}
+
+ModRename::Match ModRename::match(const std::string &id) const {
+  if (id == from)
+    return Match::Source;
+  if (std::find(peers.begin(), peers.end(), id) != peers.end())
+    return Match::Other;
+  const auto key = folded_mod_id(id);
+  if (key == folded_mod_id(from))
+    return peers.empty() ? Match::Source : Match::Conflict;
+  return key == folded_mod_id(to) ? Match::Conflict : Match::Other;
+}
+
 void ProfileManager::refresh_mod_status(const std::vector<std::string> &known_mods,
                                         const std::vector<std::string> &foreign_mods) {
   std::lock_guard lock(mods_mutex_);
@@ -410,7 +485,30 @@ void ProfileManager::refresh_mod_status(const std::vector<std::string> &known_mo
   if (std::filesystem::exists(modlist_path())) {
     content = read_file(modlist_path());
   }
-  const auto file_entries = parse_modlist(content);
+  const auto newline = content.find('\n');
+  live_profiles().state(this).crlf = newline == std::string::npos ||
+                  (newline > 0 && content[newline - 1] == '\r');
+  auto file_entries = parse_modlist(content);
+  // A unique spelling correction must retain the saved priority and toggle.
+  // Never collapse distinct file entries or guess between installed siblings.
+  std::unordered_map<std::string, std::string> installed;
+  for (const auto &id : known_mods) {
+    auto [it, added] = installed.emplace(folded_mod_id(id), id);
+    if (!added && it->second != id)
+      it->second.clear();
+  }
+  std::unordered_set<std::string> seen, duplicates;
+  for (const auto &entry : file_entries) {
+    const auto key = folded_mod_id(entry.mod_id);
+    if (!seen.insert(key).second)
+      duplicates.insert(key);
+  }
+  for (auto &entry : file_entries) {
+    const auto key = folded_mod_id(entry.mod_id);
+    const auto it = installed.find(key);
+    if (it != installed.end() && !it->second.empty() && !duplicates.count(key))
+      entry.mod_id = it->second;
+  }
   const int num_file      = static_cast<int>(file_entries.size());
 
   // File order -> priority. The file's first line is the highest priority
@@ -506,6 +604,36 @@ int ProfileManager::priority_of(const std::string &mod_id) const {
   return -1;
 }
 
+bool ProfileManager::can_rename_mod(const ModRename &rename) const {
+  std::lock_guard lock(mods_mutex_);
+  bool found = false;
+  for (const auto &mod : mods_) {
+    const auto match = rename.match(mod.mod_id);
+    if (match == ModRename::Match::Conflict ||
+        (match == ModRename::Match::Source && found))
+      return false;
+    found |= match == ModRename::Match::Source;
+  }
+  return true;
+}
+
+void ProfileManager::rename_cached_mod(const ModRename &rename) {
+  std::lock_guard lock(mods_mutex_);
+  for (auto &mod : mods_) {
+    if (rename.match(mod.mod_id) == ModRename::Match::Source)
+      mod.mod_id = rename.to;
+  }
+}
+
+void ProfileManager::rename_cached_mod(const std::string &old_id,
+                                       const std::string &new_id) {
+  const ModRename rename{old_id, new_id, {}};
+  if (can_rename_mod(rename)) {
+    write_modlist_now();
+    rename_cached_mod(rename);
+  }
+}
+
 void ProfileManager::set_mod_enabled(const std::string &mod_id, bool enabled) {
   bool changed = false;
   {
@@ -523,6 +651,41 @@ void ProfileManager::set_mod_enabled(const std::string &mod_id, bool enabled) {
   if (changed) {
     modlist_writer_.write();
   }
+}
+
+void ProfileManager::publish_order(const std::filesystem::path &dir,
+                                   ActiveModOrder order) {
+  if (dir.empty())
+    return;
+  auto snapshot = std::make_shared<const ActiveModOrder>(std::move(order));
+  std::lock_guard lock(ActiveModOrder::mutex_);
+  published_ = std::make_shared<ActiveModOrder::Binding>(std::move(snapshot));
+  ActiveModOrder::bindings_[dir.lexically_normal()] = published_;
+}
+
+void ProfileManager::set_visible_order(const std::vector<std::string> &ids) {
+  std::unordered_map<std::string, size_t> ranks;
+  for (size_t i = 0; i < ids.size(); ++i)
+    ranks.emplace(ids[i], i);
+  std::lock_guard lock(mods_mutex_);
+  std::vector<ModListEntry> visible;
+  for (const auto &mod : mods_)
+    if (!mod.foreign && ranks.count(mod.mod_id))
+      visible.push_back(mod);
+  auto before = [&](const auto &a, const auto &b) {
+    return ranks.at(a.mod_id) < ranks.at(b.mod_id);
+  };
+  if (std::is_sorted(visible.begin(), visible.end(), before))
+    return;
+  std::sort(visible.begin(), visible.end(), before);
+  auto next = visible.begin();
+  for (auto &mod : mods_) {
+    if (mod.foreign || !ranks.count(mod.mod_id))
+      continue;
+    next->priority = mod.priority;
+    mod = std::move(*next++);
+  }
+  modlist_writer_.write();
 }
 
 bool ProfileManager::set_mod_priority(const std::string &mod_id, int new_priority) {
@@ -555,26 +718,35 @@ void ProfileManager::write_modlist() {
 void ProfileManager::write_modlist_now() {
   modlist_writer_.write_immediately();
 }
+bool ProfileManager::flush_modlist_checked() {
+  write_modlist_now();
+  std::lock_guard lock(mods_mutex_);
+  return !live_profiles().state(this).failed;
+}
 void ProfileManager::cancel_modlist_write() {
   modlist_writer_.cancel();
 }
 
 void ProfileManager::do_write_modlist() {
   std::lock_guard lock(mods_mutex_);
-  if (!std::filesystem::exists(directory_)) {
+  auto &state = live_profiles().state(this);
+  state.failed = true;
+  std::error_code ec;
+  if (!std::filesystem::is_directory(directory_, ec))
     return;
-  }
 
-  std::string content =
-      "# This file was automatically generated by GameModManager.\r\n";
+  const char *newline = state.crlf ? "\r\n" : "\n";
+  std::string content = "# This file was automatically generated by GameModManager.";
+  content += newline;
   // mods_ is sorted ascending by priority; the file's first line must be the
   // highest priority mod, so iterate in reverse.
   for (auto it = mods_.rbegin(); it != mods_.rend(); ++it) {
     content += it->foreign ? '*' : (it->enabled ? '+' : '-');
     content += it->mod_id;
-    content += "\r\n";
+    content += newline;
   }
-  if (!safe_write_file(modlist_path(), content)) {
+  state.failed = !safe_write_file(modlist_path(), content);
+  if (state.failed) {
     Logger::instance().error("failed to write modlist: " + modlist_path().string());
   }
 }

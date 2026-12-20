@@ -3,6 +3,9 @@
 #include "engine/modpack/gmmpack/schema_validator.h"
 #include "engine/modpack/gmmpack/tree_parser.h"
 
+#include "engine/network/network_manager.h"
+#include "engine/source/update_policy.h"
+
 #include <archive.h>
 #include <archive_entry.h>
 #include <openssl/evp.h>
@@ -617,6 +620,18 @@ Manifest parse_manifest(const nlohmann::json &j) {
 static ModSource parse_mod_source(const nlohmann::json &j) {
   std::string provider = j.value("provider", "");
 
+  if (provider == "nexus" || provider == "direct" || provider == "modpub" ||
+      provider == "loverslab") {
+    const auto pin = Source::parse_source_pin(j.dump());
+    if (pin.policy == Source::UpdatePolicy::Invalid)
+      throw std::invalid_argument("invalid updatePolicy or archive identity");
+    if (provider == "nexus" && pin.policy != Source::UpdatePolicy::Latest &&
+        pin.file_id <= 0)
+      throw std::invalid_argument("missing Nexus fileId");
+  } else if (j.contains("updatePolicy") && j.at("updatePolicy") != "latest") {
+    throw std::invalid_argument("invalid updatePolicy");
+  }
+
   if (provider == "nexus") {
     ModSourceNexus s;
     s.resolution  = j.value("resolution", "");
@@ -684,6 +699,8 @@ static ModSource parse_mod_source(const nlohmann::json &j) {
     ModSourceDirect s;
     s.resolution = j.value("resolution", "");
     s.url        = j.value("url", "");
+    if (!network::valid_download_url(s.url))
+      throw std::invalid_argument("direct download requires HTTPS");
     if (j.contains("version"))
       s.version = j["version"].get<std::string>();
     if (j.contains("fileName"))
@@ -980,7 +997,12 @@ UnpackResult unpack_gmmpack(const std::filesystem::path &archive_path,
     }
 
     if (f.path.rfind("mods/", 0) == 0) {
-      result.pack.mods.push_back(parse_mod_entry(parsed));
+      try {
+        result.pack.mods.push_back(parse_mod_entry(parsed));
+      } catch (const std::exception &e) {
+        result.diagnostics.push_back({Diagnostic::Severity::Error, f.path, e.what()});
+        return result;
+      }
     } else if (f.path.rfind("executables/", 0) == 0) {
       result.pack.executables.push_back(parse_executable_entry(parsed));
     } else if (f.path.rfind("patches/", 0) == 0) {

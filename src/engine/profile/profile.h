@@ -4,7 +4,9 @@
 
 #include <chrono>
 #include <filesystem>
+#include <memory>
 #include <mutex>
+#include <unordered_map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -22,6 +24,44 @@ struct ModListEntry {
   bool enabled = true;   // '+' enabled / '-' disabled
   bool foreign = false;  // '*' unmanaged (DLC etc.), never written as +/- toggle
   int priority = 0;
+};
+
+// Only exact peer names are safe when multiple folders fold to the same id.
+std::string folded_mod_id(const std::string &id);
+struct ModRename {
+  std::string from, to;
+  std::vector<std::string> peers;
+  enum class Match { Other, Source, Conflict };
+  [[nodiscard]] Match match(const std::string &id) const;
+};
+
+// A worker takes one immutable snapshot for its whole directory walk. The
+// active manager owns the publication, so closing a profile drops the binding
+// even while a worker is finishing a previous scan. Non-UI callers without
+// a binding retain the legacy on-disk inputs.
+struct ActiveModOrder {
+  bool reversed = false;
+  std::unordered_map<std::string, int> enabled;
+
+  static std::shared_ptr<const ActiveModOrder> for_directory(
+      const std::filesystem::path &dir) {
+    std::lock_guard lock(mutex_);
+    auto it = bindings_.find(dir.lexically_normal());
+    if (it == bindings_.end())
+      return {};
+    auto binding = it->second.lock();
+    if (!binding) {
+      bindings_.erase(it);
+      return {};
+    }
+    return *binding;
+  }
+
+private:
+  friend class ProfileManager;
+  using Binding = std::shared_ptr<const ActiveModOrder>;
+  inline static std::mutex mutex_;
+  inline static std::unordered_map<std::filesystem::path, std::weak_ptr<Binding>> bindings_;
 };
 
 // One locked plugin priority entry (lockedorder.txt, "name|priority").
@@ -176,6 +216,11 @@ public:
   // Priority of a mod, or -1 when the mod is not in the profile.
   [[nodiscard]] int priority_of(const std::string &mod_id) const;
 
+  // Check before flushing, then update the cache after persistence succeeds.
+  [[nodiscard]] bool can_rename_mod(const ModRename &rename) const;
+  void rename_cached_mod(const ModRename &rename);
+  void rename_cached_mod(const std::string &old_id, const std::string &new_id);
+
   // Enable/disable a mod. Schedules a delayed modlist.txt write.
   void set_mod_enabled(const std::string &mod_id, bool enabled);
 
@@ -184,10 +229,18 @@ public:
   // modlist.txt write. Returns true when the priority changed.
   bool set_mod_priority(const std::string &mod_id, int new_priority);
 
+  // Preserve missing and unmanaged entries in their original slots.
+  void set_visible_order(const std::vector<std::string> &ids);
+  void publish_order(const std::filesystem::path &dir, ActiveModOrder order);
+
   // Schedule a delayed modlist.txt write (~5s, debounced).
   void write_modlist();
   // Flush a pending modlist.txt write immediately.
   void write_modlist_now();
+  // Path-based copies must drain the actual writer, including an in-flight write.
+  static bool flush_for_copy(const std::filesystem::path &directory);
+  // Drain pending edits and report whether the latest write succeeded.
+  [[nodiscard]] bool flush_modlist_checked();
   // Discard a pending modlist.txt write.
   void cancel_modlist_write();
 
@@ -243,6 +296,9 @@ private:
 
   // Ordered INI model of settings.ini (see IniSection above).
   std::vector<IniSection> ini_;
+
+  // Publication lifetime is tied to this profile, independent of file writes.
+  std::shared_ptr<ActiveModOrder::Binding> published_;
 
   // Mod list state - protected by mods_mutex_ (UI thread mutates,
   // DelayedFileWriter thread reads).

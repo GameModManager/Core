@@ -3,33 +3,12 @@
 #include "engine/events/event_bus.h"
 #include "engine/log/logger.h"
 #include "engine/game/esp/plugin_database.h"
+#include "engine/profile/profile_creation.h"
 #include "engine/profile/safe_write_file.h"
 
-#include <algorithm>
-#include <cctype>
 #include <system_error>
 
 namespace engine::profile {
-
-namespace {
-
-  // Case-insensitive string equality (profile names are compared
-  // case-insensitively - MO2 walks directories and matches with
-  // Qt::CaseInsensitive).
-  bool iequals(const std::string &a, const std::string &b) {
-    if (a.size() != b.size()) {
-      return false;
-    }
-    for (size_t i = 0; i < a.size(); ++i) {
-      if (std::tolower(static_cast<unsigned char>(a[i])) !=
-          std::tolower(static_cast<unsigned char>(b[i]))) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-}  // namespace
 
 bool write_tweaked_ini(const std::filesystem::path &profile_dir,
                        const std::string &content, std::string *error) {
@@ -47,6 +26,9 @@ bool write_tweaked_ini(const std::filesystem::path &profile_dir,
 
 bool save_current_profile(ProfileManager &profile, const ProfileSaveState &state,
                           engine::PluginDb::Database *plugin_db, std::string *error) {
+  if (!profile_state_readable(profile.directory(), error))
+    return false;
+
   // 1. Flush modlist.txt immediately. The in-memory mod list is the source
   //    of truth (the UI converges it with the mods dir via
   //    refresh_mod_status at scan time); the delayed writer must never hold
@@ -62,7 +44,16 @@ bool save_current_profile(ProfileManager &profile, const ProfileSaveState &state
   if (profile.mods().empty() && std::filesystem::exists(profile.modlist_path())) {
     profile.refresh_mod_status(state.known_mods, state.foreign_mods);
   }
-  profile.write_modlist_now();
+  const bool saved = profile.flush_modlist_checked();
+  if (!saved || !ProfileManager::flush_for_copy(profile.directory())) {
+    const auto message = "failed to save " + profile.modlist_path().string();
+    if (error)
+      *error = message;
+    Logger::instance().error(message);
+    if (!saved)
+      profile.write_modlist();  // retain the pending edit for a retry
+    return false;
+  }
 
   // 2. Plugin state (plugins.txt / loadorder.txt / lockedorder.txt) from
   //    the live plugin database - the in-memory plugin list is the source
@@ -79,19 +70,13 @@ bool save_current_profile(ProfileManager &profile, const ProfileSaveState &state
     }
   }
 
-  // 3. archives.txt (always written; an empty list is a valid state).
-  //
-  //    Same defensive guard as modlist.txt above, and for the same reason. The
-  //    Archives tab holds no state yet, so archives.txt on disk is the only
-  //    truth there is; a caller that never fills state.archives would
-  //    otherwise truncate a populated file to nothing on every switch and
-  //    destroy the enabled-archive set for good. state is const, so fold the
-  //    file in locally rather than through the caller's copy.
-  std::vector<std::string> archives = state.archives;
-  if (archives.empty() && std::filesystem::exists(profile.archives_path())) {
-    archives = profile.read_archives();
-  }
-  if (!profile.write_archives(archives)) {
+  // The read-only Archives tab supplies no edits. Leave an existing file
+  // intact, including when a failed read would look like an empty list.
+  std::error_code archive_error;
+  const bool create = state.archives.empty() &&
+                      !std::filesystem::exists(profile.archives_path(), archive_error);
+  if (archive_error || ((!state.archives.empty() || create) &&
+                        !profile.write_archives(state.archives))) {
     const std::string message =
         "failed to write archives.txt in " + profile.directory().string();
     if (error) {
@@ -130,34 +115,19 @@ ProfileSwitchResult switch_profile(const std::filesystem::path &profiles_dir,
                                    const ProfileSwitchCallbacks &callbacks) {
   ProfileSwitchResult result;
 
-  // No-op when the requested profile is already active (MO2's early return
-  // in setCurrentProfile).
-  if (current != nullptr && current->name() == name) {
+  const auto profile_dir = resolve_profile_directory(profiles_dir, name, &result.error);
+  if (profile_dir.empty()) {
+    Logger::instance().error("profile switch: " + result.error);
+    return result;
+  }
+  std::error_code ec;
+  if (current && std::filesystem::equivalent(current->directory(), profile_dir, ec)) {
     result.success = true;
     result.changed = false;
     return result;
   }
-
-  // Resolve the real profile directory. The profile name may not have the
-  // correct case (the UI combo box walks directories on its own), so walk
-  // the profiles dir and match case-insensitively (MO2 parity).
-  std::filesystem::path profile_dir;
-  std::error_code ec;
-  for (std::filesystem::directory_iterator it(profiles_dir, ec), end; !ec && it != end;
-       it.increment(ec)) {
-    if (!it->is_directory(ec) || ec) {
-      continue;
-    }
-    if (iequals(it->path().filename().string(), name)) {
-      profile_dir = it->path();
-      break;
-    }
-  }
-  if (profile_dir.empty()) {
-    result.error = "profile \"" + name + "\" does not exist";
-    Logger::instance().error("profile switch: " + result.error);
+  if (!profile_state_readable(profile_dir, &result.error))
     return result;
-  }
 
   // Save the current profile's state before switching away. On failure the
   // current profile is left untouched - the new ProfileManager is only constructed
@@ -186,7 +156,11 @@ ProfileSwitchResult switch_profile(const std::filesystem::path &profiles_dir,
   // into the live plugin database.
   if (plugin_db != nullptr) {
     bool repaired = false;
-    plugin_db->load_profile(profiles_dir, new_profile->name(), &repaired);
+    if (plugin_db->load_profile_checked(profiles_dir, new_profile->name(), &repaired) ==
+        engine::PluginDb::Database::ProfileLoad::Error) {
+      result.error = "failed to load plugin state in " + profile_dir.string();
+      return result;
+    }
     if (repaired) {
       Logger::instance().debug("profile switch: load order repaired for profile '" +
                                new_profile->name() + "'");

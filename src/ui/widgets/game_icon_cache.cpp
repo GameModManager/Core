@@ -83,8 +83,11 @@ QIcon GameIconCache::icon_for(const QString &game_id, const QString &name, int s
         fs::is_regular_file(cached, ec) && !ec && fs::file_size(cached, ec) > 0;
     if (cached_ok) {
       QPixmap pm(QString::fromStdString(cached.string()));
-      if (!pm.isNull())
+      if (!pm.isNull()) {
+        if (engine::icon_needs_refresh(cached))
+          request_fetch(gid, url);
         return QIcon(enforce_size(pm, size));
+      }
     }
     // Not cached (or unreadable): fetch in the background, show the avatar
     // for now - icon_ready() fires when the download lands.
