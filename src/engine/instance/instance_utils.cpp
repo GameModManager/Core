@@ -847,7 +847,8 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
   }
 
   // Validate inputs
-  if (!fs::is_directory(req.game_dir)) {
+  std::error_code ec;
+  if (!fs::is_directory(req.game_dir, ec)) {
     params.launch_blocked      = true;
     params.launch_block_reason = "The game directory does not exist: " +
                                  req.game_dir.string();
@@ -855,7 +856,6 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
     return params;
   }
 
-  std::error_code ec;
   params.overwrite_dir = inst.path_for(InstanceKind::Overwrite);
   fs::create_directories(params.overwrite_dir, ec);
 
@@ -872,9 +872,20 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
   const bool use_overlay       = (deploy_strategy_name == kDeployStrategyOverlayFs);
   const bool use_direct        = (deploy_strategy_name == kDeployStrategyDirect);
   params.use_overlay           = use_overlay;
-  const bool overlay_supported = Deploy::Core::overlay_supported(params.overwrite_dir);
-  if (use_overlay && !overlay_supported) {
-    Logger::instance().warn("OverlayFS not supported, launching without overlay");
+  if (req.local_saves_enabled && (!req.is_windows_exe || !use_overlay || !req.platform)) {
+    params.launch_blocked = true;
+    params.launch_block_reason =
+        "Local saves require a Windows executable, OverlayFS and platform support. "
+        "Check the launch settings or disable local saves for this profile.";
+    return params;
+  }
+  if (use_overlay && ec) {
+    params.launch_blocked = true;
+    params.launch_block_reason = "Could not create the OverlayFS overwrite directory " +
+                                  params.overwrite_dir.string() + ": " + ec.message();
+    return params;
+  }
+  if (use_overlay && !Deploy::Core::overlay_supported(params.overwrite_dir)) {
     params.launch_blocked      = true;
     params.launch_block_reason = "OverlayFS is unavailable. Enable direct deploy or "
                                  "choose a supported launch strategy.";

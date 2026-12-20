@@ -578,32 +578,8 @@ void capture_overwrite(const fs::path &game_dir, const fs::path &overwrite_dir,
       }
     }
 
-    // Clean up empty directories
-    bool any_removed = true;
-    while (any_removed) {
-      any_removed = false;
-      fs::recursive_directory_iterator it(
-          game_dir, fs::directory_options::skip_permission_denied, ec);
-      auto end = fs::recursive_directory_iterator();
-      while (it != end && !ec) {
-        auto &entry = *it;
-        if (entry.is_directory() && !entry.is_symlink()) {
-          auto dir = entry.path();
-          if (fs::is_empty(dir, ec) && !ec) {
-            fs::remove(dir, ec);
-            if (!ec)
-              any_removed = true;
-          }
-          ec.clear();
-        }
-        it.increment(ec);
-        if (ec) {
-          ec.clear();
-          it = fs::recursive_directory_iterator(
-              game_dir, fs::directory_options::skip_permission_denied, ec);
-        }
-      }
-    }
+    // Capture copies files. Empty directories in the game tree may predate
+    // this launch and are never ours to remove.
 
     // The game's raw writes can split one logical directory across two
     // casings ("Meshes" + "meshes" - the overlay upperdir is case-sensitive
@@ -617,7 +593,7 @@ void capture_overwrite(const fs::path &game_dir, const fs::path &overwrite_dir,
 
     if (!captured.empty()) {
       Logger::instance().debug("Overwrite capture: " + std::to_string(captured.size()) +
-                               " file(s) moved to Overwrite after process exit");
+                               " file(s) copied to Overwrite after process exit");
     }
   } catch (const std::exception &e) {
     Logger::instance().error("Overwrite capture failed: " + std::string(e.what()));
