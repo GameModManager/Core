@@ -1,9 +1,9 @@
 #include "engine/util/fs_utils.h"
 #include "engine/vfs/path_resolver.h"
+#include "test_trash.h"
 
 #include <catch2/catch_test_macros.hpp>
 #include <cstdio>
-#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -141,14 +141,8 @@ TEST_CASE("fs utils", "[engine]") {
   }
 
   // --- remove_path: user data goes to trash, never permanent -------------
-  // Workspace-f4f7: mod deletions must be recoverable. Redirect the
-  // freedesktop trash root into the throwaway tree via XDG_DATA_HOME so the
-  // test never touches the real trash.
   {
-    const char *old_xdg       = ::getenv("XDG_DATA_HOME");
-    const std::string old_val = old_xdg ? old_xdg : "";
-    const fs::path fake_home  = base / "fakehome";
-    ::setenv("XDG_DATA_HOME", fake_home.string().c_str(), 1);
+    gmm_test::TrashRedirect trash(base / "fakehome");
 
     const fs::path victim = base / "VictimMod";
     fs::create_directories(victim / "meshes");
@@ -158,19 +152,17 @@ TEST_CASE("fs utils", "[engine]") {
     REQUIRE(remove_path(victim));
     REQUIRE(!fs::exists(victim));  // gone from the mods dir
 #ifndef _WIN32
-    const fs::path trashed = fake_home / "Trash" / "files" / "VictimMod";
+    const fs::path trashed = trash.files / "VictimMod";
     REQUIRE(fs::exists(trashed / "meshes" / "a.nif"));  // recoverable
     REQUIRE(fs::exists(trashed / "mod.esp"));
-    REQUIRE(fs::exists(fake_home / "Trash" / "info" / "VictimMod.trashinfo"));
+#ifndef __APPLE__
+    REQUIRE(fs::exists(trash.files.parent_path() / "info" / "VictimMod.trashinfo"));
+#endif
 #endif
 
     // A missing path is a no-op success.
     REQUIRE(remove_path(base / "does-not-exist"));
 
-    if (old_val.empty())
-      ::unsetenv("XDG_DATA_HOME");
-    else
-      ::setenv("XDG_DATA_HOME", old_val.c_str(), 1);
     std::printf("  remove_path (trash, recoverable): OK\n");
   }
 
