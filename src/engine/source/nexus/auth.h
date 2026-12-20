@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <string>
 
 namespace engine::Source::Nexus {
@@ -69,6 +70,8 @@ private:
   // reachable, otherwise the file fallback.
   Keyring &effective_keyring() const;
 
+  mutable std::mutex rate_mutex_;
+  mutable std::mutex user_mutex_;
   mutable std::unique_ptr<Keyring> keyring_;
   mutable FileKeyring fallback_;
 };

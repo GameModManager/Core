@@ -1,6 +1,7 @@
 #include "engine/source/nexus/auth.h"
 
 #include "engine/log/logger.h"
+#include "engine/profile/safe_write_file.h"
 #include "platform/platform.h"
 
 #include <nlohmann/json.hpp>
@@ -130,6 +131,7 @@ void Auth::clear_api_key() {
 
 RateLimitInfo Auth::get_rate_limit() const {
   RateLimitInfo info;
+  std::lock_guard lock(rate_mutex_);
   std::ifstream f(config_dir() / "nexus_rate.json");
   if (!f)
     return info;
@@ -179,8 +181,7 @@ RateLimitInfo Auth::get_rate_limit() const {
 void Auth::update_rate_limit(int hourly_limit, int hourly_remaining,
                              int64_t hourly_reset, int daily_limit, int daily_remaining,
                              int64_t daily_reset) {
-  std::error_code ec;
-  std::filesystem::create_directories(config_dir(), ec);
+  std::lock_guard lock(rate_mutex_);
 
   nlohmann::json j = {
       {"hourly_limit", hourly_limit},       {"hourly_remaining", hourly_remaining},
@@ -188,10 +189,7 @@ void Auth::update_rate_limit(int hourly_limit, int hourly_remaining,
       {"daily_remaining", daily_remaining}, {"daily_reset", daily_reset},
       {"last_updated", std::time(nullptr)}};
 
-  std::ofstream f(config_dir() / "nexus_rate.json", std::ios::trunc);
-  if (!f)
-    return;
-  f << j.dump(2) << "\n";
+  (void)profile::safe_write_file(config_dir() / "nexus_rate.json", j.dump(2) + "\n");
 }
 
 // -----------------------------------------------------------------------
@@ -199,11 +197,13 @@ void Auth::update_rate_limit(int hourly_limit, int hourly_remaining,
 // -----------------------------------------------------------------------
 
 bool Auth::has_user_info() const {
+  std::lock_guard lock(user_mutex_);
   return std::filesystem::exists(config_dir() / "nexus_user.json");
 }
 
 NexusUserInfo Auth::get_user_info() const {
   NexusUserInfo info;
+  std::lock_guard lock(user_mutex_);
   std::ifstream f(config_dir() / "nexus_user.json");
   if (!f)
     return info;
@@ -233,8 +233,7 @@ NexusUserInfo Auth::get_user_info() const {
 }
 
 void Auth::set_user_info(const NexusUserInfo &info) {
-  std::error_code ec;
-  std::filesystem::create_directories(config_dir(), ec);
+  std::lock_guard lock(user_mutex_);
 
   const char *type = "regular";
   if (info.account_type == NexusUserInfo::AccountType::Premium)
@@ -245,13 +244,11 @@ void Auth::set_user_info(const NexusUserInfo &info) {
   nlohmann::json j = {
       {"user_id", info.user_id}, {"name", info.name}, {"account_type", type}};
 
-  std::ofstream f(config_dir() / "nexus_user.json", std::ios::trunc);
-  if (!f)
-    return;
-  f << j.dump(2) << "\n";
+  (void)profile::safe_write_file(config_dir() / "nexus_user.json", j.dump(2) + "\n");
 }
 
 void Auth::clear_user_info() {
+  std::lock_guard lock(user_mutex_);
   std::error_code ec;
   std::filesystem::remove(config_dir() / "nexus_user.json", ec);
 }
