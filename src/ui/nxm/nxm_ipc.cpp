@@ -7,12 +7,29 @@
 #include <QLocalSocket>
 #include <QDir>
 #include <QCoreApplication>
+#include <QStandardPaths>
+#include <QByteArray>
 
 #include <filesystem>
+#include <memory>
 
 namespace {
 
+// AF_UNIX sun_path is 108 bytes including the NUL; stay clear of it.
+constexpr int kMaxSocketPath = 100;
+
 std::string socket_path() {
+  // The per-user runtime directory ($XDG_RUNTIME_DIR: short, private to the
+  // user, cleaned at logout so it cannot hold a stale socket across boots) is
+  // the right home for a socket. Fall back to the data dir when there is none
+  // or the path would not fit in sun_path (a long home directory made listen()
+  // fail with a bare "socket in use").
+  const QString runtime = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
+  if (!runtime.isEmpty()) {
+    const std::string candidate = runtime.toStdString() + "/gmm.sock";
+    if (static_cast<int>(candidate.size()) < kMaxSocketPath)
+      return candidate;
+  }
   std::string base = engine::safe_home_dir().string() + "/.local/share/GameModManager";
   std::error_code ec;
   std::filesystem::create_directories(base, ec);
@@ -35,9 +52,12 @@ NxmIpcServer::NxmIpcServer(QObject *parent) : QObject(parent), impl_(new Impl) {
     auto *sock = impl_->server.nextPendingConnection();
     if (!sock)
       return;
-    connect(sock, &QLocalSocket::readyRead, this, [this, sock]() {
-      auto data = sock->readAll();
-      auto url  = QString::fromUtf8(data);
+    // Stream sockets have no message boundaries: a long URL (Nexus collection
+    // links) can arrive in several reads. Lines are the frame; each complete
+    // line is one URL and is acknowledged so the sender knows it was taken.
+    auto buffer = std::make_shared<QByteArray>();
+    auto handle_line = [this, sock](const QByteArray &line) {
+      auto url = QString::fromUtf8(line).trimmed();
       if (!url.isEmpty()) {
         // The nxm:// key= token is in this URL. Redact it before logging.
         //
@@ -53,8 +73,24 @@ NxmIpcServer::NxmIpcServer(QObject *parent) : QObject(parent), impl_(new Impl) {
             engine::network::redaction::redact_url(url.toStdString()));
         emit urlReceived(url);
         emit nxmUrlReceived(url);
+        sock->write("ok\n");
       }
-      sock->disconnectFromServer();
+    };
+    connect(sock, &QLocalSocket::readyRead, this, [sock, buffer, handle_line]() {
+      buffer->append(sock->readAll());
+      qsizetype nl;
+      while ((nl = buffer->indexOf('\n')) >= 0) {
+        handle_line(buffer->left(nl));
+        buffer->remove(0, nl + 1);
+      }
+    });
+    // A sender that closes without a trailing newline (older GMM versions)
+    // still delivers: whatever is left is the final line.
+    connect(sock, &QLocalSocket::disconnected, this, [sock, buffer, handle_line]() {
+      if (!buffer->trimmed().isEmpty())
+        handle_line(*buffer);
+      buffer->clear();
+      sock->deleteLater();
     });
   });
 }
@@ -119,8 +155,17 @@ bool send_url_to_running_instance(const QString &url) {
     return false;
   }
 
-  socket.write(url.toUtf8());
-  socket.waitForBytesWritten(1000);
+  socket.write(url.toUtf8() + "\n");
+  if (!socket.waitForBytesWritten(1000))
+    return false;
+  // Wait for the server's "ok": exiting right after the write let a slow
+  // instance see the connection drop before it had read the URL. An older
+  // server never acks and just closes; that also counts as delivered.
+  if (!socket.waitForReadyRead(3000) &&
+      socket.state() == QLocalSocket::ConnectedState) {
+    Logger::instance().warn("Running GMM instance did not acknowledge the URL");
+    return false;
+  }
   socket.disconnectFromServer();
   return true;
 }
