@@ -46,7 +46,7 @@ void FetchRunner::stop() {
 }
 
 void FetchRunner::run(const std::string &id, engine::Mod mod,
-                      const std::string &mods_dir) {
+                      const std::string &mods_dir) try {
   engine::Logger::instance().debug("[Fetch] run started: id=" + id +
                                    " source=" + mod.download_source_type +
                                    " source_id=" + mod.download_source_id);
@@ -117,6 +117,12 @@ void FetchRunner::run(const std::string &id, engine::Mod mod,
     emit download_complete(id, false, archive_path, display_name);
   }
   emit fetch_finished(id);
+} catch (...) {
+  auto &ctx = fetch_pipeline_->ctx();
+  ctx.on_progress = nullptr;
+  ctx.on_download_meta = nullptr;
+  emit download_complete(id, false, {}, {});
+  emit fetch_finished(id);
 }
 
 // --- PipelineWorker ---
@@ -163,7 +169,7 @@ void PipelineWorker::set_context(engine::PipelineContext ctx) {
 void PipelineWorker::install_mod(const std::string &id, const std::string &zip_path,
                                  const std::string &source_type,
                                  const std::string &source_id, int file_id,
-                                 const std::string &name, const std::string &page_url) {
+                                 const std::string &name, const std::string &page_url) try {
   engine::Logger::instance().debug("Installing mod: " + id);
 
   // One line naming every object the install will act on. "Which archive did
@@ -215,6 +221,7 @@ void PipelineWorker::install_mod(const std::string &id, const std::string &zip_p
       Settings::instance().extraction_low_priority();
 
   auto result = pipeline_->run(mod);
+  pipeline_->ctx().on_stage_progress = nullptr;
 
   if (result == engine::PipelineResult::Success) {
     engine::Logger::instance().debug(
@@ -246,6 +253,10 @@ void PipelineWorker::install_mod(const std::string &id, const std::string &zip_p
     engine::Logger::instance().error("Failed to install mod: " + id);
     emit install_complete(id, false, reason);
   }
+} catch (...) {
+  if (pipeline_)
+    pipeline_->ctx().on_stage_progress = nullptr;
+  emit install_complete(id, false, "Unexpected error while installing the mod");
 }
 
 void PipelineWorker::download_mod(const std::string &id,

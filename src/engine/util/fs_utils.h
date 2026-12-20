@@ -243,6 +243,10 @@ bool unhide_file(const std::filesystem::path &path);
 // Return empty for malformed UTF-8 or if nothing usable remains.
 [[nodiscard]] std::string sanitize_directory_name(std::string name);
 
+// Install-only component budget. Archive filenames must keep their extension.
+[[nodiscard]] std::string sanitize_mod_folder(std::string name);
+[[nodiscard]] bool is_install_scratch(const std::string &name);
+
 // Remove a file or directory from disk.
 //
 // By default the path is moved to the platform trash bin (recoverable).

@@ -172,6 +172,7 @@ bool ExtractStage::execute(Mod &mod, PipelineContext &ctx) {
     return false;
   };
   auto layout = analyze_staging_root(staging_dir, ctx.deploy_prefix, ctx.data_checker);
+  bool manually_normalized = false;
   if (layout.needs_review && ctx.layout_query_cb) {
     // The archive's own name, because the staging dir it extracted into is a
     // scratch path (".gmm_install_tmp") that means nothing to the user.
@@ -191,6 +192,7 @@ bool ExtractStage::execute(Mod &mod, PipelineContext &ctx) {
                                     decision.data_root);
     if (layout.incomplete)
       return normalization_failed();
+    manually_normalized = !layout.peel_chain.empty() || layout.merged_data_dir;
   }
 
   // Determine mod folder name and metadata
@@ -234,48 +236,30 @@ bool ExtractStage::execute(Mod &mod, PipelineContext &ctx) {
         mod_name = path_to_utf8(archive_path.stem());
         mod.id   = mod_name;
       }
-      // If no name yet, check if extracted files have a common parent dir
-      if (mod_name.empty() && !extracted.empty()) {
-        std::string common_prefix;
-        for (const auto &ef : extracted) {
-          auto path = ef.dest_path;
-          auto rel  = std::filesystem::relative(path, staging_dir);
-          if (rel.empty())
-            continue;
-          auto first_component = path_to_utf8((*rel.begin()));
-          if (common_prefix.empty()) {
-            common_prefix = first_component;
-          } else if (common_prefix != first_component) {
-            common_prefix.clear();
-            break;
-          }
-        }
-        if (!common_prefix.empty()) {
-          mod_name = common_prefix;
-          mod.id   = mod_name;
-          // Flatten: move staging/{prefix}/* → staging/ so
-          // InstallStage doesn't double-nest
-          auto prefix_dir = staging_dir / path_from_utf8(common_prefix);
-          if (std::filesystem::is_directory(prefix_dir)) {
-            std::error_code ec2;
-            bool move_failed = false;
-            for (auto &entry : std::filesystem::directory_iterator(prefix_dir)) {
-              auto dest = staging_dir / entry.path().filename();
-              ec2 = rename_no_replace(entry.path(), dest);
-              if (ec2) {
-                move_failed = true;
-                break;
-              }
-            }
-            if (!move_failed)
-              std::filesystem::remove(prefix_dir, ec2);
-            if (move_failed || ec2) {
-              ctx.error_message = "could not flatten the extracted wrapper folder " +
-                                  path_to_utf8(prefix_dir);
-              Logger::instance().error(ctx.error_message);
-              ctx.cleanup_extraction_scratch();
-              return false;
-            }
+      // Inspect the current tree: manual normalization may already have
+      // moved the paths reported by the extractor.
+      if (mod_name.empty() && manually_normalized && !layout.peel_chain.empty()) {
+        mod_name = layout.peel_chain.front();
+        mod.id = mod_name;
+      }
+      if (mod_name.empty() && !manually_normalized && !extracted.empty()) {
+        namespace fs = std::filesystem;
+        auto it = fs::directory_iterator(staging_dir, ec);
+        if (ec)
+          return normalization_failed();
+        if (it != fs::directory_iterator()) {
+          const auto wrapper = it->path();
+          const auto type = it->symlink_status(ec);
+          if (ec)
+            return normalization_failed();
+          it.increment(ec);
+          if (ec)
+            return normalization_failed();
+          if (it == fs::directory_iterator() && fs::is_directory(type)) {
+            if (!peel_staging_wrapper(wrapper))
+              return normalization_failed();
+            mod_name = path_to_utf8(wrapper.filename());
+            mod.id   = mod_name;
           }
         }
       }

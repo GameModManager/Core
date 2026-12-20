@@ -313,7 +313,7 @@ namespace Source {
       return false;
     }
 
-    folder_name = sanitize_directory_name(folder_name);
+    folder_name = sanitize_mod_folder(folder_name);
     if (folder_name.empty()) {
       Logger::instance().error("InstallStage: mod folder name is unsafe");
       ctx.error_message =
@@ -447,7 +447,7 @@ namespace Source {
       }
 
       if (decision.action == OverwriteAction::Rename) {
-        decision.new_name = sanitize_directory_name(decision.new_name);
+        decision.new_name = sanitize_mod_folder(decision.new_name);
         if (decision.new_name.empty()) {
           Logger::instance().error(
               "InstallStage: rename produced an empty folder name");
