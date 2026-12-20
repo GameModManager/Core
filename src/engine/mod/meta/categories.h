@@ -65,12 +65,22 @@ public:
 
 private:
   void update_has_children();
-  void load_from_lines(const std::vector<std::string> &lines);
-  void load_nexus_map(const std::vector<std::string> &lines);
 
   std::vector<Category> categories_;
   // nexus_id -> NexusCat, ordered for deterministic serialization.
   std::map<int, NexusCat> nexus_map_;
 };
+
+// Shared by the instance database and the active plugin registry.
+namespace category_io {
+  struct Pair {
+    std::vector<Categories::Category> categories;
+    std::map<int, Categories::NexusCat> mappings;
+  };
+
+  bool load(const std::filesystem::path &path, Pair &out);
+  void save(const std::filesystem::path &path, const Pair &data);
+  bool valid_tree(const std::map<int, int> &parents);
+}  // namespace category_io
 
 }  // namespace engine

@@ -3,6 +3,9 @@
 #include "engine/log/logger.h"
 #include "platform/platform.h"
 
+#include <QFileInfo>
+#include <QLockFile>
+
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
@@ -39,13 +42,13 @@ namespace {
   }
 
   void warn_insecure_storage() {
-    static bool warned = false;
-    if (!warned) {
-      warned = true;
+    static const bool warned = [] {
       Logger::instance().error(
           "FileKeyring: no OS keyring available; storing secrets in an "
           "obfuscated file that is recoverable from the binary (insecure)");
-    }
+      return true;
+    }();
+    (void)warned;
   }
 
   // Whether a decrypted blob is a value this keyring could have stored rather
@@ -206,48 +209,92 @@ void FileKeyring::restrict(const std::filesystem::path &path) {
       std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
       ec);
   if (ec) {
-    Logger::instance().warn("FileKeyring: could not restrict permissions on " +
-                            path.filename().string() + ": " + ec.message());
+    Logger::instance().warn("FileKeyring: could not restrict storage permissions");
   }
 }
 
-bool FileKeyring::write_seed(const std::filesystem::path &dir,
-                             const std::string &seed) {
-  std::error_code ec;
-  std::filesystem::create_directories(dir, ec);
-  if (ec)
-    return false;
-  return write_blob(dir / kSeedFile, seed);
-}
+namespace {
+
+  enum class Publish { CreateOnce, Replace };
+
+  // Stage beside the destination so publication never crosses filesystems.
+  // Never remove a temporary path unless we created it exclusively.
+  bool publish_private(const std::filesystem::path &path, std::string data,
+                       Publish mode) {
+    namespace fs = std::filesystem;
+    if (path.native().find(fs::path::value_type{}) != fs::path::string_type::npos)
+      return false;
+    data += '\n';
+    std::random_device rd;
+    auto temp = path;
+    temp += ".tmp-" + std::to_string(rd()) + "-" + std::to_string(rd());
+    if (write_private_file(temp, data) != ExclusiveWriteResult::Written)
+      return false;
+
+    const bool published = mode == Publish::CreateOnce
+                               ? !rename_no_replace(temp, path)
+                               : atomic_replace(temp, path);
+    if (!published) {
+      std::error_code ec;
+      fs::remove(temp, ec);
+      return false;
+    }
+    if (!sync_replacement_directory(path.parent_path()))
+      Logger::instance().warn("FileKeyring: could not sync credential directory");
+    return true;
+  }
+
+  std::string read_seed(const std::filesystem::path &path) {
+    std::ifstream file(path, std::ios::binary);
+    // Accept the original hex token with either platform's line ending.
+    char bytes[35];
+    file.read(bytes, sizeof(bytes));
+    if (file.bad() || !file.eof() || file.gcount() < 32)
+      return {};
+    std::string seed(bytes, static_cast<size_t>(file.gcount()));
+    if (seed.size() != 32 && seed.substr(32) != "\n" &&
+        seed.substr(32) != "\r\n")
+      return {};
+    seed.resize(32);
+    if (seed.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos)
+      return {};
+    return seed;
+  }
+
+}  // namespace
 
 std::string FileKeyring::load_or_create_seed(const std::filesystem::path &dir) {
   const auto path = dir / kSeedFile;
-  {
-    std::ifstream f(path);
-    std::string seed;
-    f >> seed;
+  std::error_code ec;
+  auto status = std::filesystem::symlink_status(path, ec);
+  if (status.type() == std::filesystem::file_type::not_found) {
+    std::random_device rd;
+    static const char hex[] = "0123456789abcdef";
+    std::string candidate;
+    candidate.reserve(32);
+    for (int i = 0; i < 16; ++i) {
+      const auto b = static_cast<unsigned char>(rd());
+      candidate += hex[b >> 4];
+      candidate += hex[b & 0x0F];
+    }
+    // Even if we lost a race, use only the seed actually published.
+    const bool created = publish_private(path, candidate, Publish::CreateOnce);
+    status = std::filesystem::symlink_status(path, ec);
+    if (!created && !std::filesystem::is_regular_file(status)) {
+      Logger::instance().warn("FileKeyring: cannot publish install seed");
+      return {};
+    }
+  }
+  if (!ec && std::filesystem::is_regular_file(status)) {
+    auto seed = read_seed(path);
     if (!seed.empty()) {
       restrict(path);
       return seed;
     }
   }
-
-  std::random_device rd;
-  static const char hex[] = "0123456789abcdef";
-  std::string seed;
-  seed.reserve(32);
-  for (int i = 0; i < 16; ++i) {
-    const auto b = static_cast<unsigned char>(rd());
-    seed += hex[b >> 4];
-    seed += hex[b & 0x0F];
-  }
-  if (!write_seed(dir, seed)) {
-    Logger::instance().error(
-        "FileKeyring: could not write the per-install key seed; falling back "
-        "to the shared legacy seed (secrets are recoverable from the binary)");
-    return kLegacySeed;
-  }
-  return seed;
+  Logger::instance().warn("FileKeyring: install seed unavailable or invalid; "
+                          "skipping credential writes");
+  return {};
 }
 
 std::string FileKeyring::legacy_seed() {
@@ -279,16 +326,43 @@ bool FileKeyring::has(const std::string &name) const {
   return std::filesystem::exists(file_for(name), ec);
 }
 
+namespace {
+
+  // Lock the stable sibling path, since publication replaces the blob itself.
+  bool acquire_credential_lock(QLockFile &lock) {
+    lock.setStaleLockTime(0);
+    if (lock.tryLock(3000))
+      return true;
+    Logger::instance().warn("FileKeyring: credential lock unavailable");
+    return false;
+  }
+
+  std::string read_blob(const std::filesystem::path &path) {
+    std::ifstream file(path);
+    std::string encrypted;
+    if (!(file >> encrypted))
+      return {};
+    return encrypted;
+  }
+
+  bool remove_blob(const std::filesystem::path &path) {
+    std::error_code ec;
+    if (!std::filesystem::exists(path.parent_path(), ec))
+      return !ec;
+    QLockFile lock(QFileInfo(path).filePath() + ".lock");
+    if (!acquire_credential_lock(lock))
+      return false;
+    std::filesystem::remove(path, ec);
+    return !ec;
+  }
+
+}  // namespace
+
 std::string FileKeyring::get(const std::string &name) const {
   const auto path = file_for(name);
-  std::ifstream f(path);
-  if (!f)
-    return {};
-  std::string encrypted;
-  f >> encrypted;
+  const auto encrypted = read_blob(path);
   if (encrypted.empty())
     return {};
-  f.close();
 
   // The key is a property of this blob, not of the config dir. .keyring_seed is
   // shared by every secret stored here, so its presence says nothing about
@@ -304,9 +378,11 @@ std::string FileKeyring::get(const std::string &name) const {
   restrict(path);
 
   const std::string install_seed = load_or_create_seed(config_dir_);
-  if (std::string plaintext = decrypt_if_valid(install_seed, encrypted);
-      !plaintext.empty())
-    return plaintext;  // already under the install seed; nothing to rewrite
+  if (!install_seed.empty()) {
+    if (auto plaintext = decrypt_if_valid(install_seed, encrypted);
+        !plaintext.empty())
+      return plaintext;
+  }
 
   for (const std::string &old_seed : legacy_seeds()) {
     std::string plaintext = decrypt_if_valid(old_seed, encrypted);
@@ -314,36 +390,28 @@ std::string FileKeyring::get(const std::string &name) const {
       continue;
     // Re-encrypt under a fresh per-install seed: the readable machine-id (or
     // the shared constant) stops being the key from here on.
-    write_blob(path, encrypt_with(install_seed, plaintext));
+    if (!install_seed.empty()) {
+      // A concurrent set or removal wins over this opportunistic rewrite.
+      QLockFile lock(QFileInfo(path).filePath() + ".lock");
+      if (acquire_credential_lock(lock) && read_blob(path) == encrypted &&
+          !publish_private(path, encrypt_with(install_seed, plaintext),
+                           Publish::Replace))
+        Logger::instance().warn("FileKeyring: migration failed; retained old blob");
+    }
     return plaintext;
   }
 
   // No key opens it. Return nothing and leave the file exactly as it is -
   // writing back a decrypt that failed turns a recoverable blob into a lost
   // secret, and there is nothing better to write.
-  Logger::instance().warn("FileKeyring: " + path.filename().string() +
-                          " did not decrypt under any known key; leaving it "
-                          "untouched");
+  Logger::instance().warn("FileKeyring: could not decrypt credential, leaving it untouched");
   return {};
 }
 
-bool FileKeyring::write_blob(const std::filesystem::path &path,
-                             const std::string &ciphertext) {
-  {
-    std::ofstream f(path, std::ios::trunc);
-    if (!f)
-      return false;
-    f << ciphertext << std::endl;
-  }  // closed before restrict(): a still-open fd would be re-created wider
-  restrict(path);
-  return true;
-}
-
 bool FileKeyring::set(const std::string &name, const std::string &value) {
-  if (value.empty()) {
-    remove(name);
-    return true;
-  }
+  const auto path = file_for(name);
+  if (value.empty())
+    return remove_blob(path);
   std::error_code ec;
   std::filesystem::create_directories(config_dir_, ec);
   if (ec)
@@ -353,19 +421,22 @@ bool FileKeyring::set(const std::string &name, const std::string &value) {
   std::filesystem::permissions(config_dir_, std::filesystem::perms::owner_all,
                                ec);
   if (ec) {
-    Logger::instance().warn("FileKeyring: could not restrict permissions on " +
-                            config_dir_.filename().string() + ": " +
-                            ec.message());
+    Logger::instance().warn("FileKeyring: could not restrict directory permissions");
   }
 
+  QLockFile lock(QFileInfo(path).filePath() + ".lock");
+  if (!acquire_credential_lock(lock))
+    return false;
   warn_insecure_storage();
-  return write_blob(file_for(name),
-                    encrypt_with(load_or_create_seed(config_dir_), value));
+  const auto seed = load_or_create_seed(config_dir_);
+  return !seed.empty() &&
+         publish_private(path, encrypt_with(seed, value),
+                         Publish::Replace);
 }
 
 void FileKeyring::remove(const std::string &name) {
-  std::error_code ec;
-  std::filesystem::remove(file_for(name), ec);
+  if (!remove_blob(file_for(name)))
+    Logger::instance().warn("FileKeyring: could not remove credential");
 }
 
 std::string FileKeyring::read_legacy(const std::filesystem::path &config_dir) {
@@ -375,7 +446,7 @@ std::string FileKeyring::read_legacy(const std::filesystem::path &config_dir) {
     return {};
   std::string encrypted;
   f >> encrypted;
-  if (encrypted.empty())
+  if (f.fail() || encrypted.empty())
     return {};
   f.close();
   restrict(path);
@@ -386,10 +457,10 @@ std::string FileKeyring::read_legacy(const std::filesystem::path &config_dir) {
   // the other blobs in it use. Tried newest first, then each key an older
   // build wrote with, and a decrypt that yields nothing readable is not
   // returned as if it had.
-  if (std::string plaintext =
-          decrypt_if_valid(load_or_create_seed(config_dir), encrypted);
-      !plaintext.empty())
-    return plaintext;
+  if (auto seed = load_or_create_seed(config_dir); !seed.empty()) {
+    if (auto plaintext = decrypt_if_valid(seed, encrypted); !plaintext.empty())
+      return plaintext;
+  }
   for (const std::string &old_seed : legacy_seeds()) {
     if (std::string plaintext = decrypt_if_valid(old_seed, encrypted);
         !plaintext.empty())

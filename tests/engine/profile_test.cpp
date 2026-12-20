@@ -532,12 +532,14 @@ TEST_CASE("Profile destructor flushes pending modlist write", "[engine]") {
   auto dir = make_temp_dir("dtor_flush");
   {
     engine::profile::ProfileManager profile(dir, 10s);  // long delay: nothing flushes
+    REQUIRE_FALSE(profile.modlist_ready());
     profile.refresh_mod_status({"ModA"});
-    profile.set_mod_enabled("ModA", false);
+    REQUIRE(profile.modlist_ready());
+    profile.set_mod_enabled("ModA", true);
     REQUIRE_FALSE(fs::exists(dir / "modlist.txt"));
   }  // destructor flushes pending changes
   REQUIRE(fs::exists(dir / "modlist.txt"));
-  REQUIRE(read_text(dir / "modlist.txt").find("-ModA") != std::string::npos);
+  REQUIRE(read_text(dir / "modlist.txt").find("+ModA") != std::string::npos);
 }
 
 // ---------------------------------------------------------------------------
@@ -619,8 +621,11 @@ TEST_CASE("remove cancels a pending modlist write", "[engine]") {
   {
     engine::profile::ProfileManager profile(dir,
                                             10s);  // long debounce: nothing flushes
+    REQUIRE_FALSE(profile.modlist_ready());
     profile.refresh_mod_status({"ModA"});
-    profile.set_mod_enabled("ModA", false);  // schedules a delayed write
+    REQUIRE(profile.modlist_ready());
+    profile.set_mod_enabled("ModA", true);
+    REQUIRE_FALSE(fs::exists(dir / "modlist.txt"));
     REQUIRE(profile.remove() == engine::profile::ProfileRemoveResult::Removed);
   }  // destructor would flush pending writes — must be a no-op now
   REQUIRE_FALSE(fs::exists(dir));

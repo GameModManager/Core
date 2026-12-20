@@ -2,6 +2,7 @@
 
 #include <QWidget>
 
+class QLabel;
 class QTreeWidget;
 class QTreeWidgetItem;
 
@@ -20,8 +21,12 @@ public:
   // Replace the listing. A name in `missing` keeps its row and is flagged -
   // a missing archive is exactly what this tab is for.
   void set_archives(const QStringList &names, const QStringList &missing);
+  void set_archives(const QStringList &names, const QStringList &missing,
+                    const QStringList &verified);
+  void set_profile_invalidation(bool active, bool supported);
 
 private:
+  QLabel *invalidation_ = nullptr;
   QTreeWidget *tree_ = nullptr;
 };
 

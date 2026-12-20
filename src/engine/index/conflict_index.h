@@ -17,10 +17,10 @@ namespace engine {
 // results in SQLite so unchanged mods skip the full walk on relaunch.
 //
 // The conflict index answers: "for a given relative path, which mods own it,
-// and which one wins (highest priority = lowest list position)?"
+// and which one wins (in active profile order)?"
 class ConflictIndex {
 public:
-  // relative_path -> list of (mod_folder, priority) sorted by priority ascending
+  // relative_path -> list of (mod_folder, priority) sorted winner first
   using ConflictMap =
       std::unordered_map<std::string, std::vector<std::pair<std::string, int>>>;
 
@@ -45,8 +45,7 @@ public:
 
   // Query: which mods own a specific relative path.
   // Ordering contract: when populated via scan()/rescan_mod()/remove_mod(),
-  // entries are sorted by priority ascending (lowest priority number first,
-  // so index 0 is the winner). When populated incrementally via add_file(),
+  // entries are sorted winner first. When populated incrementally via add_file(),
   // only the front entry is guaranteed to be the winner; the remaining
   // entries are in insertion order, NOT sorted. Callers that need a sorted
   // list must sort the returned vector themselves.
@@ -56,7 +55,7 @@ public:
   // Query: does this relative path have conflicts?
   [[nodiscard]] bool has_conflict(const std::string &relative_path) const;
 
-  // Query: the winning mod for a relative path (lowest priority number = top of list)
+  // Returns the winning mod (first in conflict order) or "" for no owner.
   [[nodiscard]] std::string winner_of(const std::string &relative_path) const;
   [[nodiscard]] std::string winner(const std::string &relative_path) const {
     return winner_of(relative_path);
@@ -70,6 +69,7 @@ public:
   [[nodiscard]] size_t conflict_count() const { return conflicts_.size(); }
 
   // Add a file entry for a mod (for manual index building without scanning).
+  // Empty mod IDs are ignored to keep the missing-winner sentinel unique.
   // O(1) amortised: the winner (highest priority) is maintained at the front
   // of the path's owner vector via a single compare-and-swap with the back
   // on each insert. After this call, owners_of(path).front() is the winner
@@ -89,6 +89,7 @@ public:
   };
 
 private:
+  bool reversed_ = false;
   // Walk a single mod folder, return set of relative conflict-relevant paths
   std::unordered_set<std::string> walk_mod(const std::string &mod_path) const;
 

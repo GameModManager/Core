@@ -6,7 +6,10 @@
 #include "engine/log/logger.h"
 #include "engine/mod/meta/mod_meta.h"
 
+#include "platform/platform.h"
+
 #include <algorithm>
+#include <cctype>
 #include <map>
 #include <set>
 #include <system_error>
@@ -15,28 +18,133 @@ namespace engine {
 
 namespace {
 
-  // Rename src -> dst, falling back to copy+remove across devices. Returns true
-  // on success. On failure after a partial copy the destination is removed.
-  bool move_file_robust(const std::filesystem::path &src,
-                        const std::filesystem::path &dst, std::error_code &ec) {
-    std::filesystem::create_directories(dst.parent_path(), ec);
+  namespace fs = std::filesystem;
+
+  // Check each destination component before descending. Ancestors above the
+  // caller's root are part of the configured location.
+  bool ensure_destination_dir(const fs::path &root, const fs::path &dir,
+                              std::error_code &ec) {
+    const auto rel = dir.lexically_relative(root);
+    if (rel.empty() || std::find(rel.begin(), rel.end(), "..") != rel.end()) {
+      ec = std::make_error_code(std::errc::invalid_argument);
+      return false;
+    }
+
+    auto current = root;
+    auto ensure = [&]() {
+      const auto status = fs::symlink_status(current, ec);
+      if (status.type() == fs::file_type::not_found) {
+        fs::create_directories(current, ec);
+        return !ec;
+      }
+      if (!ec && !fs::is_directory(status))
+        ec = std::make_error_code(std::errc::not_a_directory);
+      return !ec;
+    };
+    if (!ensure())
+      return false;
+    for (const auto &part : rel) {
+      if (part == ".")
+        continue;
+      current /= part;
+      if (!ensure())
+        return false;
+    }
+    return true;
+  }
+
+  bool move_file_robust(const fs::path &src, const fs::path &dst,
+                        const fs::path &root, std::error_code &ec) {
+    if (!ensure_destination_dir(root, dst.parent_path(), ec))
+      return false;
+
+    const auto status = fs::symlink_status(dst, ec);
+    if (status.type() != fs::file_type::not_found && !fs::is_regular_file(status)) {
+      if (!ec)
+        ec = std::make_error_code(fs::is_directory(status) ? std::errc::is_a_directory
+                                                           : std::errc::invalid_argument);
+      return false;
+    }
+
+    if (fs::is_regular_file(status)) {
+      // POSIX rename is a successful no-op for two links to the same file.
+      // Remove only a redundant name, never the sole entry through an alias.
+      const bool same = fs::equivalent(src, dst, ec);
+      if (ec)
+        return false;
+      if (same) {
+        const auto src_dir = src.has_parent_path() ? src.parent_path() : fs::path(".");
+        const auto dst_dir = dst.has_parent_path() ? dst.parent_path() : fs::path(".");
+        const bool same_dir = fs::equivalent(src_dir, dst_dir, ec);
+        if (ec)
+          return false;
+        if (same_dir) {
+          bool saw_src = false, saw_dst = false;
+          for (fs::directory_iterator it(src_dir, ec), end; !ec && it != end;
+               it.increment(ec)) {
+            const auto leaf = it->path().filename();
+            saw_src |= leaf == src.filename();
+            saw_dst |= leaf == dst.filename();
+          }
+          if (ec)
+            return false;
+          if (src.filename() == dst.filename() || !saw_src || !saw_dst) {
+            ec = std::make_error_code(std::errc::invalid_argument);
+            return false;
+          }
+        }
+        if (!fs::remove(src, ec) && !ec)
+          ec = std::make_error_code(std::errc::no_such_file_or_directory);
+        return !ec;
+      }
+    }
+
+    fs::rename(src, dst, ec);
+    if (ec != std::errc::cross_device_link)
+      return !ec;
+
+    // Never dereference a source link or try to copy a directory as a file.
+    if (!fs::is_regular_file(fs::symlink_status(src, ec))) {
+      if (!ec)
+        ec = std::make_error_code(std::errc::cross_device_link);
+      return false;
+    }
+
+    // Only a successful mkdir gives us ownership of partial copy output.
+    fs::path stage;
+    for (int i = 0; i < 128; ++i) {
+      stage = dst.parent_path() / (".gmm-overwrite-" + std::to_string(i));
+      if (stage == dst) {
+        stage.clear();
+        continue;
+      }
+      if (fs::create_directory(stage, ec))
+        break;
+      if (ec && ec != std::errc::file_exists)
+        return false;
+      stage.clear();
+    }
+    if (stage.empty()) {
+      ec = std::make_error_code(std::errc::file_exists);
+      return false;
+    }
+
+    const auto staged = stage / "file";
+    if (fs::copy_file(src, staged, ec))
+      fs::rename(staged, dst, ec);
+    else if (!ec)
+      ec = std::make_error_code(std::errc::io_error);
+
+    std::error_code cleanup_ec;
+    if (ec)
+      fs::remove(staged, cleanup_ec);
+    fs::remove(stage, cleanup_ec);
     if (ec)
       return false;
 
-    std::error_code move_ec;
-    std::filesystem::rename(src, dst, move_ec);
-    if (!move_ec)
-      return true;
-
-    move_ec.clear();
-    std::filesystem::copy_file(src, dst,
-                               std::filesystem::copy_options::overwrite_existing, ec);
-    if (ec) {
-      std::filesystem::remove(dst, move_ec);
-      return false;
-    }
-    std::filesystem::remove(src, move_ec);
-    return true;
+    if (!fs::remove(src, ec) && !ec)
+      ec = std::make_error_code(std::errc::no_such_file_or_directory);
+    return !ec;
   }
 
   // Prune empty directories walking up from `start` until (and excluding)
@@ -130,8 +238,7 @@ namespace {
           ok = false;
           continue;
         }
-        std::filesystem::create_directories(dest, ec);
-        if (ec) {
+        if (!ensure_destination_dir(mod_root, dest, ec)) {
           ec.clear();
           ok = false;
           continue;
@@ -140,7 +247,7 @@ namespace {
                                   include_mod_id, mod_id))
           ok = false;
       } else if (std::filesystem::is_regular_file(child, ec) && !ec) {
-        if (!move_file_robust(child, dest, ec)) {
+        if (!move_file_robust(child, dest, mod_root, ec)) {
           Logger::instance().error("overwrite_utils: failed to move " + child.string() +
                                    " -> " + dest.string() + ": " + ec.message());
           ec.clear();
@@ -156,7 +263,7 @@ namespace {
   }
 
   // Move a single overwrite file (game-root-relative) into dest_mod_dir,
-  // applying the prefix-strip. Removes an existing destination first.
+  // applying the prefix-strip.
   bool sync_file(const std::filesystem::path &overwrite_dir,
                  const std::string &overwrite_rel,
                  const std::filesystem::path &dest_mod_dir,
@@ -172,25 +279,7 @@ namespace {
     auto mod_rel =
         overwrite_to_mod_rel(overwrite_rel, mods_subpath, include_mod_id, mod_id);
     auto dest = dest_mod_dir / std::filesystem::path(mod_rel);
-    std::filesystem::create_directories(dest.parent_path(), ec);
-    if (ec) {
-      ec.clear();
-      return false;
-    }
-
-    // MO2 SyncOverwriteDialog::applyTo: remove the existing destination, then
-    // move the overwrite file over it.
-    if (std::filesystem::exists(dest, ec) && !ec) {
-      std::filesystem::remove(dest, ec);
-      if (ec) {
-        Logger::instance().error("overwrite_utils: failed to remove " + dest.string() +
-                                 ": " + ec.message());
-        ec.clear();
-        return false;
-      }
-    }
-
-    if (!move_file_robust(src, dest, ec)) {
+    if (!move_file_robust(src, dest, dest_mod_dir, ec)) {
       Logger::instance().error("overwrite_utils: failed to move " + src.string() +
                                " -> " + dest.string() + ": " + ec.message());
       ec.clear();
@@ -201,200 +290,107 @@ namespace {
     return true;
   }
 
-  // Resolve `parent / name` to the on-disk casing of a CI-equal entry when the
-  // exact-cased path does not exist (mirrors resolve_deploy_target_ci: reuse the
-  // casing that is already on disk). Returns the exact path when nothing matches.
-  std::filesystem::path resolve_child_ci(const std::filesystem::path &parent,
-                                         const std::string &name) {
-    std::error_code ec;
-    const auto exact = parent / name;
-    if (std::filesystem::exists(exact, ec) || ec)
-      return exact;
-    for (const auto &entry : std::filesystem::directory_iterator(parent, ec)) {
-      if (ec)
-        break;
-      if (name_matches_ci(entry.path(), name))
-        return entry.path();
-    }
-    return exact;
+  using Path = std::filesystem::path;
+  using Child = OutputDirectory::Child;
+
+  std::string folded_name(const Path &name) {
+    const auto bytes = name.u8string();
+    std::string key(bytes.begin(), bytes.end());
+    std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) {
+      return static_cast<char>(std::tolower(c));
+    });
+    return key;
   }
 
-  // Move the contents of src into dst (both directories), merging nested
-  // directories case-insensitively: dst/<child> resolves to an existing CI-equal
-  // directory's casing, and an exact-name destination file is the same logical
-  // file (the moved copy wins - "Meshes/x" and "meshes/x" collapse). Case-
-  // different file names (README.txt vs readme.txt) stay side by side, matching
-  // the registry which never case-folds the final filename. src is removed when
-  // emptied. Symlinks are moved as-is, never followed. Returns false on failure.
-  bool merge_dir_into(const std::filesystem::path &dst,
-                      const std::filesystem::path &src) {
-    std::error_code ec;
-    std::filesystem::create_directories(dst, ec);
-    if (ec)
+  // Inspect the entire tree before moving anything. Keep the post-order list
+  // so a nested merge finishes before its parent can change names.
+  struct Merge {
+    Path dst;
+    Path src;
+  };
+
+  bool plan_merges(const Path &dir, std::vector<Merge> &plan, std::size_t &count) {
+    OutputDirectory current;
+    bool created = false;
+    std::vector<Child> children;
+    if (!current.open_tree(dir, false, created) || !current.list_children(children))
       return false;
 
-    std::vector<std::filesystem::path> children;
-    std::filesystem::directory_iterator it(src, ec);
-    auto end = std::filesystem::directory_iterator();
-    while (it != end && !ec) {
-      children.push_back(it->path());
-      it.increment(ec);
-    }
-    if (ec)
-      return false;
-
-    bool ok = true;
+    struct Directory {
+      Path path;
+      std::size_t files;
+    };
+    std::map<std::string, std::vector<Directory>> groups;
     for (const auto &child : children) {
-      const std::string name = child.filename().string();
-      const auto dest        = resolve_child_ci(dst, name);
-
-      std::error_code sec;
-      const auto st = std::filesystem::symlink_status(child, sec);
-      if (sec) {
-        ec.clear();
-        ok = false;
+      if (!child.directory) {
+        ++count;
         continue;
       }
-      if (std::filesystem::is_directory(st)) {
-        std::error_code de;
-        if (std::filesystem::is_directory(dest, de) && !de) {
-          if (!merge_dir_into(dest, child))
-            ok = false;
-        } else {
-          de.clear();
-          if (!move_file_robust(child, dest, ec)) {
-            Logger::instance().error("overwrite_utils: failed to move " +
-                                     child.string() + " -> " + dest.string() + ": " +
-                                     ec.message());
-            ec.clear();
-            ok = false;
+      const auto path = dir / child.name;
+      std::size_t files = 0;
+      if (!plan_merges(path, plan, files))
+        return false;
+      count += files;
+      groups[folded_name(child.name)].push_back({path, files});
+    }
+    for (const auto &child : children)
+      if (!child.directory && groups.count(folded_name(child.name)))
+        return false;
+
+    for (const auto &bucket : groups) {
+      const auto &group = bucket.second;
+      if (group.size() < 2)
+        continue;
+      const auto keep = std::max_element(group.begin(), group.end(),
+          [](const Directory &a, const Directory &b) {
+            return a.files != b.files ? a.files < b.files : a.path > b.path;
+          });
+      for (const auto &other : group)
+        if (other.path != keep->path)
+          plan.push_back({keep->path, other.path});
+    }
+    return true;
+  }
+
+  bool merge_dir_into(const Path &dst, const Path &src) {
+    {
+      OutputDirectory to, from;
+      bool created = false;
+      std::vector<Child> incoming, existing;
+      if (!to.open_tree(dst, false, created) || !from.open_tree(src, false, created) ||
+          !to.list_children(existing) || !from.list_children(incoming))
+        return false;
+
+      std::map<std::string, Path> dirs;
+      std::set<std::string> files;
+      for (const auto &child : existing) {
+        const auto key = folded_name(child.name);
+        if (!child.directory)
+          files.insert(key);
+        else if (!dirs.emplace(key, child.name).second)
+          return false;
+      }
+
+      for (const auto &child : incoming) {
+        const auto key = folded_name(child.name);
+        if (child.directory ? files.count(key) : dirs.count(key))
+          return false;
+        if (child.directory) {
+          const auto it = dirs.find(key);
+          if (it != dirs.end()) {
+            if (!merge_dir_into(dst / it->second, src / child.name))
+              return false;
+            continue;
           }
         }
-      } else {
-        // Same exact-name file = the same logical file (the moved copy
-        // wins). Case-different file names are left side by side - the
-        // registry does not case-fold the final filename, so README.txt
-        // and readme.txt are distinct files.
-        const auto dest = dst / name;
-        std::error_code de;
-        if (std::filesystem::exists(dest, de) && !de) {
-          std::filesystem::remove(dest, de);
-          if (de)
-            de.clear();
-        }
-        if (!move_file_robust(child, dest, ec)) {
-          Logger::instance().error("overwrite_utils: failed to move " + child.string() +
-                                   " -> " + dest.string() + ": " + ec.message());
-          ec.clear();
-          ok = false;
-        }
+        // Never pick a winner for two files with the same exact name.
+        if (!to.move_child_exclusive(from, child))
+          return false;
       }
+      if (!from.matches(src))
+        return false;
     }
-
-    prune_up(src, src.parent_path());
-    return ok;
-  }
-
-  // Count regular files under dir (symlinks not followed). Used to pick the
-  // surviving casing when two CI-equal directories merge.
-  std::size_t count_files_recursive(const std::filesystem::path &dir) {
-    std::error_code ec;
-    std::size_t n = 0;
-    std::filesystem::recursive_directory_iterator it(
-        dir, std::filesystem::directory_options::skip_permission_denied, ec);
-    auto end = std::filesystem::recursive_directory_iterator();
-    while (it != end && !ec) {
-      if (it->is_regular_file())
-        ++n;
-      it.increment(ec);
-    }
-    return n;
-  }
-
-  // One level of the CI normalization: recurse into child dirs (post-order),
-  // then merge CI-duplicate directories at this level. Returns the number of
-  // directories merged away.
-  std::size_t normalize_level(const std::filesystem::path &dir) {
-    std::error_code ec;
-    if (!std::filesystem::is_directory(dir, ec) || ec)
-      return 0;
-    ec.clear();
-
-    struct Entry {
-      std::filesystem::path path;
-      std::string name;
-      std::string lower;
-      bool is_dir = false;
-    };
-    std::vector<Entry> entries;
-    std::filesystem::directory_iterator it(dir, ec);
-    auto end = std::filesystem::directory_iterator();
-    while (it != end && !ec) {
-      std::error_code sec;
-      const auto st = std::filesystem::symlink_status(it->path(), sec);
-      if (!sec && st.type() != std::filesystem::file_type::symlink) {
-        auto name  = it->path().filename().string();
-        auto lower = name;
-        std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
-          return static_cast<char>(std::tolower(c));
-        });
-        entries.push_back({it->path(), std::move(name), std::move(lower),
-                           std::filesystem::is_directory(st)});
-      }
-      it.increment(ec);
-      if (ec)
-        ec.clear();
-    }
-
-    // Children first: nested collisions resolve before their parents merge, so
-    // content moved by a parent-level merge is already normalized.
-    std::size_t merged = 0;
-    for (const auto &e : entries)
-      if (e.is_dir)
-        merged += normalize_level(e.path);
-
-    // Bucket immediate children by lowercased name and merge dir collisions.
-    std::map<std::string, std::vector<Entry>> buckets;
-    for (const auto &e : entries)
-      buckets[e.lower].push_back(e);
-
-    for (const auto &[lower, group] : buckets) {
-      (void)lower;
-      std::vector<const Entry *> dirs, files;
-      for (const auto &e : group)
-        (e.is_dir ? dirs : files).push_back(&e);
-      if (dirs.size() <= 1)
-        continue;
-
-      const Entry *keep      = dirs.front();
-      std::size_t keep_count = count_files_recursive(keep->path);
-      for (size_t i = 1; i < dirs.size(); ++i) {
-        const std::size_t c = count_files_recursive(dirs[i]->path);
-        if (c > keep_count || (c == keep_count && dirs[i]->name < keep->name)) {
-          keep       = dirs[i];
-          keep_count = c;
-        }
-      }
-
-      for (const Entry *other : dirs) {
-        if (other == keep)
-          continue;
-        if (merge_dir_into(keep->path, other->path)) {
-          ++merged;
-        } else {
-          Logger::instance().error("overwrite CI-normalize: failed to merge " +
-                                   other->path.string() + " into " +
-                                   keep->path.string());
-        }
-      }
-
-      if (!files.empty())
-        Logger::instance().warn(
-            "overwrite CI-normalize: " + std::to_string(files.size()) +
-            " file(s) collide case-insensitively with directory " +
-            keep->path.string() + "; left in place");
-    }
-    return merged;
+    return OutputDirectory::remove_empty(src);
   }
 
 }  // namespace
@@ -408,8 +404,7 @@ bool move_overwrite_to_mod(const std::filesystem::path &overwrite_dir,
     ec.clear();
     return true;  // nothing to move
   }
-  std::filesystem::create_directories(mod_dir, ec);
-  if (ec) {
+  if (!ensure_destination_dir(mod_dir, mod_dir, ec)) {
     Logger::instance().error("overwrite_utils: cannot create " + mod_dir.string() +
                              ": " + ec.message());
     return false;
@@ -435,8 +430,7 @@ bool move_overwrite_entry_to_mod(const std::filesystem::path &overwrite_dir,
   if (rel_str == ".." || rel_str.rfind("../", 0) == 0)
     return false;
 
-  std::filesystem::create_directories(mod_dir, ec);
-  if (ec) {
+  if (!ensure_destination_dir(mod_dir, mod_dir, ec)) {
     ec.clear();
     return false;
   }
@@ -457,7 +451,7 @@ bool move_overwrite_entry_to_mod(const std::filesystem::path &overwrite_dir,
   if (mod_rel.empty())
     return false;
   auto dest = mod_dir / std::filesystem::path(mod_rel);
-  if (!move_file_robust(entry_path, dest, ec)) {
+  if (!move_file_robust(entry_path, dest, mod_dir, ec)) {
     Logger::instance().error("overwrite_utils: failed to move " + entry_path.string() +
                              " -> " + dest.string() + ": " + ec.message());
     ec.clear();
@@ -686,14 +680,14 @@ size_t apply_sync_plan(const std::vector<OverwriteSyncTarget> &targets,
 
     // First destination for a folder: create it + write the game metadata
     // file so the mod scanner picks it up (MO2 createMod semantics).
-    if (!std::filesystem::is_directory(mod_dir, ec) || ec) {
-      ec.clear();
-      std::filesystem::create_directories(mod_dir, ec);
-      if (ec) {
-        Logger::instance().error("overwrite_utils: cannot create " + mod_dir.string() +
-                                 ": " + ec.message());
-        continue;
-      }
+    const bool missing =
+        fs::symlink_status(mod_dir, ec).type() == fs::file_type::not_found;
+    if (!ensure_destination_dir(mods_dir, mod_dir, ec)) {
+      Logger::instance().error("overwrite_utils: cannot create " + mod_dir.string() +
+                               ": " + ec.message());
+      continue;
+    }
+    if (missing) {
       if (ensured.insert(target.mod_folder).second && !metadata_file.empty()) {
         // Promoted Overwrite folders have no Nexus provenance - the
         // modid slot in MO2's meta.ini is the Nexus id namespace, so
@@ -713,11 +707,26 @@ size_t apply_sync_plan(const std::vector<OverwriteSyncTarget> &targets,
   return moved;
 }
 
-std::size_t normalize_overwrite_casing(const std::filesystem::path &overwrite_dir) {
-  std::error_code ec;
-  if (!std::filesystem::is_directory(overwrite_dir, ec) || ec)
-    return 0;
-  return normalize_level(overwrite_dir);
+bool try_normalize_overwrite_casing(const Path &overwrite_dir, std::size_t &merged) {
+  merged = 0;
+  std::size_t files = 0;
+  std::vector<Merge> plan;
+  if (!plan_merges(overwrite_dir, plan, files))
+    return false;
+  for (const auto &merge : plan) {
+    if (!merge_dir_into(merge.dst, merge.src))
+      return false;
+    ++merged;
+  }
+  return true;
+}
+
+std::size_t normalize_overwrite_casing(const Path &overwrite_dir) {
+  std::size_t merged = 0;
+  if (!try_normalize_overwrite_casing(overwrite_dir, merged))
+    Logger::instance().warn("Overwrite normalization incomplete; check " +
+                            overwrite_dir.string());
+  return merged;
 }
 
 }  // namespace engine

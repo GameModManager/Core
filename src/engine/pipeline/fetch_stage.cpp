@@ -2,15 +2,67 @@
 #include "engine/pipeline/pipeline.h"
 #include "engine/mod/model/mod.h"
 #include "engine/source/registry.h"
+#include "engine/source/nexus/provider.h"
 #include "engine/instance/instance.h"
 #include "engine/log/logger.h"
 #include "engine/source/update_policy.h"
 #include "engine/uri/modl/provider.h"
 #include "engine/util/fs_utils.h"
+#include "platform/platform.h"
 
+#include <QString>
+#include <optional>
+#include <set>
 #include <sstream>
 
 namespace engine {
+
+namespace {
+std::mutex reservations_mutex;
+std::set<std::string> reserved_paths;
+}  // namespace
+
+bool DownloadReservation::reserve(const std::filesystem::path &archive) {
+  std::error_code ec;
+  const auto dir = std::filesystem::canonical(archive.parent_path(), ec);
+  if (ec)
+    return false;
+  const auto path = dir / archive.filename();
+  // Match the Downloads tab's treatment of case and Unicode aliases.
+  const auto key = QString::fromStdString(path_to_utf8(path))
+                       .normalized(QString::NormalizationForm_C)
+                       .toCaseFolded()
+                       .toStdString();
+  std::lock_guard lock(reservations_mutex);
+  if (!key_.empty())
+    return archive_ == path;
+  if (reserved_paths.contains(key) || reserved_paths.contains(key + ".unfinished"))
+    return false;
+  archive_ = path;
+  key_ = key;
+  reserved_paths.insert(key);
+  reserved_paths.insert(key + ".unfinished");
+  return true;
+}
+
+bool DownloadReservation::can_remove(const std::filesystem::path &archive) {
+  // Cleanup must never acquire a previously rejected claim or remove a
+  // partial which is still being written by a runner.
+  std::unique_lock lock(transfer_, std::try_to_lock);
+  if (!lock || archive_.empty())
+    return false;
+  std::error_code ec;
+  const auto dir = std::filesystem::canonical(archive.parent_path(), ec);
+  return !ec && archive_ == dir / archive.filename();
+}
+
+DownloadReservation::~DownloadReservation() {
+  if (key_.empty())
+    return;
+  std::lock_guard lock(reservations_mutex);
+  reserved_paths.erase(key_);
+  reserved_paths.erase(key_ + ".unfinished");
+}
 
 Source::Interface *fetch_provider_for(const Mod &mod) {
   if (auto *provider =
@@ -25,33 +77,69 @@ Source::Interface *fetch_provider_for(const Mod &mod) {
   return nullptr;
 }
 
-Source::VerifyResult verify_downloaded_archive(const Mod &mod,
-                                               const std::filesystem::path &archive) {
-  // A "latest" policy is the pack saying "whatever the source has now", so
-  // there is deliberately nothing to check against.
-  if (mod.download_nxm.update_policy == "latest") {
-    Source::VerifyResult r;
-    r.verdict = Source::PinVerdict::NoPin;
-    r.message = "latest policy - the pack pinned no digest";
-    return r;
-  }
-
+static Source::VerifyResult verify_archive(
+    const Mod &mod, const std::filesystem::path &archive,
+    int64_t selected_id, bool size_declared) {
   Source::SourcePin pin;
-  pin.sha256    = mod.expected_sha256;
-  pin.file_size = mod.expected_file_size;
-  pin.version   = mod.version;
+  const auto &policy = mod.download_nxm.update_policy;
+  if (policy == "latest")
+    pin.policy = Source::UpdatePolicy::Latest;
+  else if (policy == "prefer")
+    pin.policy = Source::UpdatePolicy::Prefer;
+  else if (!policy.empty() && policy != "exact")
+    return {Source::PinVerdict::Mismatch, "invalid updatePolicy"};
 
-  Source::ResolvedIdentity got;
-  got.sha256 = Source::compute_file_sha256(archive.string());
+  // Only Nexus can confirm that a prefer pin was no longer available.
+  // Its old digest and size describe the unavailable file, not its replacement.
+  const bool fallback = policy == "prefer" && selected_id > 0 &&
+                        mod.download_nxm.file_id > 0 &&
+                        selected_id != mod.download_nxm.file_id;
   std::error_code ec;
   const auto size = std::filesystem::file_size(archive, ec);
-  if (!ec)
-    got.file_size = static_cast<int64_t>(size);
+  if (ec)
+    return {Source::PinVerdict::Incomplete, "cannot read archive size"};
+  if (fallback)
+    return {Source::PinVerdict::NoPin,
+            "prefer fallback selected Nexus file " + std::to_string(selected_id)};
+  pin.sha256 = mod.expected_sha256;
+  pin.file_size = mod.expected_file_size;
+  pin.size_declared = size_declared;
+  if (mod.download_source_type == "nexus" && policy != "latest" &&
+      (mod.download_url.empty() || !policy.empty())) {
+    pin.file_id = mod.download_nxm.file_id;
+    if (!policy.empty() && pin.file_id <= 0)
+      return {Source::PinVerdict::Incomplete, "missing Nexus fileId"};
+  }
 
+  Source::ResolvedIdentity got;
+  got.file_id = selected_id;
+  if (!pin.sha256.empty()) {
+    got.sha256 = Source::compute_file_sha256(archive.string());
+    if (got.sha256.empty())
+      return {Source::PinVerdict::Incomplete, "could not read the pinned archive"};
+  }
+  got.file_size = static_cast<int64_t>(size);
   return Source::verify_resolved(pin, got);
 }
 
+Source::VerifyResult verify_downloaded_archive(const Mod &mod,
+                                               const std::filesystem::path &archive) {
+  return verify_archive(mod, archive, 0, false);
+}
+
 bool FetchStage::execute(Mod &mod, PipelineContext &ctx) {
+  if (!ctx.downloads_dir_override.empty())
+    return execute_to(mod, ctx, ctx.downloads_dir_override);
+  return execute_to(mod, ctx, ctx.instance ? ctx.instance->path_for(InstanceKind::Downloads)
+                                           : ctx.mods_dir.parent_path() / "downloads");
+}
+
+bool FetchStage::execute_to(Mod &mod, PipelineContext &ctx,
+                            const std::filesystem::path &dest_dir, bool size_declared) {
+  ctx.error_message.clear();
+  ctx.metadata_only = false;
+  ctx.download_auth_rejected = false;
+  ctx.download_paused = false;
   Logger::instance().debug("[FetchStage] execute: id=" + mod.id +
                            " source_type=" + mod.download_source_type +
                            " source_id=" + mod.download_source_id);
@@ -77,28 +165,46 @@ bool FetchStage::execute(Mod &mod, PipelineContext &ctx) {
   Logger::instance().debug("[FetchStage] Found provider: " + provider->display_name() +
                            " for source_type=" + mod.download_source_type);
 
-  // Determine download destination
-  std::filesystem::path dest_dir;
-  if (ctx.instance) {
-    dest_dir = ctx.instance->path_for(InstanceKind::Downloads);
-  } else {
-    dest_dir = ctx.mods_dir.parent_path() / "downloads";
-  }
   std::error_code ec;
   std::filesystem::create_directories(dest_dir, ec);
+
+  if (ec) {
+    ctx.error_message = "cannot create downloads directory: " + ec.message();
+    return false;
+  }
+
+  // Resolve before looking up metadata or resuming. Never append a replacement
+  // file to a partial named for the original Nexus pin.
+  int64_t selected_id = 0;
+  std::optional<Mod> resolved;
+  if (auto *nexus = dynamic_cast<Source::Nexus::Provider *>(provider);
+      nexus && mod.download_url.empty()) {
+    selected_id = nexus->resolve_file_id(mod);
+    if (selected_id <= 0) {
+      ctx.error_message = "cannot resolve the requested Nexus file";
+      return false;
+    }
+    if (mod.download_nxm.update_policy == "prefer" ||
+        mod.download_nxm.update_policy == "latest") {
+      resolved = mod;
+      resolved->download_nxm.file_id = selected_id;
+      resolved->download_nxm.update_policy = "exact";
+    }
+  }
+  const Mod &request = resolved ? *resolved : mod;
 
   // Build archive filename. Providers may resolve the real file name (e.g.
   // Nexus file_name, with the correct extension); otherwise fall back to the
   // generic "<source_id>[-<file_id>].zip".
   std::ostringstream fname;
-  auto info                   = provider->resolve_download_info(mod);
+  auto info                   = provider->resolve_download_info(request);
   const bool name_from_source = !info.archive_name.empty();
   if (name_from_source) {
     fname << info.archive_name;
   } else {
     fname << mod.download_source_id;
-    if (mod.download_nxm.file_id > 0)
-      fname << "-" << mod.download_nxm.file_id;
+    if (request.download_nxm.file_id > 0)
+      fname << "-" << request.download_nxm.file_id;
     fname << ".zip";
   }
   mod.archive_filename = fname.str();
@@ -132,12 +238,6 @@ bool FetchStage::execute(Mod &mod, PipelineContext &ctx) {
   if (!info.display_name.empty())
     mod.name = info.display_name;
 
-  // Surface the resolved metadata (archive name + display name) as soon as
-  // it is known - before the download starts - so the UI can replace its
-  // placeholder row name immediately rather than at download_complete.
-  if (ctx.on_download_meta)
-    ctx.on_download_meta(info.archive_name, info.display_name);
-
   auto dest_path = dest_dir / mod.archive_filename;
 
   // An in-progress download lands under "<name>.unfinished" and is renamed to
@@ -149,45 +249,115 @@ bool FetchStage::execute(Mod &mod, PipelineContext &ctx) {
   auto partial_path = dest_path;
   partial_path += ".unfinished";
 
-  // Resume support: if a partial download already exists (a paused download
-  // was aborted and kept its .unfinished file), continue from its size via
-  // HTTP Range. The partial name is the only place a half-written archive can
-  // live, so it is the only file whose size is a valid resume offset.
+  DownloadReservation local;
+  auto &claim = reservation_ ? *reservation_ : local;
+  std::unique_lock transfer(claim.transfer_, std::try_to_lock);
+  if (!transfer) {
+    ctx.error_message = "this download is already running";
+    return false;
+  }
+  // A fresh row gets a tentative claim only. Never let a rejected attempt
+  // turn an unrelated partial into an authorized resume on its next retry.
+  const bool fresh = reservation_ && claim.archive_.empty();
+  if (!(fresh ? local : claim).reserve(dest_path)) {
+    ctx.error_message = "the download destination is reserved or has changed";
+    return false;
+  }
+
+  // Size is only a candidate offset. The network manager checks the paused
+  // file and its strong validator before allowing any bytes to be appended.
   ctx.download_resume_from = 0;
-  if (std::filesystem::exists(partial_path, ec)) {
+  const auto partial_status = std::filesystem::symlink_status(partial_path, ec);
+  if ((ec && ec != std::errc::no_such_file_or_directory) ||
+      (std::filesystem::exists(partial_status) &&
+       !std::filesystem::is_regular_file(partial_status))) {
+    ctx.error_message = "unsafe or inaccessible partial download";
+    return false;
+  }
+  if (std::filesystem::is_regular_file(partial_status)) {
+    if (fresh) {
+      ctx.error_message = "the partial download belongs to another transfer";
+      return false;
+    }
+    if (std::filesystem::hard_link_count(partial_path, ec) != 1 || ec) {
+      ctx.error_message = "cannot safely resume a shared partial download";
+      return false;
+    }
     auto sz = std::filesystem::file_size(partial_path, ec);
-    if (!ec && sz > 0) {
+    if (ec) {
+      ctx.error_message = "cannot determine partial download size: " + ec.message();
+      return false;
+    }
+    if (sz > 0) {
       ctx.download_resume_from = static_cast<int64_t>(sz);
-      Logger::instance().debug("[FetchStage] Resuming partial download of " +
+      Logger::instance().debug("[FetchStage] Found partial download of " +
                                mod.download_source_id + " at byte " +
                                std::to_string(ctx.download_resume_from));
     }
   }
+
+  // A standalone caller may be resuming a second copy of an earlier
+  // result. Preserve the old archive and publish the new one separately.
+  DownloadReservation duplicate;
+  const auto final_status = std::filesystem::symlink_status(dest_path, ec);
+  const bool second_copy = final_status.type() != std::filesystem::file_type::not_found;
+  if (second_copy) {
+    if (ec || reservation_ || !std::filesystem::is_regular_file(final_status) ||
+        !std::filesystem::is_regular_file(partial_status) || mod.files.empty() ||
+        mod.files.front().relative_path != dest_path.string()) {
+      ctx.error_message = "the download destination already exists or is inaccessible";
+      return false;
+    }
+    dest_path = dest_dir / ("1_" + mod.archive_filename);
+    if (!duplicate.reserve(dest_path)) {
+      ctx.error_message = "the download destination is reserved";
+      return false;
+    }
+  }
+
+  // Only a transfer which owns the paths may tell the UI to persist or
+  // later discard this partial. Rejected contenders keep their own row.
+  if (fresh) {
+    claim.archive_.swap(local.archive_);
+    claim.key_.swap(local.key_);
+  }
+  if (ctx.on_download_meta)
+    ctx.on_download_meta(mod.archive_filename, info.display_name);
 
   Logger::instance().debug(
       "[FetchStage] Starting download: " + mod.download_source_type + " mod " +
       mod.download_source_id + " to " + partial_path.string() +
       " resume_from=" + std::to_string(ctx.download_resume_from));
 
-  if (!provider->fetch(mod, ctx, partial_path)) {
+  if (!provider->fetch(request, ctx, partial_path)) {
     Logger::instance().error("[FetchStage] Provider fetch returned false for " +
                              mod.id);
-    // The provider reports its own cause to the log; the stage can only name
-    // what it knows - which provider refused, what it was fetching, and where
-    // the file would have landed.
+    if (!ctx.error_message.empty())
+      return false;
     ctx.error_message = "the download from " + provider->display_name() + " failed (" +
                         mod.download_source_type + " mod " + mod.download_source_id +
                         " -> " + partial_path.string() +
-                        ") - nothing was written there; see the log for the cause";
+                        ") - see the log for the cause";
     return false;
   }
 
   // Some providers (e.g. SteamWorkshop) are metadata-only - no file produced
-  if (!std::filesystem::exists(partial_path)) {
+  if (ctx.metadata_only) {
+    if (mod.download_source_type == "nexus" || !mod.download_url.empty() ||
+        !mod.expected_sha256.empty() || mod.expected_file_size > 0 || size_declared) {
+      ctx.error_message = "provider produced no verifiable archive";
+      return false;
+    }
     mod.archive_filename.clear();
     mod.state = ModState::Downloaded;
     Logger::instance().debug("[FetchStage] Metadata updated, no archive file");
     return true;
+  }
+
+  if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(partial_path, ec)) ||
+      std::filesystem::file_size(partial_path, ec) == 0 || ec) {
+    ctx.error_message = "the provider did not produce a readable archive";
+    return false;
   }
 
   // The bytes are on disk; check them against the digest the pack declared for
@@ -195,9 +365,13 @@ bool FetchStage::execute(Mod &mod, PipelineContext &ctx) {
   // afterwards the archive is extracted and its identity is gone. A mismatch
   // stops the install: the file left behind is not the file the pack named,
   // and installing it would put unverified content in the instance.
-  const Source::VerifyResult verified = verify_downloaded_archive(mod, partial_path);
+  const auto verified = verify_archive(mod, partial_path, selected_id, size_declared);
+  if (verified.verdict == Source::PinVerdict::Incomplete) {
+    ctx.error_message = verified.message;
+    return false;
+  }
   if (verified.verdict == Source::PinVerdict::Mismatch) {
-    Logger::instance().error("[FetchStage] Digest mismatch for " + mod.id + ": " +
+    Logger::instance().error("[FetchStage] Verification failed for " + mod.id + ": " +
                              verified.message);
     // The partial is the known-bad payload, and keeping it buys nothing: the
     // next run reads its size as the HTTP Range offset, so a complete-but-wrong
@@ -228,7 +402,7 @@ bool FetchStage::execute(Mod &mod, PipelineContext &ctx) {
   // same "don't rename but remove the .unfinished extension" step MO2 does on
   // completion (downloadmanager.cpp:2475). From here on the file on disk is a
   // finished archive under its real name.
-  std::filesystem::rename(partial_path, dest_path, ec);
+  ec = rename_no_replace(partial_path, dest_path);
   if (ec) {
     Logger::instance().error("[FetchStage] Failed to finalize download for " + mod.id +
                              ": " + ec.message());
@@ -242,7 +416,12 @@ bool FetchStage::execute(Mod &mod, PipelineContext &ctx) {
   // Add archive to mod files for subsequent stages
   ModFile mf;
   mf.relative_path = dest_path.string();
-  mod.files.push_back(mf);
+  if (!second_copy) {
+    mod.files.push_back(mf);
+  } else {
+    mod.archive_filename = dest_path.filename().string();
+    mod.files.front() = mf;
+  }
 
   mod.state = ModState::Downloaded;
   Logger::instance().debug(

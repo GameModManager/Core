@@ -34,20 +34,26 @@ public:
                                 const std::string &source_id) const;
 
   // Add a source to a game (creates the game entry if needed)
-  void add_source(const std::string &game_id, const GameSource &source);
+  bool add_source(const std::string &game_id, const GameSource &source);
 
   // Remove a source from a game
-  void remove_source(const std::string &game_id, const std::string &source_id);
+  bool remove_source(const std::string &game_id, const std::string &source_id);
 
   // Find which game_id owns a given nexus_domain
   [[nodiscard]] std::string game_id_for_domain(const std::string &nexus_domain) const;
 
-  [[nodiscard]] const std::vector<ManagedGameEntry> &entries() const {
-    return entries_;
-  }
+  [[nodiscard]] std::vector<ManagedGameEntry> entries() const;
 
 private:
+  bool load_locked();
+  bool write_locked(std::string content) const;
+
   std::filesystem::path json_path_;
+  // Empty snapshot denotes a missing file. A failed load blocks all writes
+  // until an explicit reload succeeds.
+  mutable std::string snapshot_;
+  bool load_attempted_ = false;
+  bool writable_ = false;
   std::vector<ManagedGameEntry> entries_;
 };
 
