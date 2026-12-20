@@ -12,6 +12,7 @@ namespace engine {
 
 class GameKnowledge;
 class Platform;
+class Instance;
 
 namespace PluginDb {
 
@@ -21,8 +22,22 @@ namespace PluginDb {
       const GameKnowledge &knowledge, const std::string &game_id,
       const std::filesystem::path &folder, bool enabled);
 
+  struct DiscoverySettings {
+    std::string disable_mechanism;
+    std::string game_native;
+    bool force_core_files = true;
+    std::string creation_club_file = "skyrim.ccc";
+  };
+
+  DiscoverySettings discovery_settings(const GameKnowledge &knowledge,
+                                       const std::string &game_id, bool force_core);
+
   class Database {
   public:
+    bool discover(const std::filesystem::path &game_dir,
+                  const std::filesystem::path &mods_dir,
+                  const DiscoverySettings &settings);
+
     // Discover + parse all plugins from the game's merged Data view.
     //   game_dir   - game install root (Data/ holds vanilla + game-native plugins)
     //   mods_dir   - instance mods dir (per-mod priority lives in each
@@ -202,6 +217,7 @@ namespace PluginDb {
 
   private:
     void rebuild_index();
+    bool write_plugin_list(const std::filesystem::path &path, bool profile_copy) const;
 
     // Reassert the fixed band invariant: game-native plugins first (declared
     // order, then any remaining), then Creation Club (ccc order, then any
@@ -250,6 +266,18 @@ namespace PluginDb {
     // refresh() into load_creation_club() (which runs after it). True locks
     // native + CC plugins; false leaves them ordinary draggable plugins.
     bool force_core_files_ = true;
+  };
+
+  // Prepared off-thread. Only commit after checking the active instance/profile.
+  struct LaunchOrder {
+    Database db;
+    std::filesystem::path target, profiles_dir;
+    std::string profile, game_id;
+    bool first_run = false;
+
+    bool prepare(const Instance &inst, const std::filesystem::path &game_dir,
+                 const DiscoverySettings &settings, std::string &error);
+    bool commit(std::string &error) const;
   };
 
 }  // namespace PluginDb

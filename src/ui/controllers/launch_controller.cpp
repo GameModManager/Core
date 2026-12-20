@@ -457,7 +457,7 @@ void LaunchController::materialize_toolbar_shortcuts() {
   for (const auto &rel_path : w_->toolbar_shortcut_paths_) {
     bool found = false;
     for (auto &e : entries) {
-      if (e.path.compare(rel_path, Qt::CaseInsensitive) != 0)
+      if (e.path != rel_path)
         continue;
       found = true;
       // Fold a legacy per-shortcut icon (pre-#34 instance.toml) into the
@@ -701,6 +701,11 @@ void LaunchController::launch_with_executable(
     return;
   }
 
+  if (!w_->mod_list_->retry_plugin_save()) {
+    trace.end_flow("launch", false, "Unsaved plugin changes");
+    return;
+  }
+
   // Show the lock overlay before launching - the game must not outrun it
   auto binary_name = QString::fromStdString(exec_path.filename().string());
   show_game_lock_overlay(binary_name, 0);
@@ -765,6 +770,10 @@ void LaunchController::launch_with_executable(
   req.profile_name = launch_profile_;
   pending_profile_dir_ = req.profile_dir;
   pending_instance_root_ = req.instance_root;
+  req.plugin_settings = engine::PluginDb::discovery_settings(
+      req.knowledge, req.game_id, Settings::instance().force_enable_core_files());
+  req.plugin_profile = launch_profile_;
+  launch_plugin_generation_ = w_->mod_list_->plugin_generation();
   req.platform            = w_->platform_;
 
   // Per-executable config (Issue #34): args/cwd/env ride on the launch-prep
@@ -857,15 +866,28 @@ void LaunchController::on_launch_params_prepared(engine::LaunchParams lparams) {
   const auto current_profile_dir =
       w_->active_profile_ ? w_->active_profile_->directory() : std::filesystem::path{};
   if (lparams.game_dir != w_->current_game_dir_ ||
+      lparams.instance_root != w_->current_instance_root_ ||
       pending_instance_root_ != w_->current_instance_root_ ||
       pending_profile_dir_ != current_profile_dir) {
     engine::Logger::instance().warn(
         "Launch abandoned - instance or profile changed while mods were deploying");
     trace.end_flow("launch", false, "Instance or profile changed mid-deploy");
+    w_->output_mod_dir_.clear();
+    w_->had_lock_overlay_ = false;
     hide_game_lock_overlay();
     return;
   }
+  const auto &order = lparams.plugin_order;
+  const auto profile = w_->active_profile_ ? w_->active_profile_->name()
+                                           : engine::PluginDb::Database::kDefaultProfile;
+  if (order && (order->game_id != w_->current_game_id_ || order->profile != profile ||
+                launch_plugin_generation_ != w_->mod_list_->plugin_generation())) {
+    lparams.launch_blocked = true;
+    lparams.launch_block_reason = "The profile or plugins changed during launch. Retry.";
+  }
   if (lparams.launch_blocked) {
+    w_->output_mod_dir_.clear();
+    w_->had_lock_overlay_ = false;
     engine::Logger::instance().error("Launch blocked: " + lparams.launch_block_reason);
     trace.end_flow("launch", false, lparams.launch_block_reason);
     hide_game_lock_overlay();
@@ -879,16 +901,13 @@ void LaunchController::on_launch_params_prepared(engine::LaunchParams lparams) {
   lparams.overwrite_dir = w_->overwrite_dir_path();
   lparams.cache_dir     = w_->cache_dir_path();
 
-  // MO2-equivalent plugin order: build + write the game's Plugins.txt (and
+  // Commit the prepared plugin order to the game's Plugins.txt (and
   // the instance profile) right before launch. No-op for games without
   // plugin support (no localappdata_folder hook).
   trace.begin_stage("launch", "Sync plugin order");
   std::string plugin_error;
-  const bool synced = engine::PluginDb::Database::write_plugins_txt_for_launch(
-      w_->current_game_dir_, w_->current_instance_root_, w_->current_game_id_,
-      lparams.steam_appid, w_->knowledge_ ? *w_->knowledge_ : engine::GameKnowledge(),
-      w_->platform_, launch_profile_, &plugin_error);
-  if (!synced && !plugin_error.empty()) {
+  const bool synced = order && order->commit(plugin_error);
+  if (order && !synced) {
     engine::Logger::instance().error("Launch blocked: " + plugin_error);
     trace.end_stage("launch", false, plugin_error);
     trace.end_flow("launch", false, plugin_error);
@@ -1325,9 +1344,26 @@ void LaunchController::add_shortcut_to_toolbar() {
   add_toolbar_shortcut_from_path(entry.path, entry.icon_path);
 }
 
+static bool valid_toolbar_pin(const QString &path) {
+  if (path.isEmpty() || path.contains(QChar::Null))
+    return false;
+  // External tools and macOS bundles can be absolute legacy pins. Preserve
+  // that explicit form, but never let a relative join escape the game root.
+  const std::filesystem::path pin(path.toStdString());
+  if (pin.is_absolute())
+    return pin.has_filename() && pin == pin.lexically_normal();
+  if (pin.has_root_path() || path.contains('\\') || path.contains(':'))
+    return false;
+  for (const auto &part : path.split('/')) {
+    if (part.isEmpty() || part == "." || part == "..")
+      return false;
+  }
+  return true;
+}
+
 void LaunchController::add_toolbar_shortcut_from_path(const QString &rel_path,
                                                       const QString &legacy_icon) {
-  if (w_->toolbar_shortcut_paths_.contains(rel_path))
+  if (!valid_toolbar_pin(rel_path) || w_->toolbar_shortcut_paths_.contains(rel_path))
     return;
 
   // Resolve the referenced Executables::Entry for the icon/tooltip. During
@@ -1336,7 +1372,7 @@ void LaunchController::add_toolbar_shortcut_from_path(const QString &rel_path,
   // extraction.
   Executables::Entry entry;
   for (const auto &e : w_->right_panel_->exec_controls()->executable_entries()) {
-    if (e.path.compare(rel_path, Qt::CaseInsensitive) == 0) {
+    if (e.path == rel_path) {
       entry = e;
       break;
     }
@@ -1384,10 +1420,13 @@ void LaunchController::add_toolbar_shortcut_from_path(const QString &rel_path,
     launch_toolbar_shortcut(rel_path);
   });
   w_->toolbar_shortcut_paths_.append(rel_path);
-  w_->mod_list_->save_order();
+  if (!w_->loading_)
+    w_->mod_list_->save_order();
 }
 
 void LaunchController::launch_toolbar_shortcut(const QString &rel_path) {
+  if (!valid_toolbar_pin(rel_path))
+    return;
   if (w_->current_game_dir_.empty()) {
     engine::Logger::instance().warn(
         "Toolbar shortcut: no game directory set, launch skipped");
@@ -1399,7 +1438,7 @@ void LaunchController::launch_toolbar_shortcut(const QString &rel_path) {
   // a path-only launch - the same behavior as before the reference schema.
   Executables::Entry entry;
   for (const auto &e : w_->right_panel_->exec_controls()->executable_entries()) {
-    if (e.path.compare(rel_path, Qt::CaseInsensitive) == 0) {
+    if (e.path == rel_path) {
       entry = e;
       break;
     }
@@ -1933,11 +1972,16 @@ void LaunchController::show_instance_options() {
     flush_deferred_disable_queue();
   });
   if (dlg.exec() == QDialog::Accepted) {
-    auto runner            = dlg.selected_runner();
-    engine::Instance write = engine::Instance::from_root(p.instance_root);
-    write.read_toml();
-    write.write_key("proton_runner", runner);
-    w_->current_instance_ = write;
+    const auto runner = dlg.selected_runner();
+    if (runner == p.current_runner || p.instance_root != w_->current_instance_root_)
+      return;
+    auto updated = engine::Instance::from_root(p.instance_root);
+    if (!updated.write_key("proton_runner", runner)) {
+      ui::report_error(tr("Instance Options"), w_,
+                       tr("Could not save or reload the Proton runner."));
+      return;
+    }
+    w_->current_instance_ = std::move(updated);
   }
 }
 

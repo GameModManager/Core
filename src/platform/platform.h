@@ -98,6 +98,18 @@ public:
     return {};
   }
 
+  // nullopt means native lookup. An engaged but empty path means Proton
+  // was selected without a usable prefix and must not fall back.
+  [[nodiscard]] virtual std::optional<std::filesystem::path>
+  launch_proton_prefix(uint32_t, const std::vector<std::string> &) const {
+    return std::nullopt;
+  }
+
+  [[nodiscard]] virtual std::filesystem::path
+  local_appdata_for_prefix(const std::filesystem::path &) const {
+    return {};
+  }
+
   // All Steam library folders (paths from libraryfolders.vdf, in priority
   // order). Empty when not applicable. Used to build
   // STEAM_COMPAT_LIBRARY_PATHS.

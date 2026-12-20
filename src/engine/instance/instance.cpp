@@ -490,6 +490,25 @@ bool Instance::read_toml() {
   return true;
 }
 
+bool Instance::write_key(const std::string &key, const std::string &value) {
+  const auto &writer = static_cast<const Instance &>(*this);
+  if (key != "proton_runner")
+    return writer.write_key(key, value);
+
+  auto current = from_root(info_.root);
+  if (current.read_toml() && current.info().proton_runner == value) {
+    *this = std::move(current);
+    return true;
+  }
+  if (!writer.write_key(key, value))
+    return false;
+  auto saved = from_root(info_.root);
+  if (!saved.read_toml() || saved.info().proton_runner != value)
+    return false;
+  *this = std::move(saved);
+  return true;
+}
+
 bool Instance::write_key(const std::string &key, const std::string &value) const {
   return mutate_instance_toml(toml_path(), [&](toml::table &tbl) {
     if (value.empty())

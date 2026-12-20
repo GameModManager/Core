@@ -6,11 +6,14 @@
 #include <QMessageBox>
 #include <QWidget>
 
+#include <utility>
+
 #include "engine/instance/instance.h"
 #include "engine/instance/instance_utils.h"
 #include "ui/instance_options/instance_options_widget.h"
 #include "ui/settings/settings.h"
 #include "ui/settings/settings_content_widget.h"
+#include "ui/widgets/error_popup.h"
 #include "ui/widgets/exec_controls_bar.h"
 #include "ui/widgets/executables_entry.h"
 #include "ui/widgets/instance_switcher_content_widget.h"
@@ -239,20 +242,19 @@ bool TabModeController::save_instance_options() {
 
   const auto &root = instance_options_->instance_root();
   if (root.empty() || root != w_->current_instance_root_) {
-    QMessageBox::warning(w_, tr("Instance Options"),
-                         tr("The instance being edited is no longer active."));
+    ui::report_error(tr("Instance Options"), w_,
+                     tr("The active instance changed. Reopen Instance Options."));
     return false;
   }
   if (instance_options_->runner_changed()) {
     auto write = engine::Instance::from_root(root);
     const auto runner = instance_options_->selected_runner();
     if (!write.read_toml() || !write.write_key("proton_runner", runner)) {
-      QMessageBox::warning(w_, tr("Instance Options"),
-                           tr("Failed to save the runner to instance.toml."));
+      ui::report_error(tr("Instance Options"), w_,
+                       tr("Could not save or reload the Proton runner."));
       return false;
     }
-    write.info().proton_runner = runner;
-    w_->current_instance_ = write;
+    w_->current_instance_ = std::move(write);
   }
   close_tab(QStringLiteral("instance_options"));
   return true;

@@ -1043,6 +1043,7 @@ std::string deploy_failure_details() {
 LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
                                    const DeployProgressFn &progress) {
   LaunchParams params;
+  params.instance_root  = req.instance_root;
   params.executable     = req.executable;
   params.game_dir       = req.game_dir;
   params.steam_appid    = req.steam_appid;
@@ -1296,6 +1297,47 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
     params.bind_mount_target = mount.second;
   }
 
+  if (params.launch_blocked || !req.plugin_settings)
+    return params;
+
+  const auto folder = req.knowledge.get(req.game_id, "localappdata_folder", "");
+  auto target = inst.info().plugins_txt_path;
+  if (target.empty() && folder.empty())
+    return params;
+
+  if (req.is_windows_exe && req.platform)
+    params.compat_data =
+        req.platform->launch_proton_prefix(req.steam_appid, params.environment);
+  if (params.compat_data && req.platform) {
+    if (target.empty() && params.compat_data->is_absolute()) {
+      const auto base = req.platform->local_appdata_for_prefix(*params.compat_data);
+      if (!base.empty())
+        target = base / folder / "Plugins.txt";
+    }
+  } else {
+    target = PluginDb::Database::resolve_plugins_txt_target(
+        req.knowledge, req.game_id, req.steam_appid, req.platform, target);
+  }
+  if (target.empty()) {
+    params.launch_blocked = true;
+    params.launch_block_reason = "Cannot locate Plugins.txt for " + req.game_id +
+        ". Check the game's local application data directory or set "
+        "plugins_txt_path in instance.toml.";
+    return params;
+  }
+
+  auto order = std::make_shared<PluginDb::LaunchOrder>();
+  order->target = target;
+  order->game_id = req.game_id;
+  order->profile = req.plugin_profile.empty() ? inst.info().active_profile
+                                              : req.plugin_profile;
+  if (order->profile.empty())
+    order->profile = PluginDb::Database::kDefaultProfile;
+  if (!order->prepare(inst, req.game_dir, *req.plugin_settings,
+                      params.launch_block_reason))
+    params.launch_blocked = true;
+  else
+    params.plugin_order = std::move(order);
   return params;
 }
 

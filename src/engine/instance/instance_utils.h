@@ -6,9 +6,11 @@
 #include "engine/instance/instance.h"
 #include "engine/profile/profile_creation.h"
 #include "engine/game/registry/game_knowledge.h"
+#include "engine/game/esp/plugin_database.h"
 
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -202,6 +204,10 @@ struct LaunchPrepRequest {
   std::filesystem::path profile_dir;
   std::string profile_name;
   std::string argument_error;
+  // Snapshot registry hooks and UI preferences before worker dispatch.
+  // Non-launch callers can prepare deployment without plugin discovery.
+  std::optional<PluginDb::DiscoverySettings> plugin_settings;
+  std::string plugin_profile;
 };
 
 // THE launch-argument splitter (GUI, CLI and the executables-entry lookup all

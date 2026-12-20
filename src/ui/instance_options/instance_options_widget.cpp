@@ -132,7 +132,7 @@ InstanceOptionsWidget::InstanceOptionsWidget(
   connect(save, &QPushButton::clicked, this, &InstanceOptionsWidget::save_requested);
   root->addWidget(buttons);
 
-  refresh_runners();
+  refresh_runners(current_runner);
   initial_runner_ = selected_runner();
   load_recommended_packages();
   refresh_environment_view();
@@ -167,7 +167,7 @@ std::string InstanceOptionsWidget::selected_runner() const {
   return runner_combo_->itemText(idx).toStdString();
 }
 
-void InstanceOptionsWidget::refresh_runners() {
+void InstanceOptionsWidget::refresh_runners(const std::string &current_runner) {
   runner_combo_->clear();
   runner_combo_->addItem(tr("Automatic (Steam default)"));
 
@@ -177,16 +177,13 @@ void InstanceOptionsWidget::refresh_runners() {
     }
   }
 
-  // Restore the current per-instance selection, if still discoverable.
-  engine::Instance inst = engine::Instance::from_root(instance_root_);
-  inst.read_toml();
-  const QString current = QString::fromStdString(inst.info().proton_runner);
+  const QString current = QString::fromStdString(current_runner);
   if (!current.isEmpty()) {
     int idx = runner_combo_->findText(current);
     if (idx >= 0) {
       runner_combo_->setCurrentIndex(idx);
-    } else if (current.contains('/')) {
-      // Absolute path that isn't a known runner: show it as-is.
+    } else {
+      // Keep undiscovered names and absolute paths until explicitly changed.
       runner_combo_->addItem(current);
       runner_combo_->setCurrentIndex(runner_combo_->count() - 1);
     }

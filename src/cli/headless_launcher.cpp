@@ -115,6 +115,9 @@ engine::LaunchPrepRequest build_launch_request(const HeadlessLauncher::Config &c
   req.is_windows_exe = config.is_windows_exe;
   req.profile_name = config.profile;
   req.local_saves_enabled = config.local_saves_enabled;
+  req.plugin_profile = config.profile;
+  req.plugin_settings = engine::PluginDb::discovery_settings(
+      req.knowledge, req.game_id, config.force_core_files);
 
   // GUI parity default: the instance.toml executables entry for this binary.
   const auto entry = engine::lookup_executable_launch_config(
@@ -231,17 +234,9 @@ HeadlessLauncher::StartedLaunch HeadlessLauncher::start() {
     engine::Logger::instance().debug("  cwd: " + lparams.cwd.string());
   lparams.platform = platform_;
 
-  // MO2-equivalent plugin order: build + write the game's Plugins.txt (and
-  // the instance profile) right before launch. No-op for games without
-  // plugin support (no localappdata_folder hook).
   std::string plugin_error;
-  const bool sync_plugins = !inst.info().plugins_txt_path.empty() ||
-      !req.knowledge.get(req.game_id, "localappdata_folder", "").empty();
-  if (sync_plugins && !engine::PluginDb::Database::write_plugins_txt_for_launch(
-          req.game_dir, req.instance_root, req.game_id, req.steam_appid,
-          req.knowledge, platform_, active_profile, &plugin_error)) {
-    engine::Logger::instance().error("Headless: could not sync Plugins.txt for " +
-                                     active_profile + (plugin_error.empty() ? "" : ": " + plugin_error));
+  if (lparams.plugin_order && !lparams.plugin_order->commit(plugin_error)) {
+    engine::Logger::instance().error("Headless: launch blocked: " + plugin_error);
     return started;
   }
 

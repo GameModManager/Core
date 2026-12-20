@@ -189,6 +189,7 @@ private:
   MainWindow *w_ = nullptr;
   std::filesystem::path pending_profile_dir_;
   std::filesystem::path pending_instance_root_;
+  quint64 launch_plugin_generation_ = 0;
   // Transient legacy-icon handoff between load_order() (toolbar restore runs
   // before load_executables/populate_executables) and materialization. Keyed
   // by the game-relative path; cleared after populate_executables.
