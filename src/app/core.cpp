@@ -174,7 +174,7 @@ public:
       int status = 0;
       if (cli::HeadlessLauncher::poll_for_exit(started_.pid, status)) {
         timer.stop();
-        exit_code_ = launcher_.finish(started_);
+        exit_code_ = launcher_.finish(started_, status);
         loop.quit();
       }
     });
