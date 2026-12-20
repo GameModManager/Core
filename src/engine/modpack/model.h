@@ -297,7 +297,7 @@ struct PatchEntry {
   std::string archive_path;  // original path in the archive (e.g. "patches/skyui.json")
 };
 
-// A sorted chain of patches for one mod, applied in ascending sequence order.
+// A sorted chain of patches for one mod and target, applied in ascending sequence order.
 struct PatchChain {
   std::string mod_id;
   std::vector<PatchEntry> patches;  // sorted by sequence ascending
@@ -435,9 +435,9 @@ const ModEntry *find_mod(const Gmmpack &pack, const std::string &mod_id);
 std::optional<std::pair<std::string, int>>
 parse_patch_filename(const std::string &path);
 
-// Group patches by mod_id, sort each group by sequence ascending,
+// Group patches by mod_id and target_path, sort each group by sequence ascending,
 // and validate contiguity (1, 2, 3...). Single patches (no sequence)
-// become a chain of one. A mod with both single and chained patches is
+// become a chain of one. A target with both single and chained patches is
 // an error. Chains are always returned alongside diagnostics - callers
 // must refuse to apply when diagnostics contain errors.
 std::pair<std::vector<PatchChain>, Diagnostics>

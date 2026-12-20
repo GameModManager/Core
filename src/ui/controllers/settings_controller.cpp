@@ -1568,7 +1568,9 @@ void SettingsController::import_modpack(const QString &preset_file) {
   if (import_dialog.exec() != QDialog::Accepted || !import_dialog.has_pack())
     return;
   engine::gmmpack::Gmmpack pack = import_dialog.pack();
-  const std::string game_id     = pack.manifest.info.gmm_game_id;
+  if (!ModpackInstallWizard::preflight_downloads(pack, w_))
+    return;
+  const std::string game_id = pack.manifest.info.gmm_game_id;
 
   // Instances matching the pack's game.
   std::vector<ModpackInstanceChoice> choices = instances_for_game(game_id);
@@ -1588,13 +1590,24 @@ void SettingsController::import_modpack(const QString &preset_file) {
   if (select_dialog.exec() != QDialog::Accepted ||
       select_dialog.mode() == ModpackInstanceDialog::Mode::Cancelled)
     return;
-  // Target instance folder for Workspace-on1c (wizard step content).
-  (void)select_dialog.selected_folder();
-
-  const auto wizard_mode = select_dialog.mode() == ModpackInstanceDialog::Mode::Append
-                               ? ModpackInstallWizard::Mode::Append
-                               : ModpackInstallWizard::Mode::CreateNew;
-  ModpackInstallWizard wizard(std::move(pack), wizard_mode, w_);
+  if (select_dialog.mode() == ModpackInstanceDialog::Mode::Append) {
+    const auto folder = select_dialog.selected_folder();
+    const auto root = engine::resolve_instance_path(folder);
+    if (root.empty() || !root.is_absolute()) {
+      QMessageBox::warning(w_, tr("Install Modpack"),
+                           tr("Select an available instance to append to."));
+      return;
+    }
+    auto target = engine::Instance::from_root(root);
+    if (!target.read_toml() || target.info().game_id != game_id) {
+      QMessageBox::warning(w_, tr("Install Modpack"),
+                           tr("The selected instance is unavailable or belongs to another game."));
+      return;
+    }
+    install_pack_into(std::move(pack), target, /*create_new=*/false);
+    return;
+  }
+  ModpackInstallWizard wizard(std::move(pack), ModpackInstallWizard::Mode::CreateNew, w_);
   wizard.exec();
 }
 
@@ -1648,7 +1661,7 @@ void SettingsController::handle_collection_link(const engine::Uri::NxmLink &link
   // Fetched here and not earlier: nothing has left the machine until the user
   // has said where the collection goes.
   auto pack = fetch_collection_pack(link.full_url);
-  if (!pack.has_value())
+  if (!pack.has_value() || !ModpackInstallWizard::preflight_downloads(*pack, w_))
     return;
 
   if (action == ui::nxm::CollectionClickAction::CreateInstance) {
