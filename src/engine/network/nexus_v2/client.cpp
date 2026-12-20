@@ -45,7 +45,7 @@ std::string Client::build_body(const std::string &query_text,
 
 int Client::backoff_delay_ms(int attempt, int retry_after_ms) {
   if (retry_after_ms > 0)
-    return std::min(retry_after_ms, kMaxDelayMs);
+    return retry_after_ms;
   int delay = kBaseDelayMs;
   for (int i = 0; i < attempt && delay < kMaxDelayMs; ++i)
     delay *= 2;
@@ -124,8 +124,11 @@ GraphqlResult Client::query(const std::string &root, const std::string &query_te
       result.error = "rate limited by Nexus (HTTP 429)";
       if (attempt + 1 >= kMaxAttempts)
         return result;
-      sleeper_(backoff_delay_ms(attempt,
-                                network::parse_retry_after_ms(resp.response_headers)));
+      const int delay = backoff_delay_ms(
+          attempt, network::parse_retry_after_ms(resp.response_headers));
+      if (delay > kMaxDelayMs)
+        return result;
+      sleeper_(delay);
       continue;
     }
     if (resp.http_code < 200 || resp.http_code >= 300) {

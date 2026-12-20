@@ -31,8 +31,6 @@
 #include <cctype>
 #include <ctime>
 #include <fstream>
-#include <iomanip>
-#include <sstream>
 #include <thread>
 
 namespace engine::network {
@@ -515,17 +513,14 @@ namespace {
 
 }  // namespace
 
-// Public so the nexus_v2 GraphQL client honors Retry-After with the exact
-// same semantics as Manager::request (moved out of the anonymous namespace
-// above, behavior unchanged). Caps at 24h so a hostile or buggy server can't
-// park us indefinitely.
 int parse_retry_after_ms(const std::string &response_headers) {
   constexpr int kMaxRetryAfterMs = 24 * 60 * 60 * 1000;
-  // Find the "Retry-After:" header (case-insensitive).
-  std::size_t pos         = std::string::npos;
-  std::size_t value_start = std::string::npos;
-  for (std::size_t i = 0; i + 11 < response_headers.size(); ++i) {
-    if (response_headers[i] == '\n' || response_headers[i] == '\r')
+  // libcurl can append several response blocks (e.g. redirects).
+  const auto last_status = response_headers.rfind("\nHTTP/");
+  const auto start = last_status == std::string::npos ? 0 : last_status + 1;
+  std::size_t pos = std::string::npos;
+  for (std::size_t i = start; i + 11 < response_headers.size(); ++i) {
+    if (i != start && response_headers[i - 1] != '\n')
       continue;
     // Try matching "Retry-After:" at position i (case-insensitive)
     static const char needle[] = "retry-after:";
@@ -552,11 +547,10 @@ int parse_retry_after_ms(const std::string &response_headers) {
          (response_headers[pos] == ' ' || response_headers[pos] == '\t')) {
     ++pos;
   }
-  // Read up to the next CRLF or comma (commas separate multiple Retry-After
-  // values; we take the first).
-  value_start = pos;
+  // The weekday comma is part of an HTTP-date.
+  const auto value_start = pos;
   while (pos < response_headers.size() && response_headers[pos] != '\r' &&
-         response_headers[pos] != '\n' && response_headers[pos] != ',') {
+         response_headers[pos] != '\n') {
     ++pos;
   }
   if (pos == value_start)
@@ -573,42 +567,25 @@ int parse_retry_after_ms(const std::string &response_headers) {
     return c >= '0' && c <= '9';
   });
   if (all_digits) {
-    long secs = 0;
-    try {
-      secs = std::stol(value);
-    } catch (...) {
-      return 0;
+    int secs = 0;
+    for (char digit : value) {
+      secs = secs * 10 + (digit - '0');
+      if (secs >= kMaxRetryAfterMs / 1000)
+        return kMaxRetryAfterMs;
     }
-    if (secs <= 0)
-      return 0;
-    return static_cast<int>(std::min<long>(secs * 1000, kMaxRetryAfterMs));
+    return secs * 1000;
   }
-  // HTTP-date form: try to parse via get_time; if it fails, give up.
-  std::tm tm{};
-  std::istringstream iss(value);
-  iss >> std::get_time(&tm, "%a, %d %b %Y %H:%M:%S");
-  if (iss.fail()) {
-    iss.clear();
-    iss >> std::get_time(&tm, "%A, %d-%b-%y %H:%M:%S");
-  }
-  if (iss.fail()) {
-    iss.clear();
-    iss >> std::get_time(&tm, "%a %b %d %H:%M:%S %Y");
-  }
-  if (iss.fail())
-    return 0;
-  // tm is in local time; convert to time_t, then to delta from now.
-  std::time_t target = std::mktime(&tm);
+  // curl_getdate interprets HTTP dates in UTC. Compare in seconds before
+  // converting so even dates beyond the system_clock range stay safe.
+  const auto target = curl_getdate(value.c_str(), nullptr);
   if (target == -1)
     return 0;
-  const auto now   = std::chrono::system_clock::now();
-  const auto delta = std::chrono::system_clock::from_time_t(target) - now;
-  auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(delta).count();
-  if (ms <= 0)
+  const auto seconds = std::difftime(target, std::time(nullptr));
+  if (seconds <= 0)
     return 0;
-  if (ms > kMaxRetryAfterMs)
-    ms = kMaxRetryAfterMs;
-  return static_cast<int>(ms);
+  if (seconds >= kMaxRetryAfterMs / 1000)
+    return kMaxRetryAfterMs;
+  return static_cast<int>(seconds * 1000);
 }
 
 // -----------------------------------------------------------------------------
@@ -928,8 +905,8 @@ Response Manager::request(const Request &req) {
   // each retry so we don't append the second response onto the first
   // (B-03, would corrupt JSON and double the redaction cost).
   int attempts                = std::max(1, opts_.max_retries + 1);
-  int backoff_ms              = std::max(1, opts_.retry_backoff_ms);
   constexpr int kMaxBackoffMs = 8000;
+  int backoff_ms              = std::clamp(opts_.retry_backoff_ms, 1, kMaxBackoffMs);
   bool succeeded              = false;
   std::string last_curl_error;
   long last_http = 0;
@@ -986,13 +963,11 @@ Response Manager::request(const Request &req) {
 
     if (i + 1 >= attempts)
       break;
-    // Prefer the server-provided Retry-After (seconds) when present,
-    // capped at kMaxBackoffMs so a hostile server can't park us for
-    // hours. Fall back to exponential backoff (capped) otherwise.
-    int sleep_ms     = backoff_ms;
+    // A longer server delay rules out an in-process retry.
     const auto ra_ms = parse_retry_after_ms(resp.response_headers);
-    if (ra_ms > 0)
-      sleep_ms = std::min(ra_ms, kMaxBackoffMs);
+    if (ra_ms > kMaxBackoffMs)
+      break;
+    const int sleep_ms = ra_ms > 0 ? ra_ms : backoff_ms;
     std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
     backoff_ms = std::min(backoff_ms * 2, kMaxBackoffMs);
   }

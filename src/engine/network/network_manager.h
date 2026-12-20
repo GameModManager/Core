@@ -121,8 +121,8 @@ namespace redaction {
 
 // Parse the Retry-After response header (seconds OR HTTP-date) into a
 // millisecond delay. Returns 0 when the header is missing, unparseable, or
-// negative. Shared with the nexus_v2 GraphQL client so 429 backoff honors
-// the server-provided delay exactly once.
+// expired. Saturates at 24 hours. Callers must stop retrying if the delay
+// exceeds their wait budget.
 int parse_retry_after_ms(const std::string &response_headers);
 
 // -----------------------------------------------------------------------------
