@@ -1231,6 +1231,15 @@ bool Database::write_plugins_txt_for_launch(
     const std::filesystem::path &game_dir, const std::filesystem::path &instance_root,
     const std::string &game_id, uint32_t steam_appid, const GameKnowledge &knowledge,
     const Platform *platform, const std::string &profile_name) {
+  auto write = prepare_plugin_writer(game_dir, instance_root, game_id, steam_appid,
+                                     knowledge, platform, profile_name);
+  return write && write();
+}
+
+std::function<bool()> Database::prepare_plugin_writer(
+    const std::filesystem::path &game_dir, const std::filesystem::path &instance_root,
+    const std::string &game_id, uint32_t steam_appid, const GameKnowledge &knowledge,
+    const Platform *platform, const std::string &profile_name) {
   Instance inst = Instance::from_root(instance_root);
   std::filesystem::path override_path;
   if (inst.read_toml())
@@ -1242,7 +1251,7 @@ bool Database::write_plugins_txt_for_launch(
     Logger::instance().warn(
         "Plugin::Database: no plugins.txt target for game " + game_id +
         " (Steam AppID is missing or the Proton prefix is not available)");
-    return false;
+    return {};
   }
 
   const std::string disable_mechanism = disable_mechanism_for(knowledge, game_id);
@@ -1252,7 +1261,7 @@ bool Database::write_plugins_txt_for_launch(
   if (!db.refresh(game_dir, inst.path_for(InstanceKind::Mods), disable_mechanism,
                   game_native)) {
     Logger::instance().warn("Plugin::Database: plugin discovery failed");
-    return false;
+    return {};
   }
   db.load_creation_club(game_dir);
   db.sort_load_order();
@@ -1260,26 +1269,28 @@ bool Database::write_plugins_txt_for_launch(
   const auto profiles_dir = inst.path_for(InstanceKind::Profiles);
   const std::string active_profile =
       profile_name.empty() ? kDefaultProfile : profile_name;
-  if (!db.load_profile(profiles_dir, active_profile)) {
-    // First run: no persisted state - enable everything so installed mods load.
-    db.set_all_enabled();
-    db.save_profile(profiles_dir, active_profile);
-  }
-  db.set_missing_masters();
-  db.generate_mod_indexes();
+  return [db = std::move(db), profiles_dir, active_profile, target]() mutable {
+    if (!db.load_profile(profiles_dir, active_profile)) {
+      // First run: no persisted state - enable everything so installed mods load.
+      db.set_all_enabled();
+      db.save_profile(profiles_dir, active_profile);
+    }
+    db.set_missing_masters();
+    db.generate_mod_indexes();
 
-  std::error_code ec;
-  std::filesystem::create_directories(target.parent_path(), ec);
-  const bool ok = db.write_game_plugins_txt(target);
-  db.write_load_order_txt(profiles_dir / active_profile / "loadorder.txt");
-  if (ok) {
-    Logger::instance().debug("Plugin::Database: wrote " +
-                             std::to_string(db.plugins().size()) + " plugins to " +
-                             target.string());
-  } else {
-    Logger::instance().error("Plugin::Database: failed to write " + target.string());
-  }
-  return ok;
+    std::error_code ec;
+    std::filesystem::create_directories(target.parent_path(), ec);
+    const bool ok = db.write_game_plugins_txt(target);
+    db.write_load_order_txt(profiles_dir / active_profile / "loadorder.txt");
+    if (ok) {
+      Logger::instance().debug("Plugin::Database: wrote " +
+                               std::to_string(db.plugins().size()) + " plugins to " +
+                               target.string());
+    } else {
+      Logger::instance().error("Plugin::Database: failed to write " + target.string());
+    }
+    return ok;
+  };
 }
 
 }  // namespace engine::PluginDb

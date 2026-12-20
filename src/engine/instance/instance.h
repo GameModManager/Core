@@ -140,6 +140,10 @@ public:
   [[nodiscard]] Info &info() { return info_; }
   [[nodiscard]] const Info &info() const { return info_; }
   [[nodiscard]] std::filesystem::path path_for(InstanceKind kind) const;
+
+  // Durable, instance-private launch output. Never use a shared/purgeable cache.
+  [[nodiscard]] std::filesystem::path
+  output_sessions_dir(const std::filesystem::path &game_dir) const;
   [[nodiscard]] std::filesystem::path toml_path() const;
 
   // Set/clear a per-folder override (empty clears -> default under root).

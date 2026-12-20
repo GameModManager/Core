@@ -4,6 +4,7 @@
 #include "engine/game/esp/plugin_info.h"
 
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -177,6 +178,13 @@ namespace PluginDb {
                                              const GameKnowledge &knowledge,
                                              const Platform *platform,
                                              const std::string &profile_name);
+
+    // Discover plugins on a worker. Invoke the returned writer only after the
+    // GUI has checked that the instance and profile are still current.
+    static std::function<bool()> prepare_plugin_writer(
+        const std::filesystem::path &game_dir, const std::filesystem::path &instance_root,
+        const std::string &game_id, uint32_t steam_appid, const GameKnowledge &knowledge,
+        const Platform *platform, const std::string &profile_name);
 
     // Default profile name (matches MO2's "Default" profile).
     static constexpr const char *kDefaultProfile = "Default";

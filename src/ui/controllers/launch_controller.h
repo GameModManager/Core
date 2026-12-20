@@ -6,6 +6,8 @@
 #include <QString>
 #include <QStringList>
 #include <filesystem>
+#include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -188,6 +190,11 @@ private:
                                 const std::filesystem::path &exec_path,
                                 const std::filesystem::path &work_dir,
                                 const QString &base_name);
+  void preparation_failed(const QString &message);
+  quint64 pending_generation_ = 0;
+  std::filesystem::path pending_instance_;
+  std::string pending_profile_;
+  std::shared_ptr<std::function<bool()>> pending_plugin_writer_;
   MainWindow *w_ = nullptr;
   QElapsedTimer empty_group_timer_;
   bool tracking_error_ = false;

@@ -870,6 +870,7 @@ void ModListController::refresh_profiles() {
       current.clear();
     }
     if (!current.isEmpty()) {
+      ++w_->launch_context_generation_;
       w_->current_profile_name_ = current.toStdString();
       w_->update_title();
     }
@@ -982,6 +983,7 @@ void ModListController::switch_profile(const QString &profile) {
   // Adopt the new profile's engine model (modlist.txt state already restored
   // by the switcher). The scan launched by the refresh callback lands after
   // this, so on_mod_scan_finished applies the new profile's state.
+  ++w_->launch_context_generation_;
   w_->set_active_profile(std::move(result.profile));
 
   // Delayed disable capability: queue the FULL desired state of the new

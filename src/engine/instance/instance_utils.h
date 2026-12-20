@@ -184,6 +184,8 @@ struct LaunchPrepRequest {
   // Per-executable extra privilege, forwarded verbatim to LaunchParams.
   // Fakeroot is the usual choice on Linux and macOS; Root is discouraged.
   Elevation elevation = Elevation::None;
+  // GUI snapshot. Headless callers resolve the same override from instance.toml.
+  std::filesystem::path overwrite_dir;
 };
 
 // THE launch-argument splitter (GUI, CLI and the executables-entry lookup all

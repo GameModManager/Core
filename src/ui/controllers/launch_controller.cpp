@@ -32,6 +32,7 @@
 #include <QTextStream>
 #include <QThread>
 #include <QTimer>
+#include <QUuid>
 #include <QToolButton>
 #include <QTreeWidget>
 #include <QVBoxLayout>
@@ -85,6 +86,14 @@
 namespace ui {
 
 namespace {
+
+  void release_output_session(std::filesystem::path &scratch) {
+    // Relay prunes empty subdirectories. Keep any unrelayed data for recovery.
+    std::error_code ec;
+    if (std::filesystem::is_directory(std::filesystem::symlink_status(scratch, ec)))
+      std::filesystem::remove(scratch, ec);
+    scratch.clear();
+  }
 
   int exit_code_from_status(int status) {
     if (WIFEXITED(status))
@@ -667,6 +676,13 @@ void LaunchController::launch_with_executable(
     }
   }
 
+  // Priority synchronization pumps events. Guard re-entry and snapshot the
+  // launch context before the first nested event loop.
+  w_->launch_prep_pending_ = true;
+  pending_generation_ = w_->launch_context_generation_;
+  pending_instance_ = w_->current_instance_root_;
+  pending_profile_ = w_->current_profile_name_;
+
   // Show the lock overlay before launching - the game must not outrun it
   auto binary_name = QString::fromStdString(exec_path.filename().string());
   show_game_lock_overlay(binary_name, 0);
@@ -675,6 +691,11 @@ void LaunchController::launch_with_executable(
   trace.begin_stage("launch", "Sync disk order");
   w_->mod_list_->sync_priorities_now();
   trace.end_stage("launch", true, "Disk order matches UI");
+
+  if (pending_generation_ != w_->launch_context_generation_) {
+    preparation_failed(tr("Instance or profile changed during launch preparation."));
+    return;
+  }
 
   // Delayed disable (plugin-declared capability): apply any deferred
   // disable/enable operations to disk NOW, synchronously on the UI thread,
@@ -709,7 +730,8 @@ void LaunchController::launch_with_executable(
   // tree is complete.
   trace.begin_stage("launch", "Prepare launch environment");
   engine::LaunchPrepRequest req;
-  req.instance_root       = w_->current_instance_root_;
+  req.instance_root       = pending_instance_;
+  req.overwrite_dir       = w_->overwrite_dir_path();
   req.game_dir            = w_->current_game_dir_;
   req.executable          = exec_path;
   req.knowledge           = w_->knowledge_ ? *w_->knowledge_ : engine::GameKnowledge();
@@ -738,13 +760,36 @@ void LaunchController::launch_with_executable(
             &LaunchController::on_deploy_progress);
     connect(w_->launch_deploy_thread_->worker(), &ui::DeployWorker::prepared, this,
             &LaunchController::on_launch_params_prepared);
+    auto *deploy = w_->launch_deploy_thread_;
+    connect(deploy, &ui::DeployThread::operation_finished, this, [this, deploy]() {
+      if (w_->launch_deploy_thread_ != deploy)
+        return;
+      w_->launch_deploy_thread_ = nullptr;
+      deploy->deleteLater();
+      if (w_->launch_prep_pending_ && pending_plugin_writer_)
+        preparation_failed(tr("The deployment worker stopped. Please retry."));
+    });
   }
 
-  w_->launch_prep_pending_ = true;
   w_->output_mod_dir_      = effective_output;
   w_->output_session_scratch_.clear();
-  w_->launch_deploy_thread_->start(std::move(req));
+  pending_plugin_writer_ = std::make_shared<std::function<bool()>>();
+  if (!w_->launch_deploy_thread_->try_start(std::move(req), pending_profile_,
+                                             pending_plugin_writer_)) {
+    w_->launch_deploy_thread_->deleteLater();
+    w_->launch_deploy_thread_ = nullptr;
+    preparation_failed(tr("Could not queue launch preparation. Please retry."));
+  }
   // Returns immediately; the launch continues in on_launch_params_prepared.
+}
+
+void LaunchController::preparation_failed(const QString &message) {
+  w_->launch_prep_pending_ = false;
+  pending_plugin_writer_.reset();
+  w_->output_mod_dir_.clear();
+  engine::TraceRecorder::instance().end_flow("launch", false, message.toStdString());
+  hide_game_lock_overlay();
+  ui::report_error(tr("Launch blocked"), w_, message);
 }
 
 void LaunchController::flush_deferred_disable_queue() {
@@ -816,13 +861,19 @@ void LaunchController::on_launch_params_prepared(engine::LaunchParams lparams) {
   if (!w_->launch_prep_pending_)
     return;
   w_->launch_prep_pending_ = false;
+  auto writer = std::move(pending_plugin_writer_);
 
   auto &trace      = engine::TraceRecorder::instance();
   auto exec_path   = lparams.executable;
   // The user may have switched instances while the deploy ran: the staging
   // tree belongs to the OLD instance. Drop the stale result - never launch
   // into the wrong game.
-  if (lparams.game_dir != w_->current_game_dir_) {
+  if (pending_generation_ != w_->launch_context_generation_ ||
+      pending_instance_ != w_->current_instance_root_ ||
+      pending_profile_ != w_->current_profile_name_ ||
+      lparams.game_dir != w_->current_game_dir_ ||
+      (!lparams.launch_blocked && !pending_instance_.empty() &&
+       lparams.overwrite_dir != w_->overwrite_dir_path())) {
     engine::Logger::instance().warn(
         "Launch abandoned - instance changed while mods were deploying");
     trace.end_flow("launch", false, "Instance changed mid-deploy");
@@ -840,45 +891,40 @@ void LaunchController::on_launch_params_prepared(engine::LaunchParams lparams) {
   trace.end_stage("launch", true, "Launch environment prepared");
 
   lparams.platform      = w_->platform_;
-  lparams.overwrite_dir = w_->overwrite_dir_path();
   lparams.cache_dir     = w_->cache_dir_path();
 
-  // MO2-equivalent plugin order: build + write the game's Plugins.txt (and
-  // the instance profile) right before launch. No-op for games without
-  // plugin support (no localappdata_folder hook).
+  // Discovery ran on the worker. Only commit the order for the checked context.
   trace.begin_stage("launch", "Sync plugin order");
-  engine::PluginDb::Database::write_plugins_txt_for_launch(
-      w_->current_game_dir_, w_->current_instance_root_, w_->current_game_id_,
-      lparams.steam_appid, w_->knowledge_ ? *w_->knowledge_ : engine::GameKnowledge(),
-      w_->platform_,
-      w_->active_profile_ ? w_->active_profile_->name()
-                          : engine::PluginDb::Database::kDefaultProfile);
+  try {
+    if (writer && *writer)
+      (*writer)();
+  } catch (const std::exception &error) {
+    preparation_failed(QString::fromUtf8(error.what()));
+    return;
+  }
   trace.end_stage("launch", true, "Plugin order synced");
 
   // Output-to-mod: capture into a per-launch scratch dir, relay on exit.
   // Empty output_mod_dir_ = default Overwrite capture (toolbar shortcuts).
   w_->output_session_scratch_.clear();
   if (!w_->output_mod_dir_.empty()) {
-    auto scratch_base = w_->cache_dir_path();
-    if (scratch_base.empty())
-      scratch_base = w_->current_game_dir_ / "cache";
-    auto session = std::chrono::duration_cast<std::chrono::milliseconds>(
-                       std::chrono::steady_clock::now().time_since_epoch())
-                       .count();
-    w_->output_session_scratch_ =
-        scratch_base / "exec-output" / ("sess-" + std::to_string(session));
+    const auto sessions = w_->current_instance_root_.empty()
+                              ? std::filesystem::path{}
+                              : w_->current_instance_.output_sessions_dir(lparams.game_dir);
+    const auto id = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+    const auto scratch = sessions / ("sess-" + id);
     std::error_code ec;
-    std::filesystem::create_directories(w_->output_session_scratch_, ec);
-    if (ec) {
-      engine::Logger::instance().error("Failed to create output scratch dir: " +
-                                       ec.message());
-      w_->output_session_scratch_.clear();
-      w_->output_mod_dir_.clear();
-    } else {
-      lparams.output_capture_dir = w_->output_session_scratch_;
-      engine::Logger::instance().debug("Output-to-mod: capturing to " +
-                                       w_->output_session_scratch_.string());
+    if (!sessions.empty())
+      std::filesystem::create_directory(sessions, ec);
+    if (sessions.empty() || ec ||
+        sessions != w_->current_instance_.output_sessions_dir(lparams.game_dir) ||
+        !std::filesystem::create_directory(scratch, ec)) {
+      preparation_failed(tr("Could not reserve an instance output folder outside the "
+                            "game directory. Check the instance location and permissions."));
+      return;
     }
+    w_->output_session_scratch_ = scratch;
+    lparams.output_capture_dir = scratch;
   }
 
   if (!lparams.extra_lowerdirs.empty())
@@ -892,11 +938,8 @@ void LaunchController::on_launch_params_prepared(engine::LaunchParams lparams) {
                                        exec_path)) {
     trace.end_flow("launch", false, "Executable not found");
     hide_game_lock_overlay();
-    if (!w_->output_session_scratch_.empty()) {
-      std::error_code ec;
-      std::filesystem::remove_all(w_->output_session_scratch_, ec);
-      w_->output_session_scratch_.clear();
-    }
+    if (!w_->output_session_scratch_.empty())
+      release_output_session(w_->output_session_scratch_);
     w_->output_mod_dir_.clear();
     // Workspace-t373: spawn-failure acknowledgment via the shared TaskDialog
     // (executable path in the expandable details pane).
@@ -956,11 +999,8 @@ void LaunchController::finish_launch(const std::filesystem::path &exec_path,
                                    QString::fromStdString(lresult.error));
     dlg.exec();
     trace.end_flow("launch", false, "Failed to launch game");
-    if (!w_->output_session_scratch_.empty()) {
-      std::error_code ec;
-      std::filesystem::remove_all(w_->output_session_scratch_, ec);
-      w_->output_session_scratch_.clear();
-    }
+    if (!w_->output_session_scratch_.empty())
+      release_output_session(w_->output_session_scratch_);
     w_->output_mod_dir_.clear();
     return;
   }
@@ -1390,9 +1430,7 @@ void LaunchController::do_capture_overwrite(
         "Output-to-mod: relayed " + std::to_string(relayed) + " file(s) to " +
         w_->output_mod_dir_.string() +
         " (P2: the mod is the full write target, Overwrite untouched)");
-    std::error_code ec;
-    std::filesystem::remove_all(w_->output_session_scratch_, ec);
-    w_->output_session_scratch_.clear();
+    release_output_session(w_->output_session_scratch_);
     w_->output_mod_dir_.clear();
   }
 

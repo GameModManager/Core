@@ -468,6 +468,7 @@ private:
   // .gmm_staging is fully populated. launch_prep_pending_ re-entry-guards the
   // gap; a stale result (instance switched mid-deploy) is dropped.
   ui::DeployThread *launch_deploy_thread_ = nullptr;
+  quint64 launch_context_generation_ = 0;
   bool launch_prep_pending_               = false;
   engine::Instance
       current_instance_;  // loaded per-folder overrides for the active instance
