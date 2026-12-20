@@ -36,7 +36,6 @@ engine/log/crash_handler.cpp	include:execinfo.h	1
 engine/log/crash_handler.cpp	include:fcntl.h	1
 engine/log/crash_handler.cpp	include:sys/stat.h	1
 engine/log/crash_handler.cpp	include:sys/types.h	1
-engine/log/crash_handler.cpp	include:ucontext.h	1
 engine/log/crash_handler.cpp	include:unistd.h	1
 engine/log/crash_handler.cpp	include:windows.h	1
 engine/log/crash_handler.cpp	osbranch	7
