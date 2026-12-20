@@ -55,6 +55,7 @@ public:
   static std::string build_body(const std::string &query_text,
                                 const std::string &variables_json);
   // attempt is 0-based. retry_after_ms <= 0 means "no header present".
+  // A delay above kMaxDelayMs means stop retrying.
   static int backoff_delay_ms(int attempt, int retry_after_ms);
   // Split a GraphQL envelope into data.<root> or a joined errors[] message.
   // Returns true on success (out_data set), false on error (out_error set).

@@ -43,15 +43,11 @@ engine/log/crash_handler.cpp	pathlit:/proc/	1
 engine/modpack/gmmpack/executable_pipeline.cpp	osbranch	1
 engine/plugin_host/plugin_loader.cpp	osbranch	1
 engine/proton/proton_tweaks.cpp	osbranch	7
-engine/update/appimage_updater.cpp	include:sys/stat.h	1
-engine/update/appimage_updater.cpp	include:unistd.h	1
 engine/update/appimage_updater.cpp	osbranch	1
 engine/update/install_method.cpp	pathlit:/Applications	1
 engine/update/macos_self_updater.cpp	osbranch	1
 engine/update/macos_self_updater.cpp	pathlit:/Applications	2
 engine/update/self_updater.cpp	osbranch	3
-engine/update/windows_self_updater.cpp	include:shellapi.h	1
-engine/update/windows_self_updater.cpp	include:windows.h	1
 engine/update/windows_self_updater.cpp	osbranch	1
 engine/util/process_utils.h	include:fcntl.h	1
 engine/util/process_utils.h	include:poll.h	1

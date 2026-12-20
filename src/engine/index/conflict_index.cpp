@@ -166,6 +166,8 @@ void ConflictIndex::scan(const std::string &db_path) {
 
 void ConflictIndex::rescan_mod(const std::string &mod_folder,
                                const std::string &db_path) {
+  if (mod_folder.empty())
+    return;
   remove_mod(mod_folder);
 
   fs::path mod_path = fs::path(mods_path_) / mod_folder;
@@ -242,6 +244,8 @@ ConflictIndex::files_for_mod(const std::string &mod_folder) const {
 
 void ConflictIndex::add_file(const std::string &relative_path,
                              const std::string &mod_id, int priority) {
+  if (mod_id.empty())
+    return;
   priorities_[mod_id] = priority;
   mod_files_[mod_id].insert(relative_path);
   // Maintain the winner incrementally: front() is always the entry with the

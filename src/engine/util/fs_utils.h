@@ -243,6 +243,10 @@ bool unhide_file(const std::filesystem::path &path);
 // Return empty for malformed UTF-8 or if nothing usable remains.
 [[nodiscard]] std::string sanitize_directory_name(std::string name);
 
+// Install-only component budget. Archive filenames must keep their extension.
+[[nodiscard]] std::string sanitize_mod_folder(std::string name);
+[[nodiscard]] bool is_install_scratch(const std::string &name);
+
 // Remove a file or directory from disk.
 //
 // By default the path is moved to the platform trash bin (recoverable).
@@ -254,6 +258,10 @@ bool unhide_file(const std::filesystem::path &path);
 // This is the single canonical removal function: every mod / separator /
 // download removal in the app routes through it.
 bool remove_path(const std::filesystem::path &path, bool permanent = false);
+
+// As above, returning the parked original or trash path on incomplete cleanup.
+bool remove_path_with_recovery(const std::filesystem::path &path, bool permanent,
+                               std::filesystem::path &recovery);
 
 // Move a file or directory from source to dest.
 //

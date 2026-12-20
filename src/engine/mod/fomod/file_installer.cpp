@@ -24,9 +24,8 @@ static bool copy_file_to(const std::filesystem::path &src,
   std::filesystem::create_directories(dst.parent_path(), ec);
   if (ec)
     return false;
-  std::filesystem::copy_file(src, dst,
-                             std::filesystem::copy_options::overwrite_existing, ec);
-  return !ec;
+  return std::filesystem::copy_file(
+      src, dst, std::filesystem::copy_options::overwrite_existing, ec);
 }
 
 // Lowercased destination -> the destination actually written the first time.
@@ -52,12 +51,10 @@ static std::filesystem::path first_dest_path(DestPaths &paths,
   return resolved;
 }
 
-// A failed copy affects one file. A failed enumeration leaves an unknown
-// number of files unaccounted for and cannot be accepted as a known miss.
 static bool copy_dir_children(const std::filesystem::path &srcDir,
                               const std::filesystem::path &dstRel,
                               const std::filesystem::path &installTmp,
-                              std::vector<std::string> &missing, DestPaths &paths) {
+                              DestPaths &paths) {
   std::error_code traversal;
   for (std::filesystem::directory_iterator it(srcDir, traversal), end;
        !traversal && it != end; it.increment(traversal)) {
@@ -67,12 +64,17 @@ static bool copy_dir_children(const std::filesystem::path &srcDir,
       break;
     const auto childRel = first_dest_path(paths, dstRel / src.filename());
     if (std::filesystem::is_directory(status)) {
-      if (!copy_dir_children(src, childRel, installTmp, missing, paths))
+      if (!copy_dir_children(src, childRel, installTmp, paths))
         return false;
     } else if (std::filesystem::is_regular_file(status)) {
       std::error_code copyError;
-      if (!copy_file_to(src, installTmp / childRel, copyError))
-        missing.push_back(src.string());
+      if (!copy_file_to(src, installTmp / childRel, copyError)) {
+        Logger::instance().error("FomodFileInstaller: failed to copy " +
+                                 src.string() + ": " + copyError.message());
+        return false;
+      }
+    } else {
+      return false;
     }
   }
   if (traversal) {
@@ -132,9 +134,7 @@ bool FomodFileInstaller::apply(std::vector<std::string> *missing) {
 bool FomodFileInstaller::apply_to(std::vector<std::string> *missing,
                                   const std::filesystem::path &staging,
                                   const std::function<bool()> &parentMatches,
-                                  Match &stagingMatches) {
-  std::vector<std::string> missing_store;
-  auto &missing_ref = missing ? *missing : missing_store;
+                                  Match &stagingMatches, const Sources *approved) {
   const auto original = stagingMatches;
   const auto valid = [&] { return parentMatches() && original && original(staging); };
   if (!valid() || !plain_tree(staging))
@@ -179,7 +179,12 @@ bool FomodFileInstaller::apply_to(std::vector<std::string> *missing,
     // FOMOD sources are Windows-native (backslash separators, arbitrary
     // case). PathResolver normalizes separators and matches each component
     // case-insensitively against the on-disk tree.
-    const auto gf = resolver.resolve(file.source);
+    const auto gf = resolver.resolve(file.source, ec);
+    if (ec) {
+      Logger::instance().error("FomodFileInstaller: cannot resolve " + file.source +
+                               ": " + ec.message());
+      return false;
+    }
     if (!gf) {
       // Distinguish an escape (absolute / "..") from a plain miss so the
       // log message matches the old resolve_path contract.
@@ -198,7 +203,12 @@ bool FomodFileInstaller::apply_to(std::vector<std::string> *missing,
       }
       Logger::instance().error("FomodFileInstaller: could not find source: " +
                                file.source);
-      if (missing != nullptr)
+      if (approved && !approved->count(file.source)) {
+        if (missing)
+          missing->push_back(file.source);
+        return false;
+      }
+      if (!approved && missing)
         missing->push_back(file.source);
       continue;
     }
@@ -228,7 +238,7 @@ bool FomodFileInstaller::apply_to(std::vector<std::string> *missing,
         }
         dstRel = safeDest->lexically_relative(mModRoot);
       }
-      if (!copy_dir_children(sourcePath, dstRel, installTmp, missing_ref, destPaths))
+      if (!copy_dir_children(sourcePath, dstRel, installTmp, destPaths))
         return false;
     } else {
       // The destination relative path (from the mod root) is what ends up
@@ -237,9 +247,9 @@ bool FomodFileInstaller::apply_to(std::vector<std::string> *missing,
           first_dest_path(destPaths, targetPath->lexically_relative(mModRoot));
       const auto dst = installTmp / dstRel;
       if (!copy_file_to(sourcePath, dst, ec)) {
-        Logger::instance().error("FomodFileInstaller: failed to copy " + file.source);
-        if (missing != nullptr)
-          missing->push_back(file.source);
+        Logger::instance().error("FomodFileInstaller: failed to copy " + file.source +
+                                 ": " + ec.message());
+        return false;
       }
     }
   }

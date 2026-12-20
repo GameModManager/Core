@@ -9,6 +9,7 @@
 #include <shared_mutex>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <unordered_map>
 #include <vector>
 
@@ -42,6 +43,9 @@ public:
   // Resolve a game-relative path to its real on-disk file. Returns nullopt
   // when the path is empty, absolute, escapes via "..", or is not found.
   [[nodiscard]] std::optional<GameFile> resolve(std::string_view game_rel) const;
+  // Missing components leave ec clear. Failed filesystem lookups set it.
+  [[nodiscard]] std::optional<GameFile> resolve(std::string_view game_rel,
+                                                std::error_code &ec) const;
 
   // Resolve the DIRECTORY part of game_rel (every component except the final
   // filename) case-insensitively against the on-disk tree, keeping the
@@ -87,7 +91,7 @@ private:
   // caching every directory scanned. Defined in the .cpp (needs the complete
   // Impl type). Returns nullopt when a component is not found.
   [[nodiscard]] static std::optional<std::filesystem::path>
-  walk_to_absolute(Impl &self, const std::string &rel);
+  walk_to_absolute(Impl &self, const std::string &rel, std::error_code &ec);
 
   // Walk a separator-normalized, non-absolute, ".."-free relative path to the
   // directory containing its final component, matching each directory component

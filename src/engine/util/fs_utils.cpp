@@ -81,15 +81,16 @@ std::string sanitize_directory_name(std::string name) {
   constexpr std::string_view invalid_chars = ":<>\"?*|/\\";
   std::string result;
   result.reserve(name.size());
+  bool previous_invalid = false;
   for (size_t i = 0; i < name.size();) {
     const auto lead = static_cast<unsigned char>(name[i]);
     if (lead < 0x80) {
       char c = name[i++];
-      if (lead < 0x20 || lead == 0x7f ||
-          invalid_chars.find(c) != std::string_view::npos)
-        c = '_';
-      if (c != '_' || result.empty() || result.back() != '_')
-        result += c;
+      const bool invalid = lead < 0x20 || lead == 0x7f ||
+                           invalid_chars.find(c) != std::string_view::npos;
+      if (!invalid || !previous_invalid)
+        result += invalid ? '_' : c;
+      previous_invalid = invalid;
       continue;
     }
 
@@ -110,9 +111,11 @@ std::string sanitize_directory_name(std::string name) {
       return {};
 
     if (lead == 0xc2 && second < 0xa0) {  // C1 controls
-      if (result.empty() || result.back() != '_')
+      if (!previous_invalid)
         result += '_';
+      previous_invalid = true;
     } else {
+      previous_invalid = false;
       result.append(name, i, width);
     }
     i += width;
@@ -131,11 +134,9 @@ std::string sanitize_directory_name(std::string name) {
   // Windows also reserves COM/LPT with superscript digits 1, 2 or 3,
   // including when followed by an extension.
   const auto is_reserved = [](std::string_view n) {
-    if (n.size() >= 5 && n[3] == '\xc2') {
-      n = n.substr(0, n.find('.'));
-      while (!n.empty() && n.back() == ' ')
-        n.remove_suffix(1);
-    }
+    n = n.substr(0, n.find('.'));
+    while (!n.empty() && n.back() == ' ')
+      n.remove_suffix(1);
     if (n.size() < 3 || n.size() > 5)
       return false;
     std::string prefix(n.substr(0, 3));
@@ -157,11 +158,42 @@ std::string sanitize_directory_name(std::string name) {
   return name;
 }
 
+bool is_install_scratch(const std::string &name) {
+  return name.starts_with(".gmm_") || name.ends_with(".gmm_new") ||
+         name.ends_with(".gmm_old");
+}
+
+std::string sanitize_mod_folder(std::string name) {
+  name = sanitize_directory_name(std::move(name));
+  // Leave 15 bytes of a 255-byte component for replacement and backup suffixes.
+  constexpr size_t limit = 240;
+  if (name.size() > limit) {
+    size_t end = limit;
+    while ((name[end] & 0xc0) == 0x80)
+      --end;
+    name.resize(end);
+    // Trimming a newly exposed run of spaces can reveal a device stem.
+    name = sanitize_directory_name(std::move(name));
+  }
+  // Leading dots were stripped above. Escape the replacement suffix so
+  // a user-provided name cannot disappear from the scanner after install.
+  if (is_install_scratch(name))
+    name[name.rfind('.')] = '_';
+  return name;
+}
+
 bool create_empty_file(const std::filesystem::path &path, std::error_code &ec) {
   return create_truncated_file(path, ec);
 }
 
 bool remove_path(const std::filesystem::path &path, bool permanent) {
+  std::filesystem::path recovery;
+  return remove_path_with_recovery(path, permanent, recovery);
+}
+
+bool remove_path_with_recovery(const std::filesystem::path &path, bool permanent,
+                               std::filesystem::path &recovery) {
+  recovery.clear();
   if (path.empty())
     return false;
 
@@ -188,10 +220,14 @@ bool remove_path(const std::filesystem::path &path, bool permanent) {
     return true;
   }
 
-  if (move_to_recycle_bin(path))
+  if (recycle_with_recovery(path, recovery))
     return true;
 
-  Logger::instance().error("Failed to move " + path.string() + " to the trash");
+  if (!recovery.empty())
+    Logger::instance().error("Incomplete cleanup of " + path.string() +
+                             ". Recover from " + recovery.string());
+  else
+    Logger::instance().error("Failed to move " + path.string() + " to the trash");
   return false;
 }
 

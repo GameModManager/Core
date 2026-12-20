@@ -1,5 +1,7 @@
 #include "engine/source/nexus/servers.h"
 
+#include "engine/log/logger.h"
+#include "engine/profile/safe_write_file.h"
 #include "engine/source/nexus/auth.h"
 
 #include <nlohmann/json.hpp>
@@ -49,7 +51,16 @@ Servers &Servers::instance() {
 
 void Servers::load_locked() const {
   servers_.clear();
-  std::ifstream f(storage_file());
+  const auto path = storage_file();
+  std::error_code ec;
+  const auto status = std::filesystem::symlink_status(path, ec);
+  if (status.type() == std::filesystem::file_type::not_found) {
+    writable_ = true;
+    return;
+  }
+  if (ec || !std::filesystem::is_regular_file(status))
+    return;
+  std::ifstream f(path);
   if (!f)
     return;
   try {
@@ -69,26 +80,33 @@ void Servers::load_locked() const {
           s.speeds.push_back(v.get<int>());
       servers_.push_back(std::move(s));
     }
+    writable_ = true;
   } catch (const std::exception &) {
-    servers_.clear();  // corrupt file - start fresh rather than crash
+    servers_.clear();
+    return;
   }
 }
 
-void Servers::save_locked() const {
-  std::error_code ec;
-  std::filesystem::create_directories(Auth::config_dir(), ec);
+void Servers::save_and_unlock(std::unique_lock<std::mutex> &lock) {
+  if (!writable_) {
+    lock.unlock();
+    Logger::instance().warn("[Nexus] Cannot safely replace server preferences");
+    return;
+  }
+  const auto snapshot = servers_;
+  lock.unlock();
 
   nlohmann::json arr = nlohmann::json::array();
-  for (const auto &s : servers_) {
+  for (const auto &s : snapshot) {
     arr.push_back({{"name", s.name},
                    {"premium", s.premium},
                    {"preferred", s.preferred},
                    {"last_seen", s.last_seen},
                    {"speeds", s.speeds}});
   }
-  std::ofstream f(storage_file(), std::ios::trunc);
-  if (f)
-    f << arr.dump(2) << "\n";
+  dirty_ = !profile::safe_write_file(storage_file(), arr.dump(2) + "\n");
+  if (dirty_)
+    Logger::instance().warn("[Nexus] Failed to save server preferences");
 }
 
 std::vector<NexusServer> Servers::all() const {
@@ -131,38 +149,46 @@ std::vector<NexusServer> Servers::preferred() const {
 }
 
 void Servers::record_discovered(const std::string &name, bool premium) {
-  if (name.empty())
+  if (!name.empty())
+    record_discovered({{name, premium}});
+}
+
+void Servers::record_discovered(const std::vector<Discovery> &mirrors) {
+  if (mirrors.empty())
     return;
-  std::lock_guard<std::mutex> g(mutex_);
+  std::lock_guard<std::mutex> writer(writer_mutex_);
+  std::unique_lock<std::mutex> g(mutex_);
   if (!loaded_)
     load_locked();
   loaded_ = true;
 
-  for (auto &s : servers_) {
-    if (s.name == name) {
-      s.premium   = premium;
-      s.last_seen = today();
-      save_locked();
-      return;
+  const int day = today();
+  for (const auto &mirror : mirrors) {
+    if (mirror.name.empty())
+      continue;
+    auto it = std::find_if(servers_.begin(), servers_.end(),
+                           [&](const NexusServer &s) { return s.name == mirror.name; });
+    if (it == servers_.end()) {
+      // Only new CDNs start preferred. Respect an explicit demotion.
+      const int rank = contains_ci(mirror.name, "CDN") ? 1 : 0;
+      servers_.push_back({mirror.name, mirror.premium, rank, day, {}});
+    } else {
+      if (it->premium == mirror.premium && it->last_seen == day)
+        continue;
+      it->premium   = mirror.premium;
+      it->last_seen = day;
     }
+    dirty_ = true;
   }
-
-  NexusServer s;
-  s.name      = name;
-  s.premium   = premium;
-  s.last_seen = today();
-  // MO2: the CDN entry starts in the Preferred list (preferred=1) so it
-  // outranks anonymous mirrors before the user expresses a preference.
-  if (contains_ci(name, "CDN"))
-    s.preferred = 1;
-  servers_.push_back(std::move(s));
-  save_locked();
+  if (dirty_)
+    save_and_unlock(g);
 }
 
 void Servers::record_speed(const std::string &name, double bps) {
   if (name.empty() || bps <= 0)
     return;
-  std::lock_guard<std::mutex> g(mutex_);
+  std::lock_guard<std::mutex> writer(writer_mutex_);
+  std::unique_lock<std::mutex> g(mutex_);
   if (!loaded_)
     load_locked();
   loaded_ = true;
@@ -177,7 +203,7 @@ void Servers::record_speed(const std::string &name, double bps) {
       } else {
         s.speeds.push_back(static_cast<int>(bps));
       }
-      save_locked();
+      save_and_unlock(g);
       return;
     }
   }
@@ -189,11 +215,12 @@ void Servers::record_speed(const std::string &name, double bps) {
   s.last_seen = today();
   s.speeds.push_back(static_cast<int>(bps));
   servers_.push_back(std::move(s));
-  save_locked();
+  save_and_unlock(g);
 }
 
 void Servers::set_preferred(const std::vector<std::string> &ordered_names) {
-  std::lock_guard<std::mutex> g(mutex_);
+  std::lock_guard<std::mutex> writer(writer_mutex_);
+  std::unique_lock<std::mutex> g(mutex_);
   if (!loaded_)
     load_locked();
   loaded_ = true;
@@ -211,14 +238,17 @@ void Servers::set_preferred(const std::vector<std::string> &ordered_names) {
       }
     }
   }
-  save_locked();
+  save_and_unlock(g);
 }
 
 void Servers::clear_all() {
-  std::lock_guard<std::mutex> g(mutex_);
+  std::lock_guard<std::mutex> writer(writer_mutex_);
+  std::unique_lock<std::mutex> g(mutex_);
+  if (!loaded_)
+    load_locked();
   servers_.clear();
   loaded_ = true;
-  save_locked();
+  save_and_unlock(g);
 }
 
 }  // namespace engine::Source::Nexus

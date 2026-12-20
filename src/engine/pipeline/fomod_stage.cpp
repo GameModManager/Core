@@ -573,9 +573,21 @@ bool FomodStage::execute(Mod &mod, PipelineContext &ctx) {
 
   std::string choicesJson;
   std::string modName;
+  FomodFileInstaller::Sources approvedMissing;
   bool ignoreMissing = false;
 
   if (ctx.fomod_query_cb) {
+    // Older callbacks only return a boolean. Bound that consent to sources
+    // already absent from the initial selection before the callback runs.
+    FomodFileInstaller::Sources initialMissing;
+    {
+      const vfs::PathResolver archive(contentRoot);
+      for (const auto &file : collect_files_to_install(*viewModel)) {
+        std::error_code ec;
+        if (!archive.resolve(file.source, ec) && !ec)
+          initialMissing.insert(file.source);
+      }
+    }
     const auto decision =
         ctx.fomod_query_cb(viewModel, contentRoot, suggestedName, previousChoices);
     if (!unchanged())
@@ -620,6 +632,8 @@ bool FomodStage::execute(Mod &mod, PipelineContext &ctx) {
     choicesJson   = decision.choices_json;
     modName       = decision.mod_name;
     ignoreMissing = decision.ignore_missing;
+    if (ignoreMissing)
+      approvedMissing.swap(initialMissing);
   } else {
     // Headless: restore previously persisted choices; without them there is
     // no way to know what the user wants - abort rather than guess.
@@ -640,7 +654,16 @@ bool FomodStage::execute(Mod &mod, PipelineContext &ctx) {
   // Apply restored/returned choices (defaults remain when none are given).
   if (!choicesJson.empty()) {
     try {
-      viewModel->selectFromJson(nlohmann::json::parse(choicesJson));
+      auto choices = nlohmann::json::parse(choicesJson);
+      // Consent belongs to this wizard response only. Never restore it from
+      // meta.ini or include it in the choices saved for the next install.
+      if (auto it = choices.find(FomodFileInstaller::approved_field); it != choices.end()) {
+        if (ignoreMissing)
+          approvedMissing = it->get<FomodFileInstaller::Sources>();
+        choices.erase(it);
+        choicesJson = choices.dump();
+      }
+      viewModel->selectFromJson(choices);
     } catch (const std::exception &e) {
       Logger::instance().warn("FomodStage: invalid choices: " + std::string(e.what()));
       ctx.error_message = "the FOMOD choices could not be restored - run the "
@@ -653,28 +676,17 @@ bool FomodStage::execute(Mod &mod, PipelineContext &ctx) {
     return changed();
   FomodFileInstaller installer(contentRoot, viewModel);
   std::vector<std::string> missing;
-  if (!installer.apply_to(&missing, stagingRoot, parentMatches, matches)) {
-    ctx.error_message = "the FOMOD installer could not prepare the complete file "
-                        "tree - see the log for the cause";
-    return false;
-  }
-
-  if (!missing.empty()) {
-    for (const auto &m : missing) {
-      Logger::instance().warn(
-          "FomodStage: missing or uncopyable file: " + m);
-    }
-    if (!ignoreMissing) {
-      Logger::instance().error(
-          "FomodStage: files referenced by the FOMOD were missing or could not be "
-          "copied - install aborted; re-run and accept the missing-file "
-          "warning to force the install");
+  if (!installer.apply_to(&missing, stagingRoot, parentMatches, matches,
+                          &approvedMissing)) {
+    if (!missing.empty()) {
       ctx.error_message = describe_missing(missing) +
-                          " are missing or could not be copied - the install was aborted "
-                          "rather than install a broken mod; re-run it and "
+                          " missing from the archive - re-run the installer and "
                           "accept the missing-file warning to install anyway";
-      return false;
+    } else {
+      ctx.error_message = "the FOMOD installer could not prepare the complete file "
+                          "tree - see the log for the cause";
     }
+    return false;
   }
 
   ctx.fomod_choices_json = choicesJson;

@@ -206,7 +206,12 @@ QString FomodWizardDialog::mod_name() const {
 }
 
 std::string FomodWizardDialog::choices_json() const {
-  return engine::generate_fomod_json(*view_model_);
+  auto choices = engine::generate_fomod_json(*view_model_);
+  if (!ignore_missing())
+    return choices;
+  auto response = nlohmann::json::parse(choices);
+  response[engine::FomodFileInstaller::approved_field] = approved_missing_;
+  return response.dump();
 }
 
 void FomodWizardDialog::setup_ui() {
@@ -308,12 +313,21 @@ void FomodWizardDialog::on_install_clicked() {
   // the user may still force the install, in which case the engine skips the
   // missing files.
   const auto files = engine::collect_files_to_install(*view_model_);
-  std::vector<QString> missing;
+  const engine::vfs::PathResolver resolver(content_root_);
+  std::vector<std::string> missing;
   for (const auto &file : files) {
     // Windows-native FOMOD sources (backslash separators, any casing) are
     // resolved case-insensitively, matching the engine installer exactly.
-    if (!engine::vfs::PathResolver(content_root_).resolve(file.source).has_value()) {
-      missing.emplace_back(QString::fromStdString(file.source));
+    std::error_code ec;
+    if (!resolver.resolve(file.source, ec)) {
+      if (ec) {
+        QMessageBox::critical(this, tr("Cannot Read Archive"),
+                              tr("Could not check %1: %2")
+                                  .arg(QString::fromStdString(file.source),
+                                       QString::fromStdString(ec.message())));
+        return;
+      }
+      missing.push_back(file.source);
     }
   }
   if (!missing.empty()) {
@@ -324,7 +338,7 @@ void FomodWizardDialog::on_install_clicked() {
                    "Install without them?"));
     QStringList missing_names;
     for (const auto &path : missing) {
-      missing_names << path;
+      missing_names << QString::fromStdString(path);
     }
     box.setDetailedText(missing_names.join('\n'));
     auto *install_anyway = box.addButton(tr("Install Anyway"), QMessageBox::AcceptRole);
@@ -334,7 +348,7 @@ void FomodWizardDialog::on_install_clicked() {
     if (box.clickedButton() != install_anyway) {
       return;
     }
-    ignore_missing_ = true;
+    approved_missing_ = std::move(missing);
   }
 
   accept();

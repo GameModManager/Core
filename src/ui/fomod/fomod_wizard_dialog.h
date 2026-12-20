@@ -11,6 +11,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 class QAbstractButton;
 class QButtonGroup;
@@ -45,7 +46,7 @@ public:
   void done(int result) override;
 
   [[nodiscard]] bool manual_install() const { return manual_; }
-  [[nodiscard]] bool ignore_missing() const { return ignore_missing_; }
+  [[nodiscard]] bool ignore_missing() const { return !approved_missing_.empty(); }
   [[nodiscard]] QString mod_name() const;
   [[nodiscard]] std::string choices_json() const;
 
@@ -79,7 +80,7 @@ private:
   bool always_restore_choices_ = false;
   bool show_images_            = false;
   bool manual_                 = false;
-  bool ignore_missing_         = false;
+  std::vector<std::string> approved_missing_;
   QHash<QString, PluginData> plugin_map_;
 
   // Construction

@@ -51,8 +51,7 @@ struct PathResolver::Impl {
     return cmp == NameCompare::CaseInsensitive ? to_lower(name) : name;
   }
 
-  std::shared_ptr<const Listing> listing(const std::filesystem::path &dir) {
-    std::error_code ec;
+  std::shared_ptr<const Listing> listing(const std::filesystem::path &dir, std::error_code &ec) {
     auto modified = std::filesystem::last_write_time(dir, ec);
     if (ec)
       return {};
@@ -90,7 +89,13 @@ struct PathResolver::Impl {
   // Depth-first, exact spelling first. For creation keep the longest existing
   // directory prefix only after exhausting all possible complete matches.
   std::optional<std::filesystem::path> walk(const std::filesystem::path &rel,
-                                             bool createDirs) {
+                                             bool createDirs, std::error_code &error) {
+    // An alternate spelling may succeed. Report lookup errors only on exhaustion.
+    std::error_code first_error;
+    auto remember = [&](std::error_code ec) {
+      if (ec && ec != std::errc::no_such_file_or_directory && !first_error)
+        first_error = ec;
+    };
     std::vector<std::string> parts;
     for (const auto &part : rel)
       if (!part.empty() && part != ".")
@@ -104,16 +109,21 @@ struct PathResolver::Impl {
       pending.pop_back();
       std::error_code ec;
       if (depth && (createDirs || depth < parts.size()) &&
-          !std::filesystem::is_directory(dir, ec))
+          !std::filesystem::is_directory(dir, ec)) {
+        remember(ec);
         continue;
+      }
       if (depth == parts.size()) {
         if (!depth || std::filesystem::exists(dir, ec))
           return dir;
+        remember(ec);
         continue;
       }
       if (createDirs && depth > best.second)
         best = {dir, depth};
-      const auto entries = listing(dir);
+      const auto entries = listing(dir, ec);
+      if (!entries)
+        remember(ec);
       const auto &part = parts[depth];
       const auto folded = key(part);
       if (!entries || !entries->names.contains(folded)) {
@@ -122,6 +132,7 @@ struct PathResolver::Impl {
             filesystem_is_case_insensitive(dir) &&
             std::filesystem::exists(dir / part, ec))
           pending.emplace_back(dir / part, depth + 1);
+        remember(ec);
         continue;
       }
       const auto &names = entries->names.at(folded);
@@ -139,8 +150,10 @@ struct PathResolver::Impl {
                                 (dir / part).string() + ": trying " +
                                 names.front() + " first");
     }
-    if (!createDirs)
+    if (!createDirs) {
+      error = first_error;
       return std::nullopt;
+    }
     for (auto i = best.second; i < parts.size(); ++i)
       best.first /= parts[i];
     return best.first;
@@ -180,8 +193,9 @@ std::string PathResolver::normalize(std::string_view game_rel) const {
 // tree and caching every directory scanned. Returns nullopt when a component is
 // not found.
 std::optional<std::filesystem::path>
-PathResolver::walk_to_absolute(PathResolver::Impl &self, const std::string &rel) {
-  return self.walk(rel, false);
+PathResolver::walk_to_absolute(PathResolver::Impl &self, const std::string &rel,
+                               std::error_code &ec) {
+  return self.walk(rel, false, ec);
 }
 
 // Walk `rel` (already separator-normalized, non-absolute, no "..") to the
@@ -193,7 +207,8 @@ PathResolver::walk_to_absolute(PathResolver::Impl &self, const std::string &rel)
 // resolved directory absolute path.
 std::filesystem::path PathResolver::walk_to_dir(PathResolver::Impl &self,
                                                 const std::string &rel) {
-  return *self.walk(std::filesystem::path(rel).parent_path(), true);
+  std::error_code ec;
+  return *self.walk(std::filesystem::path(rel).parent_path(), true, ec);
 }
 
 std::filesystem::path PathResolver::resolve_dir(std::string_view game_rel) const {
@@ -209,6 +224,13 @@ std::filesystem::path PathResolver::resolve_dir(std::string_view game_rel) const
 }
 
 std::optional<GameFile> PathResolver::resolve(std::string_view game_rel) const {
+  std::error_code ec;
+  return resolve(game_rel, ec);
+}
+
+std::optional<GameFile> PathResolver::resolve(std::string_view game_rel,
+                                              std::error_code &ec) const {
+  ec.clear();
   const std::string rel = normalize_separators(std::string(game_rel));
   if (rel.empty()) {
     return std::nullopt;
@@ -220,7 +242,7 @@ std::optional<GameFile> PathResolver::resolve(std::string_view game_rel) const {
   if (has_parent_escape(rel)) {
     return std::nullopt;
   }
-  const auto abs = PathResolver::walk_to_absolute(*impl_, rel);
+  const auto abs = PathResolver::walk_to_absolute(*impl_, rel, ec);
   if (!abs) {
     return std::nullopt;
   }
@@ -239,7 +261,8 @@ bool PathResolver::exists(std::string_view game_rel) const {
   if (has_parent_escape(rel)) {
     return false;
   }
-  return PathResolver::walk_to_absolute(*impl_, rel).has_value();
+  std::error_code ec;
+  return PathResolver::walk_to_absolute(*impl_, rel, ec).has_value();
 }
 
 std::vector<GameFile> PathResolver::list(std::string_view dir_rel) const {
@@ -254,13 +277,14 @@ std::vector<GameFile> PathResolver::list(std::string_view dir_rel) const {
     }
   }
 
-  const auto abs_dir = PathResolver::walk_to_absolute(*impl_, rel);
+  std::error_code walk_ec;
+  const auto abs_dir = PathResolver::walk_to_absolute(*impl_, rel, walk_ec);
   if (!abs_dir) {
     return {};
   }
 
   std::vector<GameFile> out;
-  if (const auto entries = impl_->listing(*abs_dir)) {
+  if (const auto entries = impl_->listing(*abs_dir, walk_ec)) {
     for (const auto &[_, names] : entries->names) {
       for (const auto &name : names) {
         const auto entry_rel = rel.empty() ? name : rel + "/" + name;
