@@ -566,6 +566,14 @@ bool move_to_recycle_bin(const std::filesystem::path &path) {
   return false;
 }
 
+bool supports_wine_tools() {
+  return false;
+}
+
+std::filesystem::path find_wine_helper(const std::string &) {
+  return {};
+}
+
 bool path_is_executable(const std::filesystem::path &path) {
   return ::access(path.c_str(), X_OK) == 0;
 }

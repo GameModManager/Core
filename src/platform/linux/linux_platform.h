@@ -90,16 +90,6 @@ private:
   static std::filesystem::path resolve_env_dir(const char *env_var,
                                                const std::filesystem::path &fallback);
 
-  // VDF parsing helpers (Steam config files)
-  static std::string vdf_value_for_key(const std::string &line, const std::string &key);
-  // Per-game Proton tool override from Steam's config.vdf ("proton_experimental", ...)
-  std::string read_steam_compat_tool(uint32_t steam_appid) const;
-  // Map a tool name to its install directory via compatibilitytool.vdf
-  std::filesystem::path resolve_tool_dir(const std::string &tool_name) const;
-  // Every Proton runner Steam manages: dirs under steamapps/common with a
-  // `proton` script, plus compatibility tool entries (GE-Proton etc.).
-  // `binary` is only non-empty when a `proton` script actually exists.
-  std::vector<ProtonVersionInfo> scan_proton_runners() const;
   // Windows user profile dir inside a Proton prefix ("drive_c/users/<user>"),
   // resolved by scanning drive_c/users/ (preferring "steamuser"). Empty when
   // the prefix is empty or has no user dir.

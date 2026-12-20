@@ -66,7 +66,7 @@ public:
 
   // Pin this runtime to a specific Proton runner (display name or absolute
   // path to a `proton` script). Empty = automatic (Steam per-game override,
-  // then latest installed Proton).
+  // then Steam global default, then installed runner preference).
   void set_runner_override(const std::string &runner) { runner_override_ = runner; }
   [[nodiscard]] const std::string &runner_override() const { return runner_override_; }
 
@@ -76,10 +76,9 @@ public:
     return stderr_log_path_;
   }
 
-  // Find the Proton binary for a game (respects per-game compat tool
-  // override). Returns empty path if none found. All discovery goes through
-  // `platform`. A non-empty `runner_override` disables automatic selection,
-  // even when the pinned runner is missing.
+  // Find the Proton binary for a game (respects per-game and global Steam
+  // compatibility mappings). Returns an empty path if none is found.
+  // Explicit pins disable automatic selection even when missing.
   static std::filesystem::path
   find_proton_binary(const Platform *platform, uint32_t steam_appid = 0,
                      const std::string &runner_override = {});

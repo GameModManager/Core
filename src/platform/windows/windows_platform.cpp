@@ -693,6 +693,14 @@ bool move_to_recycle_bin(const std::filesystem::path &path) {
   return SHFileOperationW(&op) == 0;
 }
 
+bool supports_wine_tools() {
+  return false;
+}
+
+std::filesystem::path find_wine_helper(const std::string &) {
+  return {};
+}
+
 bool path_is_executable(const std::filesystem::path &path) {
   // NTFS has no execute bit: the ACL is what says whether this user may run
   // the file. _waccess with mode 0 asks "can this user open it at all", which
