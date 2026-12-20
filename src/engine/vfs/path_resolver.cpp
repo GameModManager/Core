@@ -78,9 +78,9 @@ std::string PathResolver::normalize(std::string_view game_rel) const {
 // tree and caching every directory scanned. Returns nullopt when a component is
 // not found. On Windows this is a lexical normalize + exists() with no scan.
 std::optional<std::filesystem::path>
-PathResolver::walk_to_absolute(PathResolver::Impl &self, const std::string &rel) {
+PathResolver::walk_to_absolute(PathResolver::Impl &self, const std::string &rel,
+                               std::error_code &ec) {
 #ifdef _WIN32
-  std::error_code ec;
   const auto candidate = (self.root / std::filesystem::path(rel)).lexically_normal();
   if (!std::filesystem::exists(candidate, ec)) {
     return std::nullopt;
@@ -107,15 +107,17 @@ PathResolver::walk_to_absolute(PathResolver::Impl &self, const std::string &rel)
       return k;
     }();
 
-    std::error_code ec;
     std::vector<std::string> entries;
     bool found = false;
     std::filesystem::path match;
     const bool ci = self.cmp == NameCompare::CaseInsensitive;
-    for (const auto &e : std::filesystem::directory_iterator(cur, ec)) {
-      if (ec) {
-        break;
-      }
+    std::filesystem::directory_iterator it(cur, ec), end;
+    if (ec == std::errc::no_such_file_or_directory) {
+      ec.clear();
+      return std::nullopt;
+    }
+    for (; !ec && it != end; it.increment(ec)) {
+      const auto &e = *it;
       const std::string name = e.path().filename().string();
       entries.push_back(name);
       if (!found && (name == comp || (ci && to_lower(name) == to_lower(comp)))) {
@@ -123,6 +125,8 @@ PathResolver::walk_to_absolute(PathResolver::Impl &self, const std::string &rel)
         found = true;
       }
     }
+    if (ec)
+      return std::nullopt;
     self.dir_index[dir_key] = std::move(entries);
     if (!found) {
       return std::nullopt;
@@ -207,6 +211,13 @@ std::filesystem::path PathResolver::resolve_dir(std::string_view game_rel) const
 }
 
 std::optional<GameFile> PathResolver::resolve(std::string_view game_rel) const {
+  std::error_code ec;
+  return resolve(game_rel, ec);
+}
+
+std::optional<GameFile> PathResolver::resolve(std::string_view game_rel,
+                                              std::error_code &ec) const {
+  ec.clear();
   const std::string rel = normalize_separators(std::string(game_rel));
   if (rel.empty()) {
     return std::nullopt;
@@ -218,7 +229,7 @@ std::optional<GameFile> PathResolver::resolve(std::string_view game_rel) const {
   if (has_parent_escape(rel)) {
     return std::nullopt;
   }
-  const auto abs = PathResolver::walk_to_absolute(*impl_, rel);
+  const auto abs = PathResolver::walk_to_absolute(*impl_, rel, ec);
   if (!abs) {
     return std::nullopt;
   }
@@ -237,7 +248,8 @@ bool PathResolver::exists(std::string_view game_rel) const {
   if (has_parent_escape(rel)) {
     return false;
   }
-  return PathResolver::walk_to_absolute(*impl_, rel).has_value();
+  std::error_code ec;
+  return PathResolver::walk_to_absolute(*impl_, rel, ec).has_value();
 }
 
 std::vector<GameFile> PathResolver::list(std::string_view dir_rel) const {
@@ -252,7 +264,8 @@ std::vector<GameFile> PathResolver::list(std::string_view dir_rel) const {
     }
   }
 
-  const auto abs_dir = PathResolver::walk_to_absolute(*impl_, rel);
+  std::error_code walk_ec;
+  const auto abs_dir = PathResolver::walk_to_absolute(*impl_, rel, walk_ec);
   if (!abs_dir) {
     return {};
   }

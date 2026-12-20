@@ -120,6 +120,23 @@ bool Database::refresh(const std::filesystem::path &game_dir,
   }
 
   std::error_code ec;
+  // Keep the partial view for interactive callers, but never publish it
+  // as the launch order if a source directory could not be enumerated.
+  bool discovered = true;
+  const auto entries = [&](const std::filesystem::path &dir) {
+    std::filesystem::directory_iterator it(dir, ec);
+    if (ec)
+      discovered = false;
+    return it;
+  };
+  const auto is_plugin = [&](const std::filesystem::directory_entry &entry) {
+    if (!is_plugin_file(entry.path()))
+      return false;
+    const bool regular = entry.is_regular_file(ec);
+    if (ec)
+      discovered = false;
+    return regular;
+  };
   // Game Data files that are NOT shadowed by a mod. Mod files win the name
   // conflict (they are what the virtual Data serves).
   std::map<std::string, std::filesystem::path> game_data_files;
@@ -128,13 +145,12 @@ bool Database::refresh(const std::filesystem::path &game_dir,
     // layout (e.g. "data/" or "DATA/") still yields the game's plugins
     // instead of producing an empty plugin database.
     engine::vfs::PathResolver resolver(game_dir);
-    auto data_gf = resolver.resolve("Data");
-    if (data_gf && data_gf->exists()) {
-      for (const auto &entry :
-           std::filesystem::directory_iterator(data_gf->absolute(), ec)) {
-        if (!entry.is_regular_file(ec))
-          continue;
-        if (is_plugin_file(entry.path())) {
+    auto data_gf = resolver.resolve("Data", ec);
+    if (ec)
+      discovered = false;
+    if (data_gf) {
+      for (const auto &entry : entries(data_gf->absolute())) {
+        if (is_plugin(entry)) {
           game_data_files[entry.path().filename().string()] = entry.path();
         }
       }
@@ -150,21 +166,39 @@ bool Database::refresh(const std::filesystem::path &game_dir,
   std::vector<ModFolder> folders;
   const auto stored_priorities = PriorityStore::load(mods_dir);
   if (std::filesystem::is_directory(mods_dir, ec)) {
-    for (const auto &entry : std::filesystem::directory_iterator(mods_dir, ec)) {
-      if (!entry.is_directory(ec))
-        continue;
+    for (const auto &entry : entries(mods_dir)) {
       const std::string folder = entry.path().filename().string();
       if (folder == "Overwrite" || folder == "MERGED" || folder == ".merged")
         continue;
-      if (!disable_mechanism.empty() &&
-          std::filesystem::exists(entry.path() / disable_mechanism, ec)) {
-        continue;  // disabled mod contributes nothing to the virtual Data
+      if (!entry.is_directory(ec)) {
+        if (ec)
+          discovered = false;
+        continue;
+      }
+      if (!disable_mechanism.empty()) {
+        // The scanner treats any directory entry, even a dangling link,
+        // as a disable sentinel. Only confirmed absence enables the mod.
+        const auto marker =
+            std::filesystem::symlink_status(entry.path() / disable_mechanism, ec);
+        if ((ec && ec != std::errc::no_such_file_or_directory) ||
+            !std::filesystem::status_known(marker)) {
+          discovered = false;
+          continue;
+        }
+        if (marker.type() != std::filesystem::file_type::not_found)
+          continue;
       }
       int priority = -1;
       if (!mods_dir.empty())
         priority = stored_priorities.get(folder, ModMeta::load(mods_dir, folder).priority());
       folders.push_back({folder, priority});
     }
+  } else if (!mods_dir.empty()) {
+    // A dangling link is a configured source, not a missing first-run folder.
+    if (ec != std::errc::no_such_file_or_directory ||
+        std::filesystem::symlink_status(mods_dir, ec).type() !=
+            std::filesystem::file_type::not_found)
+      discovered = false;
   }
   std::sort(folders.begin(), folders.end(), [](const ModFolder &a, const ModFolder &b) {
     if (a.priority != b.priority)
@@ -174,11 +208,8 @@ bool Database::refresh(const std::filesystem::path &game_dir,
 
   std::map<std::string, GamePlugin> mod_plugins;
   for (const auto &folder : folders) {
-    for (const auto &entry :
-         std::filesystem::directory_iterator(mods_dir / folder.name, ec)) {
-      if (!entry.is_regular_file(ec))
-        continue;
-      if (!is_plugin_file(entry.path()))
+    for (const auto &entry : entries(mods_dir / folder.name)) {
+      if (!is_plugin(entry))
         continue;
       GamePlugin p;
       p.name              = entry.path().filename().string();
@@ -267,7 +298,7 @@ bool Database::refresh(const std::filesystem::path &game_dir,
   // Re-attach the last LOOT run's findings: the rows above were rebuilt from
   // disk (MO2 PluginList::refresh never touches m_AdditionalInfo either).
   apply_loot_reports();
-  return true;
+  return discovered;
 }
 
 void Database::rebuild_index() {
@@ -1027,21 +1058,29 @@ void Database::apply_locked_order() {
   }
 }
 
-bool Database::load_profile(const std::filesystem::path &profiles_dir,
-                            const std::string &profile_name, bool *repaired) {
-  return load_profile_checked(profiles_dir, profile_name, repaired) == ProfileLoad::Loaded;
-}
-
 Database::ProfileLoad Database::load_profile_checked(
     const std::filesystem::path &profiles_dir, const std::string &profile_name,
     bool *repaired) {
+  std::filesystem::path read_error;
+  if (load_profile(profiles_dir, profile_name, repaired, &read_error))
+    return ProfileLoad::Loaded;
+  return read_error.empty() ? ProfileLoad::Missing : ProfileLoad::Error;
+}
+
+bool Database::load_profile(const std::filesystem::path &profiles_dir,
+                            const std::string &profile_name, bool *repaired,
+                            std::filesystem::path *read_error) {
+  if (read_error)
+    read_error->clear();
   if (repaired)
     *repaired = false;
   std::string error;
   const auto dir = profile::resolve_profile_directory(profiles_dir, profile_name, &error, true);
   if (dir.empty()) {
+    if (read_error)
+      *read_error = profiles_dir / profile_name;
     Logger::instance().error(error);
-    return ProfileLoad::Error;
+    return false;
   }
 
   // Read to EOF before applying any changes, including lock and order updates.
@@ -1065,6 +1104,8 @@ Database::ProfileLoad Database::load_profile_checked(
         return true;
       }
     }
+    if (read_error)
+      *read_error = path;
     Logger::instance().error("Cannot read plugin state: " + path.string());
     return false;
   };
@@ -1073,13 +1114,13 @@ Database::ProfileLoad Database::load_profile_checked(
   if (!read("plugins.txt", plugins, has_plugins) ||
       !read("loadorder.txt", order_file, has_order) ||
       !read("lockedorder.txt", locks, has_locks))
-    return ProfileLoad::Error;
+    return false;
 
   locked_order_.clear();
   for (auto &plugin : plugins_)
     plugin.locked = false;
   if (!has_plugins && !has_order && !has_locks)
-    return ProfileLoad::Missing;
+    return false;
 
   // Enable state: plugins.txt (* = enabled).
   if (has_plugins) {
@@ -1208,7 +1249,7 @@ Database::ProfileLoad Database::load_profile_checked(
   // to park a core plugin below user ones - heal the band if it tried.
   if (repaired && reassert_band())
     *repaired = true;
-  return ProfileLoad::Loaded;
+  return true;
 }
 
 bool Database::save_profile(const std::filesystem::path &profiles_dir,
@@ -1277,19 +1318,33 @@ std::filesystem::path Database::resolve_plugins_txt_target(
 bool Database::write_plugins_txt_for_launch(
     const std::filesystem::path &game_dir, const std::filesystem::path &instance_root,
     const std::string &game_id, uint32_t steam_appid, const GameKnowledge &knowledge,
-    const Platform *platform, const std::string &profile_name) {
+    const Platform *platform, const std::string &profile_name, std::string *error) try {
+  if (error)
+    error->clear();
+  const auto fail = [error](const std::string &reason) {
+    if (error)
+      *error = reason;
+    else
+      Logger::instance().error(reason);
+    return false;
+  };
+
   Instance inst = Instance::from_root(instance_root);
   std::filesystem::path override_path;
   if (inst.read_toml())
     override_path = inst.info().plugins_txt_path;
+  else if (std::filesystem::exists(inst.toml_path()))
+    return fail("Cannot read " + inst.toml_path().string() +
+                ". Restore the instance settings and retry.");
 
   const auto target = resolve_plugins_txt_target(knowledge, game_id, steam_appid,
                                                  platform, override_path);
   if (target.empty()) {
-    Logger::instance().warn(
-        "Plugin::Database: no plugins.txt target for game " + game_id +
-        " (Steam AppID is missing or the Proton prefix is not available)");
-    return false;
+    if (knowledge.get(game_id, "localappdata_folder", "").empty())
+      return false;
+    return fail("Cannot locate Plugins.txt for " + game_id +
+                ". Check the game's local application data directory or set "
+                "plugins_txt_path in instance.toml.");
   }
 
   const std::string disable_mechanism = disable_mechanism_for(knowledge, game_id);
@@ -1298,8 +1353,8 @@ bool Database::write_plugins_txt_for_launch(
   Database db;
   if (!db.refresh(game_dir, inst.path_for(InstanceKind::Mods), disable_mechanism,
                   game_native)) {
-    Logger::instance().warn("Plugin::Database: plugin discovery failed");
-    return false;
+    return fail("Cannot discover plugins for " + game_id +
+                ". Check the game and mods directories and retry.");
   }
   db.load_creation_club(game_dir);
   db.sort_load_order();
@@ -1307,34 +1362,50 @@ bool Database::write_plugins_txt_for_launch(
   const auto profiles_dir = inst.path_for(InstanceKind::Profiles);
   const std::string active_profile =
       profile_name.empty() ? kDefaultProfile : profile_name;
-  const auto dir = profile::resolve_profile_directory(profiles_dir, active_profile, nullptr, true);
-  if (dir.empty())
-    return false;
-  const auto loaded = db.load_profile_checked(profiles_dir, active_profile);
-  if (loaded == ProfileLoad::Error)
-    return false;
-  if (loaded == ProfileLoad::Missing) {
+  std::string profile_error;
+  const auto profile_dir = profile::resolve_profile_directory(
+      profiles_dir, active_profile, &profile_error, true);
+  if (profile_dir.empty())
+    return fail(profile_error);
+  for (const auto *name : {"plugins.txt", "loadorder.txt", "lockedorder.txt"}) {
+    const auto path = profile_dir / name;
+    if (std::filesystem::exists(std::filesystem::symlink_status(path)) &&
+        !std::filesystem::is_regular_file(path))
+      return fail("Expected a regular plugin profile file at " + path.string() +
+                  ". Check the profile path and retry.");
+  }
+  std::filesystem::path read_error;
+  if (!db.load_profile(profiles_dir, active_profile, nullptr, &read_error)) {
+    if (!read_error.empty())
+      return fail("Cannot read " + read_error.string() +
+                  ". Check profile permissions and retry.");
     // First run: no persisted state - enable everything so installed mods load.
     db.set_all_enabled();
     if (!db.save_profile(profiles_dir, active_profile))
-      return false;
+      return fail("Cannot save the plugin profile in " + profile_dir.string() +
+                  ". Check write permissions and free space, then retry.");
+  } else if (!db.write_load_order_txt(profile_dir / "loadorder.txt")) {
+    return fail("Cannot write " + (profile_dir / "loadorder.txt").string() +
+                ". Check write permissions and free space, then retry.");
   }
   db.set_missing_masters();
   db.generate_mod_indexes();
 
-  std::error_code ec;
-  std::filesystem::create_directories(target.parent_path(), ec);
-  const bool ok = db.write_game_plugins_txt(target);
-  if (!db.write_load_order_txt(dir / "loadorder.txt"))
-    return false;
-  if (ok) {
-    Logger::instance().debug("Plugin::Database: wrote " +
-                             std::to_string(db.plugins().size()) + " plugins to " +
-                             target.string());
-  } else {
-    Logger::instance().error("Plugin::Database: failed to write " + target.string());
-  }
-  return ok;
+  if (!db.write_game_plugins_txt(target))
+    return fail("Cannot write " + target.string() +
+                ". Check the path, write permissions and free space, then retry.");
+  Logger::instance().debug("Plugin::Database: wrote " +
+                           std::to_string(db.plugins().size()) + " plugins to " +
+                           target.string());
+  return true;
+} catch (const std::filesystem::filesystem_error &ex) {
+  const std::string reason = "Cannot synchronize Plugins.txt. Check file access and "
+                             "retry. " + std::string(ex.what());
+  if (error)
+    *error = reason;
+  else
+    Logger::instance().error(reason);
+  return false;
 }
 
 }  // namespace engine::PluginDb

@@ -1199,9 +1199,14 @@ void SettingsController::prompt_nxm_registration() {
   auto reply = msg.exec();
 
   if (reply == QMessageBox::Yes) {
-    w_->managed_games_->add_source(
-        w_->current_game_id_,
-        engine::GameSource{"nexus", "nexusmods.com", nexus_domain.toStdString()});
+    if (!w_->managed_games_->add_source(
+            w_->current_game_id_,
+            engine::GameSource{"nexus", "nexusmods.com", nexus_domain.toStdString()})) {
+      QMessageBox::warning(w_, tr("Nexus Mods Downloads"),
+                           tr("Could not save the managed game settings. "
+                              "Nexus Mods downloads were not enabled."));
+      return;
+    }
 
     engine::Logger::instance().debug("Registered " + w_->current_game_id_ +
                                      " for Nexus Mods downloads (nexusmods.com)");

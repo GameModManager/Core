@@ -247,10 +247,15 @@ HeadlessLauncher::StartedLaunch HeadlessLauncher::start() {
     active_profile = config_.profile;
   else if (inst.read_toml() && !inst.info().active_profile.empty())
     active_profile = inst.info().active_profile;
-  engine::PluginDb::Database::write_plugins_txt_for_launch(
+  std::string plugin_error;
+  const bool synced = engine::PluginDb::Database::write_plugins_txt_for_launch(
       config_.game_dir, config_.instance_root, config_.game_id, config_.steam_appid,
       config_.knowledge ? *config_.knowledge : engine::GameKnowledge(), platform_,
-      active_profile);
+      active_profile, &plugin_error);
+  if (!synced && !plugin_error.empty()) {
+    engine::Logger::instance().error("Headless: launch blocked: " + plugin_error);
+    return started;
+  }
 
   started.launch_time = fs::file_time_type::clock::now();
   auto result         = engine::launch_game(lparams);
