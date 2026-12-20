@@ -1,5 +1,6 @@
 #include "ui/panels/downloads_tab.h"
 #include "engine/mod/archive/archive_extractor.h"
+#include "engine/pipeline/fetch_stage.h"
 #include "ui/panels/panel_utils.h"
 #include "ui/settings/settings.h"
 
@@ -886,6 +887,16 @@ void DownloadsTab::mark_complete(const std::string &id, bool success) {
 
   const auto prev_state = entry.state;
   entry.state           = success ? DownloadState::Complete : DownloadState::Failed;
+  // A failure before the first byte must not monopolize a name. Keep a
+  // saved partial's identity until its metadata has been dealt with.
+  if (!success && !entry.partial_path.empty() &&
+      (!entry.saved_meta || entry.saved_meta->partial_file.empty())) {
+    std::error_code ec;
+    if (fs::symlink_status(entry.partial_path, ec).type() == fs::file_type::not_found)
+      entry.partial_path.clear();
+  }
+  if (success || entry.partial_path.empty())
+    entry.reservation.reset();
   entry.has_meta        = true;  // the completed transfer owns a state sidecar
   if (success) {
     // Done: normal background, green "Install" text.
@@ -1062,6 +1073,12 @@ bool DownloadsTab::can_remove_files(const std::string &id) const {
     return true;  // Dismissing a cancelled row touches no files.
   if (!safe_meta_target(meta, downloads_dir_))
     return false;
+  if (entry.reservation && !entry.partial_path.empty()) {
+    auto archive = entry.partial_path;
+    archive.replace_extension();
+    if (!entry.reservation->can_remove(archive))
+      return false;
+  }
   DownloadClaims claims;
   claims.protect_removal(QString::fromStdString(id), entry.file_path, entry.partial_path);
   for (const auto &[other_id, row] : downloads_) {
@@ -1143,6 +1160,8 @@ void DownloadsTab::mark_cancelled(const std::string &id) {
     }
   }
 
+  if (entry.partial_path.empty())
+    entry.reservation.reset();
   replace_bar_with_label(id, state_label(entry.state), QColor("#f44336"),
                          QColor(Qt::white));
   entry.size_item->setText(QString());
@@ -1185,10 +1204,16 @@ void DownloadsTab::mark_downloading(const std::string &id) {
   table_->setRowHeight(entry.row, row_height());
 }
 
-bool DownloadsTab::blocks_refetch(const std::string &id) const {
+bool DownloadsTab::blocks_refetch(const std::string &id,
+                                   const std::string &direct_url) const {
   auto it = downloads_.find(id);
   if (it == downloads_.end())
     return false;
+  // A row key can be a URL hash or a provider file id. Neither authorizes
+  // transferring another URL into a partial already owned by this row.
+  if (!direct_url.empty() && !it->second.partial_path.empty() &&
+      it->second.direct_url != direct_url)
+    return true;
   switch (it->second.state) {
   case DownloadState::Downloading:
   case DownloadState::Complete:
@@ -1221,6 +1246,17 @@ void DownloadsTab::set_file_path(const std::string &id,
   // something to show.
   update_filetime(entry);
   update_tooltip(entry);
+}
+
+std::shared_ptr<engine::DownloadReservation>
+DownloadsTab::download_reservation(const std::string &id) {
+  auto it = downloads_.find(id);
+  if (it == downloads_.end())
+    return {};
+  auto &reservation = it->second.reservation;
+  if (!reservation)
+    reservation = std::make_shared<engine::DownloadReservation>();
+  return reservation;
 }
 
 void DownloadsTab::note_partial_archive(const std::string &id,
@@ -1516,12 +1552,21 @@ DownloadsTab::inspect_drop_file(const fs::path &path) {
 
 bool DownloadsTab::transfer_drop(const fs::path &source, const fs::path &dest, bool move,
                                  DropFile input, DropFile target) {
+  auto partial = dest;
+  partial += kUnfinishedSuffix;
   const auto unchanged = [&] {
-    return inspect_drop_file(source) == input && inspect_drop_file(dest) == target;
+    return inspect_drop_file(source) == input && inspect_drop_file(dest) == target &&
+           inspect_drop_file(partial) == DropFile{};
   };
-  if (!unchanged())
+  engine::DownloadReservation reservation;
+  if (!reservation.reserve(dest) || !unchanged())
     return false;
-  if (move && engine::atomic_replace(source, dest))
+  // Only an explicit Overwrite of the inspected file authorizes replacement.
+  const auto publish = [&](const fs::path &from) {
+    return target.exists ? engine::atomic_replace(from, dest)
+                         : !engine::rename_no_replace(from, dest);
+  };
+  if (move && publish(source))
     return true;
 
   // Copy and cross-volume move share the same commit point. NewOnly gives
@@ -1550,8 +1595,7 @@ bool DownloadsTab::transfer_drop(const fs::path &source, const fs::path &dest, b
     return false;
   in.close();
   out.close();
-  if (out.error() != QFileDevice::NoError || !unchanged() ||
-      !engine::atomic_replace(temp, dest))
+  if (out.error() != QFileDevice::NoError || !unchanged() || !publish(temp))
     return false;
   cleanup.dismiss();
 
@@ -2437,6 +2481,14 @@ std::optional<DownloadMeta> read_download_meta(const std::filesystem::path &meta
   else
     meta.state = DownloadState::Complete;
 
+  // A queued pause has no archive. Keep the synthetic id out of file_path
+  // so a second pause can move to the newly resolved partial's sidecar.
+  std::error_code ec;
+  if (meta.state == DownloadState::Paused && meta.partial_file.empty() &&
+      safe_leaf(QString::fromStdString(meta.id)) && meta.archive.filename() == meta.id &&
+      fs::symlink_status(meta.archive, ec).type() == fs::file_type::not_found)
+    meta.archive.clear();
+
   // A meta that never learned its own row key (older writer, hand-edited
   // file) still needs one, or the row cannot be addressed. The archive name
   // is the same fallback the legacy manifest used for a Manual row.
@@ -2680,19 +2732,64 @@ std::vector<DownloadMeta> DownloadsTab::to_metas() const {
   return metas;
 }
 
-void DownloadsTab::remember_restored_metas() {
-  for (const auto &meta : to_metas())
-    downloads_.at(meta.id).saved_meta = meta;
+void DownloadsTab::remember_restored_metas(const fs::path &directory) {
+  for (const auto &meta : to_metas()) {
+    auto &entry = downloads_.at(meta.id);
+    entry.saved_meta = meta;
+    entry.saved_meta_path = download_meta_path(meta, directory);
+  }
 }
 
-void DownloadsTab::save_changed_metas(const fs::path &directory) {
+// A queued pause uses <id>.meta, a later pause may use <partial>.meta.
+// Never infer a deletion from the incoming row's id alone.
+static bool retire_paused_meta(const DownloadMeta &saved, const fs::path &old_path,
+                               const fs::path &directory) {
+  if (!saved.archive.empty() || old_path != download_meta_path(saved, directory) ||
+      !safe_meta_target(saved, directory))
+    return false;
+  std::error_code ec;
+  if (fs::symlink_status(old_path, ec).type() == fs::file_type::not_found)
+    return true;
+  if (ec)
+    return false;
+  const auto previous = read_download_meta(old_path);
+  return previous && previous->archive.empty() && previous->state == DownloadState::Paused &&
+         previous->id == saved.id && previous->partial_file == saved.partial_file &&
+         previous->parent_mod_id == saved.parent_mod_id &&
+         previous->file_id == saved.file_id && previous->nexus_domain == saved.nexus_domain &&
+         previous->direct_url == saved.direct_url &&
+         remove_owned_meta(saved, directory);
+}
+
+bool DownloadsTab::save_changed_metas(const fs::path &directory, bool stopping) {
+  bool ok = true;
   for (const auto &meta : to_metas()) {
-    auto &saved = downloads_.at(meta.id).saved_meta;
+    auto &entry = downloads_.at(meta.id);
+    auto &saved = entry.saved_meta;
     if (meta.state == DownloadState::Cancelled || saved == meta)
       continue;
-    if (write_download_metas({meta}, directory))
-      saved = meta;
+    // Unrelated saves during a resume must not discard the last durable
+    // pause before the worker supplies a replacement. Shutdown records an
+    // interrupted download as usual.
+    const bool paused = saved && saved->state == DownloadState::Paused;
+    if (paused && meta.state == DownloadState::Downloading && !stopping)
+      continue;
+    if (!write_download_metas({meta}, directory)) {
+      ok = false;
+      continue;
+    }
+    const auto path = download_meta_path(meta, directory);
+    if (paused && meta.state != DownloadState::Failed &&
+        entry.saved_meta_path != path &&
+        !retire_paused_meta(*saved, entry.saved_meta_path, directory)) {
+      engine::Logger::instance().warn("downloads: could not retire paused metadata");
+      ok = false;
+      continue;
+    }
+    saved = meta;
+    entry.saved_meta_path = path;
   }
+  return ok;
 }
 
 std::string DownloadsTab::serialize() const {
@@ -3038,6 +3135,15 @@ void DownloadsTab::deserialize(const std::string &json,
     entry.file_path = file_path;
     entry.partial_path =
         partial_file.empty() ? std::filesystem::path{} : downloads_dir / partial_file;
+    // A validated partial claim survives restart even before Resume is
+    // clicked. A different row cannot adopt its bytes or its final path.
+    if (!partial_file.empty() && safe_leaf(QString::fromStdString(partial_file)) &&
+        partial_file.ends_with(kUnfinishedSuffix)) {
+      auto archive = entry.partial_path;
+      archive.replace_extension();
+      if (!download_reservation(id)->reserve(archive))
+        engine::Logger::instance().warn("downloads: conflicting partial for " + id);
+    }
     entry.state         = state;
     entry.total_size    = total_size;
     entry.parent_mod_id = parent_mod_id;

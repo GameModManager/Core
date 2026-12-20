@@ -19,17 +19,6 @@ namespace ui {
 
 // --- FetchRunner ---
 
-FetchRunner::FetchRunner() {
-  // Downloads are decoupled from installs (MO2 model): this pipeline never
-  // extracts or installs, it just produces the archive in the instance
-  // downloads dir. Each runner owns its own copy so concurrent transfers
-  // never share a PipelineContext (per-run mutable state - should_abort,
-  // resume offset, progress callbacks).
-  fetch_pipeline_ = std::make_unique<engine::Pipeline>();
-  fetch_pipeline_->set_flow_id("download");
-  fetch_pipeline_->add_stage(std::make_unique<engine::FetchStage>());
-}
-
 void FetchRunner::run(const std::string &id, engine::Mod mod,
                       const std::string &mods_dir) {
   run_in_directory(id, std::move(mod), mods_dir, {});
@@ -37,21 +26,23 @@ void FetchRunner::run(const std::string &id, engine::Mod mod,
 
 void FetchRunner::run_in_directory(const std::string &id, engine::Mod mod,
                                     const std::string &mods_dir,
-                                    const std::filesystem::path &downloads_dir) try {
+                                    const std::filesystem::path &downloads_dir,
+                                    std::shared_ptr<engine::DownloadReservation> reservation) try {
   engine::Logger::instance().debug("[Fetch] run started: id=" + id +
                                    " source=" + mod.download_source_type +
                                    " source_id=" + mod.download_source_id);
-  auto &ctx = fetch_pipeline_->ctx();
+  // Keep the reservation with this request, including while it waits for
+  // a slot. No path, callback or cancellation state carries to the next job.
+  engine::Pipeline pipeline;
+  pipeline.set_flow_id("download");
+  if (!reservation)
+    reservation = std::make_shared<engine::DownloadReservation>();
+  pipeline.add_stage(std::make_unique<engine::FetchStage>(std::move(reservation)));
+  auto &ctx = pipeline.ctx();
 
-  // Reset the pause/resume fields for this run (the worker reset the cancel
-  // flag before dispatching).
   ctx.should_abort = [this]() {
     return cancel_flag_.load();
   };
-  ctx.download_paused      = false;
-  ctx.download_resume_from = 0;
-
-  // A pooled runner must also clear the previous request's override.
   ctx.downloads_dir_override = downloads_dir;
   if (!mods_dir.empty())
     ctx.mods_dir = std::filesystem::path(mods_dir);
@@ -61,22 +52,16 @@ void FetchRunner::run_in_directory(const std::string &id, engine::Mod mod,
   };
 
   // Fire the resolved name as soon as FetchStage knows it (before the bytes
-  // flow) so the UI can drop its placeholder immediately. Cleared with the
-  // progress callback after the run.
+  // flow) so the UI can drop its placeholder immediately.
   ctx.on_download_meta = [this, id](const std::string &archive_name,
                                     const std::string &display_name) {
     emit download_meta(id, archive_name, display_name);
   };
 
   engine::Logger::instance().debug("[Fetch] Starting pipeline run for id=" + id);
-  const bool success = fetch_pipeline_->run(mod) == engine::PipelineResult::Success;
+  const bool success = pipeline.run(mod) == engine::PipelineResult::Success;
   engine::Logger::instance().debug("[Fetch] Pipeline run completed for id=" + id +
                                    " success=" + (success ? "true" : "false"));
-
-  // Clean up progress callbacks
-  ctx.on_progress      = nullptr;
-  ctx.on_download_meta = nullptr;
-  ctx.should_abort     = nullptr;
 
   if (ctx.download_paused) {
     // Cancel and Pause abort the same transfer, so which one the user asked
@@ -114,10 +99,6 @@ void FetchRunner::run_in_directory(const std::string &id, engine::Mod mod,
   }
   emit fetch_finished(id);
 } catch (...) {
-  auto &ctx = fetch_pipeline_->ctx();
-  ctx.on_progress = nullptr;
-  ctx.on_download_meta = nullptr;
-  ctx.should_abort     = nullptr;
   emit download_complete(id, false, {}, {});
   emit fetch_finished(id);
 }
@@ -340,7 +321,8 @@ void PipelineWorker::download_mod(const std::string &id,
 void PipelineWorker::download_mod_to(const std::string &id,
                                      const engine::Uri::NxmLink &link,
                                      const std::string &mods_dir,
-                                     const std::filesystem::path &downloads_dir) {
+                                     const std::filesystem::path &downloads_dir,
+                                     std::shared_ptr<engine::DownloadReservation> reservation) {
   engine::Logger::instance().debug("[Pipeline] download_mod called: id=" + id +
                                    " mod_id=" + std::to_string(link.mod_id) +
                                    " file_id=" + std::to_string(link.file_id) +
@@ -358,7 +340,7 @@ void PipelineWorker::download_mod_to(const std::string &id,
   mod.download_nxm.user_id      = link.user_id;
   mod.download_nxm.nexus_domain = link.nexus_domain;
 
-  dispatch_fetch({id, std::move(mod), mods_dir, downloads_dir});
+  dispatch_fetch({id, std::move(mod), mods_dir, downloads_dir, std::move(reservation)});
 }
 
 void PipelineWorker::download_mod_url(const std::string &id, const std::string &url,
@@ -368,7 +350,8 @@ void PipelineWorker::download_mod_url(const std::string &id, const std::string &
 
 void PipelineWorker::download_mod_url_to(const std::string &id, const std::string &url,
                                          const std::string &mods_dir,
-                                         const std::filesystem::path &downloads_dir) {
+                                         const std::filesystem::path &downloads_dir,
+                                         std::shared_ptr<engine::DownloadReservation> reservation) {
   engine::Logger::instance().debug("Downloading URL: " + id);
 
   engine::Mod mod;
@@ -379,7 +362,7 @@ void PipelineWorker::download_mod_url_to(const std::string &id, const std::strin
   mod.download_source_id   = id;
   mod.download_url         = url;
 
-  dispatch_fetch({id, std::move(mod), mods_dir, downloads_dir});
+  dispatch_fetch({id, std::move(mod), mods_dir, downloads_dir, std::move(reservation)});
 }
 
 void PipelineWorker::download_modl(const std::string &id,
@@ -391,7 +374,8 @@ void PipelineWorker::download_modl(const std::string &id,
 void PipelineWorker::download_modl_to(const std::string &id,
                                       const engine::Uri::ModlLink &link,
                                       const std::string &mods_dir,
-                                      const std::filesystem::path &downloads_dir) {
+                                      const std::filesystem::path &downloads_dir,
+                                      std::shared_ptr<engine::DownloadReservation> reservation) {
   if (!link.valid()) {
     engine::Logger::instance().warn("download_modl: invalid modl link for " + id);
     emit download_complete(id, false, {}, {});
@@ -430,7 +414,7 @@ void PipelineWorker::download_modl_to(const std::string &id,
   }
   mod.download_url = link.direct_url;
 
-  dispatch_fetch({id, std::move(mod), mods_dir, downloads_dir});
+  dispatch_fetch({id, std::move(mod), mods_dir, downloads_dir, std::move(reservation)});
 }
 
 void PipelineWorker::dispatch_fetch(PendingDownload &&pd) {
@@ -500,10 +484,12 @@ void PipelineWorker::start_fetch_on(FetchRunner *runner, PendingDownload &&pd) {
       runner,
       [runner, id, mod = std::move(pd.mod),
        mods_dir = std::move(pd.mods_dir),
-       downloads_dir = std::move(pd.downloads_dir)]() mutable {
+       downloads_dir = std::move(pd.downloads_dir),
+       reservation = std::move(pd.reservation)]() mutable {
         engine::Logger::instance().debug(
             "[Pipeline] FetchRunner lambda executing, calling run() for id=" + id);
-        runner->run_in_directory(id, std::move(mod), mods_dir, downloads_dir);
+        runner->run_in_directory(id, std::move(mod), mods_dir, downloads_dir,
+                                 std::move(reservation));
       },
       Qt::QueuedConnection);
 }

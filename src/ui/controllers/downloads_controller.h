@@ -97,7 +97,7 @@ public:
                                       engine::ModMeta &meta);
 
 public slots:
-  void save_download_manifest();
+  bool save_download_manifest();
   void load_download_manifest();
   // Wire the Downloads tab for the current instance: load its manifest,
   // point it at the instance downloads dir (starts the watchdog), and
@@ -191,6 +191,7 @@ private:
   using ApplyLookup = std::function<void()>;
   void start_lookup(std::function<ApplyLookup()> lookup);
   int pending_lookups_ = 0;
+  void finish_transfer(const std::string &id);
   void check_restart_ready();
   QTimer restart_timeout_;
   std::function<bool()> restart_ready_;
@@ -205,8 +206,8 @@ private:
   // persisted direct URL.
   static bool resume_link_rebuildable(const ui::DownloadMeta &meta);
 
-  // Bind paused direct links to the directory holding their partial files.
-  std::unordered_map<std::string, std::filesystem::path> modl_download_dirs_;
+  // Bind paused Nexus and modl links to the directory holding their partial files.
+  std::unordered_map<std::string, std::filesystem::path> resume_download_dirs_;
   MainWindow *w_ = nullptr;
 };
 

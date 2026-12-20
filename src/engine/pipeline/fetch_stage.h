@@ -1,7 +1,10 @@
 #pragma once
 
 #include <filesystem>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <utility>
 
 #include "engine/pipeline/stage.h"
 #include "engine/source/interface.h"
@@ -25,8 +28,27 @@ Source::VerifyResult verify_downloaded_archive(const Mod &mod,
 // host names no known source.
 [[nodiscard]] Source::Interface *fetch_provider_for(const Mod &mod);
 
+// A live download row keeps both names reserved through pause, retry and
+// queued cancellation. Standalone fetches and file imports use a scoped claim.
+class DownloadReservation {
+public:
+  ~DownloadReservation();
+  [[nodiscard]] bool reserve(const std::filesystem::path &archive);
+  [[nodiscard]] bool can_remove(const std::filesystem::path &archive);
+
+private:
+  friend class FetchStage;
+  std::mutex transfer_;
+  std::filesystem::path archive_;
+  std::string key_;
+};
+
 class FetchStage : public Stage {
 public:
+  FetchStage() = default;
+  explicit FetchStage(std::shared_ptr<DownloadReservation> reservation)
+      : reservation_(std::move(reservation)) {}
+
   bool execute(Mod &mod, PipelineContext &ctx) override;
   bool execute_to(Mod &mod, PipelineContext &ctx, const std::filesystem::path &dest_dir,
                   bool size_declared = false);
@@ -35,6 +57,9 @@ public:
     return "Downloads the mod archive into the instance download cache";
   }
   std::string condition() const override { return "Archive downloaded"; }
+
+private:
+  std::shared_ptr<DownloadReservation> reservation_;
 };
 
 }  // namespace engine

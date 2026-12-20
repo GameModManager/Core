@@ -17,6 +17,7 @@
 
 namespace engine {
 class Pipeline;
+class DownloadReservation;
 }
 
 namespace ui {
@@ -30,7 +31,7 @@ namespace ui {
 class FetchRunner : public QObject {
   Q_OBJECT
 public:
-  FetchRunner();
+  FetchRunner() = default;
 
   // Cooperative pause flag, polled by the transfer callback. Written from the
   // worker thread (dispatch/pause), read from this runner's thread.
@@ -51,7 +52,8 @@ public slots:
   void run(const std::string &id, engine::Mod mod, const std::string &mods_dir);
   void run_in_directory(const std::string &id, engine::Mod mod,
                         const std::string &mods_dir,
-                        const std::filesystem::path &downloads_dir);
+                        const std::filesystem::path &downloads_dir,
+                        std::shared_ptr<engine::DownloadReservation> reservation = {});
 
 signals:
   void download_progress(const std::string &mod_id, int64_t bytes_downloaded,
@@ -72,7 +74,6 @@ signals:
   void fetch_finished(const std::string &id);
 
 private:
-  std::unique_ptr<engine::Pipeline> fetch_pipeline_;
   std::atomic_bool cancel_flag_{false};
   std::atomic_bool discard_partial_{false};
   std::atomic_bool busy_{false};
@@ -133,7 +134,8 @@ public slots:
                     const std::string &mods_dir);
   void download_mod_to(const std::string &id, const engine::Uri::NxmLink &link,
                        const std::string &mods_dir,
-                       const std::filesystem::path &downloads_dir);
+                       const std::filesystem::path &downloads_dir,
+                       std::shared_ptr<engine::DownloadReservation> reservation = {});
 
   // Download only, by pre-assembled URL (LoversLab and other no-API sites).
   // The provider fetches mod.download_url with the configured session
@@ -142,7 +144,8 @@ public slots:
                         const std::string &mods_dir);
   void download_mod_url_to(const std::string &id, const std::string &url,
                            const std::string &mods_dir,
-                           const std::filesystem::path &downloads_dir);
+                           const std::filesystem::path &downloads_dir,
+                           std::shared_ptr<engine::DownloadReservation> reservation = {});
 
   // Download only, via a modl:// link (mod.pub / MO2 modlhandler). The
   // decoded https direct URL lives in link.direct_url; the page URL
@@ -153,7 +156,8 @@ public slots:
                      const std::string &mods_dir);
   void download_modl_to(const std::string &id, const engine::Uri::ModlLink &link,
                         const std::string &mods_dir,
-                        const std::filesystem::path &downloads_dir);
+                        const std::filesystem::path &downloads_dir,
+                        std::shared_ptr<engine::DownloadReservation> reservation = {});
 
   // Request a pause of an in-flight download (cooperative: the transfer
   // callback polls the flag and aborts, keeping the partial file). Also
@@ -234,6 +238,7 @@ private:
     engine::Mod mod;
     std::string mods_dir;
     std::filesystem::path downloads_dir{};
+    std::shared_ptr<engine::DownloadReservation> reservation;
   };
 
   // Route a new download to a free pool slot; if every slot is busy, park it

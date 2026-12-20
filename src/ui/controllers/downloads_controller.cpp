@@ -262,9 +262,7 @@ void DownloadsController::setup_pipeline() {
           }
         }
         // Persist download state
-        save_download_manifest();
-        active_downloads_.erase(id);
-        check_restart_ready();
+        finish_transfer(id);
       });
 
   // Download metadata resolved by the provider right before the bytes flow:
@@ -409,9 +407,7 @@ void DownloadsController::setup_pipeline() {
               dt->mark_paused(id);
             engine::EventBus::instance().dispatch(engine::events::kDownloadPaused,
                                                   engine::json_obj({{"id", id}}));
-            save_download_manifest();
-            active_downloads_.erase(id);
-            check_restart_ready();
+            finish_transfer(id);
           });
 
   // A download was cancelled mid-fetch (partial file dropped, no resume).
@@ -420,9 +416,7 @@ void DownloadsController::setup_pipeline() {
             auto *dt = w_->right_panel_->downloads_tab();
             if (dt)
               dt->mark_cancelled(id);
-            save_download_manifest();
-            active_downloads_.erase(id);
-            check_restart_ready();
+            finish_transfer(id);
           });
 
   // Forward download progress to the DownloadsTab
@@ -489,6 +483,15 @@ bool DownloadsController::confirm_close() {
 bool DownloadsController::pause_active_for_restart(std::function<bool()> ready) {
   if (restart_pending() || stopping_ || w_->install_pending_)
     return false;
+  // Retry a failed pause save even if the transfer has already stopped.
+  auto *tab = w_->right_panel_->downloads_tab();
+  if (active_downloads_.empty() && tab && tab->has_active_download() &&
+      !save_download_manifest()) {
+    w_->on_notification(tr("Instance switch cancelled"),
+                        tr("Could not save paused downloads. Check the download folder "
+                           "and retry."));
+    return false;
+  }
   if (active_downloads_.empty() && !pending_lookups_)
     return ready();
 
@@ -502,6 +505,21 @@ bool DownloadsController::pause_active_for_restart(std::function<bool()> ready) 
                               Qt::QueuedConnection);
   }
   return true;
+}
+
+void DownloadsController::finish_transfer(const std::string &id) {
+  const bool saved = save_download_manifest();
+  active_downloads_.erase(id);
+  if (!saved) {
+    const bool switching = restart_pending();
+    restart_timeout_.stop();
+    restart_ready_ = {};
+    w_->on_notification(switching ? tr("Instance switch cancelled") : tr("Downloads"),
+                        tr("Could not save download information. Check the download folder "
+                           "and retry."));
+    return;
+  }
+  check_restart_ready();
 }
 
 void DownloadsController::check_restart_ready() {
@@ -545,6 +563,7 @@ void DownloadsController::restore_resume_links() {
       link.file_id            = meta.file_id;
       if (link.valid()) {
         w_->nxm_links_[meta.id] = link;
+        resume_download_dirs_[meta.id] = w_->downloads_dir_path();
         continue;
       }
     }
@@ -559,19 +578,17 @@ void DownloadsController::restore_resume_links() {
       link.game_id             = w_->current_game_id_;
       link.direct_url          = meta.direct_url;
       w_->modl_links_[meta.id] = link;
-      modl_download_dirs_[meta.id] = w_->downloads_dir_path();
+      resume_download_dirs_[meta.id] = w_->downloads_dir_path();
     }
   }
 }
 
-void DownloadsController::save_download_manifest() {
+bool DownloadsController::save_download_manifest() {
   auto *dt = w_->right_panel_->downloads_tab();
   if (!dt)
-    return;
-  auto downloads_dir = w_->downloads_dir_path();
-  if (downloads_dir.empty())
-    return;
-  dt->save_changed_metas(downloads_dir);
+    return false;
+  const auto downloads_dir = w_->downloads_dir_path();
+  return !downloads_dir.empty() && dt->save_changed_metas(downloads_dir, stopping_);
 }
 
 void DownloadsController::load_download_manifest() {
@@ -590,7 +607,7 @@ void DownloadsController::load_download_manifest() {
   const auto metas = read_download_metas(downloads_dir, !has_legacy && !ec);
   if (!metas.empty()) {
     dt->deserialize(metas_to_manifest_json(metas, downloads_dir), downloads_dir);
-    dt->remember_restored_metas();
+    dt->remember_restored_metas(downloads_dir);
   }
 
   if (ec) {
@@ -607,7 +624,7 @@ void DownloadsController::load_download_manifest() {
                             json.size() == size && file.size() == size;
       file.close();
       if (complete && dt->migrate_legacy_manifest(json, downloads_dir, legacy)) {
-        dt->remember_restored_metas();
+        dt->remember_restored_metas(downloads_dir);
         return;
       }
     }
@@ -764,8 +781,10 @@ void DownloadsController::wire_downloads_tab() {
         w_->on_notification(tr("Cannot resume"), tr("Invalid HTTPS download link."));
         return;
       }
-      const auto dir = modl_download_dirs_.find(id);
-      if (dir == modl_download_dirs_.end() || dir->second.empty() ||
+    }
+    if (it_nxm != w_->nxm_links_.end() || it_modl != w_->modl_links_.end()) {
+      const auto dir = resume_download_dirs_.find(id);
+      if (dir == resume_download_dirs_.end() || dir->second.empty() ||
           dir->second != downloads_dir) {
         w_->on_notification(tr("Cannot resume"), tr("The download folder has changed."));
         return;
@@ -777,13 +796,14 @@ void DownloadsController::wire_downloads_tab() {
       return;
     if (dtab)
       dtab->mark_downloading(id);
+    auto reservation = dtab ? dtab->download_reservation(id) : nullptr;
     auto mods_dir = w_->mods_dir_path().string();
     // Nexus downloads resume with their original NXM link...
     if (it_nxm != w_->nxm_links_.end()) {
       QMetaObject::invokeMethod(
           worker,
-          [worker, id, link = it_nxm->second, mods_dir, downloads_dir]() {
-            worker->download_mod_to(id, link, mods_dir, downloads_dir);
+          [worker, id, link = it_nxm->second, mods_dir, downloads_dir, reservation]() {
+            worker->download_mod_to(id, link, mods_dir, downloads_dir, reservation);
           },
           Qt::QueuedConnection);
       return;
@@ -791,8 +811,8 @@ void DownloadsController::wire_downloads_tab() {
     if (it_modl != w_->modl_links_.end()) {
       QMetaObject::invokeMethod(
           worker,
-          [worker, id, link = it_modl->second, mods_dir, downloads_dir]() {
-            worker->download_modl_to(id, link, mods_dir, downloads_dir);
+          [worker, id, link = it_modl->second, mods_dir, downloads_dir, reservation]() {
+            worker->download_modl_to(id, link, mods_dir, downloads_dir, reservation);
           },
           Qt::QueuedConnection);
       return;
@@ -802,8 +822,8 @@ void DownloadsController::wire_downloads_tab() {
       auto url = it_url->second;
       QMetaObject::invokeMethod(
           worker,
-          [worker, id, url, mods_dir, downloads_dir]() {
-            worker->download_mod_url_to(id, url, mods_dir, downloads_dir);
+          [worker, id, url, mods_dir, downloads_dir, reservation]() {
+            worker->download_mod_url_to(id, url, mods_dir, downloads_dir, reservation);
           },
           Qt::QueuedConnection);
     }
@@ -813,7 +833,7 @@ void DownloadsController::wire_downloads_tab() {
   connect(dt, &DownloadsTab::entry_removed, this, [this](const std::string &id) {
     w_->nxm_links_.erase(id);
     w_->modl_links_.erase(id);
-    modl_download_dirs_.erase(id);
+    resume_download_dirs_.erase(id);
     w_->url_downloads_.erase(id);
     engine::EventBus::instance().dispatch(engine::events::kDownloadRemoved,
                                           engine::json_obj({{"id", id}}));
@@ -1281,7 +1301,8 @@ void DownloadsController::handle_nxm_download(const engine::Uri::NxmLink &reques
     return;
   }
 
-  // Find which game_id owns this nexus_domain via managed games
+  // The parser checks syntax only. Managed domains take precedence, then
+  // loaded plugins can identify a game for the instance chooser.
   std::string matched_game_id;
   if (w_->managed_games_) {
     matched_game_id = w_->managed_games_->game_id_for_domain(link.nexus_domain);
@@ -1446,8 +1467,32 @@ void DownloadsController::handle_nxm_download(const engine::Uri::NxmLink &reques
                                      (added_row ? "Added" : "Reused") +
                                      " download entry in DownloadsTab: " + key);
 
-    if (!added_row && dt->blocks_refetch(key))
-      return;
+    if (!added_row) {
+      if (dt->blocks_refetch(key))
+        return;
+      // Legacy row IDs and fallback archive names are both numeric pairs.
+      // Never reuse another domain's partial file in a shared folder.
+      const auto existing = w_->nxm_links_.find(key);
+      bool conflict = existing != w_->nxm_links_.end() &&
+                      existing->second.nexus_domain != link.nexus_domain;
+      if (existing == w_->nxm_links_.end()) {
+        for (const auto &meta : dt->to_metas()) {
+          if (meta.id == key) {
+            conflict = (!meta.nexus_domain.empty() && meta.nexus_domain != link.nexus_domain) ||
+                       (!meta.partial_file.empty() &&
+                        (meta.nexus_domain != link.nexus_domain ||
+                         meta.parent_mod_id != mod_id || meta.file_id != link.file_id));
+            break;
+          }
+        }
+      }
+      if (conflict) {
+        w_->on_notification(tr("NXM Download"),
+                            tr("Another Nexus game uses this file ID in the download "
+                               "folder. Choose a separate folder for this instance."));
+        return;
+      }
+    }
     // FetchStage resolves both names in one authenticated file request
     // and emits download_meta before transferring the archive.
   } else {
@@ -1462,6 +1507,7 @@ void DownloadsController::handle_nxm_download(const engine::Uri::NxmLink &reques
 
   // Keep the NXM link so a paused download can be resumed later.
   w_->nxm_links_[key] = link;
+  resume_download_dirs_[key] = downloads_dir;
 
   // Re-assert Downloading. On a fresh row that only rebuilds the progress bar
   // add_download just made; on a Failed or Paused one it is the retry path -
@@ -1469,6 +1515,7 @@ void DownloadsController::handle_nxm_download(const engine::Uri::NxmLink &reques
   // bar never moves.
   if (dt)
     dt->mark_downloading(key);
+  auto reservation = dt ? dt->download_reservation(key) : nullptr;
 
   // Build paths for the pipeline context
   auto mods_dir = w_->mods_dir_path();
@@ -1481,10 +1528,10 @@ void DownloadsController::handle_nxm_download(const engine::Uri::NxmLink &reques
       "[NXM-Download] Invoking download_mod on pipeline worker");
   QMetaObject::invokeMethod(
       worker,
-      [worker, key, link, mods_dir, downloads_dir]() {
+      [worker, key, link, mods_dir, downloads_dir, reservation]() {
         engine::Logger::instance().debug(
             "[NXM-Download] Lambda executing on worker thread, calling download_mod");
-        worker->download_mod_to(key, link, mods_dir.string(), downloads_dir);
+        worker->download_mod_to(key, link, mods_dir.string(), downloads_dir, reservation);
       },
       Qt::QueuedConnection);
 
@@ -1619,7 +1666,7 @@ void DownloadsController::handle_modl_download(const engine::Uri::ModlLink &requ
   // Same repeat-link guard as the NXM path: an entry that is already fetching
   // or already on disk must not be fetched a second time. A row this call just
   // added is neither - it has no worker and no bytes yet.
-  if (dt && !added_row && dt->blocks_refetch(key)) {
+  if (dt && !added_row && dt->blocks_refetch(key, link.direct_url)) {
     engine::Logger::instance().debug("[modl] '" + key +
                                      "' is already queued or on disk; not re-fetching");
     return;
@@ -1632,7 +1679,7 @@ void DownloadsController::handle_modl_download(const engine::Uri::ModlLink &requ
 
   // Keep the modl link so a paused download can be resumed later.
   w_->modl_links_[key] = link;
-  modl_download_dirs_[key] = downloads_dir;
+  resume_download_dirs_[key] = downloads_dir;
   // Persist the direct URL on the row: the in-memory link map does not
   // survive a restart, and this is what makes the row resumable after one.
   if (dt)
@@ -1640,11 +1687,12 @@ void DownloadsController::handle_modl_download(const engine::Uri::ModlLink &requ
 
   if (dt)
     dt->mark_downloading(key);
+  auto reservation = dt ? dt->download_reservation(key) : nullptr;
 
   QMetaObject::invokeMethod(
       worker,
-      [worker, key, link, mods_dir, downloads_dir]() {
-        worker->download_modl_to(key, link, mods_dir.string(), downloads_dir);
+      [worker, key, link, mods_dir, downloads_dir, reservation]() {
+        worker->download_modl_to(key, link, mods_dir.string(), downloads_dir, reservation);
       },
       Qt::QueuedConnection);
 
@@ -1721,7 +1769,7 @@ void DownloadsController::start_loverslab_download(const std::string &request) {
   // Same repeat-link guard as the NXM path: an entry that is already fetching
   // or already on disk must not be fetched a second time. A row this call just
   // added is neither - it has no worker and no bytes yet.
-  if (dt && !added_row && dt->blocks_refetch(key)) {
+  if (dt && !added_row && dt->blocks_refetch(key, url)) {
     engine::Logger::instance().debug("[LoversLab] '" + key +
                                      "' is already queued or on disk; not re-fetching");
     return;
@@ -1741,14 +1789,15 @@ void DownloadsController::start_loverslab_download(const std::string &request) {
 
   if (dt)
     dt->mark_downloading(key);
+  auto reservation = dt ? dt->download_reservation(key) : nullptr;
 
   // Build paths for the pipeline context
   auto mods_dir = w_->mods_dir_path();
 
   QMetaObject::invokeMethod(
       worker,
-      [worker, key, url, mods_dir, downloads_dir]() {
-        worker->download_mod_url_to(key, url, mods_dir.string(), downloads_dir);
+      [worker, key, url, mods_dir, downloads_dir, reservation]() {
+        worker->download_mod_url_to(key, url, mods_dir.string(), downloads_dir, reservation);
       },
       Qt::QueuedConnection);
 

@@ -8,11 +8,61 @@
 #include "engine/source/update_policy.h"
 #include "engine/uri/modl/provider.h"
 #include "engine/util/fs_utils.h"
+#include "platform/platform.h"
 
+#include <QString>
 #include <optional>
+#include <set>
 #include <sstream>
 
 namespace engine {
+
+namespace {
+std::mutex reservations_mutex;
+std::set<std::string> reserved_paths;
+}  // namespace
+
+bool DownloadReservation::reserve(const std::filesystem::path &archive) {
+  std::error_code ec;
+  const auto dir = std::filesystem::canonical(archive.parent_path(), ec);
+  if (ec)
+    return false;
+  const auto path = dir / archive.filename();
+  // Match the Downloads tab's treatment of case and Unicode aliases.
+  const auto key = QString::fromStdString(path_to_utf8(path))
+                       .normalized(QString::NormalizationForm_C)
+                       .toCaseFolded()
+                       .toStdString();
+  std::lock_guard lock(reservations_mutex);
+  if (!key_.empty())
+    return archive_ == path;
+  if (reserved_paths.contains(key) || reserved_paths.contains(key + ".unfinished"))
+    return false;
+  archive_ = path;
+  key_ = key;
+  reserved_paths.insert(key);
+  reserved_paths.insert(key + ".unfinished");
+  return true;
+}
+
+bool DownloadReservation::can_remove(const std::filesystem::path &archive) {
+  // Cleanup must never acquire a previously rejected claim or remove a
+  // partial which is still being written by a runner.
+  std::unique_lock lock(transfer_, std::try_to_lock);
+  if (!lock || archive_.empty())
+    return false;
+  std::error_code ec;
+  const auto dir = std::filesystem::canonical(archive.parent_path(), ec);
+  return !ec && archive_ == dir / archive.filename();
+}
+
+DownloadReservation::~DownloadReservation() {
+  if (key_.empty())
+    return;
+  std::lock_guard lock(reservations_mutex);
+  reserved_paths.erase(key_);
+  reserved_paths.erase(key_ + ".unfinished");
+}
 
 Source::Interface *fetch_provider_for(const Mod &mod) {
   if (auto *provider =
@@ -188,12 +238,6 @@ bool FetchStage::execute_to(Mod &mod, PipelineContext &ctx,
   if (!info.display_name.empty())
     mod.name = info.display_name;
 
-  // Surface the resolved metadata (archive name + display name) as soon as
-  // it is known - before the download starts - so the UI can replace its
-  // placeholder row name immediately rather than at download_complete.
-  if (ctx.on_download_meta)
-    ctx.on_download_meta(mod.archive_filename, info.display_name);
-
   auto dest_path = dest_dir / mod.archive_filename;
 
   // An in-progress download lands under "<name>.unfinished" and is renamed to
@@ -204,6 +248,21 @@ bool FetchStage::execute_to(Mod &mod, PipelineContext &ctx,
   // external archiver would happily pick up as a finished download.
   auto partial_path = dest_path;
   partial_path += ".unfinished";
+
+  DownloadReservation local;
+  auto &claim = reservation_ ? *reservation_ : local;
+  std::unique_lock transfer(claim.transfer_, std::try_to_lock);
+  if (!transfer) {
+    ctx.error_message = "this download is already running";
+    return false;
+  }
+  // A fresh row gets a tentative claim only. Never let a rejected attempt
+  // turn an unrelated partial into an authorized resume on its next retry.
+  const bool fresh = reservation_ && claim.archive_.empty();
+  if (!(fresh ? local : claim).reserve(dest_path)) {
+    ctx.error_message = "the download destination is reserved or has changed";
+    return false;
+  }
 
   // Size is only a candidate offset. The network manager checks the paused
   // file and its strong validator before allowing any bytes to be appended.
@@ -216,6 +275,10 @@ bool FetchStage::execute_to(Mod &mod, PipelineContext &ctx,
     return false;
   }
   if (std::filesystem::is_regular_file(partial_status)) {
+    if (fresh) {
+      ctx.error_message = "the partial download belongs to another transfer";
+      return false;
+    }
     if (std::filesystem::hard_link_count(partial_path, ec) != 1 || ec) {
       ctx.error_message = "cannot safely resume a shared partial download";
       return false;
@@ -232,6 +295,34 @@ bool FetchStage::execute_to(Mod &mod, PipelineContext &ctx,
                                std::to_string(ctx.download_resume_from));
     }
   }
+
+  // A standalone caller may be resuming a second copy of an earlier
+  // result. Preserve the old archive and publish the new one separately.
+  DownloadReservation duplicate;
+  const auto final_status = std::filesystem::symlink_status(dest_path, ec);
+  const bool second_copy = final_status.type() != std::filesystem::file_type::not_found;
+  if (second_copy) {
+    if (ec || reservation_ || !std::filesystem::is_regular_file(final_status) ||
+        !std::filesystem::is_regular_file(partial_status) || mod.files.empty() ||
+        mod.files.front().relative_path != dest_path.string()) {
+      ctx.error_message = "the download destination already exists or is inaccessible";
+      return false;
+    }
+    dest_path = dest_dir / ("1_" + mod.archive_filename);
+    if (!duplicate.reserve(dest_path)) {
+      ctx.error_message = "the download destination is reserved";
+      return false;
+    }
+  }
+
+  // Only a transfer which owns the paths may tell the UI to persist or
+  // later discard this partial. Rejected contenders keep their own row.
+  if (fresh) {
+    claim.archive_.swap(local.archive_);
+    claim.key_.swap(local.key_);
+  }
+  if (ctx.on_download_meta)
+    ctx.on_download_meta(mod.archive_filename, info.display_name);
 
   Logger::instance().debug(
       "[FetchStage] Starting download: " + mod.download_source_type + " mod " +
@@ -311,7 +402,7 @@ bool FetchStage::execute_to(Mod &mod, PipelineContext &ctx,
   // same "don't rename but remove the .unfinished extension" step MO2 does on
   // completion (downloadmanager.cpp:2475). From here on the file on disk is a
   // finished archive under its real name.
-  std::filesystem::rename(partial_path, dest_path, ec);
+  ec = rename_no_replace(partial_path, dest_path);
   if (ec) {
     Logger::instance().error("[FetchStage] Failed to finalize download for " + mod.id +
                              ": " + ec.message());
@@ -325,7 +416,12 @@ bool FetchStage::execute_to(Mod &mod, PipelineContext &ctx,
   // Add archive to mod files for subsequent stages
   ModFile mf;
   mf.relative_path = dest_path.string();
-  mod.files.push_back(mf);
+  if (!second_copy) {
+    mod.files.push_back(mf);
+  } else {
+    mod.archive_filename = dest_path.filename().string();
+    mod.files.front() = mf;
+  }
 
   mod.state = ModState::Downloaded;
   Logger::instance().debug(

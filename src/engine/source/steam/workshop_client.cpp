@@ -1,5 +1,6 @@
 #include "engine/source/steam/workshop_client.h"
 
+#include "engine/log/logger.h"
 #include "engine/network/network_manager.h"
 
 #include <algorithm>
@@ -14,6 +15,22 @@ using json   = nlohmann::json;
 
 namespace engine {
 
+namespace {
+
+sqlite3 *open_cache(const std::string &path) {
+  sqlite3 *db = nullptr;
+  const int result = sqlite3_open(path.c_str(), &db);
+  if (result == SQLITE_OK)
+    return db;
+
+  Logger::instance().error("Cannot open Workshop cache " + path + ": " +
+                           (db ? sqlite3_errmsg(db) : sqlite3_errstr(result)));
+  sqlite3_close(db);
+  return nullptr;
+}
+
+}  // namespace
+
 WorkshopClient::WorkshopClient(const std::string &db_path, int rate_limit,
                                int rate_window)
     : db_path_(db_path), rate_limit_(rate_limit), rate_window_(rate_window) {
@@ -22,8 +39,8 @@ WorkshopClient::WorkshopClient(const std::string &db_path, int rate_limit,
 }
 
 void WorkshopClient::ensure_schema() {
-  sqlite3 *db = nullptr;
-  if (sqlite3_open(db_path_.c_str(), &db) != SQLITE_OK)
+  auto *db = open_cache(db_path_);
+  if (!db)
     return;
 
   sqlite3_exec(db, "PRAGMA journal_mode=WAL", nullptr, nullptr, nullptr);
@@ -48,8 +65,8 @@ void WorkshopClient::ensure_schema() {
 }
 
 void WorkshopClient::load_dead_ids() {
-  sqlite3 *db = nullptr;
-  if (sqlite3_open(db_path_.c_str(), &db) != SQLITE_OK)
+  auto *db = open_cache(db_path_);
+  if (!db)
     return;
 
   sqlite3_stmt *stmt = nullptr;
@@ -108,8 +125,8 @@ std::optional<WorkshopItem> WorkshopClient::get_cached(int64_t workshop_id) cons
 
 std::optional<WorkshopItem>
 WorkshopClient::get_cached_locked(int64_t workshop_id) const {
-  sqlite3 *db = nullptr;
-  if (sqlite3_open(db_path_.c_str(), &db) != SQLITE_OK)
+  auto *db = open_cache(db_path_);
+  if (!db)
     return std::nullopt;
 
   sqlite3_stmt *stmt = nullptr;
@@ -216,8 +233,8 @@ std::optional<WorkshopItem> WorkshopClient::fetch_from_steam(int64_t workshop_id
 }
 
 void WorkshopClient::save_to_cache(const WorkshopItem &item) {
-  sqlite3 *db = nullptr;
-  if (sqlite3_open(db_path_.c_str(), &db) != SQLITE_OK)
+  auto *db = open_cache(db_path_);
+  if (!db)
     return;
 
   // Join tags into comma-separated string
@@ -252,8 +269,8 @@ void WorkshopClient::mark_dead(int64_t workshop_id) {
   std::lock_guard<std::mutex> lock(mutex_);
   dead_ids_.insert(workshop_id);
 
-  sqlite3 *db = nullptr;
-  if (sqlite3_open(db_path_.c_str(), &db) != SQLITE_OK)
+  auto *db = open_cache(db_path_);
+  if (!db)
     return;
 
   sqlite3_stmt *stmt = nullptr;

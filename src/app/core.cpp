@@ -500,8 +500,13 @@ Application::Application(int &argc, char **argv)
 
   // Ensure data directories exist
   std::error_code ec;
-  fs::create_directories(fs::path(data_dir()), ec);
-  fs::create_directories(engine::application_data_dir(), ec);
+  const auto workshop_dir = engine::configured_data_dir();
+  if (workshop_dir != fs::path(data_dir()))
+    fs::create_directories(fs::path(data_dir()), ec);
+  fs::create_directories(workshop_dir, ec);
+  if (ec)
+    engine::Logger::instance().error("Cannot create Workshop data directory: " +
+                                     ec.message());
   fs::create_directories(engine::default_instances_dir(), ec);
 
   // Load plugins - needed for both headless and GUI modes. The disabled
@@ -614,7 +619,7 @@ int Application::run() {
   registry.register_provider(std::make_unique<engine::Source::LoversLab::Provider>());
   registry.register_provider(std::make_unique<engine::Source::ModPub::Provider>());
   registry.register_provider(std::make_unique<engine::Source::Steam::Provider>(
-      (engine::application_data_dir() / "workshop_cache.db").string(),
+      engine::workshop_cache_path(),
       Settings::instance().workshop_rate_limit_per_hour()));
   engine::update::ModUpdateDbClient::instance().configure_games(
       plugin_loader_->knowledge());
@@ -681,6 +686,8 @@ int Application::run() {
     // through to the focus request below.
     const bool relaunched = !args.instance_name.isEmpty();
     if (!instance_guard.tryAcquire(relaunched ? 10000 : 0)) {
+      if (instance_guard.hasLockError())
+        return 1;
       instance_guard.requestFocus();
       engine::Logger::instance().info("Another instance running - requesting focus");
       return 0;
@@ -925,6 +932,8 @@ int Application::run() {
   // tryAcquire() is a no-op once locked). URL launches acquire it here,
   // after forwarding was attempted and no running instance took the URL.
   if (!instance_guard.tryAcquire(0)) {
+    if (instance_guard.hasLockError())
+      return 1;
     // The other instance takes the lock early but only starts listening for
     // URLs once its main window is built (seconds on a cold start). A link
     // that arrives in that window used to be dropped silently with exit 0, so

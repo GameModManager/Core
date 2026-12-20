@@ -132,6 +132,10 @@ std::filesystem::path WindowsPlatform::localappdata_dir() const {
   return path / L"gamemodmanager";
 }
 
+std::filesystem::path configured_data_dir() {
+  return WindowsPlatform{}.data_dir();
+}
+
 std::filesystem::path WindowsPlatform::data_dir() const {
   return localappdata_dir();
 }
@@ -656,10 +660,10 @@ void set_thread_low_priority() {
   WindowsPlatform().set_thread_low_priority();
 }
 
-ExclusiveWriteResult write_exclusive_file(const std::filesystem::path &path,
-                                          const std::string &content,
-                                          std::filesystem::perms) {
-  HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+static ExclusiveWriteResult write_new_file(const std::filesystem::path &path,
+                                            const std::string &content,
+                                            SECURITY_ATTRIBUTES *security) {
+  HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, security, CREATE_NEW,
                             FILE_ATTRIBUTE_NORMAL, nullptr);
   if (file == INVALID_HANDLE_VALUE) {
     const auto error = GetLastError();
@@ -683,6 +687,43 @@ ExclusiveWriteResult write_exclusive_file(const std::filesystem::path &path,
     return ExclusiveWriteResult::Failed;
   }
   return ExclusiveWriteResult::Written;
+}
+
+ExclusiveWriteResult write_exclusive_file(const std::filesystem::path &path,
+                                          const std::string &content,
+                                          std::filesystem::perms) {
+  return write_new_file(path, content, nullptr);
+}
+
+ExclusiveWriteResult write_private_file(const std::filesystem::path &path,
+                                         const std::string &content) {
+  PSECURITY_DESCRIPTOR descriptor = nullptr;
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+          L"D:P(A;;FA;;;OW)", SDDL_REVISION_1, &descriptor, nullptr))
+    return ExclusiveWriteResult::Failed;
+  SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), descriptor, FALSE};
+  const auto result = write_new_file(path, content, &security);
+  LocalFree(descriptor);
+  return result;
+}
+
+IpcPaths resolve_ipc_paths(const std::filesystem::path &runtime,
+                           const std::filesystem::path &,
+                           const std::filesystem::path &local_data,
+                           const std::string &profile_id) {
+  const auto &dir = runtime.empty() ? local_data : runtime;
+  if (!dir.is_absolute())
+    return {};
+  std::error_code ec;
+  std::filesystem::create_directories(dir, ec);
+  if (ec)
+    return {};
+  // Named pipes have a flat namespace. Separate profiles and restrict the ACL.
+  return {dir, profile_id + "-gmm.sock", profile_id + "-gmm-focus.sock"};
+}
+
+IpcListenAction ipc_listen_action(const std::filesystem::path &) {
+  return IpcListenAction::ProbeAndRestrict;
 }
 
 bool sync_replacement_directory(const std::filesystem::path &) {

@@ -309,6 +309,25 @@ enum class ExclusiveWriteResult { Written, Exists, Failed };
     const std::filesystem::path &path, const std::string &content,
     std::filesystem::perms access);
 
+// Same exclusive creation and completion guarantees, with owner-only access
+// from creation, including a protected DACL on Windows.
+[[nodiscard]] ExclusiveWriteResult write_private_file(
+    const std::filesystem::path &path, const std::string &content);
+
+struct IpcPaths {
+  std::filesystem::path directory;
+  std::filesystem::path url;
+  std::filesystem::path focus;
+};
+
+[[nodiscard]] IpcPaths resolve_ipc_paths(const std::filesystem::path &runtime,
+                                         const std::filesystem::path &home,
+                                         const std::filesystem::path &local_data,
+                                         const std::string &profile_id);
+
+enum class IpcListenAction { Listen, ProbeAndReclaim, ProbeAndRestrict, Reject };
+[[nodiscard]] IpcListenAction ipc_listen_action(const std::filesystem::path &path);
+
 // Sync the containing directory after atomic_replace. Windows requests
 // write-through during the move itself.
 [[nodiscard]] bool sync_replacement_directory(const std::filesystem::path &directory);
@@ -656,6 +675,14 @@ void unload_shared_library(void *handle) noexcept;
 // Shared by instance storage and the Workshop cache, including headless startup.
 // Keeps existing installations in place without migrating files.
 [[nodiscard]] std::filesystem::path application_data_dir();
+
+// Available during GUI construction, before MainWindow receives its Platform.
+[[nodiscard]] std::filesystem::path configured_data_dir();
+
+inline std::string workshop_cache_path() {
+  const auto path = (configured_data_dir() / "workshop_cache.db").u8string();
+  return {path.begin(), path.end()};
+}
 
 // Centralized home dir lookup for code paths without a Platform pointer.
 inline std::filesystem::path safe_home_dir() {

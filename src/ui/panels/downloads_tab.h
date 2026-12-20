@@ -10,6 +10,7 @@
 #include <deque>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -28,6 +29,10 @@ class QShowEvent;
 class QTableWidget;
 class QTableWidgetItem;
 class QTimer;
+
+namespace engine {
+class DownloadReservation;
+}
 
 namespace ui {
 
@@ -398,7 +403,11 @@ public:
   // row must therefore NOT ask this question about it: a brand new row is not a
   // transfer in flight, and the answer would be yes. Gate the call on
   // add_download() having returned false (the row already existed).
-  [[nodiscard]] bool blocks_refetch(const std::string &id) const;
+  [[nodiscard]] bool blocks_refetch(const std::string &id,
+                                    const std::string &direct_url = {}) const;
+
+  // Share one claim across this row's queued, running and paused states.
+  std::shared_ptr<engine::DownloadReservation> download_reservation(const std::string &id);
 
   // Update the displayed name of a download entry (e.g. the real mod name,
   // resolved from the source after the download was queued with a
@@ -487,8 +496,8 @@ public:
       const std::filesystem::path &legacy_manifest);
   // The tab's rows as per-file metas, for writing one meta per archive.
   [[nodiscard]] std::vector<DownloadMeta> to_metas() const;
-  void remember_restored_metas();
-  void save_changed_metas(const std::filesystem::path &directory);
+  void remember_restored_metas(const std::filesystem::path &directory);
+  bool save_changed_metas(const std::filesystem::path &directory, bool stopping = false);
 
 signals:
   void packs_dropped(const QStringList &paths);
@@ -533,6 +542,7 @@ private slots:
 private:
   struct DownloadEntry {
     std::optional<DownloadMeta> saved_meta;
+    std::filesystem::path saved_meta_path;
     int row = -1;
     std::filesystem::path file_path;
     // Where an in-progress download is writing: "<archive>.unfinished" in the
@@ -542,6 +552,7 @@ private:
     // trashed nothing and left the bytes on disk forever. Recorded when the
     // provider resolves the archive name, cleared when the archive lands.
     std::filesystem::path partial_path;
+    std::shared_ptr<engine::DownloadReservation> reservation;
     DownloadState state = DownloadState::Downloading;
     int64_t total_size  = 0;
     // Running average inputs (MO2 downloadSpeed, downloadmanager.cpp:2448):

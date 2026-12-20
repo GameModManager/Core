@@ -61,6 +61,10 @@ namespace {
 
 // --- Library directory resolution ---
 
+std::filesystem::path configured_data_dir() {
+  return MacOSPlatform{}.data_dir();
+}
+
 std::filesystem::path MacOSPlatform::data_dir() const {
   auto home = home_dir();
   if (home.empty())
@@ -624,6 +628,49 @@ ExclusiveWriteResult write_exclusive_file(const std::filesystem::path &path,
     return ExclusiveWriteResult::Failed;
   }
   return ExclusiveWriteResult::Written;
+}
+
+ExclusiveWriteResult write_private_file(const std::filesystem::path &path,
+                                         const std::string &content) {
+  using std::filesystem::perms;
+  return write_exclusive_file(path, content, perms::owner_read | perms::owner_write);
+}
+
+IpcPaths resolve_ipc_paths(const std::filesystem::path &runtime,
+                           const std::filesystem::path &home,
+                           const std::filesystem::path &,
+                           const std::string &) {
+  // Check the longest encoded endpoint before creating a fallback. Never
+  // follow a planted symlink or change an existing directory's permissions.
+  const auto private_dir = [](const std::filesystem::path &dir, bool create) {
+    if (!dir.is_absolute() || dir.filename().empty() ||
+        (dir / "gmm-focus.sock").native().size() >= 100)
+      return false;
+    if (create && ::mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST)
+      return false;
+    struct stat info {};
+    return ::lstat(dir.c_str(), &info) == 0 && S_ISDIR(info.st_mode) &&
+           info.st_uid == ::geteuid() && (info.st_mode & 0777) == 0700;
+  };
+  auto dir = runtime;
+  if (!private_dir(dir, false)) {
+    dir = home / ".gmm-ipc";
+    if (!private_dir(dir, true)) {
+      dir = "/tmp/gmm-" + std::to_string(::geteuid());
+      if (!private_dir(dir, true))
+        return {};
+    }
+  }
+  return {dir, dir / "gmm.sock", dir / "gmm-focus.sock"};
+}
+
+IpcListenAction ipc_listen_action(const std::filesystem::path &path) {
+  struct stat info {};
+  if (::lstat(path.c_str(), &info) != 0)
+    return errno == ENOENT ? IpcListenAction::Listen : IpcListenAction::Reject;
+  return S_ISSOCK(info.st_mode) && info.st_uid == ::geteuid()
+             ? IpcListenAction::ProbeAndReclaim
+             : IpcListenAction::Reject;
 }
 
 bool sync_replacement_directory(const std::filesystem::path &directory) {
