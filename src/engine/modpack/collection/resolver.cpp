@@ -1,7 +1,7 @@
 #include "engine/modpack/collection/resolver.h"
 
-#include <algorithm>
-#include <unordered_set>
+#include "engine/network/network_manager.h"
+#include <unordered_map>
 
 namespace engine::Collection {
 
@@ -13,35 +13,45 @@ struct ModSourceMapper {
   ::engine::Mod &mod;
 
   bool operator()(const SourceNexus &s) const {
+    if (s.mod_id <= 0 || s.file_id < 0 ||
+        (s.file_id == 0 && s.update_policy == UpdatePolicy::Exact))
+      return false;
     mod.download_source_type      = "nexus";
     mod.download_source_id        = std::to_string(s.mod_id);
     mod.download_nxm.file_id      = s.file_id;
     mod.download_nxm.nexus_domain = s.game_domain;
+    mod.download_nxm.update_policy = to_string(s.update_policy);
     mod.version                   = s.version;
-    if (!s.file_name.empty())
+    if (mod.name.empty() && !s.file_name.empty())
       mod.name = s.file_name;
     return true;
   }
 
   bool operator()(const SourceLoversLab &s) const {
+    if (s.mod_id.empty())
+      return false;
     mod.download_source_type = "loverslab";
     mod.download_source_id   = s.mod_id;
     mod.version              = s.version;
-    if (!s.file_name.empty())
+    if (mod.name.empty() && !s.file_name.empty())
       mod.name = s.file_name;
     return true;
   }
 
   bool operator()(const SourceModPub &s) const {
+    if (s.mod_id.empty())
+      return false;
     mod.download_source_type = "modpub";
     mod.download_source_id   = s.mod_id;
     mod.version              = s.version;
-    if (!s.file_name.empty())
+    if (mod.name.empty() && !s.file_name.empty())
       mod.name = s.file_name;
     return true;
   }
 
   bool operator()(const SourceSteamWorkshop &s) const {
+    if (s.workshop_item_id <= 0 || s.app_id <= 0)
+      return false;
     mod.download_source_type = "steam_workshop";
     mod.download_source_id   = std::to_string(s.workshop_item_id);
     mod.version              = s.version;
@@ -49,10 +59,13 @@ struct ModSourceMapper {
   }
 
   bool operator()(const SourceDirect &s) const {
+    if (!network::valid_download_url(s.url))
+      return false;
     mod.download_source_type = "direct";
+    mod.download_source_id   = mod.id;
     mod.download_url         = s.url;
     mod.version              = s.version;
-    if (!s.file_name.empty())
+    if (mod.name.empty() && !s.file_name.empty())
       mod.name = s.file_name;
     return true;
   }
@@ -71,43 +84,64 @@ bool Resolver::populate_mod_source(const ModSource &source, ::engine::Mod &mod) 
 // ---------------------------------------------------------------------------
 
 std::vector<RuleDiagnostic>
-Resolver::validate_rules(const std::vector<ResolvedMod> &mods,
-                         const std::vector<Rule> &rules) {
+Resolver::validate_rules(const Manifest &manifest) {
+  using Severity = RuleDiagnostic::Severity;
   std::vector<RuleDiagnostic> diags;
+  std::unordered_map<std::string, size_t> incoming;
+  std::unordered_map<std::string, std::vector<std::string>> successors;
+  for (const auto &mod : manifest.mods)
+    incoming.emplace(mod.id, 0);
 
-  // Build id set for existence checks.
-  std::unordered_set<std::string> mod_ids;
-  for (const auto &rm : mods) {
-    if (rm.entry)
-      mod_ids.insert(rm.entry->id);
-  }
-
-  for (const auto &rule : rules) {
-    // "requires" rules: "from" must be present if "to" is present.
-    if (rule.type == RuleType::Requires) {
-      bool from_present = mod_ids.count(rule.from) > 0;
-      bool to_present   = mod_ids.count(rule.to) > 0;
-      if (to_present && !from_present) {
-        diags.push_back({RuleDiagnostic::Severity::Error,
-                         "Mod '" + rule.to + "' requires '" + rule.from +
-                             "' but it is not in the collection",
+  for (const auto &rule : manifest.rules) {
+    const bool from = incoming.contains(rule.from);
+    const bool to = incoming.contains(rule.to);
+    if (!from || !to) {
+      if (from && rule.type == RuleType::Requires) {
+        diags.push_back({Severity::Error,
+                         "Mod '" + rule.from + "' requires missing '" + rule.to + "'",
                          rule.from, rule.to});
+      } else {
+        for (const auto *id : {&rule.from, &rule.to}) {
+          if (!incoming.contains(*id))
+            diags.push_back({Severity::Warning, "Unknown rule endpoint '" + *id + "'",
+                             rule.from, rule.to});
+        }
       }
+      continue;
     }
 
-    // Warn on references to unknown mod ids.
-    if (mod_ids.count(rule.from) == 0) {
-      diags.push_back({RuleDiagnostic::Severity::Warning,
-                       "Rule references unknown mod id '" + rule.from + "'", rule.from,
-                       rule.to});
-    }
-    if (mod_ids.count(rule.to) == 0) {
-      diags.push_back({RuleDiagnostic::Severity::Warning,
-                       "Rule references unknown mod id '" + rule.to + "'", rule.from,
-                       rule.to});
+    if (rule.type == RuleType::Conflicts) {
+      diags.push_back({Severity::Error, rule.from + " conflicts with " + rule.to,
+                       rule.from, rule.to});
+    } else if (rule.type == RuleType::Before || rule.type == RuleType::After ||
+               rule.type == RuleType::Requires) {
+      const bool forward = rule.type == RuleType::Before;
+      const auto &first = forward ? rule.from : rule.to;
+      const auto &last = forward ? rule.to : rule.from;
+      successors[first].push_back(last);
+      ++incoming[last];
     }
   }
 
+  // Peel off runnable nodes. A remaining edge implies a cycle, including
+  // mixed dependency/order cycles. Never reorder the curator's manifest.
+  std::vector<std::string> ready;
+  for (const auto &[id, count] : incoming)
+    if (count == 0)
+      ready.push_back(id);
+  while (!ready.empty()) {
+    auto id = std::move(ready.back());
+    ready.pop_back();
+    for (const auto &next : successors[id])
+      if (--incoming[next] == 0)
+        ready.push_back(next);
+  }
+  for (const auto &mod : manifest.mods) {
+    if (incoming.at(mod.id) != 0) {
+      diags.push_back({Severity::Error, "Ordering cycle blocks " + mod.id, mod.id, {}});
+      break;
+    }
+  }
   return diags;
 }
 
@@ -119,10 +153,15 @@ ResolvedCollection Resolver::resolve(const Manifest &manifest) const {
   ResolvedCollection result;
   result.mods.reserve(manifest.mods.size());
 
-  // Phase 1: map each ModEntry to a ResolvedMod.
+  result.diagnostics = validate_rules(manifest);
+
+  for (const auto &rule : manifest.rules)
+    if (rule.type == RuleType::Requires)
+      result.prerequisites[rule.from].push_back(rule.to);
+
   for (const auto &entry : manifest.mods) {
     ResolvedMod rm;
-    rm.entry    = &entry;
+    rm.entry    = entry;
     rm.mod.id   = entry.id;
     rm.mod.name = entry.name;
     // Workspace-5wmu: stamp collection membership so installs are
@@ -131,31 +170,16 @@ ResolvedCollection Resolver::resolve(const Manifest &manifest) const {
     rm.mod.collection_revision = manifest.revision;
     rm.mod.in_collection       = true;
 
-    if (!populate_mod_source(entry.source, rm.mod)) {
+    if (entry.phase < 0 || !populate_mod_source(entry.source, rm.mod)) {
       rm.resolvable = false;
-      rm.error      = "Unknown source provider";
+      rm.error = entry.phase < 0 ? "Invalid install phase" : "Invalid source identity or URL";
+      result.diagnostics.push_back({RuleDiagnostic::Severity::Error, rm.error, entry.id, {}});
     }
 
+    // Report invalid phases before attempting any valid phase.
+    result.phases[entry.phase].push_back(result.mods.size());
     result.mods.push_back(std::move(rm));
   }
-
-  // Phase 2: group by phase (stable sort preserving manifest order).
-  if (!result.mods.empty()) {
-    int max_phase = 0;
-    for (const auto &rm : result.mods) {
-      if (rm.entry && rm.entry->phase > max_phase)
-        max_phase = rm.entry->phase;
-    }
-
-    result.phases.resize(static_cast<size_t>(max_phase) + 1);
-    for (auto &rm : result.mods) {
-      int phase = rm.entry ? rm.entry->phase : 0;
-      result.phases[static_cast<size_t>(phase)].push_back(&rm);
-    }
-  }
-
-  // Phase 3: validate rules.
-  result.diagnostics = validate_rules(result.mods, manifest.rules);
 
   return result;
 }

@@ -179,7 +179,7 @@ struct NetworkOptions {
   // Default per-request timeout for non-download requests (Nexus JSON,
   // probes, etc). Downloads use 0 (no overall cap) when long_lived.
   int default_timeout_seconds = 30;
-  // Max retries on transient failure (5xx, network). Staged archives
+  // Max GET/HEAD retries on transient failure (5xx, network). Staged archives
   // always have one recovery attempt and cap retries at three.
   int max_retries = 0;
   // Initial backoff in milliseconds (doubles each attempt up to 8x).
@@ -239,6 +239,8 @@ struct DownloadRequest {
   // timeout. Matches the pre-Network:: curl_download long_lived flag.
   bool long_lived          = false;
   std::int64_t resume_from = 0;
+  std::int64_t max_bytes = 0;  // zero leaves the response size unrestricted
+  bool follow_redirect = true;
 };
 
 struct DownloadResult {
@@ -261,6 +263,7 @@ struct DownloadResult {
   // returned and corrupted the destination string.
   std::string response_headers;
   std::string http_version;  // protocol version used for this download
+  std::string redirect_url;  // resolved Location for caller-managed redirects
 };
 
 // One ring-buffer entry per request (active + finished). Logged to file and

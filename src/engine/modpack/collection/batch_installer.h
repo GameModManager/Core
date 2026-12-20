@@ -14,7 +14,7 @@
 //     warning, never aborting the batch (format spec: warn, don't abort)
 //   - entries whose expected archive hash matches the installed mod's
 //     recorded hash are skipped as up-to-date
-//   - install failures are recorded per-mod and the batch continues
+//   - required failures block later phases, unmet Requires block dependents
 //   - user cancel (PipelineResult::Canceled) stops the batch; entries never
 //     reached are reported as NotAttempted
 //
@@ -73,19 +73,24 @@ struct BatchResult {
 
 struct BatchInstallerDeps {
   // Runs the existing single-mod install pipeline for one resolved mod.
-  // Production wires Pipeline::run; unset = every mod fails with
-  // "no installer wired" (batch still runs to completion).
+  // Legacy callback for callers without a pipeline diagnostic.
   std::function<PipelineResult(::engine::Mod &)> install_one;
 
   // Returns the installed mod's recorded archive hash for mod_id, or
   // nullopt when that mod is not installed. Unset = no up-to-date check,
-  // everything installs. Compared against expected_hash() below.
+  // everything installs. Use a file-specific id or supply installed_mod_for.
   std::function<std::optional<std::string>(const std::string &mod_id)>
       installed_hash_for;
 
   // Progress after each entry: processed count, total entries, mod id.
   // Unset = no reporting.
   std::function<void(int done, int total, const std::string &mod_id)> on_progress;
+
+  // Required for MD5. When supplied, verify source identity for SHA-256 too.
+  std::function<std::optional<::engine::Mod>(const std::string &mod_id)> installed_mod_for;
+
+  // Preferred over install_one. Copy the pipeline failure reason into error.
+  std::function<PipelineResult(::engine::Mod &, std::string &error)> install_with_error;
 };
 
 // ---------------------------------------------------------------------------
@@ -104,12 +109,8 @@ private:
   BatchInstallerDeps deps_;
 };
 
-// Expected archive hash for a manifest mod source, with an optional
-// "sha256:" prefix stripped. nullopt when the source carries no hash
-// (empty field, or Steam Workshop whose version is always unknown ahead
-// of time). NOTE: sources record whatever digest the provider gave them
-// (Nexus file metadata is md5); callers must compare against the same
-// algorithm on the installed side - this only normalizes the prefix.
+// Normalized hex SHA-256, or MD5 when SHA-256 is absent. Invalid lengths,
+// mismatched algorithm labels and non-hex values never match.
 std::optional<std::string> expected_hash(const ModSource &source);
 
 }  // namespace engine::Collection

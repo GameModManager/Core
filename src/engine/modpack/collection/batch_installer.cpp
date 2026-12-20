@@ -1,146 +1,134 @@
 #include "engine/modpack/collection/batch_installer.h"
+#include "engine/modpack/collection/sync.h"
+
+#include <string_view>
+#include <unordered_set>
 
 namespace engine::Collection {
 
 namespace {
 
-  // Strip an optional "sha256:" prefix; empty stays empty.
-  std::string normalize_hash(std::string h) {
-    constexpr const char *kPrefix = "sha256:";
-    if (h.rfind(kPrefix, 0) == 0)
-      h.erase(0, 7);
-    return h;
+  std::optional<std::string> normalize_hash(std::string hash, size_t length) {
+    const std::string_view prefix = length == 64 ? "sha256:" : "md5:";
+    if (hash.starts_with(prefix))
+      hash.erase(0, prefix.size());
+    if (hash.size() != length)
+      return std::nullopt;
+    for (char &c : hash) {
+      if (c >= 'A' && c <= 'F')
+        c += 'a' - 'A';
+      if (!(c >= 'a' && c <= 'f') && !(c >= '0' && c <= '9'))
+        return std::nullopt;
+    }
+    return hash;
   }
 
-  struct HashExtractor {
-    std::optional<std::string> operator()(const SourceNexus &s) const {
-      return s.sha256.empty() ? std::nullopt
-                              : std::optional<std::string>{normalize_hash(s.sha256)};
+  bool up_to_date(const BatchInstallerDeps &deps, const ModEntry &entry) {
+    if (!deps.installed_hash_for)
+      return false;
+    const auto want = expected_hash(entry.source);
+    if (!want)
+      return false;
+    // A provider MD5 alone cannot establish that the source file is the same.
+    if (want->size() == 32 && !deps.installed_mod_for)
+      return false;
+    if (deps.installed_mod_for) {
+      const auto installed = deps.installed_mod_for(entry.id);
+      if (!installed || !same_source_file(*installed, entry))
+        return false;
     }
-    std::optional<std::string> operator()(const SourceLoversLab &s) const {
-      return s.sha256.empty() ? std::nullopt
-                              : std::optional<std::string>{normalize_hash(s.sha256)};
-    }
-    std::optional<std::string> operator()(const SourceModPub &s) const {
-      return s.sha256.empty() ? std::nullopt
-                              : std::optional<std::string>{normalize_hash(s.sha256)};
-    }
-    // Steam Workshop: version/hash always unknown ahead of time.
-    std::optional<std::string> operator()(const SourceSteamWorkshop &) const {
-      return std::nullopt;
-    }
-    std::optional<std::string> operator()(const SourceDirect &s) const {
-      return s.sha256.empty() ? std::nullopt
-                              : std::optional<std::string>{normalize_hash(s.sha256)};
-    }
-  };
+    const auto have = deps.installed_hash_for(entry.id);
+    return have && normalize_hash(*have, want->size()) == want;
+  }
 
 }  // namespace
 
 std::optional<std::string> expected_hash(const ModSource &source) {
-  return std::visit(HashExtractor{}, source);
+  return std::visit([](const auto &s) -> std::optional<std::string> {
+    if constexpr (requires { s.sha256; })
+      if (!s.sha256.empty())
+        return normalize_hash(s.sha256, 64);
+    if constexpr (requires { s.md5; })
+      return normalize_hash(s.md5, 32);
+    return std::nullopt;
+  }, source);
 }
 
 BatchInstaller::BatchInstaller(BatchInstallerDeps deps) : deps_(std::move(deps)) {}
 
 BatchResult BatchInstaller::install(const ResolvedCollection &collection) const {
   BatchResult result;
-  const int total = static_cast<int>(collection.mods.size());
-  result.mods.reserve(static_cast<size_t>(total));
+  result.mods.reserve(collection.mods.size());
+  std::unordered_set<std::string> available;
+  std::string stop_reason;
 
-  // Flatten phase buckets into install order (phase 0 first, manifest
-  // order within each phase). The resolver places every mod in exactly
-  // one bucket; an entry missing from all buckets is a resolver bug, so
-  // fall back to mods[] order for anything not yet emitted.
-  std::vector<const ResolvedMod *> ordered;
-  ordered.reserve(static_cast<size_t>(total));
-  for (const auto &bucket : collection.phases)
-    for (const ResolvedMod *rm : bucket)
-      if (rm)
-        ordered.push_back(rm);
-  if (static_cast<int>(ordered.size()) < total) {
-    for (const auto &rm : collection.mods) {
-      bool seen = false;
-      for (const ResolvedMod *o : ordered)
-        if (o == &rm) {
-          seen = true;
-          break;
-        }
-      if (!seen)
-        ordered.push_back(&rm);
+  auto install_one = [&](const ResolvedMod &rm) -> ModInstallResult {
+    const auto &id = rm.entry.id;
+    if (!stop_reason.empty())
+      return {id, ModVerdict::NotAttempted, stop_reason};
+    if (!rm.resolvable)
+      return {id, ModVerdict::SkippedUnresolvable, rm.error};
+    if (const auto it = collection.prerequisites.find(id);
+        it != collection.prerequisites.end()) {
+      for (const auto &required : it->second)
+        if (!available.contains(required))
+          return {id, ModVerdict::NotAttempted, "Missing prerequisite: " + required};
     }
-  }
+    if (up_to_date(deps_, rm.entry))
+      return {id, ModVerdict::SkippedUpToDate, "Installed hash matches manifest"};
+    if (!deps_.install_with_error && !deps_.install_one)
+      return {id, ModVerdict::Failed, "No installer wired"};
 
-  int done    = 0;
-  auto report = [&](const std::string &id) {
-    ++done;
-    if (deps_.on_progress)
-      deps_.on_progress(done, total, id);
+    // The pipeline mutates its input. Keep the resolved snapshot pristine.
+    auto mod = rm.mod;
+    std::string error;
+    const auto outcome = deps_.install_with_error ? deps_.install_with_error(mod, error)
+                                                  : deps_.install_one(mod);
+    if (outcome == PipelineResult::Success)
+      return {id, ModVerdict::Installed, {}};
+    if (outcome == PipelineResult::Canceled)
+      return {id, ModVerdict::Canceled, "Install canceled by user"};
+    return {id, ModVerdict::Failed, error.empty() ? "Pipeline failed" : error};
   };
 
-  for (size_t i = 0; i < ordered.size(); ++i) {
-    const ResolvedMod &rm = *ordered[i];
-    const std::string id  = rm.entry ? rm.entry->id : rm.mod.id;
-
-    // 1. Unresolvable entries: skip with warning, batch continues.
-    if (!rm.resolvable) {
-      result.mods.push_back({id, ModVerdict::SkippedUnresolvable,
-                             rm.error.empty() ? "Unknown source provider" : rm.error});
-      ++result.skipped_unresolvable;
-      report(id);
-      continue;
-    }
-
-    // 2. Up-to-date check: expected hash matches the installed hash.
-    if (deps_.installed_hash_for && rm.entry) {
-      if (auto want = expected_hash(rm.entry->source)) {
-        if (auto have = deps_.installed_hash_for(id)) {
-          if (normalize_hash(*have) == *want) {
-            result.mods.push_back(
-                {id, ModVerdict::SkippedUpToDate, "Installed hash matches manifest"});
-            ++result.skipped_up_to_date;
-            report(id);
-            continue;
-          }
-        }
+  for (const auto &[phase, indices] : collection.phases) {
+    std::string phase_failure;
+    for (const auto index : indices) {
+      const auto &rm = collection.mods.at(index);
+      const auto &item = result.mods.emplace_back(install_one(rm));
+      switch (item.verdict) {
+        case ModVerdict::Installed:
+          ++result.installed;
+          available.insert(item.mod_id);
+          break;
+        case ModVerdict::SkippedUpToDate:
+          ++result.skipped_up_to_date;
+          available.insert(item.mod_id);
+          break;
+        case ModVerdict::Canceled:
+          result.canceled = true;
+          stop_reason = "Batch stopped after cancel";
+          break;
+        case ModVerdict::Failed:
+        case ModVerdict::SkippedUnresolvable:
+        case ModVerdict::NotAttempted:
+          if (item.verdict == ModVerdict::Failed)
+            ++result.failed;
+          if (item.verdict == ModVerdict::SkippedUnresolvable)
+            ++result.skipped_unresolvable;
+          if (stop_reason.empty() && phase_failure.empty() &&
+              rm.entry.category == ModCategory::Required)
+            phase_failure = "Required mod " + item.mod_id + " failed in phase " +
+                            std::to_string(phase) + ": " + item.message;
+          break;
       }
+      if (deps_.on_progress)
+        deps_.on_progress(static_cast<int>(result.mods.size()),
+                          static_cast<int>(collection.mods.size()), item.mod_id);
     }
-
-    // 3. Run the single-mod pipeline on a copy (the pipeline mutates
-    // Mod: files, archive name, state - the collection stays pristine).
-    if (!deps_.install_one) {
-      result.mods.push_back({id, ModVerdict::Failed, "No installer wired"});
-      ++result.failed;
-      report(id);
-      continue;
-    }
-    ::engine::Mod mod            = rm.mod;
-    const PipelineResult outcome = deps_.install_one(mod);
-    if (outcome == PipelineResult::Success) {
-      result.mods.push_back({id, ModVerdict::Installed, {}});
-      ++result.installed;
-      report(id);
-      continue;
-    }
-    if (outcome == PipelineResult::Canceled) {
-      result.mods.push_back({id, ModVerdict::Canceled, "Install canceled by user"});
-      result.canceled = true;
-      report(id);
-      // Everything after a user cancel was never attempted.
-      for (size_t j = i + 1; j < ordered.size(); ++j) {
-        const std::string rest =
-            ordered[j]->entry ? ordered[j]->entry->id : ordered[j]->mod.id;
-        result.mods.push_back(
-            {rest, ModVerdict::NotAttempted, "Batch stopped after cancel"});
-        report(rest);
-      }
-      break;
-    }
-    result.mods.push_back({id, ModVerdict::Failed, "Pipeline failed"});
-    ++result.failed;
-    report(id);
+    if (stop_reason.empty())
+      stop_reason = std::move(phase_failure);
   }
-
   return result;
 }
 
