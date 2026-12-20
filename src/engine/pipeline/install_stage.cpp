@@ -41,21 +41,25 @@ namespace Source {
         ec.clear();
         continue;
       }
-      if (it->is_regular_file())
+      if (it->is_regular_file(ec))
         ++total;
     }
 
+    ec.clear();
     int64_t done = 0;
-    for (const auto &entry : std::filesystem::recursive_directory_iterator(
-             src, std::filesystem::directory_options::skip_permission_denied)) {
-      auto relative  = std::filesystem::relative(entry.path(), src);
-      auto dest_path = dst / relative;
-
-      if (entry.is_directory()) {
+    // A skipped or unreadable subtree cannot count as a complete replacement.
+    for (auto it = std::filesystem::recursive_directory_iterator(src, ec);
+         !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+      const auto &entry = *it;
+      const auto dest_path = dst / entry.path().lexically_relative(src);
+      const auto status = entry.symlink_status(ec);
+      if (ec || std::filesystem::is_symlink(status))
+        return false;
+      if (std::filesystem::is_directory(status)) {
         std::filesystem::create_directories(dest_path, ec);
         if (ec)
           return false;
-      } else if (entry.is_regular_file()) {
+      } else if (std::filesystem::is_regular_file(status)) {
         std::filesystem::copy(entry.path(), dest_path,
                               std::filesystem::copy_options::overwrite_existing, ec);
         if (ec)
@@ -67,7 +71,7 @@ namespace Source {
         }
       }
     }
-    return true;
+    return !ec;
   }
 
   // The keys in a mod folder's meta.ini that describe the ARCHIVE that was
@@ -146,6 +150,12 @@ namespace Source {
   }
 
   bool InstallationManager::execute(Mod &mod, PipelineContext &ctx) {
+    // Cancel only while the pipeline owns all staged files. After this
+    // checkpoint even a partial merge could have changed the live folder.
+    if (ctx.should_abort && ctx.should_abort()) {
+      ctx.canceled = true;
+      return false;
+    }
     // Find staging directory from the mod's files (set by ExtractStage)
     std::filesystem::path staging_dir;
     for (const auto &f : mod.files) {
@@ -264,7 +274,7 @@ namespace Source {
     // category=0 into every meta it creates and the carry's "only if the new
     // meta does not hold the key" rule would read that default as an answer.
     std::string replaced_categories;
-    std::filesystem::path replace_staging;
+    bool replaced = false;
     // The mod's own meta.ini as the folder held it, whole, held in memory until
     // the new one is stamped. This is the general form of every per-key carry
     // below: MO2 saves the whole file around the delete and restores it
@@ -317,16 +327,11 @@ namespace Source {
     };
 
     while (std::filesystem::exists(dest_dir)) {
-      if (!ctx.overwrite_query_cb) {
-        Logger::instance().warn("InstallStage: mod folder already exists, removing: " +
-                                dest_dir.string());
-        capture_replaced_state(dest_dir);
-        std::error_code ec;
-        std::filesystem::remove_all(dest_dir, ec);
-        break;
-      }
-
-      auto decision = ctx.overwrite_query_cb(folder_name);
+      OverwriteDecision decision;
+      if (ctx.overwrite_query_cb)
+        decision = ctx.overwrite_query_cb(folder_name);
+      else
+        decision.action = OverwriteAction::Replace;
       if (decision.action == OverwriteAction::Cancel) {
         Logger::instance().debug("InstallStage: install canceled by user");
         ctx.canceled = true;
@@ -365,18 +370,24 @@ namespace Source {
         Logger::instance().debug("InstallStage: replacing existing mod folder " +
                                  dest_dir.string());
         capture_replaced_state(dest_dir);
-        replace_staging =
+        const auto replace_staging =
             dest_dir.parent_path() / (dest_dir.filename().string() + ".gmm_new");
         std::error_code ec;
-        std::filesystem::remove_all(replace_staging, ec);
+        const auto old_dir =
+            dest_dir.parent_path() / (dest_dir.filename().string() + ".gmm_old");
+        // Never discard a recovery folder left by an interrupted swap.
+        if (std::filesystem::symlink_status(old_dir, ec).type() !=
+                std::filesystem::file_type::not_found ||
+            !std::filesystem::create_directory(replace_staging, ec)) {
+          ctx.error_message = "cannot reserve replacement paths for " + dest_dir.string();
+          return false;
+        }
         if (!copy_recursive(staging_dir, replace_staging)) {
           ctx.error_message = "could not prepare the replacement mod folder " +
                               replace_staging.string();
+          std::filesystem::remove_all(replace_staging, ec);
           return false;
         }
-        std::filesystem::path old_dir =
-            dest_dir.parent_path() / (dest_dir.filename().string() + ".gmm_old");
-        std::filesystem::remove_all(old_dir, ec);
         std::filesystem::rename(dest_dir, old_dir, ec);
         if (ec) {
           ctx.error_message =
@@ -387,17 +398,16 @@ namespace Source {
         std::filesystem::rename(replace_staging, dest_dir, ec);
         if (ec) {
           std::filesystem::rename(old_dir, dest_dir, ec);
-          ctx.error_message = "could not activate the replacement mod folder";
+          ctx.error_message = ec ? "could not restore the previous mod; recover it from " +
+                                       old_dir.string()
+                                 : "could not activate the replacement mod folder";
+          std::filesystem::remove_all(replace_staging, ec);
           return false;
         }
+        replaced = true;
         std::filesystem::remove_all(old_dir, ec);
       }
 
-      // Merge (existing folder kept) or Replace (fresh empty folder) both
-      // fall through to the copy below. Merge keeps the folder, so everything
-      // read out of it above stays where it is - the carry below is a no-op
-      // there and the sentinel, the priority and the update verdict all
-      // survive untouched by not having been touched.
       break;
     }
 
@@ -408,9 +418,9 @@ namespace Source {
     // Copy extracted files to mods/{folder_name}/
     Logger::instance().debug("InstallStage: installing to " + dest_dir.string());
     const std::string install_status = "Installing to " + folder_name + "…";
-    bool installed                   = false;
+    bool installed                   = replaced;
     std::error_code install_ec;
-    if (!std::filesystem::exists(dest_dir, install_ec)) {
+    if (!installed && !std::filesystem::exists(dest_dir, install_ec)) {
       std::filesystem::rename(staging_dir, dest_dir, install_ec);
       installed = !install_ec;
     }

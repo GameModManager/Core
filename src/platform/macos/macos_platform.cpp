@@ -43,6 +43,10 @@ extern char **environ;
 
 namespace engine {
 
+std::filesystem::path application_data_dir() {
+  return safe_home_dir() / ".local/share/GameModManager";
+}
+
 namespace {
 
   std::filesystem::path home_dir() {
@@ -452,6 +456,26 @@ bool atomic_replace(const std::filesystem::path &from,
   return !ec;
 }
 
+DirectoryMatch pin_directory(const std::filesystem::path &path) {
+  const int fd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0)
+    return {};
+  const std::shared_ptr<int> held(new int(fd), [](int *value) {
+    ::close(*value);
+    delete value;
+  });
+  return [held](const std::filesystem::path &candidate) {
+    struct stat expected{}, actual{};
+    return ::fstat(*held, &expected) == 0 && ::lstat(candidate.c_str(), &actual) == 0 &&
+           S_ISDIR(actual.st_mode) && actual.st_dev == expected.st_dev &&
+           actual.st_ino == expected.st_ino;
+  };
+}
+
+bool create_private_directory(const std::filesystem::path &path) {
+  return ::mkdir(path.c_str(), 0700) == 0;
+}
+
 std::error_code rename_no_replace(const std::filesystem::path &from,
                                   const std::filesystem::path &to) {
 #ifdef RENAME_EXCL
@@ -709,10 +733,18 @@ const char *dlerror_message() {
 }
 
 bool poll_process_exit(std::int64_t pid, int &status) {
-  if (pid <= 0)
-    return true;
-  const pid_t r = ::waitpid(static_cast<pid_t>(pid), &status, WNOHANG);
-  return r == static_cast<pid_t>(pid) || (r < 0 && errno == ECHILD);
+  pid_t r = -1;
+  if (pid > 0) {
+    do {
+      r = ::waitpid(static_cast<pid_t>(pid), &status, WNOHANG);
+    } while (r < 0 && errno == EINTR);
+  }
+  if (r < 0) {
+    if (pid > 0 && errno != ECHILD)
+      return false;
+    status = -1;
+  }
+  return r != 0;
 }
 
 void terminate_process(std::int64_t pid) {

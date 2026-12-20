@@ -9,13 +9,14 @@
 #include "engine/log/logger.h"
 #include "ui/settings/settings.h"
 
+#include <QEventLoop>
 #include <filesystem>
 
 namespace ui {
 
 // --- FetchRunner ---
 
-FetchRunner::FetchRunner(QObject *parent) : QObject(parent) {
+FetchRunner::FetchRunner() {
   // Downloads are decoupled from installs (MO2 model): this pipeline never
   // extracts or installs, it just produces the archive in the instance
   // downloads dir. Each runner owns its own copy so concurrent transfers
@@ -24,29 +25,16 @@ FetchRunner::FetchRunner(QObject *parent) : QObject(parent) {
   fetch_pipeline_ = std::make_unique<engine::Pipeline>();
   fetch_pipeline_->set_flow_id("download");
   fetch_pipeline_->add_stage(std::make_unique<engine::FetchStage>());
-
-  thread_ = new QThread(this);
-  thread_->setObjectName(QStringLiteral("gmm-download"));
-  moveToThread(thread_);
-  thread_->start();
-}
-
-FetchRunner::~FetchRunner() {
-  stop();
-}
-
-void FetchRunner::stop() {
-  if (thread_ && thread_->isRunning()) {
-    // Cooperative: the in-flight transfer polls cancel_flag_ and aborts,
-    // then run() returns and the queued quit is processed.
-    cancel_flag_.store(true);
-    thread_->quit();
-    thread_->wait(3000);
-  }
 }
 
 void FetchRunner::run(const std::string &id, engine::Mod mod,
                       const std::string &mods_dir) {
+  run_in_directory(id, std::move(mod), mods_dir, {});
+}
+
+void FetchRunner::run_in_directory(const std::string &id, engine::Mod mod,
+                                    const std::string &mods_dir,
+                                    const std::filesystem::path &downloads_dir) {
   engine::Logger::instance().debug("[Fetch] run started: id=" + id +
                                    " source=" + mod.download_source_type +
                                    " source_id=" + mod.download_source_id);
@@ -60,6 +48,8 @@ void FetchRunner::run(const std::string &id, engine::Mod mod,
   ctx.download_paused      = false;
   ctx.download_resume_from = 0;
 
+  // A pooled runner must also clear the previous request's override.
+  ctx.downloads_dir_override = downloads_dir;
   if (!mods_dir.empty())
     ctx.mods_dir = std::filesystem::path(mods_dir);
 
@@ -115,6 +105,8 @@ void FetchRunner::run(const std::string &id, engine::Mod mod,
   } else {
     engine::Logger::instance().error("[Fetch] Download failed: " + id);
     emit download_complete(id, false, archive_path, display_name);
+    if (ctx.download_auth_rejected)
+      emit download_auth_rejected(id, ctx.error_message);
   }
   emit fetch_finished(id);
 }
@@ -126,30 +118,56 @@ PipelineWorker::PipelineWorker(QObject *parent) : QObject(parent) {
   // so a pool of transfer threads is safe; installs still serialize on this
   // worker (the UI locks for the duration of an install).
   for (int i = 0; i < kMaxConcurrentDownloads; ++i) {
-    auto runner = std::make_unique<FetchRunner>();
+    auto *thread = new QThread(this);
+    thread->setObjectName(QStringLiteral("gmm-download"));
+    auto *runner = new FetchRunner();
+    runner->moveToThread(thread);
+    connect(thread, &QThread::finished, runner, &QObject::deleteLater);
     // Relay the pool slots' signals through this object so all existing
     // UI wiring keeps listening to a single, stable emitter.
-    connect(runner.get(), &FetchRunner::download_progress, this,
+    connect(runner, &FetchRunner::download_progress, this,
             &PipelineWorker::download_progress);
-    connect(runner.get(), &FetchRunner::download_meta, this,
+    connect(runner, &FetchRunner::download_meta, this,
             &PipelineWorker::download_meta);
-    connect(runner.get(), &FetchRunner::download_complete, this,
+    connect(runner, &FetchRunner::download_auth_rejected, this,
+            &PipelineWorker::download_auth_rejected);
+    connect(runner, &FetchRunner::download_complete, this,
             &PipelineWorker::download_complete);
-    connect(runner.get(), &FetchRunner::paused, this, &PipelineWorker::paused);
-    connect(runner.get(), &FetchRunner::cancelled, this, &PipelineWorker::cancelled);
-    connect(runner.get(), &FetchRunner::fetch_finished, this,
+    connect(runner, &FetchRunner::paused, this, &PipelineWorker::paused);
+    connect(runner, &FetchRunner::cancelled, this, &PipelineWorker::cancelled);
+    connect(runner, &FetchRunner::fetch_finished, this,
             &PipelineWorker::on_fetch_finished);
-    runners_.push_back(std::move(runner));
+    runners_.push_back(runner);
+    thread->start();
   }
 }
 
 PipelineWorker::~PipelineWorker() {
-  // Stop every transfer thread. Bounded waits - an in-flight download aborts
-  // cooperatively via its cancel flag, so this returns almost immediately.
-  for (auto &runner : runners_) {
+  request_stop();
+  drain_fetches();
+}
+
+void PipelineWorker::request_stop() {
+  if (stopping_.exchange(true))
+    return;
+  for (auto &runner : runners_)
     runner->cancel_flag().store(true);
-    runner->stop();
-  }
+}
+
+void PipelineWorker::drain_fetches() {
+  pending_.clear();
+  // finished deletes each runner. Drop every lookup before quitting any
+  // thread, including those used by queued pause and completion callbacks.
+  std::vector<QThread *> threads;
+  for (auto *runner : runners_)
+    threads.push_back(runner->thread());
+  running_.clear();
+  runners_.clear();
+  nexus_in_flight_.clear();
+  for (auto *thread : threads)
+    thread->quit();
+  for (auto *thread : threads)
+    thread->wait();
 }
 
 void PipelineWorker::set_pipeline(std::unique_ptr<engine::Pipeline> pipeline) {
@@ -164,6 +182,10 @@ void PipelineWorker::install_mod(const std::string &id, const std::string &zip_p
                                  const std::string &source_type,
                                  const std::string &source_id, int file_id,
                                  const std::string &name, const std::string &page_url) {
+  if (stopping_.load()) {
+    emit install_canceled(id);
+    return;
+  }
   engine::Logger::instance().debug("Installing mod: " + id);
 
   // One line naming every object the install will act on. "Which archive did
@@ -214,7 +236,20 @@ void PipelineWorker::install_mod(const std::string &id, const std::string &zip_p
   pipeline_->ctx().low_priority_extraction =
       Settings::instance().extraction_low_priority();
 
+  // Extraction and interactive staging can finish safely. The install stage
+  // atomically closes cancellation before it starts changing live files.
+  install_cancel_.store(CancelState::Open);
+  auto &ctx = pipeline_->ctx();
+  ctx.replaced_archive.clear();
+  auto previous_abort = std::move(ctx.should_abort);
+  ctx.should_abort = [this]() {
+    const auto state = install_cancel_.exchange(CancelState::Closed);
+    emit install_cancel_closed();
+    return stopping_.load() || state == CancelState::Requested;
+  };
   auto result = pipeline_->run(mod);
+  ctx.should_abort = std::move(previous_abort);
+  install_cancel_.store(CancelState::Closed);
 
   if (result == engine::PipelineResult::Success) {
     engine::Logger::instance().debug(
@@ -250,9 +285,14 @@ void PipelineWorker::install_mod(const std::string &id, const std::string &zip_p
 
 void PipelineWorker::download_mod(const std::string &id,
                                   const engine::Uri::NxmLink &link,
-                                  const std::string &game_id,
                                   const std::string &mods_dir) {
-  (void)game_id;
+  download_mod_to(id, link, mods_dir, {});
+}
+
+void PipelineWorker::download_mod_to(const std::string &id,
+                                     const engine::Uri::NxmLink &link,
+                                     const std::string &mods_dir,
+                                     const std::filesystem::path &downloads_dir) {
   engine::Logger::instance().debug("[Pipeline] download_mod called: id=" + id +
                                    " mod_id=" + std::to_string(link.mod_id) +
                                    " file_id=" + std::to_string(link.file_id) +
@@ -270,13 +310,17 @@ void PipelineWorker::download_mod(const std::string &id,
   mod.download_nxm.user_id      = link.user_id;
   mod.download_nxm.nexus_domain = link.nexus_domain;
 
-  dispatch_fetch({id, std::move(mod), mods_dir});
+  dispatch_fetch({id, std::move(mod), mods_dir, downloads_dir});
 }
 
 void PipelineWorker::download_mod_url(const std::string &id, const std::string &url,
-                                      const std::string &game_id,
                                       const std::string &mods_dir) {
-  (void)game_id;
+  download_mod_url_to(id, url, mods_dir, {});
+}
+
+void PipelineWorker::download_mod_url_to(const std::string &id, const std::string &url,
+                                         const std::string &mods_dir,
+                                         const std::filesystem::path &downloads_dir) {
   engine::Logger::instance().debug("Downloading URL: " + id);
 
   engine::Mod mod;
@@ -287,14 +331,19 @@ void PipelineWorker::download_mod_url(const std::string &id, const std::string &
   mod.download_source_id   = id;
   mod.download_url         = url;
 
-  dispatch_fetch({id, std::move(mod), mods_dir});
+  dispatch_fetch({id, std::move(mod), mods_dir, downloads_dir});
 }
 
 void PipelineWorker::download_modl(const std::string &id,
                                    const engine::Uri::ModlLink &link,
-                                   const std::string &game_id,
                                    const std::string &mods_dir) {
-  (void)game_id;
+  download_modl_to(id, link, mods_dir, {});
+}
+
+void PipelineWorker::download_modl_to(const std::string &id,
+                                      const engine::Uri::ModlLink &link,
+                                      const std::string &mods_dir,
+                                      const std::filesystem::path &downloads_dir) {
   if (!link.valid()) {
     engine::Logger::instance().warn("download_modl: invalid modl link for " + id);
     emit download_complete(id, false, {}, {});
@@ -333,10 +382,12 @@ void PipelineWorker::download_modl(const std::string &id,
   }
   mod.download_url = link.direct_url;
 
-  dispatch_fetch({id, std::move(mod), mods_dir});
+  dispatch_fetch({id, std::move(mod), mods_dir, downloads_dir});
 }
 
 void PipelineWorker::dispatch_fetch(PendingDownload &&pd) {
+  if (stopping_.load())
+    return;
   engine::Logger::instance().debug(
       "[Pipeline] dispatch_fetch: id=" + pd.id + " source=" +
       pd.mod.download_source_type + " source_id=" + pd.mod.download_source_id +
@@ -358,13 +409,14 @@ void PipelineWorker::dispatch_fetch(PendingDownload &&pd) {
   // Round-robin scan for a free slot (THREADING §5: transfers live on their
   // own threads, the UI is never blocked on network).
   for (std::size_t i = 0; i < runners_.size(); ++i) {
-    auto *runner = runners_[(next_runner_ + i) % runners_.size()].get();
+    const auto slot = (next_runner_ + i) % runners_.size();
+    auto *runner = runners_[slot];
     if (runner->busy().load())
       continue;
-    next_runner_ = (next_runner_ + i + 1) % runners_.size();
     engine::Logger::instance().debug(
         "[Pipeline] dispatch_fetch: DISPATCHED to runner slot " +
-        std::to_string((next_runner_ + i) % runners_.size()) + " id=" + pd.id);
+        std::to_string(slot) + " id=" + pd.id);
+    next_runner_ = (slot + 1) % runners_.size();
     start_fetch_on(runner, std::move(pd));
     return;
   }
@@ -378,12 +430,15 @@ void PipelineWorker::dispatch_fetch(PendingDownload &&pd) {
 void PipelineWorker::start_fetch_on(FetchRunner *runner, PendingDownload &&pd) {
   engine::Logger::instance().debug("[Pipeline] start_fetch_on: id=" + pd.id +
                                    " source=" + pd.mod.download_source_type);
-  runner->busy().store(true);
   // Reset the cooperative-pause flag BEFORE dispatch so a stale flag from a
   // previous run on this slot can't abort the new download. A pause arriving
   // after this point still wins: it finds the id in running_ and the flag is
   // polled by the transfer before/while it starts.
   runner->cancel_flag().store(false);
+  // Shutdown can race the reset above. Check after it so an abort cannot be lost.
+  if (stopping_.load())
+    return;
+  runner->busy().store(true);
   // Same reasoning for the cancel-vs-pause marker: it must not survive from
   // the previous run on this slot, or a plain pause would be reported as a
   // cancel and the row would lose its resumable partial.
@@ -396,15 +451,18 @@ void PipelineWorker::start_fetch_on(FetchRunner *runner, PendingDownload &&pd) {
   QMetaObject::invokeMethod(
       runner,
       [runner, id, mod = std::move(pd.mod),
-       mods_dir = std::move(pd.mods_dir)]() mutable {
+       mods_dir = std::move(pd.mods_dir),
+       downloads_dir = std::move(pd.downloads_dir)]() mutable {
         engine::Logger::instance().debug(
             "[Pipeline] FetchRunner lambda executing, calling run() for id=" + id);
-        runner->run(id, std::move(mod), mods_dir);
+        runner->run_in_directory(id, std::move(mod), mods_dir, downloads_dir);
       },
       Qt::QueuedConnection);
 }
 
 void PipelineWorker::on_fetch_finished(const std::string &id) {
+  if (stopping_.load())
+    return;
   engine::Logger::instance().debug("[Pipeline] on_fetch_finished: id=" + id);
   auto it = running_.find(id);
   if (it == running_.end()) {
@@ -422,7 +480,7 @@ void PipelineWorker::on_fetch_finished(const std::string &id) {
   // the slot only when no other Nexus transfer is in flight. A non-Nexus
   // download may always take it (so the second pool slot never idles behind
   // a blocked Nexus front-runner).
-  if (!pending_.empty()) {
+  if (!stopping_.load() && !pending_.empty()) {
     for (auto pit = pending_.begin(); pit != pending_.end(); ++pit) {
       if (pit->mod.download_source_type == "nexus" && nexus_queue_downloads_.load() &&
           !nexus_in_flight_.empty())
@@ -482,7 +540,6 @@ void PipelineWorker::cancel_download(const std::string &id) {
 PipelineThread::PipelineThread(QObject *parent) : QObject(parent) {
   thread_ = new QThread(this);
   worker_ = new PipelineWorker();
-  worker_->moveToThread(thread_);
 
   connect(thread_, &QThread::finished, worker_, &QObject::deleteLater);
 }
@@ -492,16 +549,48 @@ PipelineThread::~PipelineThread() {
 }
 
 void PipelineThread::start() {
-  if (!thread_->isRunning()) {
+  if (worker_ && !thread_->isRunning()) {
+    worker_->moveToThread(thread_);
     thread_->start();
   }
 }
 
 void PipelineThread::stop() {
-  if (thread_->isRunning()) {
-    thread_->quit();
-    thread_->wait(3000);
+  if (!thread_->isRunning()) {
+    // Before start(), the worker and its pool controllers still live here.
+    delete worker_;
+    worker_ = nullptr;
+    return;
   }
+
+  worker_->request_stop();
+  // Queue behind the active install. Join fetches on the worker while the
+  // GUI services blocking prompt and keyring calls, even after app.exec(). Keep
+  // the worker alive until the GUI has received the drain acknowledgement.
+  bool drained = false;
+  QMetaObject::invokeMethod(
+      worker_,
+      [this, &drained] {
+        worker_->drain_fetches();
+        // Relay terminal fetch signals queued during the joins before the
+        // window saves the manifest.
+        QMetaObject::invokeMethod(
+            worker_,
+            [this, &drained] {
+              QMetaObject::invokeMethod(this, [&drained] { drained = true; },
+                                        Qt::QueuedConnection);
+            },
+            Qt::QueuedConnection);
+      },
+      Qt::QueuedConnection);
+  QEventLoop loop;
+  while (!drained)
+    loop.processEvents(QEventLoop::ExcludeUserInputEvents |
+                       QEventLoop::WaitForMoreEvents);
+
+  thread_->quit();
+  thread_->wait();
+  worker_ = nullptr;
 }
 
 }  // namespace ui

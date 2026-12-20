@@ -249,6 +249,13 @@ struct PipelineContext {
   // each install and supplies it here; ExtractStage forwards it to
   // ArchiveExtractor::extract. Defaults to true (most users want this).
   bool low_priority_extraction = true;
+
+  // Per-fetch outcomes. Metadata-only providers never own a partial archive.
+  bool metadata_only = false;
+  bool download_auth_rejected = false;
+
+  // Empty selects the instance or the legacy sibling of mods_dir.
+  std::filesystem::path downloads_dir_override;
 };
 
 class Pipeline {
