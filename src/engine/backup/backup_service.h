@@ -255,14 +255,13 @@ struct ModBackupResult {
 
 // `<name>_backup`, or `<name>_backupN` for the first free N >= 2.
 // MO2 InstallationManager::generateBackupName (installationmanager.cpp:361-374):
-// the bare suffix first, then 2, 3, ... while the directory exists.
+// skip occupied and in-progress names. Empty on a lookup error.
 [[nodiscard]] std::filesystem::path
 generate_backup_name(const std::filesystem::path &mod_dir);
 
-// Copy `mod_dir` to the name generate_backup_name picks, next to it. The copy
-// is a plain recursive copy - MO2's copyDir(path, backupDirectory, false), the
-// false being "do not overwrite", which is redundant here because the
-// destination was just proved absent.
+// Copy a mod (never another backup) through a scanner-excluded sibling.
+// Publish only after all regular files and directories have been copied.
+// Links and special entries fail the backup.
 [[nodiscard]] ModBackupResult create_mod_backup(const std::filesystem::path &mod_dir);
 
 // The mod name a backup directory restores INTO: "SkyUI_backup2" -> "SkyUI",

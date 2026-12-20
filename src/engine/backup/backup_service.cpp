@@ -564,31 +564,148 @@ RestoreResult restore_backup(const std::vector<std::filesystem::path> &files,
   return result;
 }
 
+namespace {
+  namespace fs = std::filesystem;
+
+  // A dangling link occupies a name too. Only a definite "not found" is free.
+  bool vacant(const fs::path &path, std::error_code &ec) {
+    if (fs::symlink_status(path, ec).type() != fs::file_type::not_found ||
+        (ec && ec != std::errc::no_such_file_or_directory))
+      return false;
+    ec.clear();
+    return true;
+  }
+
+  fs::path next_backup(const fs::path &mod_dir, fs::path *staging,
+                       std::error_code &ec) {
+    for (std::size_t index = 1;; ++index) {
+      auto target = mod_dir;
+      target += "_backup";
+      if (index > 1)
+        target += std::to_string(index);
+      if (!vacant(target, ec)) {
+        if (ec)
+          return {};
+        continue;
+      }
+
+      // Claim a scanner-excluded sibling per destination. Concurrent writers
+      // and interrupted copies occupy their own slots, never reused or swept.
+      // Hash only to bound the filename length. A collision skips a slot.
+      auto scratch = mod_dir.parent_path() /
+                     (".gmm_backup_" + std::to_string(fs::hash_value(target.filename())));
+      if (!vacant(scratch, ec)) {
+        if (ec)
+          return {};
+        continue;
+      }
+      if (staging) {
+        if (!fs::create_directory(scratch, ec)) {
+          if (ec)
+            return {};
+          continue;
+        }
+        *staging = std::move(scratch);
+      }
+      return target;
+    }
+  }
+
+  struct BackupDirectory {
+    fs::path path;
+    fs::perms mode;
+  };
+
+  void copy_mod_tree(const fs::path &source, const fs::path &staging,
+                     std::vector<BackupDirectory> &directories, std::error_code &ec) {
+    fs::recursive_directory_iterator it(source, ec), end;
+    for (; !ec && it != end; it.increment(ec)) {
+      const auto &path = it->path();
+      const auto status = it->symlink_status(ec);
+      if (ec)
+        return;
+      const auto dest = staging / path.lexically_relative(source);
+      if (fs::is_directory(status)) {
+        if (fs::create_directory(dest, ec)) {
+          directories.push_back({dest, status.permissions()});
+          fs::permissions(dest, fs::perms::owner_all, ec);
+          if (ec)
+            return;
+          continue;
+        }
+      } else if (fs::is_regular_file(status)) {
+        if (fs::copy_file(path, dest, ec))
+          continue;
+      } else {
+        ec = std::make_error_code(std::errc::operation_not_supported);
+        return;
+      }
+      if (!ec)
+        ec = std::make_error_code(std::errc::file_exists);
+      return;
+    }
+  }
+}  // namespace
+
 std::filesystem::path generate_backup_name(const std::filesystem::path &mod_dir) {
   std::error_code ec;
-  std::filesystem::path candidate = mod_dir;
-  candidate += "_backup";
-  if (!std::filesystem::is_directory(candidate, ec))
-    return candidate;
-  for (int index = 2;; ++index) {
-    std::filesystem::path numbered = candidate;
-    numbered += std::to_string(index);
-    if (!std::filesystem::is_directory(numbered, ec))
-      return numbered;
-  }
+  return next_backup(mod_dir, nullptr, ec);
 }
 
 ModBackupResult create_mod_backup(const std::filesystem::path &mod_dir) {
   ModBackupResult result;
   std::error_code ec;
-  if (!std::filesystem::is_directory(mod_dir, ec)) {
-    result.error = "the mod folder no longer exists";
+  const auto filename = mod_dir.filename().u8string();
+  const std::string name(filename.begin(), filename.end());
+  const auto source = fs::symlink_status(mod_dir, ec);
+  if (name.empty() || name == "." || name == ".." || name.starts_with(".gmm_") ||
+      !restored_mod_name(name).empty() || ec || !fs::is_directory(source)) {
+    result.error = ec ? ec.message() : "invalid mod folder for backup";
     return result;
   }
-  const auto target = generate_backup_name(mod_dir);
-  std::filesystem::copy(mod_dir, target, std::filesystem::copy_options::recursive, ec);
+
+  fs::path staging;
+  const auto target = next_backup(mod_dir, &staging, ec);
   if (ec) {
     result.error = ec.message();
+    return result;
+  }
+  // Keep the entire tree private while populating it. Apply access modes
+  // children first so read-only parents never prevent copying or chmod.
+  std::vector<BackupDirectory> directories{{staging, source.permissions()}};
+  fs::permissions(staging, fs::perms::owner_all, ec);
+  if (!ec)
+    copy_mod_tree(mod_dir, staging, directories, ec);
+  constexpr auto access =
+      fs::perms::owner_all | fs::perms::group_all | fs::perms::others_all;
+  auto finalized = directories.end();
+  while (!ec && finalized != directories.begin()) {
+    const auto &directory = *std::prev(finalized);
+    if (directory.mode == fs::perms::unknown)
+      ec = std::make_error_code(std::errc::operation_not_supported);
+    else
+      fs::permissions(directory.path, directory.mode & access, ec);
+    if (!ec)
+      --finalized;
+  }
+  if (!ec)
+    ec = rename_no_replace(staging, target);
+  if (ec) {
+    result.error = ec.message();
+    std::error_code cleanup;
+    // A failed publication may leave read-only directories. Restore owner
+    // access from the root down before removing only our staging tree.
+    for (; finalized != directories.end(); ++finalized) {
+      fs::permissions(finalized->path, fs::perms::owner_all,
+                      fs::perm_options::replace | fs::perm_options::nofollow, cleanup);
+      if (cleanup)
+        break;
+    }
+    if (!cleanup)
+      fs::remove_all(staging, cleanup);
+    if (cleanup)
+      result.error += "; failed to remove " + staging.filename().string() +
+                      ": " + cleanup.message();
     return result;
   }
   result.ok   = true;
