@@ -13,6 +13,8 @@
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDateTime>
+#include <QScopeGuard>
+#include <QScopedValueRollback>
 #include <QFile>
 #include <QInputDialog>
 #include <QMessageBox>
@@ -238,6 +240,8 @@ void DownloadsController::setup_pipeline() {
   // Cancel never reach here, so they leave the row alone.
   connect(w_->pipeline_thread_->worker(), &PipelineWorker::mod_replaced, this,
           [this](const std::string &archive_filename) {
+            if (!w_->install_matches_instance())
+              return;
             auto *dt = w_->right_panel_->downloads_tab();
             if (!dt)
               return;
@@ -255,52 +259,49 @@ void DownloadsController::setup_pipeline() {
       w_->pipeline_thread_->worker(), &PipelineWorker::install_complete, this,
       [this](const std::string &mod_id, bool success, const std::string &error_message,
              const std::string &installed_folder, const std::string &archive_filename) {
-        hide_install_progress();
-        w_->unlock_ui();
-        auto *dt = w_->right_panel_->downloads_tab();
-        if (dt) {
-          if (success) {
-            if (!w_->current_game_id_.empty() && !installed_folder.empty()) {
-              engine::Logger::instance().debug(
-                  "[Flow] install landed in the mod list: id='" + mod_id +
-                  "' folder='" + installed_folder + "' game='" + w_->current_game_id() +
-                  "'");
-              engine::Logger::instance().debug("Install finished for " + mod_id +
-                                               ", adding " + installed_folder);
-              w_->mod_list_->add_installed_mod(installed_folder);
-              // MO2 ModListView::onModInstalled (modlistview.cpp:465-478):
-              // scroll to the mod the install just wrote and select it.
-              // Navigation only, so it runs after the row is in the model.
-              w_->mod_list_->focus_installed_mod(installed_folder);
-              // P1.3 event bus: mirror MO2 onModInstalled. The bus
-              // handler runs synchronously here (install is UI-thread);
-              // a subscribed plugin must not block.
-              engine::EventBus::instance().dispatch(engine::events::kModInstalled,
-                                                    engine::json_obj({
-                                                        {"mod", installed_folder},
-                                                        {"name", installed_folder},
-                                                    }));
-              check_mod_updates_after_install();
-            }
-            // The archive is the fallback lookup: a reinstall arrives with
-            // the mod folder as mod_id, which is not a row's key.
-            dt->mark_installed(mod_id, archive_filename);
+        {
+          QScopedValueRollback<bool> handling(handling_instance_work_, true);
+          hide_install_progress();
+          const bool same_instance = w_->install_matches_instance();
+          const auto origin = w_->install_instance_root_.value_or(w_->current_instance_root_);
+          w_->install_instance_root_.reset();
+          w_->install_game_id_.clear();
+          w_->unlock_ui();
+          w_->install_pending_ = false;
+          if (success && !same_instance) {
+            QMessageBox::warning(w_, tr("Installation finished"),
+                                 tr("Reopen the original instance to refresh its mods: %1")
+                                     .arg(QString::fromStdString(origin.string())));
+            return;
           }
-          // Install failure is NOT a download failure: the row keeps its
-          // download state (Complete, retryable Install button), so the
-          // reason is reported below instead of marking the download
-          // Failed. The reason was already logged to the console by the
-          // pipeline worker / extract stage - only shown once.
+          if (success && !w_->mod_list_->sync_installed_mod(installed_folder)) {
+            if (QMessageBox::question(
+                    w_, tr("Mod list out of date"),
+                    tr("The installer finished, but the output folder could not be "
+                       "scanned (%1). Reload the mod list from disk?")
+                        .arg(QString::fromStdString(installed_folder))) == QMessageBox::Yes &&
+                w_->current_instance_root_ == origin)
+              w_->mod_list_->load_mods_from_game();
+            return;
+          }
+          if (success) {
+            w_->mod_list_->focus_installed_mod(installed_folder);
+            // A reinstall uses the mod folder as its id. Fall back to the archive.
+            if (auto *dt = w_->right_panel_->downloads_tab())
+              dt->mark_installed(mod_id, archive_filename);
+            save_download_manifest();
+            check_mod_updates_after_install();
+            engine::EventBus::instance().dispatch(engine::events::kModInstalled,
+                                                  engine::json_obj({
+                                                      {"mod", installed_folder},
+                                                      {"name", installed_folder},
+                                                  }));
+          }
         }
-        // Persist download state
-        save_download_manifest();
-        w_->install_pending_ = false;
-
-        // Persist the row before QtKeychain can dispatch a switch or close.
-        // No tab or window access after the nested event loop.
+        // A credential read may dispatch a switch or close. Persist and
+        // notify first, and leave no rollback guard alive across that read.
         if (success) {
-          if (dt && !installed_folder.empty())
-            record_installed_version(installed_folder);
+          record_installed_version(installed_folder);
           return;
         }
 
@@ -326,6 +327,8 @@ void DownloadsController::setup_pipeline() {
   connect(w_->pipeline_thread_->worker(), &PipelineWorker::install_canceled, this,
           [this](const std::string &) {
             hide_install_progress();
+            w_->install_instance_root_.reset();
+            w_->install_game_id_.clear();
             w_->unlock_ui();
             save_download_manifest();
             w_->install_pending_ = false;
@@ -593,13 +596,22 @@ void DownloadsController::wire_downloads_tab() {
   restore_resume_links();
   dt->set_downloads_dir(w_->downloads_dir_path());
 
+  // Finish the drop before opening a wizard that can replace the tab.
+  connect(dt, &DownloadsTab::packs_dropped, this,
+          [this, origin = w_->current_instance_root_](const QStringList &packs) {
+            if (origin != w_->current_instance_root_)
+              return;
+            for (const auto &pack : packs)
+              w_->settings_->import_modpack(pack);
+          }, Qt::QueuedConnection);
   connect(dt, &DownloadsTab::install_requested, this,
           [this](const std::string &mod_id, const std::filesystem::path &fp,
                  const std::string &source_type, const std::string &source_id,
                  int file_id, const std::string &display_name,
                  const std::string &page_url) {
             auto *worker = w_->pipeline_worker();
-            if (!worker || w_->install_pending_ || restart_pending())
+            if (!worker || w_->install_pending_ || w_->install_instance_root_ ||
+                restart_pending())
               return;
             // Lock the interface for the duration of the install so the user
             // can't race it (re-trigger, edit the mod list, quit mid-copy).
@@ -666,6 +678,7 @@ void DownloadsController::wire_downloads_tab() {
     auto *worker = w_->pipeline_worker();
     if (!worker)
       return;
+    QScopedValueRollback<bool> handling(handling_instance_work_, true);
     // Resolve the links again after any nested keychain events. A removed
     // row must not be put back into Downloading without a transfer.
     auto it_nxm  = w_->nxm_links_.find(id);
@@ -1004,8 +1017,8 @@ void DownloadsController::query_download_info(const std::string &id,
   // above. The row is updated on the GUI thread when the answer lands.
   // The provider pointer is stable: the registry owns its providers for the
   // process lifetime and nothing unregisters them.
-  start_lookup([this, id, file_path, provider, source_type, page_url,
-                game_domain]() -> ApplyLookup {
+  start_lookup([this, origin = w_->current_instance_root_, id, file_path,
+                provider, source_type, page_url, game_domain]() -> ApplyLookup {
     // MO2 hashes in 10 MiB steps behind a progress dialog
     // (downloadmanager.cpp:1206-1230); the step size only matters for its
     // progress bar, so a plain chunked read does the same job without one.
@@ -1035,7 +1048,9 @@ void DownloadsController::query_download_info(const std::string &id,
                    " file_id=" + std::to_string(result.file_id)
              : ""));
     const std::string source_display = provider->display_name();
-    return [this, id, source_type, source_display, result] {
+    return [this, origin, id, source_type, source_display, result] {
+      if (origin != w_->current_instance_root_)
+        return;
       auto *tab = w_->right_panel_->downloads_tab();
       if (!tab)
         return;
@@ -1096,8 +1111,17 @@ void DownloadsController::update_install_progress(const std::string &mod_id,
     w_->active_install_progress_id_ = mod_id;
     if (!w_->install_progress_dialog_) {
       w_->install_progress_dialog_ = new ui::InstallProgressDialog(w_);
+      connect(w_->install_progress_dialog_, &InstallProgressDialog::cancel_requested,
+              this, [this]() {
+                if (auto *worker = w_->pipeline_worker())
+                  worker->request_install_cancel();
+              });
+      connect(w_->pipeline_worker(), &PipelineWorker::install_cancel_closed, this,
+              [this]() { w_->install_progress_dialog_->set_cancel_enabled(false); });
     }
     w_->install_progress_dialog_->begin(tr("Installing…"));
+    w_->install_progress_dialog_->set_cancel_enabled(
+        w_->pipeline_worker() && w_->pipeline_worker()->can_cancel_install());
     if (!w_->install_progress_show_timer_) {
       w_->install_progress_show_timer_ = new QTimer(w_);
       w_->install_progress_show_timer_->setSingleShot(true);
@@ -1246,6 +1270,17 @@ void DownloadsController::handle_nxm_download(const engine::Uri::NxmLink &reques
     return;
   }
 
+  const auto expired = [&] {
+    if (!link.expire || link.expire > QDateTime::currentSecsSinceEpoch())
+      return false;
+    QMessageBox::information(
+        w_, tr("NXM Download"),
+        tr("This link has expired. Request a new download on Nexus Mods."));
+    return true;
+  };
+  if (expired())
+    return;
+
   // A collection link names a list of mods for the link's game, not a file, so
   // there is no download row to queue and no file id to key one by. It goes to
   // the collection flow, which asks where the mods should go first. This is
@@ -1258,44 +1293,43 @@ void DownloadsController::handle_nxm_download(const engine::Uri::NxmLink &reques
         (link.collection_revision > 0
              ? "revision " + std::to_string(link.collection_revision)
              : std::string("latest revision")));
+    const auto request = matched_game_id + ":collection:" + link.collection_id +
+                         ":" + std::to_string(link.collection_revision);
+    if (!choosing_instance_.insert(request).second)
+      return;
+    QPointer<DownloadsController> owner(this);
+    const auto clear = qScopeGuard([&] {
+      if (owner)
+        owner->choosing_instance_.erase(request);
+    });
     w_->settings_->handle_collection_link(link, matched_game_id);
     return;
   }
 
-  // Is this game managed by us?
-  bool is_managed =
-      w_->managed_games_ && w_->managed_games_->is_managed(matched_game_id);
-  engine::Logger::instance().debug("[NXM-Download] Game '" + matched_game_id +
-                                   "' managed: " + (is_managed ? "yes" : "no"));
-
-  if (!is_managed) {
-    engine::Logger::instance().warn("[NXM-Download] Game not managed: " +
-                                    matched_game_id);
-    QMessageBox::information(
-        w_, tr("NXM Download"),
-        tr("This mod is for %1, but GameModManager is not managing this "
-           "game.\n\n"
-           "Open the game's instance first to register it, then try the link "
-           "again.")
-            .arg(QString::fromStdString(
-                w_->plugin_loader_->display_name_for(matched_game_id))));
+  if (!w_->managed_games_)
     return;
-  }
 
-  // Game is managed - but is the active instance the right one?
-  if (matched_game_id != w_->current_game_id_) {
-    engine::Logger::instance().warn(
-        "[NXM-Download] Active instance mismatch: expected " + matched_game_id +
-        ", current " + w_->current_game_id_);
-    QMessageBox::information(
-        w_, tr("NXM Download"),
-        tr("This mod is for %1, but the active instance is %2.\n"
-           "Switch to the correct instance first.")
-            .arg(QString::fromStdString(
-                w_->plugin_loader_->display_name_for(matched_game_id)))
-            .arg(QString::fromStdString(w_->current_game_name_)));
-    return;
+  // A modal chooser runs a nested event loop. Suppress another delivery of
+  // this file while it is open, but let other files queue independently.
+  if (matched_game_id != w_->current_game_id_ ||
+      !w_->managed_games_->is_managed(matched_game_id)) {
+    const auto request = matched_game_id + ":" + std::to_string(link.mod_id) +
+                         ":" + std::to_string(link.file_id);
+    if (!choosing_instance_.insert(request).second)
+      return;
+    QPointer<DownloadsController> owner(this);
+    const auto clear = qScopeGuard([&] {
+      if (owner)
+        owner->choosing_instance_.erase(request);
+    });
+    if (!w_->settings_->choose_download_instance(matched_game_id, link) || !owner ||
+        w_->current_game_id_ != matched_game_id || expired())
+      return;
   }
+  // set_game_info asks for Nexus registration on startup and live switches.
+  // Declining that prompt must also decline the pending download.
+  if (!w_->managed_games_->is_managed(matched_game_id))
+    return;
 
   // QtKeychain can pump GUI events. Validate the instance again before
   // resolving the destination, tab or worker. Signed links need no lookup.
@@ -1304,7 +1338,7 @@ void DownloadsController::handle_nxm_download(const engine::Uri::NxmLink &reques
   const bool has_key =
       link.key.empty() && engine::Source::Nexus::Auth::instance().has_api_key();
   if (!self || stopping_ || restart_pending() ||
-      generation != w_->settings_->instance_generation())
+      generation != w_->settings_->instance_generation() || expired())
     return;
   const auto error = nexus_auth_error(link, has_key);
   if (!error.isEmpty()) {
@@ -1326,12 +1360,16 @@ void DownloadsController::handle_nxm_download(const engine::Uri::NxmLink &reques
       " (mod_id=" + std::to_string(link.mod_id) +
       ", file_id=" + std::to_string(link.file_id) + ")");
 
+  QScopedValueRollback<bool> handling(handling_instance_work_, true);
   // Show in DownloadsTab immediately. The entry key is "<mod_id>-<file_id>"
   // so Main and Optional files of the same mod page stay separate entries.
   const auto mod_id  = std::to_string(link.mod_id);
   const auto file_id = std::to_string(link.file_id);
   const auto key     = mod_id + "-" + file_id;
 
+  // A removed row may still own a transfer until its terminal signal.
+  if (active_downloads_.contains(key))
+    return;
   auto *dt = w_->right_panel_->ensure_downloads_tab();
   // Did this call make the row, or did one already exist?
   //
@@ -1355,6 +1393,8 @@ void DownloadsController::handle_nxm_download(const engine::Uri::NxmLink &reques
                                      (added_row ? "Added" : "Reused") +
                                      " download entry in DownloadsTab: " + key);
 
+    if (!added_row && dt->blocks_refetch(key))
+      return;
     // FetchStage resolves both names in one authenticated file request
     // and emits download_meta before transferring the archive.
   } else {
@@ -1362,33 +1402,18 @@ void DownloadsController::handle_nxm_download(const engine::Uri::NxmLink &reques
         "[NXM-Download] DownloadsTab not available, cannot add entry");
   }
 
-  // Surface the download: bring the window to front and switch to the
-  // Downloads tab so the user sees the new entry start.
-  if (w_->isMinimized()) {
-    w_->showNormal();
-  }
-  w_->raise();
-  w_->activateWindow();
-  w_->right_panel_->show_downloads_tab();
+  if (!active_downloads_.insert(key).second)
+    return;
+  if (w_->isActiveWindow() && !w_->isMinimized())
+    w_->right_panel_->show_downloads_tab();
 
   // Keep the NXM link so a paused download can be resumed later.
   w_->nxm_links_[key] = link;
 
-  // The same link can arrive again - a re-clicked browser button, a second
-  // browser window, a duplicated handler registration. Only then does the row
-  // already exist, and only then is blocks_refetch the right question. See
-  // DownloadsTab::blocks_refetch for what a second transfer costs.
-  if (dt && !added_row && dt->blocks_refetch(key)) {
-    engine::Logger::instance().debug("[NXM-Download] '" + key +
-                                     "' is already queued or on disk; not re-fetching");
-    return;
-  }
   // Re-assert Downloading. On a fresh row that only rebuilds the progress bar
   // add_download just made; on a Failed or Paused one it is the retry path -
   // update_progress ignores a row that is not Downloading, so without this the
   // bar never moves.
-  if (!active_downloads_.insert(key).second)
-    return;
   if (dt)
     dt->mark_downloading(key);
 
@@ -1508,6 +1533,7 @@ void DownloadsController::handle_modl_download(const engine::Uri::ModlLink &requ
       downloads_dir != w_->downloads_dir_path() || mods_dir != w_->mods_dir_path())
     return;
 
+  QScopedValueRollback<bool> handling(handling_instance_work_, true);
   // Entry key: hash the direct URL to keep map keys free of '/' (and
   // idempotent across re-clicks of the same modl link). Use a process-
   // stable hash so the manifest key survives a restart - resume would
@@ -1533,6 +1559,9 @@ void DownloadsController::handle_modl_download(const engine::Uri::ModlLink &requ
     page_url     = link.direct_url;
   }
 
+  // A removed row may still own a transfer until its terminal signal.
+  if (active_downloads_.contains(key))
+    return;
   auto *dt = w_->right_panel_->ensure_downloads_tab();
   // Same contract as the NXM path: only a row that already existed can be a
   // transfer in flight. add_download() puts a new row in Downloading, which
@@ -1540,22 +1569,6 @@ void DownloadsController::handle_modl_download(const engine::Uri::ModlLink &requ
   // refuses the download that the row was created for.
   const bool added_row =
       dt && dt->add_download(key, row_name, source_label, {}, {}, 0, {}, page_url);
-
-  // Surface the download: bring the window to front and switch to the
-  // Downloads tab so the user sees the new entry start.
-  if (w_->isMinimized()) {
-    w_->showNormal();
-  }
-  w_->raise();
-  w_->activateWindow();
-  w_->right_panel_->show_downloads_tab();
-
-  // Keep the modl link so a paused download can be resumed later.
-  w_->modl_links_[key] = link;
-  // Persist the direct URL on the row: the in-memory link map does not
-  // survive a restart, and this is what makes the row resumable after one.
-  if (dt)
-    dt->note_direct_url(key, link.direct_url);
 
   // Same repeat-link guard as the NXM path: an entry that is already fetching
   // or already on disk must not be fetched a second time. A row this call just
@@ -1565,9 +1578,20 @@ void DownloadsController::handle_modl_download(const engine::Uri::ModlLink &requ
                                      "' is already queued or on disk; not re-fetching");
     return;
   }
+
   if (!active_downloads_.insert(key).second)
     return;
+  if (w_->isActiveWindow() && !w_->isMinimized())
+    w_->right_panel_->show_downloads_tab();
+
+  // Keep the modl link so a paused download can be resumed later.
+  w_->modl_links_[key] = link;
   modl_download_dirs_[key] = downloads_dir;
+  // Persist the direct URL on the row: the in-memory link map does not
+  // survive a restart, and this is what makes the row resumable after one.
+  if (dt)
+    dt->note_direct_url(key, link.direct_url);
+
   if (dt)
     dt->mark_downloading(key);
 
@@ -1613,6 +1637,7 @@ void DownloadsController::start_loverslab_download(const std::string &request) {
     return;
   }
 
+  QScopedValueRollback<bool> handling(handling_instance_work_, true);
   // Redact the CSRF token in logs - it is a session-bound secret. The shared
   // redactor replaces the csrfKey=-only scrub this line used before and also
   // covers any other sensitive parameter the URL may carry.
@@ -1632,6 +1657,9 @@ void DownloadsController::start_loverslab_download(const std::string &request) {
   const std::string key =
       file_id.empty() ? "ll-" + std::to_string(stable_hash64(url)) : file_id;
 
+  // A removed row may still own a transfer until its terminal signal.
+  if (active_downloads_.contains(key))
+    return;
   auto *dt = w_->right_panel_->ensure_downloads_tab();
   // Same contract as the NXM path: only a row that already existed can be a
   // transfer in flight. add_download() puts a new row in Downloading, which
@@ -1644,22 +1672,6 @@ void DownloadsController::start_loverslab_download(const std::string &request) {
           "LoversLab", {}, {}, 0, {},
           engine::Source::LoversLab::Provider::mod_page_url(url));
 
-  // Surface the download: bring the window to front and switch to the
-  // Downloads tab so the user sees the new entry start.
-  if (w_->isMinimized()) {
-    w_->showNormal();
-  }
-  w_->raise();
-  w_->activateWindow();
-  w_->right_panel_->show_downloads_tab();
-
-  // Keep the URL so a paused download can be resumed later.
-  w_->url_downloads_[key] = url;
-  // Persist it on the row too: the in-memory map does not survive a restart,
-  // and this is what makes the row resumable after one.
-  if (dt)
-    dt->note_direct_url(key, url);
-
   // Same repeat-link guard as the NXM path: an entry that is already fetching
   // or already on disk must not be fetched a second time. A row this call just
   // added is neither - it has no worker and no bytes yet.
@@ -1668,8 +1680,19 @@ void DownloadsController::start_loverslab_download(const std::string &request) {
                                      "' is already queued or on disk; not re-fetching");
     return;
   }
+
   if (!active_downloads_.insert(key).second)
     return;
+  if (w_->isActiveWindow() && !w_->isMinimized())
+    w_->right_panel_->show_downloads_tab();
+
+  // Keep the URL so a paused download can be resumed later.
+  w_->url_downloads_[key] = url;
+  // Persist it on the row too: the in-memory map does not survive a restart,
+  // and this is what makes the row resumable after one.
+  if (dt)
+    dt->note_direct_url(key, url);
+
   if (dt)
     dt->mark_downloading(key);
 
@@ -1825,14 +1848,16 @@ void DownloadsController::record_installed_version(const std::string &folder_nam
 
   // The request is a blocking network call, so it never runs on the GUI thread
   // the install just unblocked; the write and the row refresh hop back onto it.
-  start_lookup([this, game, api_key, mod_id, file_id, folder_name,
-                mods_dir]() -> ApplyLookup {
+  start_lookup([this, origin = w_->current_instance_root_, game, api_key,
+                mod_id, file_id, folder_name, mods_dir]() -> ApplyLookup {
     const std::string version =
         engine::Source::Nexus::UpdateCheck::lookup_installed_version(game, mod_id,
                                                                      api_key, file_id);
     if (version.empty())
       return {};
-    return [this, version, folder_name, mods_dir] {
+    return [this, origin, version, folder_name, mods_dir] {
+      if (origin != w_->current_instance_root_)
+        return;
       apply_installed_version(w_, mods_dir, folder_name, version);
     };
   });

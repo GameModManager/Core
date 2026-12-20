@@ -491,6 +491,7 @@ public:
   void save_changed_metas(const std::filesystem::path &directory);
 
 signals:
+  void packs_dropped(const QStringList &paths);
   void install_requested(const std::string &id, const std::filesystem::path &file_path,
                          const std::string &source_type, const std::string &source_id,
                          int file_id, const std::string &display_name,

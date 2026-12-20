@@ -236,8 +236,20 @@ void PipelineWorker::install_mod(const std::string &id, const std::string &zip_p
   pipeline_->ctx().low_priority_extraction =
       Settings::instance().extraction_low_priority();
 
-  pipeline_->ctx().should_abort = [this] { return stopping_.load(); };
+  // Extraction and interactive staging can finish safely. The install stage
+  // atomically closes cancellation before it starts changing live files.
+  install_cancel_.store(CancelState::Open);
+  auto &ctx = pipeline_->ctx();
+  ctx.replaced_archive.clear();
+  auto previous_abort = std::move(ctx.should_abort);
+  ctx.should_abort = [this]() {
+    const auto state = install_cancel_.exchange(CancelState::Closed);
+    emit install_cancel_closed();
+    return stopping_.load() || state == CancelState::Requested;
+  };
   auto result = pipeline_->run(mod);
+  ctx.should_abort = std::move(previous_abort);
+  install_cancel_.store(CancelState::Closed);
 
   if (result == engine::PipelineResult::Success) {
     engine::Logger::instance().debug(

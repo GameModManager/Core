@@ -7,14 +7,20 @@
 
 #include <QApplication>
 #include <QCheckBox>
+#include <QDateTime>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QHeaderView>
+#include <QInputDialog>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLocalServer>
+#include <QLocalSocket>
+#include <QLocale>
 #include <QMessageBox>
 #include <QProcess>
+#include <QProcessEnvironment>
 #include <QSplitter>
 #include <QStatusBar>
 #include <QTableWidget>
@@ -22,10 +28,12 @@
 #include <QTimer>
 #include <QToolBar>
 #include <QTreeWidget>
+#include <QUuid>
 #include <QWhatsThis>
 #include <algorithm>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <vector>
 
 #include "engine/events/event_bus.h"
@@ -35,6 +43,7 @@
 #include "engine/instance/instance_utils.h"
 #include "engine/log/logger.h"
 #include "engine/trace/trace_recorder.h"
+#include "engine/uri/router.h"
 #include "engine/util/fs_utils.h"
 #include "engine/deploy/core.h"
 #include "engine/deploy/interface.h"
@@ -142,31 +151,67 @@ SettingsController::SettingsController(MainWindow *w, QObject *parent)
   Settings::instance().apply_workarounds();
 }
 
+bool SettingsController::can_change_instance(bool allow_pause) const {
+  return !switching_ && instance_available(allow_pause);
+}
+
+bool SettingsController::instance_available(bool allow_pause) const {
+  if (w_->close_confirmed_ || w_->draining_pipeline_ || w_->downloads_->restart_pending())
+    return false;
+  if (w_->locked_pid_ >= 0) {
+    QMessageBox::information(w_, tr("Game Running"),
+                             tr("Stop the game before switching instances."));
+    return false;
+  }
+  if (w_->install_pending_ || w_->install_instance_root_ ||
+      w_->downloads_->handling_instance_work() ||
+      (!allow_pause && (w_->downloads_->has_active_transfers() ||
+                        w_->downloads_->has_pending_lookups()))) {
+    QMessageBox::information(w_, tr("Instance in use"),
+                             tr("Wait for installs and metadata lookups to finish and "
+                                "pause active downloads before changing instances."));
+    return false;
+  }
+  return true;
+}
+
 void SettingsController::set_game_info(const std::string &game_id,
                                        const std::string &game_display_name,
                                        const std::string &profile_name,
                                        const std::filesystem::path &game_dir,
                                        const std::filesystem::path &instance_root) {
-  if (switching_)
+  if (!can_change_instance(/*allow_pause=*/true))
     return;
   activate_live(game_id, game_display_name, profile_name, game_dir, instance_root);
 }
 
 bool SettingsController::activate_live(std::string game_id, std::string display_name,
                                        std::string profile, std::filesystem::path game_dir,
-                                       std::filesystem::path root, std::string selected) {
-  if (w_->close_confirmed_ || w_->draining_pipeline_ ||
-      w_->install_pending_ || w_->downloads_->restart_pending())
+                                       std::filesystem::path root, std::string selected,
+                                       std::optional<engine::Uri::NxmLink> pending) {
+  if (!instance_available(/*allow_pause=*/true))
     return false;
+  // A synchronous activation returns to the chooser, which queues the file.
+  // If the chooser must unwind, its continuation owns the request instead.
+  const bool deferred = w_->downloads_->has_active_transfers() ||
+                        w_->downloads_->has_pending_lookups();
 
   // Keep the old tab and paths bound until its last callback has persisted.
   return w_->downloads_->pause_active_for_restart([=, this] {
-    if (w_->close_confirmed_ || w_->install_pending_ || w_->locked_pid_ >= 0)
+    if (!instance_available(/*allow_pause=*/false))
       return false;
     QScopedValueRollback<bool> switching(switching_, true);
+    if (pending && pending->expire && pending->expire <= QDateTime::currentSecsSinceEpoch()) {
+      QMessageBox::information(w_, tr("NXM Download"), tr("This link has expired."));
+      return false;
+    }
     if (!selected.empty())
       engine::write_last_instance(selected);
     apply_game_info(game_id, display_name, profile, game_dir, root);
+    if (deferred && pending && w_->current_instance_root_ == root &&
+        w_->current_game_id_ == game_id && w_->managed_games_ &&
+        w_->managed_games_->is_managed(game_id))
+      w_->downloads_->handle_nxm_download(*pending);
     return true;
   });
 }
@@ -1453,12 +1498,10 @@ void SettingsController::show_instance_switcher() {
 }
 
 bool SettingsController::create_new_instance() {
-  if (Settings::instance().instance_creation_wizard()) {
-    return create_instance_wizard(nullptr);
-  }
-  if (switching_ || w_->close_confirmed_ || w_->draining_pipeline_ ||
-      w_->downloads_->restart_pending() || w_->install_pending_ || w_->locked_pid_ >= 0)
+  if (!can_change_instance())
     return false;
+  if (Settings::instance().instance_creation_wizard())
+    return create_instance_wizard(nullptr);
   QScopedValueRollback<bool> switching(switching_, true);
   auto instances_dir = engine::default_instances_dir();
 
@@ -1535,6 +1578,8 @@ bool SettingsController::create_new_instance() {
   dg.steam_appid  = chosen.steam_appid;
   dg.install_path = chosen.install_path;
 
+  if (!instance_available(/*allow_pause=*/false))
+    return false;
   auto inst = engine::create_instance_for_game(dg, instances_dir, inst_name);
   if (inst.info().game_id.empty()) {
     QMessageBox::warning(w_, tr("Error"),
@@ -1550,8 +1595,7 @@ bool SettingsController::create_new_instance() {
 }
 
 bool SettingsController::create_instance_wizard(const GameEntry *preselected) {
-  if (switching_ || w_->close_confirmed_ || w_->draining_pipeline_ ||
-      w_->downloads_->restart_pending() || w_->install_pending_ || w_->locked_pid_ >= 0)
+  if (!can_change_instance())
     return false;
   QScopedValueRollback<bool> switching(switching_, true);
   ui::InstanceCreationWizard dlg(w_->plugin_loader_, w_, preselected);
@@ -1568,6 +1612,8 @@ bool SettingsController::create_instance_wizard(const GameEntry *preselected) {
   if (!inst.read_toml())
     return false;
 
+  if (!instance_available(/*allow_pause=*/false))
+    return false;
   Settings::instance().ensure_modlist_column_defaults(created);
   return activate_live(inst.info().game_id, inst.info().display_name, "Default",
                        inst.info().game_dir, inst.info().root,
@@ -1598,7 +1644,133 @@ namespace {
 
 }  // namespace
 
+bool SettingsController::choose_download_instance(const std::string &game_id,
+                                                   const engine::Uri::NxmLink &link) {
+  if (!can_change_instance(/*allow_pause=*/true))
+    return false;
+  const auto choices = instances_for_game(game_id);
+  QStringList labels;
+  for (const auto &choice : choices)
+    labels << tr("Instance — %1").arg(QString::fromStdString(choice.folder_name));
+  labels << tr("Create a new instance…");
+  bool accepted = false;
+  const auto selected = QInputDialog::getItem(
+      w_, tr("NXM Download"),
+      tr("Choose an instance for %1 to switch to and download this file.")
+          .arg(QString::fromStdString(game_id)),
+      labels, 0, false, &accepted);
+  const auto index = labels.indexOf(selected);
+  if (!accepted || index < 0)
+    return false;
+  if (w_->locked_pid_ >= 0) {
+    QMessageBox::information(w_, tr("Game Running"),
+                             tr("Stop the game before switching instances."));
+    return false;
+  }
+  if (link.expire && link.expire <= QDateTime::currentSecsSinceEpoch()) {
+    QMessageBox::information(w_, tr("NXM Download"), tr("This link has expired."));
+    return false;
+  }
+  if (index == labels.size() - 1) {
+    if (!create_new_instance())
+      return false;
+    if (w_->current_game_id_ == game_id)
+      return true;
+    QMessageBox::information(w_, tr("NXM Download"),
+                             tr("The new instance is for another game. Nothing was queued."));
+    return false;
+  }
+
+  const auto &folder = choices.at(static_cast<size_t>(index)).folder_name;
+  const auto root = engine::resolve_instance_path(folder);
+  if (root.empty())
+    return false;
+  auto target = engine::Instance::from_root(root);
+  if (!target.read_toml() || target.info().game_id != game_id)
+    return false;
+  if (w_->current_instance_root_ == root) {
+    if (!can_change_instance(/*allow_pause=*/true))
+      return false;
+    QScopedValueRollback<bool> switching(switching_, true);
+    prompt_nxm_registration();
+    return w_->current_instance_root_ == root;
+  }
+  return switch_instance(QString::fromStdString(folder), &link) &&
+         w_->current_instance_root_ == root;
+}
+
+// The URL may contain a bearer key. Pass only a random rendezvous and a
+// one-use proof to the child, never the URL in argv, settings or a file.
+// The child connects before acquiring the parent's single-instance lock.
+bool SettingsController::restart_for_download(const QString &instance,
+                                               const std::string &url) {
+  QLocalServer server;
+  server.setSocketOptions(QLocalServer::UserAccessOption);
+  const auto name = QStringLiteral("gmm-") + QUuid::createUuid().toString(QUuid::Id128);
+  const auto proof = QUuid::createUuid().toString(QUuid::Id128);
+  if (!server.listen(name))
+    return false;
+  auto env = QProcessEnvironment::systemEnvironment();
+  env.insert("GMM_DOWNLOAD_SOCKET", name);
+  env.insert("GMM_DOWNLOAD_PROOF", proof);
+  QProcess child;
+  child.setProgram(QCoreApplication::applicationFilePath());
+  QStringList args{"--instance", instance};
+  if (QCoreApplication::arguments().contains("--multiple"))
+    args << "--multiple";
+  child.setArguments(args);
+  child.setProcessEnvironment(env);
+  if (!child.startDetached() || !server.waitForNewConnection(10000))
+    return false;
+  auto *peer = server.nextPendingConnection();
+  if (!peer)
+    return false;
+  while (!peer->canReadLine()) {
+    if (peer->bytesAvailable() > proof.size() || !peer->waitForReadyRead(3000))
+      return false;
+  }
+  if (peer->readLine() != proof.toLatin1() + '\n')
+    return false;
+  const auto frame = QByteArray::fromStdString(url).toBase64() + '\n';
+  if (peer->write(frame) != frame.size())
+    return false;
+  while (peer->bytesToWrite() > 0) {
+    if (!peer->waitForBytesWritten(3000))
+      return false;
+  }
+  return (peer->bytesAvailable() || peer->waitForReadyRead(3000)) &&
+         peer->read(1) == "1";
+}
+
+std::string SettingsController::take_restart_download() {
+  const auto name = qgetenv("GMM_DOWNLOAD_SOCKET");
+  const auto proof = qgetenv("GMM_DOWNLOAD_PROOF");
+  qunsetenv("GMM_DOWNLOAD_SOCKET");
+  qunsetenv("GMM_DOWNLOAD_PROOF");
+  if (!name.startsWith("gmm-") || proof.isEmpty())
+    return {};
+  QLocalSocket peer;
+  peer.connectToServer(QString::fromLatin1(name));
+  if (!peer.waitForConnected(3000))
+    return {};
+  peer.write(proof + '\n');
+  peer.flush();
+  while (!peer.canReadLine()) {
+    if (!peer.waitForReadyRead(3000))
+      return {};
+  }
+  const auto url = QByteArray::fromBase64(peer.readLine());
+  if (url.isEmpty())
+    return {};
+  peer.write("1");
+  if (peer.bytesToWrite())
+    peer.waitForBytesWritten(3000);
+  return url.toStdString();
+}
+
 void SettingsController::import_modpack(const QString &preset_file) {
+  if (!can_change_instance())
+    return;
   ModpackImportDialog import_dialog(w_);
   if (!preset_file.isEmpty())
     import_dialog.set_picked_file(preset_file);
@@ -1628,6 +1800,8 @@ void SettingsController::import_modpack(const QString &preset_file) {
   // Target instance folder for Workspace-on1c (wizard step content).
   (void)select_dialog.selected_folder();
 
+  if (!can_change_instance())
+    return;
   const auto wizard_mode = select_dialog.mode() == ModpackInstanceDialog::Mode::Append
                                ? ModpackInstallWizard::Mode::Append
                                : ModpackInstallWizard::Mode::CreateNew;
@@ -1637,6 +1811,8 @@ void SettingsController::import_modpack(const QString &preset_file) {
 
 void SettingsController::handle_collection_link(const engine::Uri::NxmLink &link,
                                                 const std::string &game_id) {
+  if (!can_change_instance())
+    return;
   // What the active instance is FOR, read from its own instance.toml rather
   // than from the game currently selected in the UI, because that is what an
   // append would actually write into.
@@ -1682,12 +1858,49 @@ void SettingsController::handle_collection_link(const engine::Uri::NxmLink &link
   if (action == ui::nxm::CollectionClickAction::DoNothing)
     return;
 
+  if (!can_change_instance())
+    return;
+  if (link.expire && link.expire <= QDateTime::currentSecsSinceEpoch()) {
+    QMessageBox::information(w_, tr("Nexus Collection"), tr("This link has expired."));
+    return;
+  }
   // Fetched here and not earlier: nothing has left the machine until the user
   // has said where the collection goes.
   auto pack = fetch_collection_pack(link.full_url);
   if (!pack.has_value())
     return;
 
+  // Ask before creating an instance or starting the install wizard. Sizes
+  // are optional, so never present a known subtotal as the complete batch.
+  qint64 bytes = 0;
+  qsizetype unknown = 0;
+  for (const auto &mod : pack->mods) {
+    const auto *source = std::get_if<engine::gmmpack::ModSourceNexus>(&mod.source);
+    const auto size = source ? source->file_size.value_or(0) : 0;
+    if (size <= 0 || size > std::numeric_limits<qint64>::max() - bytes)
+      ++unknown;
+    else
+      bytes += size;
+  }
+  QString summary = tr("Mods in collection: %1").arg(pack->mods.size());
+  if (bytes)
+    summary += tr("\nKnown download size: %1").arg(QLocale().formattedDataSize(bytes));
+  if (unknown)
+    summary += tr("\nMods with unknown download size: %1").arg(unknown);
+  summary += action == ui::nxm::CollectionClickAction::CreateInstance
+                 ? tr("\n\nCreate an instance and continue to installation?")
+                 : tr("\n\nContinue to installation?");
+  if (QMessageBox::question(w_, tr("Nexus Collection"), summary,
+                            QMessageBox::Yes | QMessageBox::Cancel,
+                            QMessageBox::Cancel) != QMessageBox::Yes)
+    return;
+
+  if (link.expire && link.expire <= QDateTime::currentSecsSinceEpoch()) {
+    QMessageBox::information(w_, tr("Nexus Collection"), tr("This link has expired."));
+    return;
+  }
+  if (!can_change_instance())
+    return;
   if (action == ui::nxm::CollectionClickAction::CreateInstance) {
     // The ordinary creation flow - game picker, instance name, create, switch -
     // and only once the collection is in hand, so a collection we could not
@@ -1793,8 +2006,12 @@ void SettingsController::export_modpack() {
 }
 
 bool SettingsController::switch_to_instance(const QString &name) {
-  if (switching_ || w_->close_confirmed_ || w_->draining_pipeline_ ||
-      w_->downloads_->restart_pending() || w_->install_pending_)
+  return switch_instance(name, nullptr);
+}
+
+bool SettingsController::switch_instance(const QString &name,
+                                          const engine::Uri::NxmLink *pending) {
+  if (!can_change_instance(/*allow_pause=*/true))
     return false;
   QScopedValueRollback<bool> switching(switching_, true);
   auto selected = name.toStdString();
@@ -1828,17 +2045,6 @@ bool SettingsController::switch_to_instance(const QString &name) {
     return false;
   }
 
-  // A switch while a game is running must be refused, like the game-lock
-  // overlay itself: the running game's files belong to the current instance,
-  // and a restart (or a live switch) underneath it would pull the ground out
-  // from under the process. MO2 refuses the same way (canExit).
-  if (w_->locked_pid_ >= 0) {
-    QMessageBox::warning(w_, tr("Game Running"),
-                         tr("A game is running. Stop it before switching "
-                            "instance."));
-    return false;
-  }
-
   const std::string game_id = info.game_id;
   std::string display_name;
   if (w_->plugin_loader_) {
@@ -1853,11 +2059,20 @@ bool SettingsController::switch_to_instance(const QString &name) {
   // in-flight worker, which is the root of the cross-instance stale-state bug
   // class. With it off, only a differing effective theme/style/icons/plugin
   // set forces a restart (the already-loaded plugin set cannot hot-swap).
+  const auto expired = [this, expiry = pending ? pending->expire : 0] {
+    if (!expiry || expiry > QDateTime::currentSecsSinceEpoch())
+      return false;
+    QMessageBox::information(w_, tr("NXM Download"), tr("This link has expired."));
+    return true;
+  };
+  if (expired())
+    return false;
   const auto plan =
       ui::instance_switch_plan(w_->current_instance_root_, inst.info().root);
   const auto activate = [&] {
     return activate_live(game_id, display_name, "Default", info.game_dir,
-                         inst.info().root, selected);
+                         inst.info().root, selected,
+                         pending ? std::optional(*pending) : std::nullopt);
   };
   if (plan == ui::InstanceSwitch::Live)
     return activate();
@@ -1874,6 +2089,10 @@ bool SettingsController::switch_to_instance(const QString &name) {
     TaskDialog dlg(w_);
     configure_instance_restart_dialog(dlg, allow_continue);
     const auto reply = dlg.exec();
+    if (reply == QMessageBox::Yes || (allow_continue && reply == QMessageBox::No)) {
+      if (expired())
+        return false;
+    }
     if (allow_continue) {
       if (reply != QMessageBox::Yes && reply != QMessageBox::No)
         return false;
@@ -1891,16 +2110,31 @@ bool SettingsController::switch_to_instance(const QString &name) {
 
   // Keep the original target across asynchronous pause acknowledgements.
   // Only an accepted close may change the next launch's instance.
-  return w_->downloads_->pause_active_for_restart([this, selected]() {
+  if (!instance_available(/*allow_pause=*/true))
+    return false;
+  return w_->downloads_->pause_active_for_restart(
+      [this, selected, expired, link = pending ? std::optional(*pending) : std::nullopt] {
+    QScopedValueRollback<bool> guard(switching_, true);
+    if (!instance_available(/*allow_pause=*/false) || expired())
+      return false;
     w_->begin_restart();
     if (!w_->close())
       return false;
     engine::write_last_instance(selected);
     const QStringList args{"--instance", QString::fromStdString(selected)};
-    if (restart_hook_)
+    if (restart_hook_) {
       restart_hook_(args);
-    else
+    } else if (link) {
+      const bool sent = restart_for_download(QString::fromStdString(selected), link->full_url);
+      if (!sent)
+        QMessageBox::warning(w_, tr("NXM Download"),
+                             tr("Could not transfer the download. Open the link again."));
+      // A cold-start link can arrive before QApplication::exec().
+      QTimer::singleShot(0, qApp, &QCoreApplication::quit);
+      return sent;
+    } else {
       ui::restart_application(args);
+    }
     return true;
   });
 }
