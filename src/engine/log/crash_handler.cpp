@@ -19,7 +19,6 @@
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/types.h>
-#include <ucontext.h>
 #include <unistd.h>
 #endif
 

@@ -654,7 +654,11 @@ bool unset_process_env_var(const std::string &key) {
 }
 
 bool filesystem_is_case_insensitive() {
-  return true;  // NTFS (and every other volume Windows mounts) folds case
+  return true;  // Assume standard Win32 case-insensitive lookup.
+}
+
+bool filesystem_is_case_insensitive(const std::filesystem::path &) {
+  return filesystem_is_case_insensitive();
 }
 
 std::string machine_id() {

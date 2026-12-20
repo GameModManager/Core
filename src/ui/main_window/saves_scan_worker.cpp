@@ -4,11 +4,11 @@
 #include "engine/game/saves/save_reader.h"
 #include "engine/game/saves/save_scanner.h"
 #include "engine/plugin_host/save_parser_registry.h"
+#include "engine/util/file_time.h"
 
 #include <QMetaObject>
 #include <QThread>
 
-#include <chrono>
 #include <memory>
 #include <utility>
 namespace ui {
@@ -39,10 +39,7 @@ void SavesScanWorker::run(SavesScanRequest request) {
       // No parser for this game_id - still list the file so the user
       // sees something. The parser may not be loaded (plugin missing,
       // game plugin hasn't shipped one) and an empty tab is worse than
-      // a row with no metadata. Mtime → epoch via the standard
-      // clock_cast pair (filesystem clock is not Unix epoch on
-      // libstdc++): see engine/game/detect/mod_scanner.cpp for the
-      // same pattern.
+      // a row with no metadata.
       engine::SaveGame stub;
       stub.file_path = p;
       stub.game_id   = game_id;
@@ -50,10 +47,7 @@ void SavesScanWorker::run(SavesScanRequest request) {
       auto mtime = std::filesystem::last_write_time(p, ec);
       if (!ec) {
         stub.creation_time = static_cast<engine::SaveEpochSeconds>(
-            std::chrono::duration_cast<std::chrono::seconds>(
-                std::chrono::clock_cast<std::chrono::system_clock>(mtime)
-                    .time_since_epoch())
-                .count());
+            engine::file_epoch_seconds(mtime));
       }
       // Workspace-e2td: the stub row shows size + modified date, so
       // capture the size here (a later stat would race deletes).

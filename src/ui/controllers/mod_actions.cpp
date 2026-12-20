@@ -10,6 +10,7 @@
 #include "engine/mod/meta/mod_meta.h"
 #include "engine/profile/profile_creation.h"
 #include "engine/plugin_host/category_factory.h"
+#include "engine/util/file_time.h"
 #include "engine/util/fs_utils.h"
 #include "ui/main_window/main_window.h"
 #include "ui/settings/settings.h"
@@ -29,7 +30,6 @@
 #include <QMessageBox>
 #include <QRegularExpression>
 #include <QSet>
-#include <chrono>
 #include <filesystem>
 #include <fstream>
 
@@ -1045,13 +1045,7 @@ namespace {
     auto mtime = std::filesystem::last_write_time(dir, ec);
     if (ec)
       return 0;
-    // Same __file_clock -> system_clock conversion as the scanner's
-    // folder_timestamps: the raw duration is not Unix-epoch based.
-    return static_cast<int64_t>(
-        std::chrono::duration_cast<std::chrono::seconds>(
-            std::chrono::clock_cast<std::chrono::system_clock>(mtime)
-                .time_since_epoch())
-            .count());
+    return engine::file_epoch_seconds(mtime);
   }
 
 }  // namespace

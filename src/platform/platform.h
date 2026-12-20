@@ -303,10 +303,11 @@ public:
 // True when `path` exists and the current user may execute it.
 [[nodiscard]] bool path_is_executable(const std::filesystem::path &path);
 
-// True when the OS filesystem this process runs on resolves paths without
-// regard to case (NTFS and APFS do; ext4 and XFS do not). Callers building a
-// path index have to know, because the index they build is only correct for
-// one of the two behaviours.
+// Whether callers can rely on native case-insensitive lookup. macOS queries
+// the volume containing root or its nearest existing parent, returning false
+// if unknown. Windows assumes true and Linux assumes false.
+[[nodiscard]] bool filesystem_is_case_insensitive(const std::filesystem::path &root);
+// Without a root, use the temporary directory's volume on macOS.
 [[nodiscard]] bool filesystem_is_case_insensitive();
 
 // Stable per-machine identifier, used to bind locally-stored key material to

@@ -1927,6 +1927,10 @@ bool filesystem_is_case_insensitive() {
   return false;
 }
 
+bool filesystem_is_case_insensitive(const std::filesystem::path &) {
+  return filesystem_is_case_insensitive();
+}
+
 std::string machine_id() {
   // /etc/machine-id is the systemd location and is authoritative on a current
   // install; /var/lib/dbus/machine-id is the older dbus copy of the same value

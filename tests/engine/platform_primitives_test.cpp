@@ -6,17 +6,17 @@
 // really reaches it. So every case here pairs a positive assertion with a
 // negative control that would have failed had the body been wrong.
 //
-// The freedesktop / Recycle Bin / Finder-Trash behaviour of
-// move_to_recycle_bin is per-OS; the assertions below check the one property
-// every OS guarantees (the file is gone from where it was, and something
-// recoverable took its place) rather than a layout only Linux has.
+// The recoverability checks use Linux's freedesktop trash layout so they
+// can redirect trash operations into a scratch directory.
 
 #include "engine/log/logger.h"
 #include "engine/profile/safe_write_file.h"
 #include "engine/util/process_utils.h"
 #include "engine/util/fs_utils.h"
+#ifdef GMM_PLATFORM_LINUX
 #include "engine/deploy/launch/elevation.h"
 #include "engine/deploy/launch/overlay_launcher.h"
+#endif
 #include "platform/platform.h"
 
 #include <sys/resource.h>
@@ -229,6 +229,7 @@ TEST_CASE("create_truncated_file reports why it failed", "[platform]") {
   fs::remove_all(dir);
 }
 
+#ifdef GMM_PLATFORM_LINUX
 TEST_CASE("move_to_recycle_bin empties the source and is recoverable", "[platform]") {
   const auto dir = scratch("recycle");
   // The Linux body reads XDG_DATA_HOME at call time, so a per-test trash root
@@ -281,17 +282,21 @@ TEST_CASE("remove_path defaults to the trash, not to deletion", "[platform]") {
   ::unsetenv("XDG_DATA_HOME");
   fs::remove_all(dir);
 }
+#endif
 
 TEST_CASE("remove_path(permanent = true) deletes unrecoverably", "[platform]") {
-  const auto dir        = scratch("remove_path_permanent");
+  const auto dir = scratch("remove_path_permanent");
+#ifdef GMM_PLATFORM_LINUX
   const auto trash_home = dir / "xdg_data";
   ::setenv("XDG_DATA_HOME", trash_home.c_str(), 1);
+#endif
 
   const auto victim = dir / "gone.txt";
   write_file(victim, "unrecoverable");
   REQUIRE(remove_path(victim, true));
   REQUIRE_FALSE(fs::exists(victim));
 
+#ifdef GMM_PLATFORM_LINUX
   // Negative control: the permanent path must NOT have gone through the
   // adaptor. Finding these bytes in the trash would mean the permanent flag
   // was ignored. The trash root is expected not to exist at all here - the
@@ -307,6 +312,7 @@ TEST_CASE("remove_path(permanent = true) deletes unrecoverably", "[platform]") {
   REQUIRE_FALSE(in_trash);
 
   ::unsetenv("XDG_DATA_HOME");
+#endif
   fs::remove_all(dir);
 }
 
@@ -529,11 +535,13 @@ TEST_CASE("current_executable_path names the binary that is actually running",
   REQUIRE_FALSE(exe.empty());
   REQUIRE(fs::exists(exe));
 
+#ifdef GMM_PLATFORM_LINUX
   // Consumer reachability, not a getter round-trip: install_method.cpp decides
   // the install method from this path, so compare it against the path the test
   // binary itself reports. /proc/self/exe resolves symlinks, so a build tree
   // reached through a symlinked path still has to agree on the file name.
   REQUIRE(exe.filename() == fs::canonical("/proc/self/exe").filename());
+#endif
 
   // Negative control: a path that does not exist must not be handed back as
   // though it did. If the body returned its argument unconditionally, or
@@ -771,7 +779,7 @@ TEST_CASE("AppImage runtime variables are removed from child environments",
   restore_process_env_overrides();
 }
 
-#ifndef _WIN32
+#ifdef GMM_PLATFORM_LINUX
 TEST_CASE("overlay support probe mounts a throwaway overlay", "[platform][overlay]") {
   const auto upper = fs::temp_directory_path() / "gmm_probe_test";
   fs::remove_all(upper);
@@ -838,7 +846,9 @@ TEST_CASE("plan_elevation forwards cwd and environment variables under pkexec",
   CHECK(plan.argv[10] == "--flag");
   CHECK(plan.argv[11] == "a b");
 }
+#endif
 
+#ifndef _WIN32
 TEST_CASE("spawn_detached_process_with_env isolates env from parent and double-forks",
           "[platform][process]") {
   const auto out = fs::temp_directory_path() / "gmm_spawn_env_probe.txt";

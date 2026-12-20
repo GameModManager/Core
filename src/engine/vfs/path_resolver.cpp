@@ -39,9 +39,8 @@ struct PathResolver::Impl {
   NameCompare cmp = NameCompare::CaseInsensitive;
 
   // Cache: directory CI-key -> on-disk entry names. Populated lazily as
-  // resolve()/list() walk the tree (IndexedBackend only). On a natively
-  // case-insensitive filesystem (Windows) resolution is lexical and never
-  // scans, so this cache stays empty there.
+  // resolve()/list() walk the tree (IndexedBackend only). On Windows
+  // resolution is lexical and leaves this cache empty.
   mutable std::unordered_map<std::string, std::vector<std::string>> dir_index;
   mutable std::shared_mutex index_mu;
 };
@@ -61,7 +60,7 @@ const std::filesystem::path &PathResolver::root() const {
 }
 
 bool PathResolver::is_native_ci() const {
-  return filesystem_is_case_insensitive();
+  return filesystem_is_case_insensitive(impl_->root);
 }
 
 std::string PathResolver::normalize(std::string_view game_rel) const {
