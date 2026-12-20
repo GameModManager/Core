@@ -135,8 +135,13 @@ bool FetchStage::execute(Mod &mod, PipelineContext &ctx) {
   // Surface the resolved metadata (archive name + display name) as soon as
   // it is known - before the download starts - so the UI can replace its
   // placeholder row name immediately rather than at download_complete.
-  if (ctx.on_download_meta)
+  if (ctx.on_download_meta) {
+    // The UI uses this leaf to locate the partial file. Preserve an empty
+    // provider name so the row keeps its placeholder on fallback.
+    if (name_from_source)
+      info.archive_name = mod.archive_filename;
     ctx.on_download_meta(info.archive_name, info.display_name);
+  }
 
   auto dest_path = dest_dir / mod.archive_filename;
 

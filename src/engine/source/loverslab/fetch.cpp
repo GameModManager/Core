@@ -9,6 +9,7 @@
 #include "engine/source/http_util.h"
 #include "engine/source/nexus/update_check.h"
 #include "engine/source/page_update.h"
+#include "engine/util/fs_utils.h"
 
 #include <chrono>
 #include <cctype>
@@ -47,22 +48,6 @@ namespace {
     p.effective_url       = r.effective_url;
     p.content_disposition = r.content_disposition;
     return p;
-  }
-
-  // "https://host/a/b/file.7z?x=1" -> "file.7z"
-  std::string url_path_basename(const std::string &url) {
-    const std::size_t scheme = url.find("://");
-    const std::size_t start  = (scheme == std::string::npos) ? 0 : scheme + 3;
-    const std::size_t slash  = url.find('/', start);
-    if (slash == std::string::npos)
-      return {};
-    const std::size_t q = url.find_first_of("?#", slash);
-    std::string path    = url.substr(
-        slash + 1, (q == std::string::npos) ? std::string::npos : q - slash - 1);
-    const std::size_t last = path.find_last_of('/');
-    if (last != std::string::npos)
-      path = path.substr(last + 1);
-    return engine::download::percent_decode(path);
   }
 
   std::string to_lower(const std::string &in) {
@@ -214,8 +199,16 @@ SourceDownloadInfo Provider::resolve_download_info(const Mod &mod) const {
   std::string fname =
       engine::download::parse_content_disposition_filename(p.content_disposition);
   if (fname.empty())
-    fname = url_path_basename(p.effective_url);
-  if (fname.empty())
+    fname = engine::download::url_path_basename(p.effective_url);
+  if (fname.empty() || fname.find('\0') != std::string::npos)
+    return info;
+
+  fname = sanitize_directory_name(fname);
+  // Device names are reserved even with one or more extensions.
+  auto base = fname.substr(0, fname.find('.'));
+  while (!base.empty() && base.back() == ' ')
+    base.pop_back();
+  if (base.empty() || sanitize_directory_name(base) != base)
     return info;
 
   info.archive_name = fname;
@@ -225,7 +218,8 @@ SourceDownloadInfo Provider::resolve_download_info(const Mod &mod) const {
   // display_name -> mod.name -> download_complete rename chain the Nexus
   // provider uses; when nothing resolves here, info stays empty and the
   // placeholder remains as the last-resort fallback.
-  info.display_name = std::filesystem::path(fname).stem().string();
+  info.display_name =
+      sanitize_directory_name(std::filesystem::path(fname).stem().string());
   return info;
 }
 
