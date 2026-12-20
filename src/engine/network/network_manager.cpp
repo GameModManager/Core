@@ -1236,12 +1236,19 @@ DownloadResult Manager::download(DownloadRequest &req) {
   }
   curl_easy_cleanup(curl);
 
+  // Buffered writes can fail after the last callback. close() preserves
+  // any flush error and sets failbit if closing itself fails.
+  file.flush();
   file.close();
 
   const bool aborted = (rc == CURLE_ABORTED_BY_CALLBACK);
   res.aborted        = aborted;
   res.error          = aborted ? std::string() : std::string(curl_easy_strerror(rc));
   res.ok             = !aborted && rc == CURLE_OK && res.http_code < 400;
+  if (res.ok && file.fail()) {
+    res.ok    = false;
+    res.error = "Failed to flush or close the downloaded file";
+  }
 
   // Cleanup partial file on failure (mirror curl_download behaviour:
   // aborted (pause) keeps the partial file).
