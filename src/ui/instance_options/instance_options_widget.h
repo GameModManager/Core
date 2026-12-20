@@ -85,6 +85,13 @@ public:
   // Empty = automatic (Steam per-game override, then latest).
   [[nodiscard]] std::string selected_runner() const;
 
+  [[nodiscard]] const std::filesystem::path &instance_root() const {
+    return instance_root_;
+  }
+  [[nodiscard]] bool runner_changed() const {
+    return selected_runner() != initial_runner_;
+  }
+
   // Installs the host's deferred disable/enable queue flush (delayed_disable
   // games). The widget itself is mode-agnostic and never touches MainWindow
   // internals; the host (LaunchController / TabModeController) supplies the
@@ -131,6 +138,7 @@ private:
   uint32_t steam_appid_                = 0;
   bool selected_executable_is_windows_ = false;
   std::filesystem::path instance_root_;
+  std::string initial_runner_;
   std::string current_deploy_strategy_;
   engine::DeployConfig deploy_config_;
   std::vector<std::string> executable_environment_;

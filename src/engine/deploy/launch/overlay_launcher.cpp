@@ -10,7 +10,8 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <iterator>
+#include <deque>
+#include <sstream>
 #include <limits.h>
 #include <string>
 #include <vector>
@@ -33,6 +34,38 @@ using gid_t = int;
 #include <sys/xattr.h>
 
 namespace engine {
+
+static void log_overlay_stderr_tail(const std::filesystem::path &path) {
+  constexpr std::streamoff max_bytes = 16 * 1024;
+  constexpr size_t max_lines = 32;
+  std::ifstream file(path, std::ios::binary | std::ios::ate);
+  const std::streamoff size = file.tellg();
+  if (size <= 0)
+    return;
+
+  // Read one extra byte to detect a line starting exactly at the boundary.
+  const auto start = size > max_bytes ? size - max_bytes - 1 : 0;
+  std::string tail(size - start, '\0');
+  if (!file.seekg(start) || !file.read(tail.data(), size - start))
+    return;
+
+  std::istringstream input(tail);
+  std::string line;
+  if (size > max_bytes)
+    std::getline(input, line);  // Discard the leading fragment.
+  std::deque<std::string> lines;
+  while (std::getline(input, line)) {
+    if (!line.empty() && line.back() == '\r')
+      line.pop_back();
+    if (line.empty())
+      continue;
+    if (lines.size() == max_lines)
+      lines.pop_front();
+    lines.push_back(line);
+  }
+  for (const auto &entry : lines)
+    Logger::instance().warn("[game] " + entry);
+}
 
 bool OverlayFsLauncher::is_supported(const std::filesystem::path &upper_dir) {
   auto probe_stderr_debug = [](const std::string &message) {
@@ -722,27 +755,13 @@ int64_t OverlayFsLauncher::launch(
         } else {
           reason = "unknown status";
         }
-        // Surface the real failure: tail of the captured stderr log.
         auto log_path = upper_dir.parent_path() / "cache" / ".gmm_overlay_stderr.log";
-        std::string stderr_tail;
-        std::error_code log_ec;
-        auto log_size = std::filesystem::file_size(log_path, log_ec);
-        if (!log_ec && log_size > 0) {
-          std::ifstream lf(log_path);
-          std::string content((std::istreambuf_iterator<char>(lf)),
-                              std::istreambuf_iterator<char>());
-          if (content.size() > 500)
-            stderr_tail = content.substr(content.size() - 500);
-          else
-            stderr_tail = content;
-          for (char &c : stderr_tail)
-            if (c == '\n' || c == '\r')
-              c = ' ';
-        }
         Logger::instance().warn(
             "Overlay: child PID " + std::to_string(pid) + " " + reason +
-            " during grace window" +
-            (stderr_tail.empty() ? std::string() : (" - " + stderr_tail)));
+            " during grace window. Stderr log: " + log_path.string() +
+            (stderr_fd >= 0 ? "" : " (not captured for this launch)"));
+        if (stderr_fd >= 0)
+          log_overlay_stderr_tail(log_path);
         free_guarded_stack(stack);
         return -1;
       }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -35,10 +36,10 @@ struct UnmetRequirement {
 // all plugins are loaded and returns the aggregated list of requirements that
 // are not yet satisfied by the loaded plugin/game set.
 //
-// Lifetime contract: a provider returns a heap array of GmmPluginRequirement
-// that it owns; the engine copies each struct (shallow) into the result and
-// does NOT free the plugin's array. The const char* fields therefore point
-// into plugin-owned memory and remain valid only while the plugin is loaded.
+// The plugin owns the array. Results own copies of the strings. Unknown types
+// and empty names are malformed and reported as unmet. A diagnostic provider
+// with an empty game ID serves all games, satisfying any named diagnose request.
+// A throwing provider is logged and skipped so others can still be checked.
 class RequirementsRegistry {
 public:
   static RequirementsRegistry &instance();
@@ -76,6 +77,7 @@ private:
   static bool is_requirement_met(const std::string &type, const std::string &name,
                                  const std::vector<PluginInfo> &plugins);
 
+  mutable std::mutex mutex_;
   std::vector<Entry> entries_;
 };
 
