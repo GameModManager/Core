@@ -344,12 +344,27 @@ namespace redaction {
 // -----------------------------------------------------------------------------
 namespace {
 
-  // Append received bytes to a std::string. Used for response bodies.
+  struct BodyCapture {
+    std::string &body;
+    std::int64_t max_bytes;
+    bool exceeded = false;
+  };
+
   size_t write_to_string(char *ptr, std::size_t size, std::size_t nmemb,
                          void *userdata) {
-    auto *s                 = static_cast<std::string *>(userdata);
+    auto &capture = *static_cast<BodyCapture *>(userdata);
+    // Older libcurl versions only check declared lengths. Check the
+    // remaining space before multiplying or appending the incoming chunk.
+    if (capture.max_bytes > 0 && size != 0) {
+      const auto limit = static_cast<std::uint64_t>(capture.max_bytes);
+      const auto used  = capture.body.size();
+      if (used > limit || nmemb > (limit - used) / size) {
+        capture.exceeded = true;
+        return 0;
+      }
+    }
     const std::size_t bytes = size * nmemb;
-    s->append(ptr, bytes);
+    capture.body.append(ptr, bytes);
     return bytes;
   }
 
@@ -697,8 +712,6 @@ CURL *Manager::prepare_request(const Request &req, Response &out_resp,
   if (!opts_.use_proxy && opts_.use_http3 && req.url.rfind("https://", 0) == 0) {
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_3);
   }
-  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_to_string);
-  curl_easy_setopt(curl, CURLOPT_WRITEDATA, &out_resp.body);
 
   // Default headers (curl_slist-style).
   curl_slist *slist = nullptr;
@@ -922,6 +935,10 @@ Response Manager::request(const Request &req) {
     return resp;
   }
 
+  BodyCapture capture{resp.body, req.max_bytes};
+  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_to_string);
+  curl_easy_setopt(curl, CURLOPT_WRITEDATA, &capture);
+
   // Retry loop with simple exponential backoff. Honours Retry-After
   // when present (M1), breaks on auth failure (401/403 - M2, no point
   // retrying a rejected credential), and clears the body/headers before
@@ -938,12 +955,15 @@ Response Manager::request(const Request &req) {
     if (i > 0) {
       // Reset body/headers/effective_url so the next attempt does not
       // append to / overwrite the previous attempt's data.
+      capture.exceeded = false;
       resp.body.clear();
       resp.response_headers.clear();
       resp.effective_url.clear();
       resp.content_disposition.clear();
     }
-    const CURLcode res = curl_easy_perform(curl);
+    CURLcode res = curl_easy_perform(curl);
+    if (capture.exceeded)
+      res = CURLE_FILESIZE_EXCEEDED;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &resp.http_code);
     char *eff = nullptr;
     curl_easy_getinfo(curl, CURLINFO_EFFECTIVE_URL, &eff);
