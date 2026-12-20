@@ -2,9 +2,8 @@
 // Network:: concrete implementation - the libcurl-backed gateway.
 //
 // Design:
-//   * One process-wide Manager owns a CURLSH* share handle (DNS cache,
-//     TLS session cache, connection pool). Created in ctor, destroyed in
-//     dtor.
+//   * Each easy handle owns its DNS cache, TLS sessions and connections
+//     so concurrent transfers never share connection state.
 //   * request() and download() are synchronous on the calling thread, like
 //     the pre-Network:: curl helpers they replace. The active map and log
 //     ring are mutex-guarded for cross-thread visibility (Debug panel reads
@@ -31,8 +30,6 @@
 #include <cctype>
 #include <ctime>
 #include <fstream>
-#include <iomanip>
-#include <sstream>
 #include <thread>
 
 namespace engine::network {
@@ -70,8 +67,9 @@ namespace redaction {
          "x-csrf-token", "csrf-token", "proxy-authorization",
          // Generic secret keys (URL-encoded query params and JSON bodies).
          "key", "token", "password", "secret", "session", "csrfkey",
+         "api_key", "access_token", "refresh_token",
          // Signed-URL signatures (modl direct URLs carry ?signature=).
-         "signature"});
+         "signature", "sig"});
   }
 
   std::string redact_header_line(const std::string &line) {
@@ -344,12 +342,27 @@ namespace redaction {
 // -----------------------------------------------------------------------------
 namespace {
 
-  // Append received bytes to a std::string. Used for response bodies.
+  struct BodyCapture {
+    std::string &body;
+    std::int64_t max_bytes;
+    bool exceeded = false;
+  };
+
   size_t write_to_string(char *ptr, std::size_t size, std::size_t nmemb,
                          void *userdata) {
-    auto *s                 = static_cast<std::string *>(userdata);
+    auto &capture = *static_cast<BodyCapture *>(userdata);
+    // Older libcurl versions only check declared lengths. Check the
+    // remaining space before multiplying or appending the incoming chunk.
+    if (capture.max_bytes > 0 && size != 0) {
+      const auto limit = static_cast<std::uint64_t>(capture.max_bytes);
+      const auto used  = capture.body.size();
+      if (used > limit || nmemb > (limit - used) / size) {
+        capture.exceeded = true;
+        return 0;
+      }
+    }
     const std::size_t bytes = size * nmemb;
-    s->append(ptr, bytes);
+    capture.body.append(ptr, bytes);
     return bytes;
   }
 
@@ -489,43 +502,16 @@ namespace {
     return out;
   }
 
-  // CURLSH lock callbacks. libcurl invokes these whenever any thread that
-  // holds an easy handle attached to our share touches DNS / SSL-session /
-  // connection state. Without these set, libcurl docs are explicit that
-  // concurrent use of a share handle is undefined behaviour - in practice
-  // it manifests as spurious hangs under load.
-  void share_lock_cb(CURL * /*handle*/, curl_lock_data data,
-                     curl_lock_access /*access*/, void *userptr) {
-    if (!userptr)
-      return;
-    auto *locks = static_cast<std::unordered_map<int, std::mutex> *>(userptr);
-    auto it     = locks->find(static_cast<int>(data));
-    if (it != locks->end())
-      it->second.lock();
-  }
-
-  void share_unlock_cb(CURL * /*handle*/, curl_lock_data data, void *userptr) {
-    if (!userptr)
-      return;
-    auto *locks = static_cast<std::unordered_map<int, std::mutex> *>(userptr);
-    auto it     = locks->find(static_cast<int>(data));
-    if (it != locks->end())
-      it->second.unlock();
-  }
-
 }  // namespace
 
-// Public so the nexus_v2 GraphQL client honors Retry-After with the exact
-// same semantics as Manager::request (moved out of the anonymous namespace
-// above, behavior unchanged). Caps at 24h so a hostile or buggy server can't
-// park us indefinitely.
 int parse_retry_after_ms(const std::string &response_headers) {
   constexpr int kMaxRetryAfterMs = 24 * 60 * 60 * 1000;
-  // Find the "Retry-After:" header (case-insensitive).
-  std::size_t pos         = std::string::npos;
-  std::size_t value_start = std::string::npos;
-  for (std::size_t i = 0; i + 11 < response_headers.size(); ++i) {
-    if (response_headers[i] == '\n' || response_headers[i] == '\r')
+  // libcurl can append several response blocks (e.g. redirects).
+  const auto last_status = response_headers.rfind("\nHTTP/");
+  const auto start = last_status == std::string::npos ? 0 : last_status + 1;
+  std::size_t pos = std::string::npos;
+  for (std::size_t i = start; i + 11 < response_headers.size(); ++i) {
+    if (i != start && response_headers[i - 1] != '\n')
       continue;
     // Try matching "Retry-After:" at position i (case-insensitive)
     static const char needle[] = "retry-after:";
@@ -552,11 +538,10 @@ int parse_retry_after_ms(const std::string &response_headers) {
          (response_headers[pos] == ' ' || response_headers[pos] == '\t')) {
     ++pos;
   }
-  // Read up to the next CRLF or comma (commas separate multiple Retry-After
-  // values; we take the first).
-  value_start = pos;
+  // The weekday comma is part of an HTTP-date.
+  const auto value_start = pos;
   while (pos < response_headers.size() && response_headers[pos] != '\r' &&
-         response_headers[pos] != '\n' && response_headers[pos] != ',') {
+         response_headers[pos] != '\n') {
     ++pos;
   }
   if (pos == value_start)
@@ -573,42 +558,25 @@ int parse_retry_after_ms(const std::string &response_headers) {
     return c >= '0' && c <= '9';
   });
   if (all_digits) {
-    long secs = 0;
-    try {
-      secs = std::stol(value);
-    } catch (...) {
-      return 0;
+    int secs = 0;
+    for (char digit : value) {
+      secs = secs * 10 + (digit - '0');
+      if (secs >= kMaxRetryAfterMs / 1000)
+        return kMaxRetryAfterMs;
     }
-    if (secs <= 0)
-      return 0;
-    return static_cast<int>(std::min<long>(secs * 1000, kMaxRetryAfterMs));
+    return secs * 1000;
   }
-  // HTTP-date form: try to parse via get_time; if it fails, give up.
-  std::tm tm{};
-  std::istringstream iss(value);
-  iss >> std::get_time(&tm, "%a, %d %b %Y %H:%M:%S");
-  if (iss.fail()) {
-    iss.clear();
-    iss >> std::get_time(&tm, "%A, %d-%b-%y %H:%M:%S");
-  }
-  if (iss.fail()) {
-    iss.clear();
-    iss >> std::get_time(&tm, "%a %b %d %H:%M:%S %Y");
-  }
-  if (iss.fail())
-    return 0;
-  // tm is in local time; convert to time_t, then to delta from now.
-  std::time_t target = std::mktime(&tm);
+  // curl_getdate interprets HTTP dates in UTC. Compare in seconds before
+  // converting so even dates beyond the system_clock range stay safe.
+  const auto target = curl_getdate(value.c_str(), nullptr);
   if (target == -1)
     return 0;
-  const auto now   = std::chrono::system_clock::now();
-  const auto delta = std::chrono::system_clock::from_time_t(target) - now;
-  auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(delta).count();
-  if (ms <= 0)
+  const auto seconds = std::difftime(target, std::time(nullptr));
+  if (seconds <= 0)
     return 0;
-  if (ms > kMaxRetryAfterMs)
-    ms = kMaxRetryAfterMs;
-  return static_cast<int>(ms);
+  if (seconds >= kMaxRetryAfterMs / 1000)
+    return kMaxRetryAfterMs;
+  return static_cast<int>(seconds * 1000);
 }
 
 // -----------------------------------------------------------------------------
@@ -616,56 +584,50 @@ int parse_retry_after_ms(const std::string &response_headers) {
 // -----------------------------------------------------------------------------
 
 Manager::Manager() {
-  // One-shot global init. Safe to call multiple times (libcurl itself
-  // refcounts), but keep it here so libcurl's bookkeeping (DNS, etc.) is
-  // alive before the share handle hands it out.
   curl_global_init(CURL_GLOBAL_DEFAULT);
-
-  share_ = curl_share_init();
-  if (!share_)
-    return;
-  // Enable DNS + TLS session + connection caches. The defaults for an
-  // empty share are all disabled; turning them on is what actually gives
-  // us free keep-alive across hosts.
-  curl_share_setopt(share_, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
-  curl_share_setopt(share_, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION);
-  curl_share_setopt(share_, CURLSHOPT_SHARE, CURL_LOCK_DATA_CONNECT);
-  // libcurl documents that any share handle used across threads MUST
-  // have CURLSHOPT_LOCKFUNC/UNLOCKFUNC set; without them, accessing the
-  // DNS/SSL/connection caches from multiple threads is a data race
-  // (libcurl does not lock internally). One mutex per lock data kind.
-  curl_share_setopt(share_, CURLSHOPT_LOCKFUNC, share_lock_cb);
-  curl_share_setopt(share_, CURLSHOPT_UNLOCKFUNC, share_unlock_cb);
-  curl_share_setopt(share_, CURLSHOPT_USERDATA, &share_locks_);
 }
 
-Manager::~Manager() {
-  std::lock_guard<std::mutex> lock(mu_);
-  if (share_) {
-    curl_share_cleanup(share_);
-    share_ = nullptr;
+Manager::~Manager() = default;
+
+namespace {
+
+  std::string normalized_proxy_url(std::string url, int port) {
+    if (url.find("://") == std::string::npos)
+      url = "http://" + url;
+
+    const auto start = url.find("://") + 3;
+    const auto end = url.find_first_of("/?#", start);
+    const auto authority = url.substr(start, end - start);
+    const auto at = authority.rfind('@');
+    const auto offset = at == std::string::npos ? 0 : at + 1;
+    auto host = authority.substr(offset);
+    if (host.empty())
+      return url;
+
+    // Bare IPv6 literals use the fallback port. An inline IPv6 port
+    // requires brackets around the address.
+    if (host.front() == '[') {
+      if (host.back() != ']')
+        return url;
+    } else if (host.find(':') != std::string::npos) {
+      if (host.find(':') == host.rfind(':'))
+        return url;
+      host = "[" + host + "]";
+    }
+    url.replace(start + offset, authority.size() - offset,
+                host + ":" + std::to_string(port));
+    return url;
   }
-}
+
+}  // namespace
 
 void Manager::apply_options(CURL *curl) const {
+  curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
   if (opts_.use_proxy && !opts_.proxy_host.empty()) {
-    // libcurl expects a scheme ("http://", "socks5://") on CURLOPT_PROXY;
-    // a bare "host:port" string is mis-parsed by libcurl and silently
-    // ignored on most versions. Prepend http:// unless the host already
-    // carries a scheme (rare, but supported).
-    std::string proxy_url = opts_.proxy_host;
-    if (proxy_url.find("://") == std::string::npos) {
-      proxy_url = "http://" + proxy_url;
-    }
-    proxy_url += ":" + std::to_string(opts_.proxy_port);
+    const auto proxy_url = normalized_proxy_url(opts_.proxy_host, opts_.proxy_port);
     curl_easy_setopt(curl, CURLOPT_PROXY, proxy_url.c_str());
   }
   curl_easy_setopt(curl, CURLOPT_USERAGENT, "GameModManager/" VERSION);
-  // When a share handle is present, attach it for DNS / TLS / connection
-  // reuse.
-  if (share_) {
-    curl_easy_setopt(curl, CURLOPT_SHARE, share_);
-  }
   // Happy Eyeballs (RFC 8305): race IPv6 vs IPv4. 250ms is the standard
   // recommendation. Skip under proxy - QUIC/UDP cannot tunnel.
   if (!opts_.use_proxy && opts_.use_happy_eyeballs) {
@@ -697,8 +659,6 @@ CURL *Manager::prepare_request(const Request &req, Response &out_resp,
   if (!opts_.use_proxy && opts_.use_http3 && req.url.rfind("https://", 0) == 0) {
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_3);
   }
-  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_to_string);
-  curl_easy_setopt(curl, CURLOPT_WRITEDATA, &out_resp.body);
 
   // Default headers (curl_slist-style).
   curl_slist *slist = nullptr;
@@ -797,7 +757,6 @@ CURL *Manager::prepare_download(DownloadRequest &req, DownloadResult &out_res,
 
   curl_easy_setopt(curl, CURLOPT_URL, req.url.c_str());
   curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-  curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
   // HTTP/3 (QUIC) only works over HTTPS. Set per-request where URL is known.
   if (!opts_.use_proxy && opts_.use_http3 && req.url.rfind("https://", 0) == 0) {
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_3);
@@ -922,14 +881,18 @@ Response Manager::request(const Request &req) {
     return resp;
   }
 
+  BodyCapture capture{resp.body, req.max_bytes};
+  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_to_string);
+  curl_easy_setopt(curl, CURLOPT_WRITEDATA, &capture);
+
   // Retry loop with simple exponential backoff. Honours Retry-After
   // when present (M1), breaks on auth failure (401/403 - M2, no point
   // retrying a rejected credential), and clears the body/headers before
   // each retry so we don't append the second response onto the first
   // (B-03, would corrupt JSON and double the redaction cost).
   int attempts                = std::max(1, opts_.max_retries + 1);
-  int backoff_ms              = std::max(1, opts_.retry_backoff_ms);
   constexpr int kMaxBackoffMs = 8000;
+  int backoff_ms              = std::clamp(opts_.retry_backoff_ms, 1, kMaxBackoffMs);
   bool succeeded              = false;
   std::string last_curl_error;
   long last_http = 0;
@@ -938,12 +901,15 @@ Response Manager::request(const Request &req) {
     if (i > 0) {
       // Reset body/headers/effective_url so the next attempt does not
       // append to / overwrite the previous attempt's data.
+      capture.exceeded = false;
       resp.body.clear();
       resp.response_headers.clear();
       resp.effective_url.clear();
       resp.content_disposition.clear();
     }
-    const CURLcode res = curl_easy_perform(curl);
+    CURLcode res = curl_easy_perform(curl);
+    if (capture.exceeded)
+      res = CURLE_FILESIZE_EXCEEDED;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &resp.http_code);
     char *eff = nullptr;
     curl_easy_getinfo(curl, CURLINFO_EFFECTIVE_URL, &eff);
@@ -986,13 +952,11 @@ Response Manager::request(const Request &req) {
 
     if (i + 1 >= attempts)
       break;
-    // Prefer the server-provided Retry-After (seconds) when present,
-    // capped at kMaxBackoffMs so a hostile server can't park us for
-    // hours. Fall back to exponential backoff (capped) otherwise.
-    int sleep_ms     = backoff_ms;
+    // A longer server delay rules out an in-process retry.
     const auto ra_ms = parse_retry_after_ms(resp.response_headers);
-    if (ra_ms > 0)
-      sleep_ms = std::min(ra_ms, kMaxBackoffMs);
+    if (ra_ms > kMaxBackoffMs)
+      break;
+    const int sleep_ms = ra_ms > 0 ? ra_ms : backoff_ms;
     std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
     backoff_ms = std::min(backoff_ms * 2, kMaxBackoffMs);
   }
@@ -1236,12 +1200,19 @@ DownloadResult Manager::download(DownloadRequest &req) {
   }
   curl_easy_cleanup(curl);
 
+  // Buffered writes can fail after the last callback. close() preserves
+  // any flush error and sets failbit if closing itself fails.
+  file.flush();
   file.close();
 
   const bool aborted = (rc == CURLE_ABORTED_BY_CALLBACK);
   res.aborted        = aborted;
   res.error          = aborted ? std::string() : std::string(curl_easy_strerror(rc));
   res.ok             = !aborted && rc == CURLE_OK && res.http_code < 400;
+  if (res.ok && file.fail()) {
+    res.ok    = false;
+    res.error = "Failed to flush or close the downloaded file";
+  }
 
   // Cleanup partial file on failure (mirror curl_download behaviour:
   // aborted (pause) keeps the partial file).

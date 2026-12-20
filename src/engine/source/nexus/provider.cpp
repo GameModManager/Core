@@ -279,13 +279,12 @@ bool Provider::fetch(const Mod &mod, PipelineContext &ctx,
 
       download_url = entries.front().uri;
       server_name  = entries.front().name;
-      Logger::instance().debug("[NexusProvider] Selected server: " + server_name +
-                               " url=" + download_url);
+      Logger::instance().debug("[NexusProvider] Selected server: " + server_name);
       return true;
-    } catch (const std::exception &e) {
+    } catch (const std::exception &) {
+      // Parse errors can quote signed URLs from the response.
       Logger::instance().error(
-          "[NexusProvider] Failed to parse download-link response: " +
-          std::string(e.what()));
+          "[NexusProvider] Failed to parse download-link response");
       return false;
     }
   };
@@ -403,18 +402,15 @@ bool Provider::fetch(const Mod &mod, PipelineContext &ctx,
   }
 
   // ---- Step 2: Download the file ----
-  Logger::instance().debug("[NexusProvider] Step 2: Downloading file from URL: " +
-                           network::redaction::redact_url(download_url));
+  Logger::instance().debug("[NexusProvider] Step 2: Downloading file");
   return download_from_url(download_url, ctx, dest_path, server_name);
 }
 
 bool Provider::download_from_url(const std::string &download_url, PipelineContext &ctx,
                                  const std::filesystem::path &dest_path,
                                  const std::string &server_name) {
-  // The Nexus signed URL carries key= - redact before it reaches the log file.
-  Logger::instance().debug("[NexusProvider] download_from_url: url=" +
-                           network::redaction::redact_url(download_url) +
-                           " dest=" + dest_path.string() + " server=" + server_name +
+  Logger::instance().debug("[NexusProvider] download_from_url: dest=" +
+                           dest_path.string() + " server=" + server_name +
                            " resume_from=" + std::to_string(ctx.download_resume_from));
   long dl_code = 0;
 

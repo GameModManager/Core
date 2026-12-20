@@ -18,6 +18,7 @@
 #include <QPushButton>
 #include <QThread>
 #include <QTimer>
+#include <charconv>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
@@ -430,8 +431,7 @@ bool DownloadsController::pause_active_for_restart() {
 }
 
 bool DownloadsController::resume_link_rebuildable(const ui::DownloadMeta &meta) {
-  // Same rule the restore path applies (DownloadsTab::deserialize): a Nexus
-  // row with domain + mod id + file id, or any row carrying its direct URL.
+  // Check for the required fields before parsing the Nexus ID below.
   const bool nexus =
       !meta.parent_mod_id.empty() && meta.file_id > 0 && !meta.nexus_domain.empty();
   return nexus || !meta.direct_url.empty();
@@ -449,17 +449,23 @@ void DownloadsController::restore_resume_links() {
       continue;
     if (!resume_link_rebuildable(meta))
       continue;
-    if (!meta.parent_mod_id.empty() && meta.file_id > 0 && !meta.nexus_domain.empty() &&
-        meta.parent_mod_id.find_first_not_of("0123456789") == std::string::npos) {
+    const auto &id = meta.parent_mod_id;
+    const auto *end = id.data() + id.size();
+    int64_t mod_id = 0;
+    const auto parsed = std::from_chars(id.data(), end, mod_id);
+    if (parsed.ec == std::errc{} && parsed.ptr == end && mod_id > 0 &&
+        meta.file_id > 0 && !meta.nexus_domain.empty()) {
       // A rebuilt Nexus link carries no download key: resuming it needs the
       // API key, and the resume path below says so when there is none.
       engine::Uri::NxmLink link;
       link.nexus_domain       = meta.nexus_domain;
-      link.mod_id             = std::stoll(meta.parent_mod_id);
+      link.mod_id             = mod_id;
       link.file_id            = meta.file_id;
       w_->nxm_links_[meta.id] = link;
       continue;
     }
+    if (meta.direct_url.empty())
+      continue;
     if (meta.source == "LoversLab") {
       w_->url_downloads_[meta.id] = meta.direct_url;
     } else {
