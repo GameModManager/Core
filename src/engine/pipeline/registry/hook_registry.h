@@ -1,6 +1,8 @@
 #pragma once
 
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -39,7 +41,10 @@ public:
   void clear();
 
 private:
-  std::vector<HookEntry> hooks_;
+  using Entries = std::vector<std::shared_ptr<const HookEntry>>;
+  Entries snapshot(const std::string &tag) const;
+  mutable std::mutex mutex_;
+  Entries hooks_;
 };
 
 }  // namespace engine

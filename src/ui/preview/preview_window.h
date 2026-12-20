@@ -4,6 +4,7 @@
 #include <QLabel>
 #include <QPalette>
 #include <QPixmap>
+#include <QPointer>
 #include <QSize>
 #include <QSlider>
 #include <QString>
@@ -127,7 +128,7 @@ private:
   // a plugin returned for the selected file's extension.
   QWidget *plugin_page_       = nullptr;
   QVBoxLayout *plugin_layout_ = nullptr;
-  QWidget *plugin_widget_     = nullptr;
+  QPointer<QWidget> plugin_widget_;
   QPushButton *prev_button_   = nullptr;
   QPushButton *next_button_   = nullptr;
 

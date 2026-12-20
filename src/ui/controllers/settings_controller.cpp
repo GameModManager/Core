@@ -13,7 +13,12 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QDialogButtonBox>
+#include <QLabel>
 #include <QMessageBox>
+#include <QPushButton>
+#include <QScrollArea>
+#include <QVBoxLayout>
 #include <QProcess>
 #include <QSplitter>
 #include <QStatusBar>
@@ -88,6 +93,7 @@
 #include "ui/widgets/file_dialog_memory.h"
 #include "ui/widgets/game_path_banner.h"
 #include "ui/widgets/instance_statistics_dialog.h"
+#include "ui/widgets/instance_switcher_content_widget.h"
 #include "ui/widgets/instance_switcher_dialog.h"
 #include "ui/widgets/main_toolbar.h"
 #include "ui/widgets/menu_bar.h"
@@ -107,6 +113,34 @@
 namespace ui {
 
 namespace {
+  std::optional<engine::Instance::Paths> checked_paths(QWidget *parent,
+                                                       const engine::Instance &inst) {
+    auto paths = inst.resolved_paths();
+    if (!paths)
+      QMessageBox::warning(parent, QObject::tr("Invalid instance paths"),
+                           QObject::tr("Cannot resolve the folder overrides in %1. "
+                                       "Check the paths and environment variables.")
+                               .arg(QString::fromStdString(inst.toml_path().string())));
+    return paths;
+  }
+
+  bool load_paths(QWidget *parent, engine::Instance &inst,
+                  engine::Instance::Paths &paths) {
+    // A new instance can use defaults before its first configuration is written.
+    std::error_code ec;
+    if (!inst.read_toml() && (std::filesystem::exists(inst.toml_path(), ec) || ec)) {
+      QMessageBox::warning(parent, QObject::tr("Error"),
+                           QObject::tr("Failed to read %1")
+                               .arg(QString::fromStdString(inst.toml_path().string())));
+      return false;
+    }
+    auto resolved = checked_paths(parent, inst);
+    if (!resolved)
+      return false;
+    paths = std::move(*resolved);
+    return true;
+  }
+
   // Key holding "the user changed a column's visibility from this tab's header
   // menu", beside that tab's saved header blob. Suffixing the tab text keeps it
   // out of the tab-name keys save_app_state() writes; the restore loop only ever
@@ -115,6 +149,80 @@ namespace {
     return QStringLiteral("%1_columns_touched").arg(tab_text);
   }
 }  // namespace
+
+void show_plugin_discovery(QWidget *parent, engine::PluginLoader &loader) {
+  using Kind = engine::DiscoveryResult::Kind;
+  auto label = [](Kind kind) {
+    switch (kind) {
+    case Kind::Loaded: return QObject::tr("Loaded");
+    case Kind::Disabled: return QObject::tr("Disabled");
+    case Kind::Interrupted: return QObject::tr("Interrupted load");
+    case Kind::Unavailable: return QObject::tr("Discovery unavailable");
+    case Kind::Failed: return QObject::tr("Load failed");
+    case Kind::AbiMismatch: return QObject::tr("Incompatible ABI");
+    case Kind::DuplicateGame: return QObject::tr("Duplicate game support");
+    case Kind::UnmetRequirement: return QObject::tr("Unmet requirement (still loaded)");
+    }
+    return QString();
+  };
+  QDialog dialog(parent);
+  dialog.setWindowTitle(QObject::tr("Plugin discovery"));
+  dialog.resize(720, 480);
+  auto *layout = new QVBoxLayout(&dialog);
+  auto *scroll = new QScrollArea(&dialog);
+  scroll->setWidgetResizable(true);
+  auto *content = new QWidget(scroll);
+  auto *rows = new QVBoxLayout(content);
+  scroll->setWidget(content);
+  layout->addWidget(scroll);
+  const auto &results = loader.discovery();
+  // Keep interrupted loads and failures visible above successful registrations.
+  for (int group = 0; group < 3; ++group) {
+    for (size_t i = 0; i < results.size(); ++i) {
+      const auto &result = results[i];
+      if ((result.kind == Kind::Interrupted ? 0 : result.kind == Kind::Loaded ? 2 : 1)
+          != group)
+        continue;
+      auto *row = new QLabel(content);
+      row->setTextFormat(Qt::PlainText);
+      row->setWordWrap(true);
+      row->setTextInteractionFlags(Qt::TextSelectableByMouse);
+      const auto title = label(result.kind) + " — " + QString::fromStdString(result.path);
+      row->setText(title + "\n" + QString::fromStdString(result.detail));
+      rows->addWidget(row);
+      if (result.retry) {
+        auto *retry = new QPushButton(QObject::tr("Retry on next launch"), content);
+        retry->setAutoDefault(false);
+        rows->addWidget(retry, 0, Qt::AlignLeft);
+        QObject::connect(retry, &QPushButton::clicked, &dialog,
+                         [retry, row, title, &loader, i] {
+          if (!loader.retry_on_restart(i)) {
+            QMessageBox::warning(retry, QObject::tr("Retry unavailable"),
+                                 QObject::tr("Recovery state changed or is inaccessible."));
+            return;
+          }
+          retry->setEnabled(false);
+          row->setText(title + "\n" + QString::fromStdString(loader.discovery()[i].detail));
+        });
+      }
+    }
+  }
+  rows->addStretch();
+  auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, &dialog);
+  QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+  layout->addWidget(buttons);
+  dialog.exec();
+}
+
+void add_discovery_guidance(QWidget *parent, engine::PluginLoader *loader) {
+  if (!loader || !parent->layout())
+    return;
+  auto *button = new QPushButton(QObject::tr("Missing a game? View plugin discovery"), parent);
+  button->setAutoDefault(false);
+  QObject::connect(button, &QPushButton::clicked, parent,
+                   [parent, loader] { show_plugin_discovery(parent, *loader); });
+  parent->layout()->setMenuBar(button);
+}
 
 void configure_instance_restart_dialog(TaskDialog &dlg, bool allow_continue) {
   dlg.title(QObject::tr("Restart GameModManager"))
@@ -164,9 +272,12 @@ bool SettingsController::activate_live(std::string game_id, std::string display_
     if (w_->close_confirmed_ || w_->install_pending_ || w_->locked_pid_ >= 0)
       return false;
     QScopedValueRollback<bool> switching(switching_, true);
+    const auto previous_generation = instance_generation_;
+    apply_game_info(game_id, display_name, profile, game_dir, root);
+    if (instance_generation_ == previous_generation)
+      return false;
     if (!selected.empty())
       engine::write_last_instance(selected);
-    apply_game_info(game_id, display_name, profile, game_dir, root);
     return true;
   });
 }
@@ -176,6 +287,16 @@ void SettingsController::apply_game_info(const std::string &game_id,
                                          const std::string &profile_name,
                                          const std::filesystem::path &game_dir,
                                          const std::filesystem::path &instance_root) {
+  auto instance = engine::Instance::from_root(instance_root);
+  engine::Instance::Paths paths;
+  if (!instance_root.empty() && !load_paths(w_, instance, paths))
+    return;
+
+  // Save while the outgoing root and its widgets are still paired.
+  if (!w_->current_instance_root_.empty() && w_->current_instance_root_ != instance_root)
+    save_app_state();
+
+  ++w_->instance_generation_;
   // Invalidate credential reads suspended in a nested GUI event loop.
   ++instance_generation_;
   // Clear previous instance state before switching
@@ -207,6 +328,11 @@ void SettingsController::apply_game_info(const std::string &game_id,
   w_->current_profile_name_  = profile_name;
   w_->current_game_dir_      = game_dir;
   w_->current_instance_root_ = instance_root;
+  w_->current_instance_      = std::move(instance);
+  w_->instance_paths_        = std::move(paths);
+  w_->conflict_cache_path_.clear();
+  if (w_->tab_mode_)
+    emit w_->tab_mode_->active_instance_changed();
   if (!instance_root.empty()) {
     // Per-instance category registry (categories.dat): user edits made in the
     // Categories dialog persist here.
@@ -227,11 +353,7 @@ void SettingsController::apply_game_info(const std::string &game_id,
       engine::Category::Factory::instance().load(dat_path);
     else
       engine::Category::Factory::instance().save(dat_path);
-    w_->current_instance_ = engine::Instance::from_root(instance_root);
-    w_->current_instance_.read_toml();
-    w_->conflict_cache_path_ =
-        w_->current_instance_.path_for(engine::InstanceKind::Cache) /
-        "conflict_cache.json";
+    w_->conflict_cache_path_ = w_->cache_dir_path() / "conflict_cache.json";
   }
 
   // The Overwrite folder may carry CI-duplicate directories (Meshes/ +
@@ -241,7 +363,7 @@ void SettingsController::apply_game_info(const std::string &game_id,
   // idempotent, a clean Overwrite costs one listing).
   if (!instance_root.empty() && w_->knowledge_ &&
       w_->knowledge_->get(w_->current_game_id_, "case_sensitive", "true") == "false") {
-    auto ow = w_->current_instance_.path_for(engine::InstanceKind::Overwrite);
+    auto ow = w_->overwrite_dir_path();
     QTimer::singleShot(0, this, [this, ow]() {
       if (engine::normalize_overwrite_casing(ow) > 0) {
         engine::Logger::instance().debug(
@@ -255,7 +377,7 @@ void SettingsController::apply_game_info(const std::string &game_id,
   // mapping root <overwrite>/<mods_subpath> so the game's first write finds
   // its target dir already present. Deferred + idempotent, never blocks load.
   if (!instance_root.empty() && w_->knowledge_) {
-    auto ow_root    = w_->current_instance_.path_for(engine::InstanceKind::Overwrite);
+    auto ow_root    = w_->overwrite_dir_path();
     auto ow_subpath = w_->knowledge_->get(w_->current_game_id_, "mods_subpath", "");
     if (!ow_subpath.empty()) {
       auto mapping_root = ow_root / ow_subpath;
@@ -1235,9 +1357,14 @@ void SettingsController::prompt_nxm_registration() {
   auto reply = msg.exec();
 
   if (reply == QMessageBox::Yes) {
-    w_->managed_games_->add_source(
-        w_->current_game_id_,
-        engine::GameSource{"nexus", "nexusmods.com", nexus_domain.toStdString()});
+    if (!w_->managed_games_->add_source(
+            w_->current_game_id_,
+            engine::GameSource{"nexus", "nexusmods.com", nexus_domain.toStdString()})) {
+      QMessageBox::warning(w_, tr("Nexus Mods Downloads"),
+                           tr("Could not save the managed game settings. "
+                              "Nexus Mods downloads were not enabled."));
+      return;
+    }
 
     engine::Logger::instance().debug("Registered " + w_->current_game_id_ +
                                      " for Nexus Mods downloads (nexusmods.com)");
@@ -1306,15 +1433,28 @@ void SettingsController::ensure_nxm_handler_default() {
 void SettingsController::show_settings_dialog() {
   SettingsDialog dlg(w_->style_manager_, w_->native_style_name_,
                      w_->current_instance_root_, w_->plugin_loader_, this, w_);
+  if (w_->plugin_loader_) {
+    auto *button = new QPushButton(tr("Plugin discovery"), &dlg);
+    button->setAutoDefault(false);
+    dlg.layout()->addWidget(button);
+    connect(button, &QPushButton::clicked, &dlg,
+            [&] { show_plugin_discovery(&dlg, *w_->plugin_loader_); });
+  }
   dlg.exec();
   apply_settings_changes();
 }
 
 void SettingsController::apply_settings_changes() {
+  if (auto *data = w_->right_panel_->data_tab())
+    data->refresh_archive_indicators();
+
   // Per-folder path overrides may have changed in the dialog.
   if (!w_->current_instance_root_.empty()) {
-    w_->current_instance_ = engine::Instance::from_root(w_->current_instance_root_);
-    w_->current_instance_.read_toml();
+    auto instance = engine::Instance::from_root(w_->current_instance_root_);
+    if (!load_paths(w_, instance, w_->instance_paths_))
+      return;
+    w_->current_instance_ = std::move(instance);
+    w_->conflict_cache_path_ = w_->cache_dir_path() / "conflict_cache.json";
     // Re-bind the live Instance on any open debug window so the Paths tab
     // reflects the new overrides without waiting for the next instance
     // switch.
@@ -1433,7 +1573,10 @@ void SettingsController::show_instance_switcher() {
 
   InstanceSwitcherDialog dlg(w_->plugin_loader_, w_);
   dlg.load_instances(instances_dir.string());
-  dlg.set_active_instance(w_->current_instance_root_);
+  if (auto *content = dlg.findChild<InstanceSwitcherContentWidget *>())
+    w_->tab_mode_->bind_instance_switcher(content);
+  else
+    dlg.set_active_instance(w_->current_instance_root_);
 
   if (dlg.exec() != QDialog::Accepted) {
     refresh_recent_instances();
@@ -1509,6 +1652,7 @@ bool SettingsController::create_new_instance() {
   auto *selection = new ui::GameSelectionWidget(&sel_dlg);
   selection->set_games(installed_entries, available_entries);
   layout->addWidget(selection);
+  add_discovery_guidance(selection, w_->plugin_loader_);
 
   ui::GameEntry chosen;
   bool chosen_ok = false;
@@ -1535,6 +1679,8 @@ bool SettingsController::create_new_instance() {
   dg.steam_appid  = chosen.steam_appid;
   dg.install_path = chosen.install_path;
 
+  if (!w_->tab_mode_->close_instance_options_for_switch())
+    return false;
   auto inst = engine::create_instance_for_game(dg, instances_dir, inst_name);
   if (inst.info().game_id.empty()) {
     QMessageBox::warning(w_, tr("Error"),
@@ -1554,7 +1700,10 @@ bool SettingsController::create_instance_wizard(const GameEntry *preselected) {
       w_->downloads_->restart_pending() || w_->install_pending_ || w_->locked_pid_ >= 0)
     return false;
   QScopedValueRollback<bool> switching(switching_, true);
+  if (!w_->tab_mode_->close_instance_options_for_switch())
+    return false;
   ui::InstanceCreationWizard dlg(w_->plugin_loader_, w_, preselected);
+  add_discovery_guidance(&dlg, w_->plugin_loader_);
   if (dlg.exec() != QDialog::Accepted)
     return false;
 
@@ -1565,7 +1714,7 @@ bool SettingsController::create_instance_wizard(const GameEntry *preselected) {
   // Switch to the new instance (live, matching quick create).
   auto inst =
       engine::Instance::from_root(engine::resolve_instance_path(created.toStdString()));
-  if (!inst.read_toml())
+  if (inst.info().root.empty() || !inst.read_toml() || !checked_paths(w_, inst))
     return false;
 
   Settings::instance().ensure_modlist_column_defaults(created);
@@ -1625,13 +1774,19 @@ void SettingsController::import_modpack(const QString &preset_file) {
   if (select_dialog.exec() != QDialog::Accepted ||
       select_dialog.mode() == ModpackInstanceDialog::Mode::Cancelled)
     return;
-  // Target instance folder for Workspace-on1c (wizard step content).
-  (void)select_dialog.selected_folder();
-
-  const auto wizard_mode = select_dialog.mode() == ModpackInstanceDialog::Mode::Append
-                               ? ModpackInstallWizard::Mode::Append
-                               : ModpackInstallWizard::Mode::CreateNew;
-  ModpackInstallWizard wizard(std::move(pack), wizard_mode, w_);
+  if (select_dialog.mode() == ModpackInstanceDialog::Mode::Append) {
+    const auto root = engine::resolve_instance_path(select_dialog.selected_folder());
+    auto target = engine::Instance::from_root(root);
+    if (root.empty() || !target.read_toml() || target.info().game_id != game_id) {
+      QMessageBox::warning(w_, tr("Error"),
+                           tr("Cannot load the selected instance for this game."));
+      return;
+    }
+    install_pack_into(std::move(pack), target, /*create_new=*/false);
+    return;
+  }
+  ModpackInstallWizard wizard(std::move(pack), ModpackInstallWizard::Mode::CreateNew,
+                              w_);
   wizard.exec();
 }
 
@@ -1736,7 +1891,8 @@ void SettingsController::handle_collection_link(const engine::Uri::NxmLink &link
   }
 
   auto target = engine::Instance::from_root(engine::resolve_instance_path(target_folder));
-  if (!target.read_toml() || target.info().game_id != game_id) {
+  if (target.info().root.empty() || !target.read_toml() ||
+      target.info().game_id != game_id) {
     QMessageBox::warning(w_, tr("Nexus Collection"),
                          tr("\"%1\" is not an instance of this game, so the "
                             "collection was not installed.")
@@ -1758,6 +1914,9 @@ SettingsController::fetch_collection_pack(const std::string &url) {
 void SettingsController::install_pack_into(engine::gmmpack::Gmmpack pack,
                                            const engine::Instance &target,
                                            bool create_new) {
+  const auto paths = checked_paths(w_, target);
+  if (!paths)
+    return;
   ModpackInstallWizard wizard(std::move(pack),
                               create_new ? ModpackInstallWizard::Mode::CreateNew
                                          : ModpackInstallWizard::Mode::Append,
@@ -1767,9 +1926,9 @@ void SettingsController::install_pack_into(engine::gmmpack::Gmmpack pack,
   // the process's working directory.
   wizard.set_paths(
       QString::fromStdString(target.info().root.string()),
-      QString::fromStdString(target.path_for(engine::InstanceKind::Mods).string()),
-      QString::fromStdString(target.path_for(engine::InstanceKind::Downloads).string()),
-      QString::fromStdString(target.path_for(engine::InstanceKind::Profiles).string()));
+      QString::fromStdString(paths->mods.string()),
+      QString::fromStdString(paths->downloads.string()),
+      QString::fromStdString(paths->profiles.string()));
   wizard.exec();
 }
 
@@ -1779,15 +1938,24 @@ void SettingsController::export_modpack() {
                              tr("Load an instance before exporting."));
     return;
   }
-  auto inst     = engine::Instance::from_root(w_->current_instance_root_);
-  auto snapshot = engine::InstanceSnapshot::capture(inst);
-  auto mods_dir = w_->mods_dir_path();
+  auto inst = engine::Instance::from_root(w_->current_instance_root_);
+  engine::Instance::Paths paths;
+  if (!load_paths(w_, inst, paths))
+    return;
+  engine::InstanceSnapshot snapshot;
+  try {
+    snapshot = engine::InstanceSnapshot::capture(inst);
+  } catch (const std::exception &e) {
+    QMessageBox::warning(w_, tr("Export Failed"),
+                         tr("Could not capture the instance.\n%1")
+                             .arg(QString::fromUtf8(e.what())));
+    return;
+  }
   // The packer validates its own output against the shipped schemas, and
   // derives an exact version pin from the archive that was actually downloaded.
   const auto schema_dir = engine::gmmpack::find_schema_dir(
       QCoreApplication::applicationDirPath().toStdString());
-  ui::ExportWizard wizard(std::move(snapshot), mods_dir,
-                          inst.path_for(engine::InstanceKind::Downloads), schema_dir,
+  ui::ExportWizard wizard(std::move(snapshot), paths.mods, paths.downloads, schema_dir,
                           w_);
   wizard.exec();
 }
@@ -1821,6 +1989,8 @@ bool SettingsController::switch_to_instance(const QString &name) {
     return false;
   }
 
+  if (!checked_paths(w_, inst))
+    return false;
   auto &info = inst.info();
   if (info.game_id.empty()) {
     QMessageBox::warning(w_, tr("Error"),
@@ -1859,8 +2029,11 @@ bool SettingsController::switch_to_instance(const QString &name) {
     return activate_live(game_id, display_name, "Default", info.game_dir,
                          inst.info().root, selected);
   };
-  if (plan == ui::InstanceSwitch::Live)
+  if (plan == ui::InstanceSwitch::Live) {
+    if (!w_->tab_mode_->close_instance_options_for_switch())
+      return false;
     return activate();
+  }
 
   // MO2 U044 parity (Workspace-nef3): confirm the restart instead of
   // restarting silently. With the restart setting on there is no honest
@@ -1878,6 +2051,8 @@ bool SettingsController::switch_to_instance(const QString &name) {
       if (reply != QMessageBox::Yes && reply != QMessageBox::No)
         return false;
       if (reply == QMessageBox::No) {
+        if (!w_->tab_mode_->close_instance_options_for_switch())
+          return false;
         engine::Logger::instance().info("Per-instance settings differ for " + selected +
                                         " - continuing without restart");
         return activate();
@@ -1886,6 +2061,8 @@ bool SettingsController::switch_to_instance(const QString &name) {
       return false;  // Cancel or closed: stay on the current instance
     }
   }
+  if (!w_->tab_mode_->close_instance_options_for_switch())
+    return false;
   engine::Logger::instance().info("Switching to instance " + selected +
                                   " - restarting to apply");
 

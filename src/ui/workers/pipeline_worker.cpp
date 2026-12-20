@@ -552,8 +552,8 @@ void PipelineThread::stop() {
   }
 
   worker_->request_stop();
-  // Queue behind the current install. Join the fetch pool on the worker
-  // while the GUI can still answer queued prompt and keyring calls. Keep
+  // Queue behind the active install. Join fetches on the worker while the
+  // GUI services blocking prompt and keyring calls, even after app.exec(). Keep
   // the worker alive until the GUI has received the drain acknowledgement.
   bool drained = false;
   QMetaObject::invokeMethod(
