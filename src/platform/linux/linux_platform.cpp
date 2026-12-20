@@ -2,27 +2,45 @@
 #error "This file should only be compiled on the correct platform"
 #endif
 
+#define GMM_POSIX_OUTPUT_IMPLEMENTATION
 #include "platform/linux/linux_platform.h"
+#undef GMM_POSIX_OUTPUT_IMPLEMENTATION
 
+#include "engine/game/detect/game_detector.h"
 #include "platform/file_type_dispatch.h"
 #include "platform/linux/linux_file_type_dispatch.h"
 
+#include "engine/deploy/launch/launcher.h"
+#include <chrono>
+#include <thread>
+#include <unordered_set>
+#include <sched.h>
+#include <sys/mount.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
+#include <limits>
+#include <map>
+#include <tuple>
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <memory>
 #include <linux/fs.h>
 #include <signal.h>
 #include <sys/mman.h>
@@ -48,13 +66,47 @@ LinuxPlatform::resolve_env_dir(const char *env_var,
   return fallback;
 }
 
+namespace {
+  std::filesystem::path xdg_application_data_dir() {
+    const char *xdg = std::getenv("XDG_DATA_HOME");
+    if (xdg && std::filesystem::path(xdg).is_absolute())
+      return std::filesystem::path(xdg) / "GameModManager";
+    return safe_home_dir() / ".local/share/GameModManager";
+  }
+}  // namespace
+
+std::filesystem::path application_data_dir() {
+  namespace fs = std::filesystem;
+  const auto preferred = xdg_application_data_dir();
+  const auto legacy    = safe_home_dir() / ".local/share/GameModManager";
+  if (preferred == legacy)
+    return preferred;
+
+  // LOOT or IPC may already have created either directory. Only fall back
+  // for existing application state, and never mix two installations.
+  auto has_state = [](const fs::path &dir, bool on_error) {
+    std::error_code ec;
+    for (const auto *name : {"instances", "instance_roots.txt", "last_instance",
+                             "workshop_cache.db"}) {
+      if (fs::exists(dir / name, ec))
+        return true;
+      if (ec)
+        return on_error;
+    }
+    return false;
+  };
+  // An inaccessible legacy path must not divert sandboxed installs from XDG.
+  if (!has_state(preferred, true) && has_state(legacy, false))
+    return legacy;
+  return preferred;
+}
+
+std::filesystem::path configured_data_dir() {
+  return LinuxPlatform{}.data_dir();
+}
+
 std::filesystem::path LinuxPlatform::data_dir() const {
-  auto home = std::getenv("HOME");
-  if (!home)
-    return "/tmp/GameModManager";
-  return resolve_env_dir("XDG_DATA_HOME",
-                         std::filesystem::path(home) / ".local" / "share") /
-         "GameModManager";
+  return xdg_application_data_dir();
 }
 
 std::filesystem::path LinuxPlatform::config_dir() const {
@@ -75,6 +127,36 @@ std::filesystem::path LinuxPlatform::cache_dir() const {
 
 // --- Steam discovery ---
 
+namespace {
+using Path = std::filesystem::path;
+
+void report_scan_error(const Path &path, std::error_code ec) {
+  if (ec && ec != std::errc::no_such_file_or_directory)
+    std::fprintf(stderr, "Steam discovery: %s: %s\n", path.c_str(), ec.message().c_str());
+}
+
+bool regular_file(const Path &path) {
+  std::error_code ec;
+  bool found = std::filesystem::is_regular_file(path, ec);
+  report_scan_error(path, ec);
+  return found;
+}
+
+std::vector<Path> steam_libraries(const Path &root) {
+  auto libraries = steam_metadata::libraries(root);
+  // Steam may list the physical target of the selected client symlink.
+  for (auto &library : libraries) {
+    std::error_code ec;
+    if (std::filesystem::equivalent(library, root, ec)) {
+      library = root;
+      break;
+    }
+    report_scan_error(library, ec);
+  }
+  return libraries;
+}
+}  // namespace
+
 std::filesystem::path LinuxPlatform::find_steam_root() const {
   auto home = std::getenv("HOME");
   if (!home)
@@ -91,364 +173,334 @@ std::filesystem::path LinuxPlatform::find_steam_root() const {
   };
   if (const char *xdg = std::getenv("XDG_DATA_HOME"); xdg && xdg[0] != '\0') {
     candidates.push_back(std::filesystem::path(xdg) / "Steam");
-  } else {
-    candidates.push_back(home_path / ".local" / "share" / "Steam");
   }
 
+  std::filesystem::path fallback;
   for (const auto &root : candidates) {
-    auto vdf = root / "steamapps" / "libraryfolders.vdf";
-    if (std::filesystem::exists(vdf)) {
+    std::error_code ec;
+    const auto apps = root / "steamapps";
+    if (!root.is_absolute())
+      continue;
+    if (!std::filesystem::is_directory(apps, ec)) {
+      report_scan_error(apps, ec);
+      continue;
+    }
+    if (regular_file(apps / "libraryfolders.vdf"))
       return root;
+    if (fallback.empty() && std::filesystem::is_directory(apps / "common", ec))
+      fallback = root;
+  }
+  return fallback;
+}
+
+// --- Proton discovery ---
+
+namespace {
+template <typename Visit>
+void visit_dirs(const Path &path, Visit visit) {
+  std::error_code ec;
+  std::filesystem::directory_iterator it(path, ec), end;
+  for (; !ec && it != end; it.increment(ec)) {
+    std::error_code entry_error;
+    if (it->is_directory(entry_error))
+      visit(it->path());
+    report_scan_error(it->path(), entry_error);
+  }
+  report_scan_error(path, ec);
+}
+
+struct VdfEntry {
+  std::string key, value;
+  std::vector<VdfEntry> children;
+
+  const VdfEntry *child(const std::string &name) const {
+    for (const auto &entry : children)
+      if (entry.key == name)
+        return &entry;
+    return nullptr;
+  }
+
+  std::string field(const std::string &name) const {
+    const auto *entry = child(name);
+    return entry ? entry->value : "";
+  }
+};
+
+// Steam KeyValues uses braces for scope. Line breaks are just whitespace.
+int next_char(std::istream &in) {
+  while (in >> std::ws && in.peek() == '/') {
+    in.get();
+    if (in.peek() != '/') {
+      in.unget();
+      break;
+    }
+    in.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+  }
+  return in.peek();
+}
+
+bool read_token(std::istream &in, std::string &token) {
+  if (in.peek() == '"')
+    return bool(in >> std::quoted(token));
+  for (int c = in.peek(); c != EOF && !std::isspace(c) && c != '{' && c != '}';
+       c = in.peek())
+    token.push_back(static_cast<char>(in.get()));
+  return !token.empty();
+}
+
+bool read_entries(std::istream &in, VdfEntry &parent, int depth = 0) {
+  if (depth > 64)
+    return false;
+  while (true) {
+    int c = next_char(in);
+    if (c == EOF)
+      return depth == 0 && !in.bad();
+    if (c == '}') {
+      in.get();
+      return depth > 0;
+    }
+    auto &entry = parent.children.emplace_back();
+    if (!read_token(in, entry.key))
+      return false;
+    if (next_char(in) == '{') {
+      in.get();
+      if (!read_entries(in, entry, depth + 1))
+        return false;
+    } else if (!read_token(in, entry.value)) {
+      return false;
+    }
+  }
+}
+
+VdfEntry read_vdf(const Path &path) {
+  if (!regular_file(path))
+    return {};
+  std::ifstream in(path);
+  VdfEntry root;
+  if (!in || !read_entries(in, root)) {
+    std::fprintf(stderr, "Steam discovery: cannot read VDF %s\n", path.c_str());
+    return {};
+  }
+  return root;
+}
+
+std::string normalized(const std::string &name) {
+  std::string result;
+  for (unsigned char c : name) {
+    if (std::isalnum(c))
+      result += static_cast<char>(std::tolower(c));
+    else if (!result.empty() && result.back() != '-')
+      result += '-';
+  }
+  if (!result.empty() && result.back() == '-')
+    result.pop_back();
+  return result;
+}
+
+struct Runner {
+  Platform::ProtonVersionInfo info;
+  std::vector<std::string> ids, aliases;
+};
+
+auto preference(const Runner &runner) {
+  const auto name = normalized(runner.info.name);
+  std::vector<unsigned> version;
+  for (size_t i = 0; i < name.size();) {
+    if (!std::isdigit(static_cast<unsigned char>(name[i]))) {
+      ++i;
+      continue;
+    }
+    unsigned part = 0;
+    do {
+      part = part * 10 + (name[i++] - '0');
+    } while (i < name.size() && std::isdigit(static_cast<unsigned char>(name[i])));
+    version.push_back(part);
+  }
+  // Prefer numbered official releases, GE, other custom builds, Experimental,
+  // then Hotfix. Compare version components numerically within each channel.
+  int channel = 2;
+  if (name.find("hotfix") != std::string::npos)
+    channel = 0;
+  else if (name.find("experimental") != std::string::npos)
+    channel = 1;
+  else if (name.starts_with("ge-proton") || name.starts_with("proton-ge"))
+    channel = 3;
+  else if (name.starts_with("proton-") && name.size() > 7 && std::isdigit(name[7]))
+    channel = 4;
+  return std::make_tuple(channel, version, name, runner.info.binary);
+}
+
+std::vector<Runner> scan_runners(const LinuxPlatform &platform) {
+  std::vector<Runner> runners;
+  const auto root = platform.find_steam_root();
+  if (root.empty())
+    return runners;
+
+  // Keep the original launch path, but merge all registrations of its target.
+  std::map<Path, size_t> targets;
+  auto add = [&](const Path &bin, const std::string &id, const std::string &display,
+                 const std::string &folder) {
+    if (!regular_file(bin) || ::access(bin.c_str(), X_OK) != 0)
+      return;
+    std::error_code ec;
+    auto target = std::filesystem::canonical(bin, ec);
+    if (ec) {
+      report_scan_error(bin, ec);
+      return;
+    }
+    auto [it, inserted] = targets.emplace(target, runners.size());
+    if (inserted)
+      runners.push_back({{display.empty() ? folder : display, bin}, {}, {}});
+    auto &runner = runners[it->second];
+    if (!display.empty() && runner.ids.empty())
+      runner.info.name = display;
+    if (!id.empty())
+      runner.ids.push_back(id);
+    if (!display.empty())
+      runner.aliases.push_back(display);
+    if (!folder.empty())
+      runner.aliases.push_back(folder);
+  };
+
+  auto registrations = [&](const Path &dir, bool local) {
+    auto doc = read_vdf(dir / "compatibilitytool.vdf");
+    const auto *tools = doc.child("compatibilitytools");
+    if (!tools)
+      tools = &doc;
+    if (auto *entries = tools->child("compat_tools"))
+      tools = entries;
+    for (const auto &tool : tools->children) {
+      auto install = tool.field("install_path");
+      if (tool.key.empty() || (install.empty() && (!local || tool.children.empty())))
+        continue;
+      auto base = install.empty() ? dir : (dir / install).lexically_normal();
+      auto display = tool.field("display_name");
+      auto folder = local ? dir.filename().string() : tool.key;
+      if (regular_file(base / "proton") && ::access((base / "proton").c_str(), X_OK) == 0) {
+        add(base / "proton", tool.key, display, folder);
+      } else if (!local) {
+        visit_dirs(base, [&](const Path &sub) {
+          add(sub / "proton", tool.key, display, folder);
+        });
+      }
+    }
+  };
+
+  auto libraries = platform.steam_library_paths();
+  for (const auto &library : libraries) {
+    const auto apps = library / "steamapps";
+    visit_dirs(apps / "common", [&](const Path &dir) {
+      auto folder = dir.filename().string();
+      if (normalized(folder).find("proton") != std::string::npos)
+        add(dir / "proton", {}, {}, folder);
+      registrations(dir, true);
+    });
+    registrations(apps, false);
+    visit_dirs(library / "compatibilitytools.d", [&](const Path &dir) {
+      registrations(dir, true);
+      add(dir / "proton", {}, {}, dir.filename().string());
+    });
+  }
+  std::sort(runners.begin(), runners.end(), [](const Runner &a, const Runner &b) {
+    return preference(a) > preference(b);
+  });
+  return runners;
+}
+
+Path resolve_runner(const std::vector<Runner> &runners, const std::string &name,
+                    bool steam_mapping = false) {
+  if (name.empty())
+    return {};
+  for (const auto &r : runners)
+    if (std::find(r.ids.begin(), r.ids.end(), name) != r.ids.end())
+      return r.info.binary;
+
+  auto wanted = normalized(name);
+  if (wanted.empty())
+    return {};
+  for (const auto &r : runners)
+    for (const auto &alias : r.aliases)
+      if (normalized(alias) == wanted)
+        return r.info.binary;
+
+  // Steam's major-version pins (proton_9) can refer to a Proton 9.0 folder.
+  for (const auto &r : runners) {
+    for (const auto &alias : r.aliases) {
+      auto key = normalized(alias);
+      if (key == wanted + "-0" ||
+          (steam_mapping && wanted.find("cachyos") != std::string::npos &&
+           key.find("cachyos") != std::string::npos))
+        return r.info.binary;
     }
   }
   return {};
 }
 
-// --- Proton discovery ---
-
-std::vector<Platform::ProtonVersionInfo> LinuxPlatform::scan_proton_runners() const {
-  std::vector<ProtonVersionInfo> result;
-  auto steam_root = find_steam_root();
-  if (steam_root.empty())
-    return result;
-
-  // 1. Dirs under steamapps/common with a `proton` script (official Proton
-  //    releases, Experimental, Hotfix, and GE-Proton when Steam-managed).
-  auto tools = steam_root / "steamapps" / "common";
-  std::error_code ec;
-  if (std::filesystem::exists(tools)) {
-    for (const auto &entry : std::filesystem::directory_iterator(tools, ec)) {
-      if (!entry.is_directory())
-        continue;
-      auto name = entry.path().filename().string();
-      if (name.find("Proton") == std::string::npos)
-        continue;
-      auto proton_bin = entry.path() / "proton";
-      if (std::filesystem::exists(proton_bin)) {
-        result.push_back({name, proton_bin});
-      }
-    }
-    ec.clear();
-  }
-
-  // 2. Compatibility tools registered in compatibilitytool.vdf. These live
-  //    outside steamapps/common (e.g. ~/Games/proton-ge-custom).
-  auto vdf_path = steam_root / "steamapps" / "compatibilitytool.vdf";
-  if (std::filesystem::exists(vdf_path)) {
-    std::ifstream f(vdf_path);
-    std::string line;
-    std::string current_tool;
-    while (std::getline(f, line)) {
-      auto trimmed = line;
-      auto start   = trimmed.find_first_not_of(" \t");
-      if (start != std::string::npos)
-        trimmed = trimmed.substr(start);
-
-      // A quoted token at the start of a line is a section header
-      // (the tool name). Remember it so a following install_path
-      // associates with the right tool.
-      if (!trimmed.empty() && trimmed[0] == '"' && trimmed.back() == '"' &&
-          trimmed.find('=') == std::string::npos &&
-          trimmed.find("install_path") == std::string::npos) {
-        auto close = trimmed.find('"', 1);
-        if (close != std::string::npos) {
-          current_tool = trimmed.substr(1, close - 1);
-        }
-        continue;
-      }
-
-      auto install_path = vdf_value_for_key(trimmed, "install_path");
-      if (!install_path.empty() && !current_tool.empty()) {
-        auto proton_bin = std::filesystem::path(install_path) / "proton";
-        if (std::filesystem::exists(proton_bin)) {
-          result.push_back({current_tool, proton_bin});
-        }
-        current_tool.clear();
-      }
-    }
-  }
-
-  // 3. Compatibility tools registered per user in compatibilitytools.d.
-  // Modern Steam/GE/UMU/CachyOS setups use this layout and do not place an
-  // entry in steamapps/compatibilitytool.vdf.
-  auto compat_dir = steam_root / "compatibilitytools.d";
-  std::error_code compat_ec;
-  if (std::filesystem::is_directory(compat_dir, compat_ec)) {
-    for (const auto &entry :
-         std::filesystem::directory_iterator(compat_dir, compat_ec)) {
-      if (!entry.is_directory())
-        continue;
-      const auto tool_vdf = entry.path() / "compatibilitytool.vdf";
-      if (!std::filesystem::exists(tool_vdf))
-        continue;
-      std::ifstream f(tool_vdf);
-      std::string display_name;
-      std::string line;
-      while (std::getline(f, line)) {
-        const auto start = line.find_first_not_of(" \t");
-        if (start == std::string::npos)
-          continue;
-        const auto trimmed = line.substr(start);
-        const auto key     = vdf_value_for_key(trimmed, "display_name");
-        if (!key.empty()) {
-          display_name = key;
-          break;
-        }
-      }
-      if (display_name.empty())
-        display_name = entry.path().filename().string();
-      const auto proton_bin = entry.path() / "proton";
-      if (std::filesystem::exists(proton_bin))
-        result.push_back({display_name, proton_bin});
-    }
-  }
-
-  return result;
+const VdfEntry *find_mapping(const VdfEntry &root, const std::string &key) {
+  if (auto *mapping = root.child(key))
+    return mapping;
+  for (const auto &section : root.children)
+    if (auto *mapping = find_mapping(section, key))
+      return mapping;
+  return nullptr;
 }
+}  // namespace
 
 std::filesystem::path LinuxPlatform::find_proton() const {
-  auto runners = scan_proton_runners();
-  if (runners.empty())
-    return {};
-
-  std::string best_name;
-  std::filesystem::path best;
-  for (const auto &r : runners) {
-    if (best.empty() || r.name > best_name) {
-      best_name = r.name;
-      best      = r.binary;
-    }
-  }
-  return best;
+  auto runners = scan_runners(*this);
+  return runners.empty() ? Path{} : runners.front().info.binary;
 }
 
 std::vector<Platform::ProtonVersionInfo>
 LinuxPlatform::enumerate_proton_versions() const {
-  return scan_proton_runners();
+  std::vector<ProtonVersionInfo> result;
+  for (const auto &runner : scan_runners(*this))
+    result.push_back(runner.info);
+  return result;
 }
 
 std::filesystem::path LinuxPlatform::find_proton_named(const std::string &name) const {
   if (name.empty())
     return {};
-
-  // Absolute (or relative-with-slash) path: use it directly.
-  auto p = std::filesystem::path(name);
-  if (name.find('/') != std::string::npos) {
-    if (std::filesystem::exists(p))
-      return p;
-    return {};
-  }
-
-  // Otherwise match against the display names of installed runners.
-  for (const auto &r : scan_proton_runners()) {
-    if (r.name == name)
-      return r.binary;
-  }
-  return {};
-}
-
-std::string LinuxPlatform::vdf_value_for_key(const std::string &line,
-                                             const std::string &key) {
-  auto pos = line.find("\"" + key + "\"");
-  if (pos == std::string::npos)
-    return {};
-
-  // Skip past the key
-  pos += key.size() + 2;  // +2 for surrounding quotes
-
-  // Find the value (between next pair of quotes)
-  auto q1 = line.find('"', pos);
-  if (q1 == std::string::npos)
-    return {};
-  auto q2 = line.find('"', q1 + 1);
-  if (q2 == std::string::npos)
-    return {};
-
-  return line.substr(q1 + 1, q2 - q1 - 1);
-}
-
-std::string LinuxPlatform::read_steam_compat_tool(uint32_t appid) const {
-  auto steam_root = find_steam_root();
-  if (steam_root.empty())
-    return {};
-
-  // Try config/config.vdf first (newer Steam layouts)
-  auto config_path = steam_root / "config" / "config.vdf";
-  if (!std::filesystem::exists(config_path)) {
-    // Fallback: some distros put config.vdf at the root
-    config_path = steam_root / "config.vdf";
-  }
-  if (!std::filesystem::exists(config_path))
-    return {};
-
-  std::ifstream f(config_path);
-  if (!f)
-    return {};
-
-  std::string appid_str = std::to_string(appid);
-  std::string line;
-  bool in_compat_overrides = false;
-  bool in_app_section      = false;
-
-  while (std::getline(f, line)) {
-    // Trim leading whitespace for indent tracking
-    auto trimmed = line;
-    auto start   = trimmed.find_first_not_of(" \t");
-    if (start != std::string::npos)
-      trimmed = trimmed.substr(start);
-
-    // New Steam layouts use CompatToolMapping; older layouts use
-    // CompatToolOverrides. Accept both.
-    if (trimmed.find("CompatToolOverrides") != std::string::npos ||
-        trimmed.find("CompatToolMapping") != std::string::npos) {
-      in_compat_overrides = true;
-      continue;
-    }
-
-    if (in_compat_overrides) {
-      // Look for the app ID section
-      if (trimmed.find('"' + appid_str + '"') != std::string::npos) {
-        in_app_section = true;
-        continue;
-      }
-
-      if (in_app_section) {
-        // Look for "name" key - this is the tool name
-        auto tool_name = vdf_value_for_key(trimmed, "name");
-        if (!tool_name.empty()) {
-          return tool_name;
-        }
-        // If we hit a closing brace at the same indent level, we've left the section
-        if (trimmed == "}") {
-          break;
-        }
-      }
-    }
-  }
-
-  return {};
-}
-
-std::filesystem::path
-LinuxPlatform::resolve_tool_dir(const std::string &tool_name) const {
-  auto steam_root = find_steam_root();
-  if (steam_root.empty())
-    return {};
-
-  // compatibilitytools.d layout used by GE/CachyOS/UMU Proton installers.
-  auto compat_dir = steam_root / "compatibilitytools.d";
-  std::error_code ec;
-  if (std::filesystem::is_directory(compat_dir, ec)) {
-    auto norm = [](std::string value) {
-      std::string out;
-      for (char c : value) {
-        unsigned char uc = static_cast<unsigned char>(c);
-        if (std::isalnum(uc))
-          out.push_back(static_cast<char>(std::tolower(uc)));
-        else
-          out.push_back('-');
-      }
-      while (out.find("--") != std::string::npos) {
-        const auto pos = out.find("--");
-        out.replace(pos, 2, "-");
-      }
-      return out;
-    };
-    const std::string wanted = norm(tool_name);
-    for (const auto &entry : std::filesystem::directory_iterator(compat_dir, ec)) {
-      if (!entry.is_directory())
-        continue;
-      const std::string folder_name = entry.path().filename().string();
-      const std::string folder_norm = norm(folder_name);
-      std::string display_name;
-      std::ifstream f(entry.path() / "compatibilitytool.vdf");
-      std::string line;
-      while (std::getline(f, line)) {
-        const auto name = vdf_value_for_key(line, "display_name");
-        if (!name.empty()) {
-          display_name = name;
-          break;
-        }
-      }
-      const std::string display_norm = norm(display_name);
-      const bool cachyos_alias = (wanted.find("cachyos") != std::string::npos &&
-                                  (folder_norm.find("cachyos") != std::string::npos ||
-                                   display_norm.find("cachyos") != std::string::npos));
-      if (wanted == folder_norm || wanted == display_norm || cachyos_alias ||
-          (!wanted.empty() && folder_norm.find(wanted) != std::string::npos) ||
-          (!wanted.empty() && wanted.find(folder_norm) != std::string::npos) ||
-          (!wanted.empty() && display_norm.find(wanted) != std::string::npos) ||
-          (!wanted.empty() && wanted.find(display_norm) != std::string::npos)) {
-        if (std::filesystem::exists(entry.path() / "proton"))
-          return entry.path();
-      }
-    }
-  }
-
-  auto vdf_path = steam_root / "steamapps" / "compatibilitytool.vdf";
-  if (!std::filesystem::exists(vdf_path))
-    return {};
-
-  std::ifstream f(vdf_path);
-  if (!f)
-    return {};
-
-  std::string line;
-  bool in_tool_section = false;
-
-  while (std::getline(f, line)) {
-    auto trimmed = line;
-    auto start   = trimmed.find_first_not_of(" \t");
-    if (start != std::string::npos)
-      trimmed = trimmed.substr(start);
-
-    // Look for a section matching the tool name
-    if (trimmed.find('"' + tool_name + '"') != std::string::npos) {
-      in_tool_section = true;
-      continue;
-    }
-
-    if (in_tool_section) {
-      auto install_path = vdf_value_for_key(trimmed, "install_path");
-      if (!install_path.empty()) {
-        return std::filesystem::path(install_path);
-      }
-      if (trimmed == "}") {
-        break;
-      }
-    }
-  }
-
-  return {};
+  if (name.find('/') != std::string::npos)
+    return regular_file(name) ? Path(name) : Path{};
+  auto runners = scan_runners(*this);
+  // Persisted user choices are display names, even if another tool uses
+  // the same string as its Steam ID.
+  for (const auto &runner : runners)
+    if (runner.info.name == name)
+      return runner.info.binary;
+  return resolve_runner(runners, name);
 }
 
 std::filesystem::path LinuxPlatform::find_proton_for_game(uint32_t appid) const {
-  // 1. Check Steam's per-game compat tool override
-  auto tool_name = read_steam_compat_tool(appid);
-  if (!tool_name.empty()) {
-    auto tool_dir = resolve_tool_dir(tool_name);
-    if (!tool_dir.empty()) {
-      // The proton binary can be directly in the tool dir or in a subdirectory
-      auto proton_bin = tool_dir / "proton";
-      if (std::filesystem::exists(proton_bin)) {
-        return proton_bin;
-      }
-      // Some tools have the proton script in a versioned subdirectory
-      if (std::filesystem::exists(tool_dir)) {
-        for (const auto &entry : std::filesystem::directory_iterator(tool_dir)) {
-          if (entry.is_directory()) {
-            auto sub_proton = entry.path() / "proton";
-            if (std::filesystem::exists(sub_proton)) {
-              return sub_proton;
-            }
-          }
-        }
+  auto runners = scan_runners(*this);
+  if (runners.empty())
+    return {};
+  const auto root = find_steam_root();
+  auto config = root / "config" / "config.vdf";
+  auto doc = read_vdf(regular_file(config) ? config : root / "config.vdf");
+  auto *mapping = find_mapping(doc, "CompatToolMapping");
+  auto *legacy = find_mapping(doc, "CompatToolOverrides");
+  auto pinned = [&](uint32_t id) -> Path {
+    for (auto *section : {mapping, legacy}) {
+      if (!section)
+        continue;
+      if (auto *entry = section->child(std::to_string(id))) {
+        auto path = resolve_runner(runners, entry->field("name"), true);
+        if (!path.empty())
+          return path;
       }
     }
+    return {};
+  };
+  if (appid != 0) {
+    auto game = pinned(appid);
+    if (!game.empty())
+      return game;
   }
-
-  // 2. Fallback: find the latest Proton installation
-  return find_proton();
+  auto global = pinned(0);
+  return global.empty() ? runners.front().info.binary : global;
 }
 
 std::filesystem::path LinuxPlatform::resolve_proton_prefix(uint32_t steam_appid) const {
@@ -462,8 +514,9 @@ std::filesystem::path LinuxPlatform::resolve_proton_prefix(uint32_t steam_appid)
   // Steam libraries are not all under the default root: a game (and its
   // compatdata prefix) may live on a secondary library. Search every
   // library from libraryfolders.vdf instead of assuming the default root.
+  const auto libraries = steam_libraries(steam_root);
   // 1. Prefer a library whose compatdata/<appid> already exists.
-  for (const auto &lib : steam_library_paths()) {
+  for (const auto &lib : libraries) {
     auto compat = lib / "steamapps" / "compatdata" / appid_str;
     std::error_code ec;
     if (std::filesystem::exists(compat, ec) &&
@@ -471,7 +524,7 @@ std::filesystem::path LinuxPlatform::resolve_proton_prefix(uint32_t steam_appid)
       return compat;
   }
   // 2. Else the library that owns the game's appmanifest.
-  for (const auto &lib : steam_library_paths()) {
+  for (const auto &lib : libraries) {
     auto manifest = lib / "steamapps" / ("appmanifest_" + appid_str + ".acf");
     std::error_code ec;
     if (std::filesystem::exists(manifest, ec))
@@ -486,24 +539,7 @@ std::vector<std::filesystem::path> LinuxPlatform::steam_library_paths() const {
   if (steam_root.empty())
     return {};
 
-  std::vector<std::filesystem::path> paths;
-  auto lib_folders = steam_root / "steamapps" / "libraryfolders.vdf";
-  if (std::filesystem::exists(lib_folders)) {
-    std::ifstream lf(lib_folders);
-    std::string line;
-    while (std::getline(lf, line)) {
-      auto val = vdf_value_for_key(line, "path");
-      if (!val.empty()) {
-        std::error_code ec;
-        if (std::filesystem::is_directory(val, ec) && !ec)
-          paths.emplace_back(val);
-      }
-    }
-  }
-  if (paths.empty()) {
-    paths.push_back(steam_root);
-  }
-  return paths;
+  return steam_libraries(steam_root);
 }
 
 std::filesystem::path
@@ -513,18 +549,23 @@ LinuxPlatform::prefix_user_dir(const std::filesystem::path &prefix) {
 
   // Proton prefixes store drive_c under a `pfx` subdirectory
   // (compatdata/<appid>/pfx/drive_c/users/<user>).
+  std::error_code ec;
   auto users_dir = prefix / "drive_c" / "users";
-  if (!std::filesystem::exists(users_dir)) {
+  if (!std::filesystem::exists(users_dir, ec)) {
+    if (ec)
+      return {};
     users_dir = prefix / "pfx" / "drive_c" / "users";
   }
-  if (!std::filesystem::exists(users_dir))
+  if (!std::filesystem::is_directory(users_dir, ec))
     return {};
 
   // Proton prefixes use "steamuser" by default. Prefer it when present,
   // otherwise pick the first non-system user directory.
   const std::filesystem::path steamuser = users_dir / "steamuser";
-  if (std::filesystem::is_directory(steamuser))
+  if (std::filesystem::is_directory(steamuser, ec))
     return steamuser;
+  if (ec && ec != std::errc::no_such_file_or_directory)
+    return {};
 
   static const std::vector<std::string> system_users = {
       "Public",
@@ -533,10 +574,11 @@ LinuxPlatform::prefix_user_dir(const std::filesystem::path &prefix) {
       "All Users",
   };
 
-  std::error_code ec;
   std::filesystem::path fallback;
-  for (const auto &entry : std::filesystem::directory_iterator(users_dir, ec)) {
-    if (!entry.is_directory())
+  for (std::filesystem::directory_iterator it(users_dir, ec), end;
+       !ec && it != end; it.increment(ec)) {
+    const auto &entry = *it;
+    if (!entry.is_directory(ec))
       continue;
     auto name = entry.path().filename().string();
     if (std::find(system_users.begin(), system_users.end(), name) != system_users.end())
@@ -546,11 +588,18 @@ LinuxPlatform::prefix_user_dir(const std::filesystem::path &prefix) {
     if (fallback.empty())
       fallback = entry.path();
   }
+  if (ec)
+    return {};
   return fallback;
 }
 
 std::filesystem::path LinuxPlatform::game_documents_dir(uint32_t steam_appid) const {
-  auto user = prefix_user_dir(resolve_proton_prefix(steam_appid));
+  return documents_for_prefix(resolve_proton_prefix(steam_appid));
+}
+
+std::filesystem::path
+LinuxPlatform::documents_for_prefix(const std::filesystem::path &prefix) const {
+  auto user = prefix_user_dir(prefix);
   if (user.empty())
     return {};
   return user / "Documents";
@@ -558,7 +607,25 @@ std::filesystem::path LinuxPlatform::game_documents_dir(uint32_t steam_appid) co
 
 std::filesystem::path
 LinuxPlatform::game_local_appdata_dir(uint32_t steam_appid) const {
-  auto user = prefix_user_dir(resolve_proton_prefix(steam_appid));
+  return local_appdata_for_prefix(resolve_proton_prefix(steam_appid));
+}
+
+std::optional<std::filesystem::path> LinuxPlatform::launch_proton_prefix(
+    uint32_t steam_appid, const std::vector<std::string> &environment) const {
+  // Match apply_launch_env: the last assignment wins, even when empty.
+  const std::string key = "STEAM_COMPAT_DATA_PATH=";
+  for (auto it = environment.rbegin(); it != environment.rend(); ++it) {
+    if (it->compare(0, key.size(), key) == 0)
+      return std::filesystem::path(it->substr(key.size()));
+  }
+  if (const char *inherited = std::getenv("STEAM_COMPAT_DATA_PATH"))
+    return std::filesystem::path(inherited);
+  return resolve_proton_prefix(steam_appid);
+}
+
+std::filesystem::path
+LinuxPlatform::local_appdata_for_prefix(const std::filesystem::path &prefix) const {
+  auto user = prefix_user_dir(prefix);
   if (user.empty())
     return {};
   return user / "AppData" / "Local";
@@ -644,18 +711,11 @@ std::filesystem::path LinuxPlatform::steam_userdata_dir() const {
 
 // --- Wine discovery ---
 
+static std::filesystem::path find_in_path(const std::string &name, bool absolute_only = false);
+
 std::filesystem::path LinuxPlatform::find_wine() const {
-  auto *path = std::getenv("PATH");
-  if (path) {
-    std::istringstream ss(path);
-    std::string token;
-    while (std::getline(ss, token, ':')) {
-      auto wine_path = std::filesystem::path(token) / "wine";
-      if (std::filesystem::exists(wine_path)) {
-        return wine_path;
-      }
-    }
-  }
+  if (auto wine = find_in_path("wine"); !wine.empty())
+    return wine;
 
   std::vector<std::filesystem::path> candidates = {
       "/usr/bin/wine",
@@ -664,7 +724,8 @@ std::filesystem::path LinuxPlatform::find_wine() const {
   };
 
   for (const auto &c : candidates) {
-    if (std::filesystem::exists(c))
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(c, ec) && ::access(c.c_str(), X_OK) == 0)
       return c;
   }
   return {};
@@ -717,12 +778,25 @@ void LinuxPlatform::set_thread_low_priority() const {
 
 namespace {
 
-  struct MimeEntry {
-    std::string key;
-    std::string value;
+  // Keep the original bytes, including line endings, for every untouched line.
+  struct MimeGroup {
+    std::string header;
+    std::vector<std::string> lines;
   };
 
-  using MimeGroup = std::pair<std::string, std::vector<MimeEntry>>;
+  struct DesktopFile {
+    std::filesystem::path target;
+    std::string newline = "\n";
+    std::vector<MimeGroup> groups = {MimeGroup{}};  // Preamble
+    std::optional<struct stat> original;
+  };
+
+  std::string_view trimmed(std::string_view line) {
+    const auto start = line.find_first_not_of(" \t\r\n");
+    if (start == std::string_view::npos)
+      return {};
+    return line.substr(start, line.find_last_not_of(" \t\r\n") - start + 1);
+  }
 
   std::filesystem::path xdg_dir_or(const char *env_var,
                                    const std::filesystem::path &fallback) {
@@ -732,64 +806,100 @@ namespace {
     return fallback;
   }
 
-  bool read_mimeapps_groups(const std::filesystem::path &path,
-                            std::vector<MimeGroup> &groups) {
-    std::ifstream f(path);
-    if (!f)
-      return false;
-    groups.clear();
-    std::string line;
-    while (std::getline(f, line)) {
-      if (line.empty() || line[0] == '#')
-        continue;
-      if (line.front() == '[' && line.back() == ']') {
-        groups.emplace_back(line.substr(1, line.size() - 2), std::vector<MimeEntry>{});
-        continue;
-      }
-      if (groups.empty())
-        continue;
-      const auto eq = line.find('=');
-      if (eq == std::string::npos)
-        continue;
-      auto &entries           = groups.back().second;
-      const std::string key   = line.substr(0, eq);
-      const std::string value = line.substr(eq + 1);
-      bool replaced           = false;
-      for (auto &e : entries) {
-        if (e.key == key) {
-          e.value  = value;
-          replaced = true;
-          break;
-        }
-      }
-      if (!replaced)
-        entries.push_back({key, value});
-    }
-    return true;
-  }
-
-  // Replaces `path` all-or-nothing: temp sibling, fsync, rename. A symlinked
-  // target (dotfile managers) is resolved first so the link survives.
-  bool atomic_write_text(const std::filesystem::path &path, const std::string &text) {
+  bool read_desktop_file(const std::filesystem::path &path, DesktopFile &file) {
     namespace fs = std::filesystem;
     std::error_code ec;
-    fs::path target = path;
-    if (fs::is_symlink(target, ec)) {
-      auto resolved = fs::weakly_canonical(target, ec);
-      if (!ec)
-        target = resolved;
-    }
-    fs::create_directories(target.parent_path(), ec);
-    fs::path tmp = target;
-    tmp += ".gmm_tmp." + std::to_string(static_cast<long>(::getpid()));
-    FILE *f = std::fopen(tmp.c_str(), "wb");
-    if (!f)
+    file.target = path;
+    const auto status = fs::symlink_status(path, ec);
+    if (status.type() == fs::file_type::not_found &&
+        (!ec || ec == std::errc::no_such_file_or_directory))
+      return true;
+    if (ec)
       return false;
+    if (fs::is_symlink(status)) {
+      file.target = fs::canonical(path, ec);
+      if (ec)
+        return false;
+    }
+    struct stat info {};
+    if (::lstat(file.target.c_str(), &info) != 0 || !S_ISREG(info.st_mode))
+      return false;
+
+    std::ifstream input(file.target, std::ios::binary);
+    if (!input)
+      return false;
+    file.original = info;
+    std::uintmax_t bytes = 0;
+    bool first = true;
+    std::string line;
+    while (std::getline(input, line)) {
+      if (first && !line.empty() && line.back() == '\r')
+        file.newline = "\r\n";
+      first = false;
+      if (!input.eof())
+        line += '\n';
+      bytes += line.size();
+      const auto content = trimmed(line);
+      if (!content.empty() && content.front() == '[' && content.back() == ']')
+        file.groups.push_back({line, {}});
+      else
+        file.groups.back().lines.push_back(line);
+    }
+    return input.eof() && !input.bad() &&
+           bytes == static_cast<std::uintmax_t>(info.st_size);
+  }
+
+  // Reject changed or newly appeared targets before committing the sibling.
+  bool unchanged_target(const DesktopFile &file) {
+    struct stat current {};
+    if (::lstat(file.target.c_str(), &current) != 0)
+      return !file.original && errno == ENOENT;
+    if (!file.original)
+      return false;
+    const auto &prior = *file.original;
+    return current.st_dev == prior.st_dev && current.st_ino == prior.st_ino &&
+           current.st_size == prior.st_size &&
+           current.st_ctim.tv_sec == prior.st_ctim.tv_sec &&
+           current.st_ctim.tv_nsec == prior.st_ctim.tv_nsec;
+  }
+
+  std::string desktop_contents(const DesktopFile &file) {
+    std::string text;
+    for (const auto &group : file.groups) {
+      text += group.header;
+      for (const auto &line : group.lines)
+        text += line;
+    }
+    return text;
+  }
+
+  bool write_desktop_file(const DesktopFile &file) {
+    namespace fs = std::filesystem;
+    const auto text = desktop_contents(file);
+    std::error_code ec;
+    const auto &target = file.target;
+    fs::create_directories(target.parent_path(), ec);
+    if (ec)
+      return false;
+    // Exclusive creation prevents a stale sibling or symlink being truncated.
+    std::string tmp = target.string() + ".gmm_tmp.XXXXXX";
+    const int fd = ::mkstemp(tmp.data());
+    if (fd < 0)
+      return false;
+    FILE *f = ::fdopen(fd, "wb");
+    if (!f) {
+      ::close(fd);
+      fs::remove(tmp, ec);
+      return false;
+    }
     bool ok =
         text.empty() || std::fwrite(text.data(), 1, text.size(), f) == text.size();
     ok = (std::fflush(f) == 0) && ok;
-    ok = (::fsync(::fileno(f)) == 0) && ok;
+    if (ok && file.original)
+      ok = ::fchmod(fd, file.original->st_mode & 0777) == 0;
+    ok = (::fsync(fd) == 0) && ok;
     ok = (std::fclose(f) == 0) && ok;
+    ok = ok && unchanged_target(file);
     if (ok)
       fs::rename(tmp, target, ec);
     if (!ok || ec) {
@@ -799,138 +909,153 @@ namespace {
     return true;
   }
 
-  // Written atomically (temp file + rename) so a crash or full disk can never
-  // leave a truncated mimeapps.list that wipes the user's other associations.
-  bool write_mimeapps_groups(const std::filesystem::path &path,
-                             const std::vector<MimeGroup> &groups) {
-    std::ostringstream out;
-    for (const auto &[name, entries] : groups) {
-      out << '[' << name << "]\n";
-      for (const auto &e : entries) {
-        out << e.key << '=' << e.value << '\n';
+  bool matches_key(std::string_view line, std::string_view key) {
+    const auto eq = line.find('=');
+    return eq != std::string_view::npos && trimmed(line.substr(0, eq)) == key;
+  }
+
+  void append_line(MimeGroup &group, const std::string &line,
+                   const std::string &newline) {
+    auto &previous = group.lines.empty() ? group.header : group.lines.back();
+    if (!previous.empty() && previous.back() != '\n')
+      previous += newline;
+    group.lines.push_back(line + newline);
+  }
+
+  MimeGroup &append_group(DesktopFile &file, const std::string &header) {
+    auto &last = file.groups.back();
+    auto &previous = last.lines.empty() ? last.header : last.lines.back();
+    if (!previous.empty() && previous.back() != '\n')
+      previous += file.newline;
+    file.groups.push_back({header + file.newline, {}});
+    return file.groups.back();
+  }
+
+  // MIME Applications lists are ordered. Promote our entry once, leaving the
+  // user's other choices in order so removing our ID restores the old default.
+  void prefer_handler(MimeGroup &group, const std::string &key, const std::string &id,
+                      const std::string &newline, bool association = false) {
+    bool found = false;
+    for (auto &line : group.lines) {
+      if (!matches_key(line, key))
+        continue;
+      found = true;
+      const auto begin = line.find('=') + 1;
+      const auto end = line.find_last_not_of(" \t\r\n") + 1;
+      std::string_view rest(line.data() + begin, end - begin);
+      std::string alternatives;
+      while (!rest.empty()) {
+        const auto sep = rest.find(';');
+        const auto length = sep == rest.npos ? rest.size() : sep + 1;
+        if (trimmed(rest.substr(0, sep)) != id)
+          alternatives.append(rest.substr(0, length));
+        rest.remove_prefix(length);
       }
+      if (alternatives.find_first_not_of(" ;\t") == std::string::npos)
+        alternatives.clear();
+      const auto separator = association || !alternatives.empty() ? ";" : "";
+      line.replace(begin, end - begin, id + separator + alternatives);
     }
-    return atomic_write_text(path, out.str());
+    if (!found)
+      append_line(group, key + "=" + id + (association ? ";" : ""), newline);
   }
 
-  void set_entry(std::vector<MimeEntry> &entries, const std::string &key,
-                 const std::string &value) {
-    for (auto &e : entries) {
-      if (e.key == key) {
-        e.value = value;
-        return;
-      }
-    }
-    entries.push_back({key, value});
-  }
-
-  void remove_entry(std::vector<MimeEntry> &entries, const std::string &key) {
-    entries.erase(std::remove_if(entries.begin(), entries.end(),
-                                 [&](const MimeEntry &e) {
-                                   return e.key == key;
-                                 }),
-                  entries.end());
-  }
-
-  // Sets/updates the default app for `scheme` in one mimeapps file.
-  // Desktop-specific files (e.g. kde-mimeapps.list) may only override defaults;
-  // the spec-invalid association entry is dropped there so GIO stops warning.
-  void set_mimeapps_scheme(const std::filesystem::path &path, const std::string &scheme,
+  bool set_mimeapps_scheme(const std::filesystem::path &path, const std::string &scheme,
                            const std::string &desktop_id, bool desktop_specific) {
-    std::vector<MimeGroup> groups;
-    // An existing file that cannot be read must be left alone: continuing with
-    // empty groups would overwrite it with only our entry.
-    std::error_code exists_ec;
-    if (!read_mimeapps_groups(path, groups) &&
-        std::filesystem::exists(path, exists_ec)) {
-      return;
-    }
+    DesktopFile file;
+    if (!read_desktop_file(path, file))
+      return false;
 
+    const auto app = desktop_id + ".desktop";
     bool found_defaults = false;
-    for (auto &[name, entries] : groups) {
-      if (name == "Default Applications") {
+    for (auto &group : file.groups) {
+      const auto header = trimmed(group.header);
+      if (header == "[Default Applications]") {
         found_defaults = true;
-        set_entry(entries, scheme, desktop_id + ".desktop");
-      } else if (name == "Added Associations") {
-        if (desktop_specific) {
-          remove_entry(entries, scheme);
-        } else {
-          set_entry(entries, scheme, desktop_id + ".desktop;");
+        prefer_handler(group, scheme, app, file.newline);
+      } else if (header == "[Added Associations]") {
+        if (!desktop_specific) {
+          prefer_handler(group, scheme, app, file.newline, true);
+          continue;
         }
+        // Desktop-specific files may only override defaults. Drop the invalid
+        // header only if removing our association emptied the group.
+        auto &lines = group.lines;
+        const auto old_size = lines.size();
+        const auto match = [&](const auto &line) { return matches_key(line, scheme); };
+        lines.erase(std::remove_if(lines.begin(), lines.end(), match), lines.end());
+        if (lines.size() != old_size && lines.empty())
+          group.header.clear();
       }
     }
-    if (!found_defaults) {
-      groups.push_back({"Default Applications", {{scheme, desktop_id + ".desktop"}}});
-    }
-
-    if (desktop_specific) {
-      groups.erase(std::remove_if(groups.begin(), groups.end(),
-                                  [](const MimeGroup &g) {
-                                    return g.first == "Added Associations" &&
-                                           g.second.empty();
-                                  }),
-                   groups.end());
-    }
-
-    write_mimeapps_groups(path, groups);
+    if (!found_defaults)
+      append_line(append_group(file, "[Default Applications]"), scheme + "=" + app,
+                  file.newline);
+    return write_desktop_file(file);
   }
 
-  // The mimeapps files that resolve defaults for the current desktop, in spec
-  // priority order.
-  std::vector<std::filesystem::path> mimeapps_files() {
-    const char *home = std::getenv("HOME");
-    std::vector<std::filesystem::path> files;
-    if (!home)
-      return files;
-    const auto config_home =
-        xdg_dir_or("XDG_CONFIG_HOME", std::filesystem::path(home) / ".config");
-    const auto data_home =
-        xdg_dir_or("XDG_DATA_HOME", std::filesystem::path(home) / ".local" / "share");
-
-    if (const char *desktop = std::getenv("XDG_CURRENT_DESKTOP"); desktop) {
-      std::string d = desktop;
-      for (auto &c : d)
+  bool kde_desktop() {
+    const char *desktop = std::getenv("XDG_CURRENT_DESKTOP");
+    std::istringstream names(desktop ? desktop : "");
+    std::string name;
+    while (std::getline(names, name, ':')) {
+      for (auto &c : name)
         c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-      if (d.find("kde") != std::string::npos) {
-        files.push_back(config_home / "kde-mimeapps.list");
-      }
+      if (name == "kde")
+        return true;
     }
-    files.push_back(config_home / "mimeapps.list");
-    files.push_back(data_home / "applications" / "mimeapps.list");
+    return false;
+  }
+
+  struct MimeAppsFile {
+    std::filesystem::path path;
+    bool desktop_specific;
+  };
+
+  // Read in priority order. Explicit registration creates every applicable
+  // user file, including the legacy file for older data-only consumers.
+  std::vector<MimeAppsFile> mimeapps_files(bool include_kde = false) {
+    const char *home = std::getenv("HOME");
+    if (!home)
+      return {};
+    const auto config =
+        xdg_dir_or("XDG_CONFIG_HOME", std::filesystem::path(home) / ".config");
+    const auto data =
+        xdg_dir_or("XDG_DATA_HOME", std::filesystem::path(home) / ".local" / "share");
+    std::vector<MimeAppsFile> files;
+    if (include_kde || kde_desktop())
+      files.push_back({config / "kde-mimeapps.list", true});
+    files.push_back({config / "mimeapps.list", false});
+    files.push_back({data / "applications" / "mimeapps.list", false});
     return files;
   }
 
-  // Propagates `desktop_id` as the default for `scheme` across all mimeapps
-  // files the resolution path consults.
-  void set_mimeapps_defaults(const std::string &scheme, const std::string &desktop_id) {
-    const char *home = std::getenv("HOME");
-    if (!home)
-      return;
-    const auto config_home =
-        xdg_dir_or("XDG_CONFIG_HOME", std::filesystem::path(home) / ".config");
-    const auto data_home =
-        xdg_dir_or("XDG_DATA_HOME", std::filesystem::path(home) / ".local" / "share");
-
-    set_mimeapps_scheme(config_home / "kde-mimeapps.list", scheme, desktop_id, true);
-    set_mimeapps_scheme(config_home / "mimeapps.list", scheme, desktop_id, false);
-    const auto data_file = data_home / "applications" / "mimeapps.list";
-    if (std::filesystem::exists(data_file)) {
-      set_mimeapps_scheme(data_file, scheme, desktop_id, false);
+  bool set_mimeapps_defaults(const std::string &scheme, const std::string &desktop_id) {
+    const auto files = mimeapps_files();
+    bool complete = !files.empty();
+    for (const auto &[path, desktop_specific] : files) {
+      if (!set_mimeapps_scheme(path, scheme, desktop_id, desktop_specific)) {
+        std::fprintf(stderr, "Failed to update %s in %s\n", scheme.c_str(), path.c_str());
+        complete = false;
+      }
     }
+    return complete;
   }
 
-  // The effective default app for `scheme` per the mimeapps files, or empty.
   std::string default_for_scheme(const std::string &scheme) {
-    for (const auto &path : mimeapps_files()) {
-      std::vector<MimeGroup> groups;
-      if (!read_mimeapps_groups(path, groups))
-        continue;
-      for (const auto &[name, entries] : groups) {
-        if (name != "Default Applications")
+    for (const auto &entry : mimeapps_files()) {
+      const auto &path = entry.path;
+      DesktopFile file;
+      if (!read_desktop_file(path, file))
+        return {};
+      for (const auto &group : file.groups) {
+        if (trimmed(group.header) != "[Default Applications]")
           continue;
-        for (const auto &e : entries) {
-          if (e.key == scheme)
-            return e.value;
+        for (auto it = group.lines.rbegin(); it != group.lines.rend(); ++it) {
+          if (matches_key(*it, scheme)) {
+            const std::string_view line = *it;
+            return std::string(trimmed(line.substr(line.find('=') + 1)));
+          }
         }
       }
     }
@@ -938,8 +1063,8 @@ namespace {
   }
 
   // Runtime default handler for `scheme` via xdg-mime query default.
-  // Returns empty string on failure (xdg-mime missing, error, etc.).
-  std::string runtime_default_for_scheme(const std::string &scheme) {
+  // Distinguish tool failure from a successful query with no answer.
+  std::optional<std::string> query_runtime_default(const std::string &scheme) {
     std::string cmd = "xdg-mime query default " + scheme + " 2>/dev/null";
     FILE *pipe      = popen(cmd.c_str(), "r");
     if (!pipe)
@@ -948,11 +1073,27 @@ namespace {
     std::string result;
     while (fgets(buf, sizeof(buf), pipe))
       result += buf;
-    pclose(pipe);
+    const bool read_ok = !std::ferror(pipe);
+    if (pclose(pipe) != 0 || !read_ok)
+      return std::nullopt;
     while (!result.empty() &&
            (result.back() == '\n' || result.back() == '\r' || result.back() == ' '))
       result.pop_back();
     return result;
+  }
+
+  std::string runtime_default_for_scheme(const std::string &scheme) {
+    return query_runtime_default(scheme).value_or("");
+  }
+
+  bool refresh_handler_cache() {
+    if (!kde_desktop())
+      return true;
+    if (!find_in_path("kbuildsycoca6").empty())
+      return std::system("kbuildsycoca6 --noincremental 2>/dev/null") == 0;
+    if (!find_in_path("kbuildsycoca5").empty())
+      return std::system("kbuildsycoca5 --noincremental 2>/dev/null") == 0;
+    return false;
   }
 
 }  // namespace
@@ -962,16 +1103,293 @@ namespace {
 static const char *NXM_DESKTOP_FILE = "gamemodmanager-nxm.desktop";
 static const char *NXM_DESKTOP_ID   = "gamemodmanager-nxm";
 
-static std::string handler_exec_command(const std::filesystem::path &exe,
-                                        const char *handler_arg) {
-  if (const char *appimage = std::getenv("APPIMAGE"); appimage && appimage[0]) {
-    return std::string("\"") + appimage + "\" " + handler_arg + " %u";
+// Desktop Entry string escaping is undone before Exec argument quoting.
+static std::string desktop_string(const std::string &value) {
+  std::string out;
+  for (char c : value) {
+    switch (c) {
+    case '\\': out += "\\\\"; break;
+    case '\n': out += "\\n"; break;
+    case '\r': out += "\\r"; break;
+    case '\t': out += "\\t"; break;
+    default: out += c;
+    }
   }
-  if (const char *flatpak = std::getenv("FLATPAK_ID"); flatpak && flatpak[0]) {
-    return std::string("flatpak run ") + flatpak + " " + handler_arg + " %u";
-  }
-  return "\"" + exe.string() + "\" " + handler_arg + " %u";
+  return out;
 }
+
+static std::string desktop_argument(const std::string &value) {
+  std::string quoted = "\"";
+  for (char c : value) {
+    if (c == '"' || c == '\\' || c == '$' || c == '`')
+      quoted += '\\';
+    if (c == '%')
+      quoted += '%';
+    quoted += c;
+  }
+  return desktop_string(quoted + '"');
+}
+
+static std::string handler_exec_command(const std::filesystem::path &exe,
+                                        const std::string &scheme,
+                                        const std::string &appimage) {
+  std::string command;
+  if (!appimage.empty())
+    command = desktop_argument(appimage);
+  else if (const char *id = std::getenv("FLATPAK_ID"); id && *id)
+    command = "flatpak run " + desktop_argument(id);
+  else
+    command = desktop_argument(exe.string());
+  return command + " --handle-" + scheme + " %u";
+}
+
+static std::string handler_entry(const std::string &scheme,
+                                 const std::filesystem::path &exe,
+                                 const std::string &appimage) {
+  const std::string name = scheme == "nxm" ? "" : " (" + scheme + "://)";
+  const std::string comment = scheme == "nxm" ? "Download Nexus Mods via nxm:// links"
+      : scheme == "gmm" ? "Download mods via gmm:// links"
+                        : "Download mods via modl:// links (mod.pub and other sites)";
+  std::ostringstream out;
+  out << "[Desktop Entry]\nType=Application\nName=GameModManager" << name
+      << "\nComment=" << comment
+      << "\nExec=" << handler_exec_command(exe, scheme, appimage)
+      << "\nTerminal=false\nMimeType=x-scheme-handler/" << scheme
+      << ";\nNoDisplay=true\nCategories=Game;\n";
+  if (!appimage.empty())
+    out << "X-GMM-AppImage=" << desktop_string(appimage) << '\n';
+  return out.str();
+}
+
+static std::string current_appimage() {
+  const char *path = std::getenv("APPIMAGE");
+  return path ? path : "";
+}
+
+static std::optional<std::string>
+read_handler_entry(const std::filesystem::path &desktop, struct stat &st) {
+  if (::lstat(desktop.c_str(), &st) != 0 || !S_ISREG(st.st_mode) ||
+      st.st_uid != ::geteuid() || st.st_nlink != 1 || st.st_size > 65536)
+    return {};
+  std::ifstream file(desktop);
+  std::ostringstream contents;
+  contents << file.rdbuf();
+  if (!contents || contents.str().size() != static_cast<size_t>(st.st_size))
+    return {};
+  return contents.str();
+}
+
+static std::string registered_appimage(const std::string &original,
+                                       const std::string &scheme) {
+  const std::string marker = "\nX-GMM-AppImage=";
+  const auto pos = original.find(marker);
+  if (pos == std::string::npos || !original.ends_with('\n'))
+    return {};
+  std::string old;
+  for (size_t i = pos + marker.size(); i + 1 < original.size(); ++i) {
+    if (original[i] != '\\') {
+      old += original[i];
+      continue;
+    }
+    switch (original[++i]) {
+    case '\\': old += '\\'; break;
+    case 'n': old += '\n'; break;
+    case 'r': old += '\r'; break;
+    case 't': old += '\t'; break;
+    default: return {};
+    }
+  }
+  if (!old.starts_with('/') || old.find('\0') != std::string::npos ||
+      original != handler_entry(scheme, {}, old))
+    return {};
+  return old;
+}
+
+static bool write_handler_entry(const std::filesystem::path &desktop,
+                                const std::string &scheme,
+                                const std::filesystem::path &exe) {
+  DesktopFile file;
+  if (desktop.empty() || !read_desktop_file(desktop, file))
+    return false;
+  if (file.original && (file.original->st_uid != ::geteuid() ||
+                        file.original->st_nlink != 1 || file.original->st_size > 65536))
+    return false;
+  const auto original = desktop_contents(file);
+  if (file.original && registered_appimage(original, scheme).empty()) {
+    // Explicit re-registration may replace our legacy, unmarked template.
+    // Only the executable can differ, never extra keys or arguments.
+    const auto legacy = handler_entry(scheme, exe, {});
+    const auto start = legacy.find("\nExec=") + 6;
+    const auto end = legacy.rfind(" --handle-");
+    const auto suffix = legacy.substr(end);
+    if (!original.starts_with(legacy.substr(0, start)) ||
+        !original.ends_with(suffix) || original.size() <= start + suffix.size())
+      return false;
+    const auto command =
+        original.substr(start, original.size() - start - suffix.size());
+    if (command.find_first_of("\r\n") != std::string::npos)
+      return false;
+    if (command.starts_with("flatpak run ")) {
+      if (command.find_first_of(" \t", 12) != std::string::npos)
+        return false;
+    } else {
+      if (!command.starts_with("\"/") || !command.ends_with('"'))
+        return false;
+      for (size_t i = 1; i + 1 < command.size(); ++i) {
+        if (command[i] == '"' && command[i - 1] != '\\')
+          return false;
+      }
+    }
+  }
+  file.groups = {{handler_entry(scheme, exe, current_appimage()), {}}};
+  return write_desktop_file(file);
+}
+
+static bool handler_registered(const std::filesystem::path &desktop,
+                               const std::string &scheme) {
+  std::error_code ec;
+  const auto target = std::filesystem::canonical(desktop, ec);
+  if (ec)
+    return false;
+  struct stat st {};
+  const auto original = read_handler_entry(target, st);
+  if (!original)
+    return false;
+  const auto expected = "\nExec=" + handler_exec_command(current_executable_path(),
+                                                        scheme, current_appimage()) +
+                        "\n";
+  if (original->find(expected) == std::string::npos ||
+      original->find("\nExec=") != original->rfind("\nExec="))
+    return false;
+
+  // Require the first file-based default and reject any conflicting runtime
+  // result. xdg-mime can return nothing for quoted executable paths.
+  const auto mime = "x-scheme-handler/" + scheme;
+  const auto value = default_for_scheme(mime);
+  const auto id = desktop.filename().string();
+  if (value.substr(0, value.find(';')) != id)
+    return false;
+  const auto runtime = query_runtime_default(mime);
+  return runtime && (runtime->empty() || *runtime == id);
+}
+
+namespace {
+  // Pin each parent through the last rename/unlink. Reject redirects at every
+  // component, including XDG roots, even if they point to another owned file.
+  struct RemovalTarget {
+    int parent = -1;
+    DesktopFile file;
+    bool changed = false;
+
+    RemovalTarget() = default;
+    RemovalTarget(const RemovalTarget &) = delete;
+    RemovalTarget &operator=(const RemovalTarget &) = delete;
+    ~RemovalTarget() {
+      if (parent >= 0)
+        ::close(parent);
+    }
+
+    bool load(const std::filesystem::path &path, bool handler = false) {
+      if (!path.is_absolute())
+        return false;
+      constexpr int flags = O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+      parent = ::open("/", flags);
+      if (parent < 0)
+        return false;
+      for (const auto &part : path.parent_path().relative_path()) {
+        if (part == "..")
+          return false;
+        const int next = ::openat(parent, part.c_str(), flags);
+        if (next < 0)
+          return !handler && errno == ENOENT;
+        ::close(parent);
+        parent = next;
+      }
+      file.target = std::filesystem::path("/proc/self/fd") /
+                    std::to_string(parent) / path.filename();
+      struct stat st {};
+      if (::lstat(file.target.c_str(), &st) != 0)
+        return !handler && errno == ENOENT;
+      if (!S_ISREG(st.st_mode) || st.st_uid != ::geteuid() || st.st_nlink != 1 ||
+          (handler && st.st_size > 65536))
+        return false;
+      DesktopFile parsed;
+      file.original = st;
+      if (!read_desktop_file(file.target, parsed) || parsed.target != file.target ||
+          !parsed.original || !unchanged_target(file))
+        return false;
+      file = std::move(parsed);
+      return true;
+    }
+  };
+
+  bool remove_association(DesktopFile &file, const std::string &key,
+                          const std::string &id) {
+    bool changed = false;
+    for (auto &group : file.groups) {
+      const auto header = trimmed(group.header);
+      if (header != "[Default Applications]" && header != "[Added Associations]")
+        continue;
+      for (auto &line : group.lines) {
+        if (!matches_key(line, key))
+          continue;
+        const auto start = line.find('=') + 1;
+        const auto end = line.find_last_not_of(" \t\r\n") + 1;
+        std::string_view rest(line.data() + start, end - start);
+        std::string kept;
+        bool found = false;
+        while (!rest.empty()) {
+          const auto sep = rest.find(';');
+          const auto count = sep == rest.npos ? rest.size() : sep + 1;
+          if (trimmed(rest.substr(0, sep)) == id)
+            found = true;
+          else
+            kept.append(rest.substr(0, count));
+          rest.remove_prefix(count);
+        }
+        if (!found)
+          continue;
+        changed = true;
+        if (kept.find_first_not_of(" ;\t") == std::string::npos)
+          line.clear();
+        else
+          line.replace(start, end - start, kept);
+      }
+    }
+    return changed;
+  }
+
+  bool unregister_handler(const std::filesystem::path &desktop,
+                          const std::string &scheme) {
+    RemovalTarget handler;
+    if (!handler.load(desktop, true))
+      return false;
+    const auto exe = current_executable_path();
+    if (exe.empty() ||
+        desktop_contents(handler.file) != handler_entry(scheme, exe, current_appimage()))
+      return false;
+
+    // KDE overrides survive switching desktops. Preflight every file before
+    // writing, and leave the launcher available for retry on partial failure.
+    const auto paths = mimeapps_files(true);
+    if (paths.empty())
+      return false;
+    std::vector<RemovalTarget> targets(paths.size());
+    for (size_t i = 0; i < paths.size(); ++i) {
+      auto &target = targets[i];
+      if (!target.load(paths[i].path))
+        return false;
+      target.changed = remove_association(target.file, "x-scheme-handler/" + scheme,
+                                          desktop.filename().string());
+    }
+    for (const auto &target : targets) {
+      if (target.changed &&
+          (!unchanged_target(handler.file) || !write_desktop_file(target.file)))
+        return false;
+    }
+    return unchanged_target(handler.file) && ::unlink(handler.file.target.c_str()) == 0;
+  }
+} // namespace
 
 static std::filesystem::path nxm_desktop_path() {
   auto home = std::getenv("HOME");
@@ -985,112 +1403,20 @@ static std::filesystem::path nxm_desktop_path() {
 }
 
 bool LinuxPlatform::register_nxm_handler(const std::filesystem::path &exe_path) {
-  auto desktop = nxm_desktop_path();
-  if (desktop.empty())
+  const std::string scheme = "x-scheme-handler/nxm";
+  if (!write_handler_entry(nxm_desktop_path(), "nxm", exe_path))
     return false;
-
-  std::error_code ec;
-  std::filesystem::create_directories(desktop.parent_path(), ec);
-
-  std::ofstream f(desktop);
-  if (!f)
-    return false;
-
-  // Quote the Exec path only when it contains whitespace. xdg-mime's
-  // desktop_file_to_binary() runs `command -v` on the raw first word and does
-  // NOT strip quotes, so a quoted path makes `xdg-mime query default` skip
-  // this entry entirely and is_nxm_handler_registered() reports false even
-  // when we are the default.
-  const std::string exec = handler_exec_command(exe_path, "--handle-nxm");
-
-  f << "[Desktop Entry]\n"
-    << "Type=Application\n"
-    << "Name=GameModManager\n"
-    << "Comment=Download Nexus Mods via nxm:// links\n"
-    << "Exec=" << exec << "\n"
-    << "Terminal=false\n"
-    << "MimeType=x-scheme-handler/nxm;\n"
-    << "NoDisplay=true\n"
-    << "Categories=Game;\n";
-
-  f.close();
-  if (!f.good())
-    return false;
-
-  // Register with xdg-mime as the default handler (generic config file;
-  // keeps non-KDE desktops correct)
-  std::string cmd = "xdg-mime default " + std::string(NXM_DESKTOP_ID) +
-                    ".desktop x-scheme-handler/nxm 2>/dev/null";
-  std::system(cmd.c_str());
-
-  // KDE's resolution (GIO + KService/KSycoca) reads kde-mimeapps.list and
-  // the data-level mimeapps file before/along the generic one, so propagate
-  // the default to every file the resolution path consults.
-  set_mimeapps_defaults("x-scheme-handler/nxm", NXM_DESKTOP_ID);
-
-  // Refresh the KService database so portals/choosers pick the change up
-  // without a logout. Best-effort.
-  std::system("kbuildsycoca6 --noincremental 2>/dev/null");
-
-  return true;
+  const bool complete = set_mimeapps_defaults(scheme, NXM_DESKTOP_ID);
+  const bool refreshed = refresh_handler_cache();
+  return is_nxm_handler_registered() && complete && refreshed;
 }
 
 bool LinuxPlatform::unregister_nxm_handler() {
-  auto desktop = nxm_desktop_path();
-  if (!desktop.empty()) {
-    std::error_code ec;
-    std::filesystem::remove(desktop, ec);
-  }
-
-  // Reset to the previous default (or remove)
-  std::string cmd =
-      "xdg-mime default org.gnome.Nautilus.desktop x-scheme-handler/nxm 2>/dev/null";
-  // Note: this is a best-effort reset; the user may have had a different handler
-  // A more correct approach would be to read the old value before registering
-  std::system(cmd.c_str());
-  return true;
+  return unregister_handler(nxm_desktop_path(), "nxm");
 }
 
 bool LinuxPlatform::is_nxm_handler_registered() {
-  auto desktop = nxm_desktop_path();
-  if (!std::filesystem::exists(desktop))
-    return false;
-
-  // KDE-aware: read the mimeapps files in spec priority order. `xdg-mime
-  // query default` is not used here because its desktop_file_to_binary()
-  // skips entries whose Exec cannot be resolved (e.g. amethyst's quoted
-  // path), which makes it report us as the default even when the KDE state
-  // still names a stale competitor.
-  const std::string value = default_for_scheme("x-scheme-handler/nxm");
-  if (value.empty())
-    return false;
-  const auto first = value.substr(0, value.find(';'));
-  if (first != (std::string(NXM_DESKTOP_ID) + ".desktop"))
-    return false;
-
-  // Layer 2: KDE runtime resolution agrees (xdg-mime query default).
-  // Without this, a stale competitor desktop entry (e.g. amethyst) can
-  // win at runtime while our entry sits unused in the mimeapps files.
-  // Run xdg-mime and compare the result; on failure (xdg-mime missing),
-  // fall back to the file-based check.
-  FILE *pipe = popen("xdg-mime query default x-scheme-handler/nxm 2>/dev/null", "r");
-  if (pipe) {
-    char buf[256];
-    std::string runtime_default;
-    while (fgets(buf, sizeof(buf), pipe))
-      runtime_default += buf;
-    pclose(pipe);
-    // Trim trailing whitespace/newline
-    while (!runtime_default.empty() &&
-           (runtime_default.back() == '\n' || runtime_default.back() == '\r' ||
-            runtime_default.back() == ' '))
-      runtime_default.pop_back();
-    if (!runtime_default.empty() && runtime_default != first) {
-      return false;
-    }
-  }
-
-  return true;
+  return handler_registered(nxm_desktop_path(), "nxm");
 }
 
 // --- GMM protocol handler registration (XDG) ---
@@ -1110,90 +1436,20 @@ static std::filesystem::path gmm_desktop_path() {
 }
 
 bool LinuxPlatform::register_gmm_handler(const std::filesystem::path &exe_path) {
-  auto desktop = gmm_desktop_path();
-  if (desktop.empty())
+  const std::string scheme = "x-scheme-handler/gmm";
+  if (!write_handler_entry(gmm_desktop_path(), "gmm", exe_path))
     return false;
-
-  std::error_code ec;
-  std::filesystem::create_directories(desktop.parent_path(), ec);
-
-  std::ofstream f(desktop);
-  if (!f)
-    return false;
-
-  // Same quoting rule as register_nxm_handler: keep the path unquoted unless
-  // it contains whitespace so xdg-mime can resolve this entry.
-  const std::string exec = handler_exec_command(exe_path, "--handle-gmm");
-
-  f << "[Desktop Entry]\n"
-    << "Type=Application\n"
-    << "Name=GameModManager (gmm://)\n"
-    << "Comment=Download mods via gmm:// links\n"
-    << "Exec=" << exec << "\n"
-    << "Terminal=false\n"
-    << "MimeType=x-scheme-handler/gmm;\n"
-    << "NoDisplay=true\n"
-    << "Categories=Game;\n";
-
-  f.close();
-  if (!f.good())
-    return false;
-
-  std::string cmd = "xdg-mime default " + std::string(GMM_DESKTOP_ID) +
-                    ".desktop x-scheme-handler/gmm 2>/dev/null";
-  std::system(cmd.c_str());
-
-  // Same KDE-aware propagation as register_nxm_handler.
-  set_mimeapps_defaults("x-scheme-handler/gmm", GMM_DESKTOP_ID);
-  std::system("kbuildsycoca6 --noincremental 2>/dev/null");
-
-  return true;
+  const bool complete = set_mimeapps_defaults(scheme, GMM_DESKTOP_ID);
+  const bool refreshed = refresh_handler_cache();
+  return is_gmm_handler_registered() && complete && refreshed;
 }
 
 bool LinuxPlatform::unregister_gmm_handler() {
-  auto desktop = gmm_desktop_path();
-  if (!desktop.empty()) {
-    std::error_code ec;
-    std::filesystem::remove(desktop, ec);
-  }
-
-  std::string cmd =
-      "xdg-mime default org.gnome.Nautilus.desktop x-scheme-handler/gmm 2>/dev/null";
-  std::system(cmd.c_str());
-  return true;
+  return unregister_handler(gmm_desktop_path(), "gmm");
 }
 
 bool LinuxPlatform::is_gmm_handler_registered() {
-  auto desktop = gmm_desktop_path();
-  if (!std::filesystem::exists(desktop))
-    return false;
-
-  // KDE-aware, same rationale as is_nxm_handler_registered.
-  const std::string value = default_for_scheme("x-scheme-handler/gmm");
-  if (value.empty())
-    return false;
-  const auto first = value.substr(0, value.find(';'));
-  if (first != (std::string(GMM_DESKTOP_ID) + ".desktop"))
-    return false;
-
-  // Layer 2: KDE runtime resolution agrees (xdg-mime query default).
-  FILE *pipe = popen("xdg-mime query default x-scheme-handler/gmm 2>/dev/null", "r");
-  if (pipe) {
-    char buf[256];
-    std::string runtime_default;
-    while (fgets(buf, sizeof(buf), pipe))
-      runtime_default += buf;
-    pclose(pipe);
-    while (!runtime_default.empty() &&
-           (runtime_default.back() == '\n' || runtime_default.back() == '\r' ||
-            runtime_default.back() == ' '))
-      runtime_default.pop_back();
-    if (!runtime_default.empty() && runtime_default != first) {
-      return false;
-    }
-  }
-
-  return true;
+  return handler_registered(gmm_desktop_path(), "gmm");
 }
 
 // --- modl:// protocol handler registration (XDG) ---
@@ -1213,89 +1469,67 @@ static std::filesystem::path modl_desktop_path() {
 }
 
 bool LinuxPlatform::register_modl_handler(const std::filesystem::path &exe_path) {
-  auto desktop = modl_desktop_path();
-  if (desktop.empty())
+  const std::string scheme = "x-scheme-handler/modl";
+  if (!write_handler_entry(modl_desktop_path(), "modl", exe_path))
     return false;
-
-  std::error_code ec;
-  std::filesystem::create_directories(desktop.parent_path(), ec);
-
-  std::ofstream f(desktop);
-  if (!f)
-    return false;
-
-  // Same quoting rule as register_nxm_handler: only quote when the path
-  // contains whitespace so xdg-mime can resolve this entry.
-  const std::string exec = handler_exec_command(exe_path, "--handle-modl");
-
-  f << "[Desktop Entry]\n"
-    << "Type=Application\n"
-    << "Name=GameModManager (modl://)\n"
-    << "Comment=Download mods via modl:// links (mod.pub and other sites)\n"
-    << "Exec=" << exec << "\n"
-    << "Terminal=false\n"
-    << "MimeType=x-scheme-handler/modl;\n"
-    << "NoDisplay=true\n"
-    << "Categories=Game;\n";
-
-  f.close();
-  if (!f.good())
-    return false;
-
-  std::string cmd = "xdg-mime default " + std::string(MODL_DESKTOP_ID) +
-                    ".desktop x-scheme-handler/modl 2>/dev/null";
-  std::system(cmd.c_str());
-
-  // Same KDE-aware propagation as the nxm/gmm registration paths.
-  set_mimeapps_defaults("x-scheme-handler/modl", MODL_DESKTOP_ID);
-  std::system("kbuildsycoca6 --noincremental 2>/dev/null");
-
-  return true;
+  const bool complete = set_mimeapps_defaults(scheme, MODL_DESKTOP_ID);
+  const bool refreshed = refresh_handler_cache();
+  return is_modl_handler_registered() && complete && refreshed;
 }
 
 bool LinuxPlatform::unregister_modl_handler() {
-  auto desktop = modl_desktop_path();
-  if (!desktop.empty()) {
-    std::error_code ec;
-    std::filesystem::remove(desktop, ec);
-  }
-
-  std::string cmd =
-      "xdg-mime default org.gnome.Nautilus.desktop x-scheme-handler/modl 2>/dev/null";
-  std::system(cmd.c_str());
-  return true;
+  return unregister_handler(modl_desktop_path(), "modl");
 }
 
 bool LinuxPlatform::is_modl_handler_registered() {
-  auto desktop = modl_desktop_path();
-  if (!std::filesystem::exists(desktop))
-    return false;
+  return handler_registered(modl_desktop_path(), "modl");
+}
 
-  const std::string value = default_for_scheme("x-scheme-handler/modl");
-  if (value.empty())
-    return false;
-  const auto first = value.substr(0, value.find(';'));
-  if (first != (std::string(MODL_DESKTOP_ID) + ".desktop"))
-    return false;
+// Only entries created by explicit AppImage registration carry the old path.
+// Rebuild the entire old entry before replacing it, preserving custom commands.
+static void refresh_appimage_entry(const std::filesystem::path &desktop,
+                                   const std::string &scheme,
+                                   const std::string &current) {
+  struct stat st {};
+  const auto original = read_handler_entry(desktop, st);
+  if (!original)
+    return;
+  const auto old = registered_appimage(*original, scheme);
+  if (old.empty() || old == current)
+    return;
 
-  // Layer 2: KDE runtime resolution agrees (xdg-mime query default).
-  FILE *pipe = popen("xdg-mime query default x-scheme-handler/modl 2>/dev/null", "r");
-  if (pipe) {
-    char buf[256];
-    std::string runtime_default;
-    while (fgets(buf, sizeof(buf), pipe))
-      runtime_default += buf;
-    pclose(pipe);
-    while (!runtime_default.empty() &&
-           (runtime_default.back() == '\n' || runtime_default.back() == '\r' ||
-            runtime_default.back() == ' '))
-      runtime_default.pop_back();
-    if (!runtime_default.empty() && runtime_default != first) {
-      return false;
-    }
+  // A second installation is not a move. Require a definitively missing path.
+  struct stat previous {};
+  if (::lstat(old.c_str(), &previous) == 0 || errno != ENOENT)
+    return;
+  const auto mime = "x-scheme-handler/" + scheme;
+  const auto value = default_for_scheme(mime);
+  const auto id = desktop.filename().string();
+  if (value.substr(0, value.find(';')) != id)
+    return;
+  const auto runtime = query_runtime_default(mime);
+  if (!runtime || (!runtime->empty() && *runtime != id))
+    return;
+
+  // Recheck after the external query. Never change mimeapps or call registration.
+  if (default_for_scheme(mime) == value) {
+    DesktopFile file;
+    file.target = desktop;
+    file.original = st;
+    file.groups = {{handler_entry(scheme, {}, current), {}}};
+    write_desktop_file(file);
   }
+}
 
-  return true;
+void refresh_appimage_handlers() {
+  const auto current = current_appimage();
+  std::error_code ec;
+  if (!current.starts_with('/') || !std::filesystem::is_regular_file(current, ec) ||
+      ::access(current.c_str(), X_OK) != 0)
+    return;
+  refresh_appimage_entry(nxm_desktop_path(), "nxm", current);
+  refresh_appimage_entry(gmm_desktop_path(), "gmm", current);
+  refresh_appimage_entry(modl_desktop_path(), "modl", current);
 }
 
 std::string LinuxPlatform::nxm_runtime_default_handler() {
@@ -1379,6 +1613,26 @@ std::string LinuxPlatform::current_protocol_handler(ProtocolHandler protocol) co
 
 // --- Free-function forms (see platform.h) ---
 
+std::unique_ptr<Platform> make_platform() {
+  return std::make_unique<LinuxPlatform>();
+}
+
+bool supports_fakeroot() {
+  return true;
+}
+
+std::vector<std::filesystem::path> executable_fallback_roots() {
+  return {};
+}
+
+std::filesystem::path epic_manifest_dir() {
+  return {};
+}
+
+std::filesystem::path gog_install(const std::string &) {
+  return {};
+}
+
 std::string platform_id() {
   return LinuxPlatform().platform_name();
 }
@@ -1393,6 +1647,10 @@ std::filesystem::path default_cache_dir() {
 
 std::filesystem::path find_wine() {
   return LinuxPlatform().find_wine();
+}
+
+DownloadHandlerPolicy download_handler_policy() {
+  return {&refresh_appimage_handlers, nullptr, false};
 }
 
 bool register_protocol_handler(ProtocolHandler protocol,
@@ -1465,6 +1723,49 @@ ExclusiveWriteResult write_exclusive_file(const std::filesystem::path &path,
   return ExclusiveWriteResult::Written;
 }
 
+ExclusiveWriteResult write_private_file(const std::filesystem::path &path,
+                                         const std::string &content) {
+  using std::filesystem::perms;
+  return write_exclusive_file(path, content, perms::owner_read | perms::owner_write);
+}
+
+IpcPaths resolve_ipc_paths(const std::filesystem::path &runtime,
+                           const std::filesystem::path &home,
+                           const std::filesystem::path &,
+                           const std::string &) {
+  // Check the longest encoded endpoint before creating a fallback. Never
+  // follow a planted symlink or change an existing directory's permissions.
+  const auto private_dir = [](const std::filesystem::path &dir, bool create) {
+    if (!dir.is_absolute() || dir.filename().empty() ||
+        (dir / "gmm-focus.sock").native().size() >= 100)
+      return false;
+    if (create && ::mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST)
+      return false;
+    struct stat info {};
+    return ::lstat(dir.c_str(), &info) == 0 && S_ISDIR(info.st_mode) &&
+           info.st_uid == ::geteuid() && (info.st_mode & 0777) == 0700;
+  };
+  auto dir = runtime;
+  if (!private_dir(dir, false)) {
+    dir = home / ".gmm-ipc";
+    if (!private_dir(dir, true)) {
+      dir = "/tmp/gmm-" + std::to_string(::geteuid());
+      if (!private_dir(dir, true))
+        return {};
+    }
+  }
+  return {dir, dir / "gmm.sock", dir / "gmm-focus.sock"};
+}
+
+IpcListenAction ipc_listen_action(const std::filesystem::path &path) {
+  struct stat info {};
+  if (::lstat(path.c_str(), &info) != 0)
+    return errno == ENOENT ? IpcListenAction::Listen : IpcListenAction::Reject;
+  return S_ISSOCK(info.st_mode) && info.st_uid == ::geteuid()
+             ? IpcListenAction::ProbeAndReclaim
+             : IpcListenAction::Reject;
+}
+
 bool sync_replacement_directory(const std::filesystem::path &directory) {
   const int fd = ::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   if (fd < 0)
@@ -1478,6 +1779,65 @@ bool atomic_replace(const std::filesystem::path &from,
   std::error_code ec;
   std::filesystem::rename(from, to, ec);
   return !ec;
+}
+
+std::FILE *open_archive_input(const std::filesystem::path &path) {
+  return std::fopen(path.c_str(), "rb");
+}
+
+std::FILE *create_archive_output(const std::filesystem::path &path) {
+  return std::fopen(path.c_str(), "wbx");
+}
+
+int64_t seek_archive_input(std::FILE *file, int64_t offset, int origin) {
+  if (::fseeko(file, offset, origin) != 0)
+    return -1;
+  return ::ftello(file);
+}
+
+DirectoryMatch pin_directory(const std::filesystem::path &path) {
+  const int fd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0)
+    return {};
+  const std::shared_ptr<int> held(new int(fd), [](int *value) {
+    ::close(*value);
+    delete value;
+  });
+  return [held](const std::filesystem::path &candidate) {
+    struct stat expected{}, actual{};
+    return ::fstat(*held, &expected) == 0 && ::lstat(candidate.c_str(), &actual) == 0 &&
+           S_ISDIR(actual.st_mode) && actual.st_dev == expected.st_dev &&
+           actual.st_ino == expected.st_ino;
+  };
+}
+
+SaveRedirectMatch pin_save_redirect(const std::filesystem::path &path) {
+  const int fd = ::open(path.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0)
+    return {};
+  const std::shared_ptr<int> held(new int(fd), [](int *value) {
+    ::close(*value);
+    delete value;
+  });
+  struct stat expected{};
+  if (::fstat(fd, &expected) != 0 || !S_ISREG(expected.st_mode) || expected.st_nlink != 1)
+    return {};
+  return [held, changed = expected.st_ctim](const std::filesystem::path &candidate) {
+    struct stat pinned{}, actual{};
+    return ::fstat(*held, &pinned) == 0 && ::lstat(candidate.c_str(), &actual) == 0 &&
+           S_ISREG(actual.st_mode) && actual.st_nlink == 1 &&
+           actual.st_dev == pinned.st_dev && actual.st_ino == pinned.st_ino &&
+           actual.st_ctim.tv_sec == changed.tv_sec && actual.st_ctim.tv_nsec == changed.tv_nsec;
+  };
+}
+
+bool create_private_directory(const std::filesystem::path &path) {
+  return ::mkdir(path.c_str(), 0700) == 0;
+}
+
+std::size_t filename_limit(const std::filesystem::path &directory) {
+  const long limit = ::pathconf(directory.c_str(), _PC_NAME_MAX);
+  return limit > 0 ? static_cast<std::size_t>(limit) : 0;
 }
 
 std::error_code rename_no_replace(const std::filesystem::path &from,
@@ -1529,52 +1889,258 @@ std::filesystem::path trash_root() {
   return LinuxPlatform().home_dir() / ".local" / "share" / "Trash";
 }
 
-// freedesktop.org Trash spec (home.trashinfo is the per-volume fallback; the
-// home trash covers every path the user can delete from the UI, which is all
-// this is ever asked to handle).
-bool move_to_recycle_bin(const std::filesystem::path &path) {
-  const auto trash = trash_root();
-  if (trash.empty())
-    return false;
+// Distinguish bind mounts too when the kernel exposes mount IDs.
+static bool same_mount(const std::filesystem::path &a, const std::filesystem::path &b) {
+#ifdef STATX_MNT_ID
+  struct statx x {}, y {};
+  if (::statx(AT_FDCWD, a.c_str(), 0, STATX_MNT_ID, &x) == 0 &&
+      ::statx(AT_FDCWD, b.c_str(), 0, STATX_MNT_ID, &y) == 0 &&
+      (x.stx_mask & y.stx_mask & STATX_MNT_ID))
+    return x.stx_mnt_id == y.stx_mnt_id;
+#endif
+  struct stat left {}, right {};
+  return ::stat(a.c_str(), &left) == 0 && ::stat(b.c_str(), &right) == 0 &&
+         left.st_dev == right.st_dev;
+}
 
-  const auto files_dir = trash / "files";
-  const auto info_dir  = trash / "info";
+static bool private_trash_dir(const std::filesystem::path &dir) {
+  if (::mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST)
+    return false;
+  struct stat st {};
+  return ::lstat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode) &&
+         st.st_uid == ::geteuid() && !(st.st_mode & 0077) &&
+         ::access(dir.c_str(), W_OK | X_OK) == 0;
+}
+
+static std::filesystem::path volume_trash(const std::filesystem::path &top) {
+  const auto uid = std::to_string(::geteuid());
+  const auto shared = top / ".Trash";
+  struct stat st {};
+  if (::lstat(shared.c_str(), &st) == 0 && S_ISDIR(st.st_mode) &&
+      (st.st_mode & S_ISVTX) && same_mount(top, shared) &&
+      private_trash_dir(shared / uid))
+    return shared / uid;
+
+  const auto local = top / (".Trash-" + uid);
+  return private_trash_dir(local) ? local : std::filesystem::path{};
+}
+
+// A parked directory can still be modified through open handles. Record every
+// approved name before copying and never recursively delete an enumerated path.
+struct TrashEntry {
+  std::filesystem::path name;
+  struct stat source {}, copy {};
+  std::vector<TrashEntry> children;
+};
+
+static bool same_entry(const struct stat &a, const struct stat &b) {
+  return a.st_dev == b.st_dev && a.st_ino == b.st_ino && a.st_mode == b.st_mode;
+}
+
+static bool same_version(const struct stat &a, const struct stat &b) {
+  return same_entry(a, b) && a.st_size == b.st_size &&
+         a.st_ctim.tv_sec == b.st_ctim.tv_sec && a.st_ctim.tv_nsec == b.st_ctim.tv_nsec &&
+         a.st_mtim.tv_sec == b.st_mtim.tv_sec && a.st_mtim.tv_nsec == b.st_mtim.tv_nsec;
+}
+
+static bool snapshot_trash_entry(const std::filesystem::path &path, TrashEntry &item) {
+  if (::lstat(path.c_str(), &item.source) != 0)
+    return false;
+  item.name = path.filename();
+  if (!S_ISDIR(item.source.st_mode))
+    return S_ISREG(item.source.st_mode) || S_ISLNK(item.source.st_mode);
+  if (!same_mount(path.parent_path(), path))
+    return false;
 
   std::error_code ec;
-  std::filesystem::create_directories(files_dir, ec);
-  std::filesystem::create_directories(info_dir, ec);
-  if (ec)
+  for (std::filesystem::directory_iterator it(path, ec), end; !ec && it != end;
+       it.increment(ec)) {
+    if (!snapshot_trash_entry(it->path(), item.children.emplace_back()))
+      return false;
+  }
+  return !ec;
+}
+
+static bool equal_trash_files(const std::filesystem::path &a,
+                              const std::filesystem::path &b) {
+  std::ifstream left(a, std::ios::binary), right(b, std::ios::binary);
+  char x[16384], y[16384];
+  for (;;) {
+    left.read(x, sizeof(x));
+    right.read(y, sizeof(y));
+    if (left.bad() || right.bad() || left.gcount() != right.gcount() ||
+        std::memcmp(x, y, left.gcount()) != 0)
+      return false;
+    if (!left || !right)
+      return left.eof() && right.eof();
+  }
+}
+
+static bool has_entry_count(const std::filesystem::path &path, size_t expected) {
+  std::error_code ec;
+  size_t count = 0;
+  for (std::filesystem::directory_iterator it(path, ec), end; !ec && it != end;
+       it.increment(ec))
+    ++count;
+  return !ec && count == expected;
+}
+
+static bool verify_trash_copy(const std::filesystem::path &source,
+                              const std::filesystem::path &copy, TrashEntry &item) {
+  namespace fs = std::filesystem;
+  struct stat current {};
+  if (::lstat(source.c_str(), &current) != 0 || !same_version(current, item.source) ||
+      ::lstat(copy.c_str(), &item.copy) != 0 ||
+      (current.st_mode & S_IFMT) != (item.copy.st_mode & S_IFMT))
+    return false;
+  if (S_ISREG(current.st_mode))
+    return current.st_size == item.copy.st_size && equal_trash_files(source, copy);
+  std::error_code ec;
+  if (S_ISLNK(current.st_mode)) {
+    const auto link = fs::read_symlink(source, ec);
+    return !ec && link.native() == fs::read_symlink(copy, ec).native() && !ec;
+  }
+  if (!has_entry_count(copy, item.children.size()))
+    return false;
+  for (auto &child : item.children)
+    if (!verify_trash_copy(source / child.name, copy / child.name, child))
+      return false;
+  return true;
+}
+
+static bool trash_tree_unchanged(const std::filesystem::path &source,
+                                 const std::filesystem::path &copy, const TrashEntry &item) {
+  struct stat a {}, b {};
+  if (::lstat(source.c_str(), &a) != 0 || !same_version(a, item.source) ||
+      ::lstat(copy.c_str(), &b) != 0 || !same_version(b, item.copy))
+    return false;
+  if (S_ISDIR(a.st_mode) && (!has_entry_count(source, item.children.size()) ||
+                           !has_entry_count(copy, item.children.size())))
+    return false;
+  for (const auto &child : item.children)
+    if (!trash_tree_unchanged(source / child.name, copy / child.name, child))
+      return false;
+  return true;
+}
+
+static bool remove_verified_entry(int parent, const std::filesystem::path &copy,
+                                  const TrashEntry &item) {
+  struct stat a {}, b {};
+  const auto *name = item.name.c_str();
+  if (::fstatat(parent, name, &a, AT_SYMLINK_NOFOLLOW) != 0 || !same_version(a, item.source) ||
+      ::lstat(copy.c_str(), &b) != 0 || !same_version(b, item.copy))
+    return false;
+  if (!S_ISDIR(a.st_mode))
+    return ::unlinkat(parent, name, 0) == 0;
+
+  const int dir = ::openat(parent, name, O_DIRECTORY | O_NOFOLLOW | O_RDONLY | O_CLOEXEC);
+  if (dir < 0)
+    return false;
+  bool ok = ::fstat(dir, &a) == 0 && same_version(a, item.source);
+  for (const auto &child : item.children) {
+    if (!ok)
+      break;
+    ok = remove_verified_entry(dir, copy / child.name, child);
+  }
+  ::close(dir);
+  // Removing children changes timestamps. AT_REMOVEDIR rejects late arrivals.
+  return ok && ::fstatat(parent, name, &a, AT_SYMLINK_NOFOLLOW) == 0 &&
+         same_entry(a, item.source) && ::unlinkat(parent, name, AT_REMOVEDIR) == 0;
+}
+
+// Copy into a private directory so a concurrent arrival at the final name
+// cannot turn a cross-device copy into a merge with an existing directory.
+static std::error_code copy_to_trash(const std::filesystem::path &path,
+                                     const std::filesystem::path &target,
+                                     TrashEntry &tree) {
+  namespace fs = std::filesystem;
+  auto staging = (target.parent_path() / ".gmm-XXXXXX").string();
+  if (!::mkdtemp(staging.data()))
+    return {errno, std::generic_category()};
+
+  const auto copy = fs::path(staging) / "item";
+  std::error_code ec;
+  fs::copy(path, copy, fs::copy_options::recursive | fs::copy_options::copy_symlinks, ec);
+  if (!ec && !verify_trash_copy(path, copy, tree))
+    ec = std::make_error_code(std::errc::io_error);
+  if (!ec)
+    ec = rename_no_replace(copy, target);
+  std::error_code cleanup_ec;
+  fs::remove_all(staging, cleanup_ec);
+  return ec;
+}
+
+bool move_to_recycle_bin(const std::filesystem::path &path) {
+  std::filesystem::path recovery;
+  return recycle_with_recovery(path, recovery);
+}
+
+bool recycle_with_recovery(const std::filesystem::path &path,
+                           std::filesystem::path &recovery) {
+  namespace fs = std::filesystem;
+  recovery.clear();
+  if (path.empty() || path.native().find('\0') != std::string::npos)
+    return false;
+  const auto leaf = path.filename().empty() ? path.parent_path() : path;
+  if (leaf.filename().empty() || leaf.filename() == "." || leaf.filename() == "..")
     return false;
 
-  // Collision-free name: name, name.1, name.2, ...
-  const auto base = path.filename();
-  auto target     = files_dir / base;
-  int n           = 0;
-  for (;;) {
-    ec.clear();
-    if (!std::filesystem::exists(target, ec))
-      break;
-    target = files_dir / (base.string() + "." + std::to_string(++n));
+  // Resolve only the parent. Trashing a link must never trash its referent.
+  std::error_code ec;
+  const auto parent = fs::canonical(leaf.has_parent_path() ? leaf.parent_path() : ".", ec);
+  if (ec)
+    return false;
+  const auto source = parent / leaf.filename();
+  struct stat before {};
+  if (::lstat(source.c_str(), &before) != 0 ||
+      (S_ISDIR(before.st_mode) && !same_mount(parent, source)))
+    return false;
+
+  auto trash = trash_root();
+  if (!trash.is_absolute())
+    return false;
+  auto ancestor = trash;
+  struct stat existing {};
+  while (::stat(ancestor.c_str(), &existing) != 0) {
+    if (errno != ENOENT || ancestor == ancestor.root_path())
+      return false;
+    ancestor = ancestor.parent_path();
   }
 
-  std::error_code move_ec;
-  std::filesystem::rename(path, target, move_ec);
-  if (move_ec) {
-    // Cross-device fallback: copy recursively, then remove the source.
-    std::error_code copy_ec;
-    std::filesystem::copy(path, target,
-                          std::filesystem::copy_options::recursive |
-                              std::filesystem::copy_options::copy_symlinks,
-                          copy_ec);
-    if (copy_ec)
+  auto original = source;
+  if (!same_mount(parent, ancestor)) {
+    auto top = parent;
+    while (top != top.root_path() && same_mount(top, top.parent_path()))
+      top = top.parent_path();
+    const auto local = volume_trash(top);
+    if (!local.empty() && same_mount(top, local)) {
+      trash = local;
+      original = source.lexically_relative(top);
+    }
+  }
+
+  // Never stage a recursive copy inside the tree being removed.
+  const auto resolved = fs::weakly_canonical(trash, ec);
+  if (ec)
+    return false;
+  const auto relative = resolved.lexically_relative(source);
+  if (relative.empty() || *relative.begin() != "..")
+    return false;
+  fs::create_directories(trash.parent_path(), ec);
+  if (ec)
+    return false;
+  const auto files_dir = trash / "files";
+  const auto info_dir = trash / "info";
+  for (const auto &dir : {trash, files_dir, info_dir}) {
+    if (::mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST)
       return false;
-    std::filesystem::remove_all(path, ec);
-    if (ec)
+    struct stat st {};
+    if (::lstat(dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) ||
+        st.st_uid != ::geteuid() || (st.st_mode & 0022) || !same_mount(dir, trash))
       return false;
   }
 
-  // The .trashinfo sidecar is what makes the entry restorable rather than just
-  // a file in a folder: it records the original absolute path and the time.
+  // Home entries use absolute paths, volume entries are relative to the mount.
   char date_buf[32];
   char offset_buf[16];
   const auto now   = std::time(nullptr);
@@ -1585,14 +2151,128 @@ bool move_to_recycle_bin(const std::filesystem::path &path) {
   if (offset.size() == 5 && (offset[0] == '+' || offset[0] == '-'))
     offset = offset.substr(0, 3) + ":" + offset.substr(3);
 
-  const auto info_path = info_dir / (target.filename().string() + ".trashinfo");
-  std::ofstream info(info_path);
-  if (!info)
-    return false;
-  info << "[Trash Info]\n"
-       << "Path=" << url_encode_path(std::filesystem::absolute(path)) << "\n"
-       << "DeletionDate=" << date_buf << offset << "\n";
+  const auto info = "[Trash Info]\nPath=" + url_encode_path(original) +
+                    "\nDeletionDate=" + date_buf + offset + "\n";
+
+  const auto base = source.filename().string();
+  for (size_t n = 0;; ++n) {
+    const auto name = n == 0 ? base : base + "." + std::to_string(n);
+    const auto target = files_dir / name;
+    struct stat entry {};
+    if (::lstat(target.c_str(), &entry) == 0)
+      continue;
+    if (errno != ENOENT)
+      return false;
+
+    const auto info_path = info_dir / (name + ".trashinfo");
+    const int fd = ::open(info_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) {
+      if (errno == EEXIST)
+        continue;
+      return false;
+    }
+
+    struct stat owned {};
+    if (::fstat(fd, &owned) != 0) {
+      ::close(fd);
+      return false;
+    }
+    std::size_t done = 0;
+    while (done < info.size()) {
+      const auto count = ::write(fd, info.data() + done, info.size() - done);
+      if (count < 0 && errno == EINTR)
+        continue;
+      if (count <= 0)
+        break;
+      done += static_cast<std::size_t>(count);
+    }
+    const bool written = done == info.size() && ::fsync(fd) == 0;
+    const bool closed = ::close(fd) == 0;
+    const auto owns_info = [&] {
+      return ::lstat(info_path.c_str(), &entry) == 0 &&
+             entry.st_dev == owned.st_dev && entry.st_ino == owned.st_ino;
+    };
+    if (!owns_info())
+      return false;
+    if (!written || !closed) {
+      ::unlink(info_path.c_str());
+      return false;
+    }
+
+    const auto unchanged = [&](const fs::path &file, const struct stat &expected) {
+      struct stat current {};
+      return ::lstat(file.c_str(), &current) == 0 &&
+             current.st_dev == expected.st_dev && current.st_ino == expected.st_ino;
+    };
+    if (!unchanged(source, before)) {
+      if (owns_info())
+        ::unlink(info_path.c_str());
+      return false;
+    }
+    ec = rename_no_replace(source, target);
+    if (!ec)
+      return true;
+    if (ec == std::errc::cross_device_link) {
+      auto parking = (parent / ".gmm_trash-XXXXXX").string();
+      if (::mkdtemp(parking.data())) {
+        const auto parked = fs::path(parking) / "item";
+        ec = rename_no_replace(source, parked);
+        if (!ec) {
+          TrashEntry tree;
+          if (!snapshot_trash_entry(parked, tree) || !same_entry(tree.source, before))
+            ec = std::make_error_code(std::errc::io_error);
+          else
+            ec = copy_to_trash(parked, target, tree);
+
+          if (!ec) {
+            // Publication changes the root ctime. Keep the sidecar and both
+            // locations on uncertainty, including a recreated original name.
+            struct stat published {};
+            recovery = parked;
+            if (!owns_info() || ::lstat(target.c_str(), &published) != 0 ||
+                !same_entry(published, tree.copy) || ::lstat(source.c_str(), &entry) == 0 ||
+                errno != ENOENT)
+              return false;
+            tree.copy.st_ctim = published.st_ctim;
+            if (!trash_tree_unchanged(parked, target, tree) || !owns_info())
+              return false;
+            const int dir = ::open(parking.c_str(),
+                                   O_DIRECTORY | O_NOFOLLOW | O_RDONLY | O_CLOEXEC);
+            if (dir < 0)
+              return false;
+            const bool removed = remove_verified_entry(dir, target, tree);
+            ::close(dir);
+            if (!removed) {
+              // Restore any remaining children when the old name is free.
+              // Otherwise report the parked remainder, keeping the trash copy.
+              if (rename_no_replace(parked, source))
+                return false;
+              recovery = target;
+            } else {
+              recovery.clear();
+            }
+            ::rmdir(parking.c_str());
+            return removed;
+          }
+          // A failed copy must never overwrite a replacement at the old name.
+          if (rename_no_replace(parked, source))
+            recovery = parked;
+        }
+        ::rmdir(parking.c_str());
+      }
+    }
+    if (!owns_info() || ::unlink(info_path.c_str()) != 0 || !recovery.empty() ||
+        ec != std::errc::file_exists)
+      return false;
+  }
+}
+
+bool supports_wine_tools() {
   return true;
+}
+
+std::filesystem::path find_wine_helper(const std::string &name) {
+  return find_in_path(name, true);
 }
 
 bool path_is_executable(const std::filesystem::path &path) {
@@ -1602,14 +2282,14 @@ bool path_is_executable(const std::filesystem::path &path) {
 // xdg-open resolved through PATH, or empty. The detached spawn cannot report
 // an exec failure back to the parent, so a missing handler would report as
 // success - resolve it first instead.
-static std::filesystem::path find_in_path(const std::string &name) {
+static std::filesystem::path find_in_path(const std::string &name, bool absolute_only) {
   const char *path_env = std::getenv("PATH");
   if (!path_env)
     return {};
   std::istringstream ss(path_env);
   std::string dir;
   while (std::getline(ss, dir, ':')) {
-    if (dir.empty())
+    if (dir.empty() || (absolute_only && !std::filesystem::path(dir).is_absolute()))
       continue;
     const auto candidate = std::filesystem::path(dir) / name;
     std::error_code ec;
@@ -1712,16 +2392,137 @@ const char *dlerror_message() {
   return msg ? msg : "";
 }
 
-bool poll_process_exit(std::int64_t pid, int &status) {
+int wait_process_exit(std::int64_t pid) {
   if (pid <= 0)
-    return true;
-  const pid_t r = ::waitpid(static_cast<pid_t>(pid), &status, WNOHANG);
-  return r == static_cast<pid_t>(pid) || (r < 0 && errno == ECHILD);
+    return -1;
+  int status;
+  pid_t result;
+  do {
+    result = ::waitpid(static_cast<pid_t>(pid), &status, 0);
+  } while (result < 0 && errno == EINTR);
+  return result > 0 ? status : -1;
+}
+
+int process_exit_code(int status, bool include_signal) {
+  if (status < 0)
+    return -1;
+  if (WIFEXITED(status))
+    return WEXITSTATUS(status);
+  return include_signal && WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1;
+}
+
+bool process_alive(std::int64_t pid) {
+  return pid > 0 && (::kill(static_cast<pid_t>(pid), 0) == 0 || errno == EPERM);
+}
+
+std::error_code terminate_process_group(std::int64_t pgid, bool force) {
+  if (pgid <= 1 || pgid > INT32_MAX)
+    return std::make_error_code(std::errc::invalid_argument);
+  if (::kill(-static_cast<pid_t>(pgid), force ? SIGKILL : SIGTERM) == 0)
+    return {};
+  return {errno, std::generic_category()};
+}
+
+std::vector<ProcessInfo>
+process_snapshot(const std::optional<std::vector<std::int64_t>> &members) {
+  std::vector<ProcessInfo> result;
+  auto read_stat = [&](const std::filesystem::path &dir) {
+    std::ifstream file(dir / "stat");
+    std::string line;
+    if (!std::getline(file, line))
+      return;
+    const auto start = line.find('(');
+    const auto end = line.rfind(')');
+    if (start == std::string::npos || end == std::string::npos || end <= start)
+      return;
+    ProcessInfo info{};
+    if (!(std::istringstream(line.substr(0, start)) >> info.pid) ||
+        !(std::istringstream(line.substr(end + 1)) >> info.state >> info.ppid))
+      return;
+    info.name = line.substr(start + 1, end - start - 1);
+    result.push_back(std::move(info));
+  };
+  if (members) {
+    for (auto pid : *members)
+      read_stat(std::filesystem::path("/proc") / std::to_string(pid));
+  } else {
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it("/proc", ec), end;
+         !ec && it != end; it.increment(ec)) {
+      if (it->path().filename().string().find_first_not_of("0123456789") ==
+          std::string::npos)
+        read_stat(it->path());
+    }
+  }
+  return result;
+}
+
+bool poll_process_exit(std::int64_t pid, int &status) {
+  pid_t r = -1;
+  if (pid > 0) {
+    do {
+      r = ::waitpid(static_cast<pid_t>(pid), &status, WNOHANG);
+    } while (r < 0 && errno == EINTR);
+  }
+  if (r < 0) {
+    if (pid > 0 && errno != ECHILD)
+      return false;
+    status = -1;
+  }
+  return r != 0;
+}
+
+std::vector<GameProcessInfo> game_process_info(const std::vector<std::int64_t> &pids) {
+  std::vector<GameProcessInfo> result;
+  for (const auto pid : pids) {
+    std::ifstream stat("/proc/" + std::to_string(pid) + "/stat");
+    std::string line;
+    if (!std::getline(stat, line))
+      continue;
+    const auto begin = line.find('(');
+    const auto end = line.rfind(')');
+    if (begin == std::string::npos || end == std::string::npos || begin >= end)
+      continue;
+    char state;
+    long long parent;
+    if (std::sscanf(line.c_str() + end + 1, " %c %lld", &state, &parent) == 2)
+      result.push_back({pid, parent, line.substr(begin + 1, end - begin - 1), state});
+  }
+  return result;
+}
+
+bool poll_game_exit(std::int64_t pid, int &code) {
+  int status = -1;
+  if (!poll_process_exit(pid, status))
+    return false;
+  code = -1;
+  if (status >= 0 && WIFEXITED(status))
+    code = WEXITSTATUS(status);
+  else if (status >= 0 && WIFSIGNALED(status))
+    code = 128 + WTERMSIG(status);
+  return true;
+}
+
+bool terminate_game_group(std::int64_t pid) {
+  if (pid <= 1)
+    return false;
+  const auto group = -static_cast<pid_t>(pid);
+  return ::kill(group, SIGTERM) == 0 || errno == ESRCH ||
+         ::kill(group, SIGKILL) == 0 || errno == ESRCH;
 }
 
 void terminate_process(std::int64_t pid) {
   if (pid > 0)
     ::kill(static_cast<pid_t>(pid), SIGTERM);
+}
+
+void close_child_descriptors(unsigned first, long limit) noexcept {
+#ifdef SYS_close_range
+  if (::syscall(SYS_close_range, first, ~0U, 0) == 0)
+    return;
+#endif
+  for (long fd = first; fd < limit; ++fd)
+    ::close(static_cast<int>(fd));
 }
 
 std::int64_t spawn_detached_process(const std::filesystem::path &executable,
@@ -1753,24 +2554,40 @@ std::int64_t spawn_detached_process(const std::filesystem::path &executable,
   const std::string wdir(work_dir.string());
   const std::string err_log(stderr_log_path.string());
 
+  const long limit = ::sysconf(_SC_OPEN_MAX);
+  if (limit < 0)
+    return -1;
   const pid_t pid = fork();
   if (pid < 0)
     return -1;
   if (pid == 0) {
-    // Child. Async-signal-safe calls only: setsid, chdir, open/dup2, exec.
-    ::setsid();
-    if (!wdir.empty())
-      (void)::chdir(wdir.c_str());
+    if (::setsid() < 0 || (!wdir.empty() && ::chdir(wdir.c_str()) != 0))
+      ::_exit(1);
+    // Keep stdout and, unless capture succeeds, stderr. An open may
+    // itself return the destination when a standard descriptor was closed.
+    close_child_descriptors(3, limit);
     const int devnull = ::open("/dev/null", O_RDONLY);
-    if (devnull >= 0) {
-      ::dup2(devnull, STDIN_FILENO);
+    if (devnull < 0 || ::dup2(devnull, STDIN_FILENO) < 0)
+      ::_exit(1);
+    if (devnull != STDIN_FILENO)
       ::close(devnull);
-    }
     if (!err_log.empty()) {
-      const int errfd = ::open(err_log.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+      // Verify the opened object before truncating it. A symlink, hard
+      // link or FIFO in the cache must not redirect or stall the launch.
+      const int errfd = ::open(err_log.c_str(),
+                               O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK, 0600);
       if (errfd >= 0) {
-        ::dup2(errfd, STDERR_FILENO);
-        ::close(errfd);
+        struct stat st {};
+        if (::fstat(errfd, &st) == 0 && S_ISREG(st.st_mode) &&
+            st.st_uid == ::geteuid() && st.st_nlink == 1 &&
+            ::ftruncate(errfd, 0) == 0) {
+          if (::dup2(errfd, STDERR_FILENO) < 0)
+            ::_exit(1);
+          if (errfd != STDERR_FILENO)
+            ::close(errfd);
+        } else {
+          ::close(errfd);
+        }
       }
     }
     // execvp, not execv: a bare name is resolved through PATH the way the
@@ -1781,8 +2598,8 @@ std::int64_t spawn_detached_process(const std::filesystem::path &executable,
       ::execv("/bin/sh", sh_args.data());
     ::_exit(1);
   }
-  // Parent: return immediately. The child is fully detached and must never be
-  // waited for here - that is what the setsid above bought.
+  // setsid isolates the terminal but preserves parentage. Return the waitable
+  // child so the launcher can report startup before collecting its status.
   return static_cast<std::int64_t>(pid);
 }
 
@@ -1843,10 +2660,8 @@ std::int64_t spawn_detached_process_with_env(
       unset_env_k(key);
   }
 
-  if (sanitize_appimage_env && has_appimage_environment()) {
-    for (const auto &key : appimage_environment_keys())
-      unset_env_k(key);
-  }
+  if (sanitize_appimage_env)
+    sanitize_child_appimage_environment(unset_env_k);
 
   for (const auto &[key, val] : env_overrides) {
     if (!key.empty() && key.find('=') == std::string::npos)
@@ -1867,16 +2682,31 @@ std::int64_t spawn_detached_process_with_env(
   const std::string exe(resolved.string());
   const std::string wdir(work_dir.string());
 
-  auto exec_child = [&]() {
+  // The grandchild writes its PID first, then a negative errno on failure.
+  // O_CLOEXEC closes the only remaining writer on successful execve. Keep
+  // stderr inherited for diagnostics emitted after the launch handshake.
+  auto send_status = [](int fd, pid_t value) {
+    ssize_t n;
+    do {
+      n = ::write(fd, &value, sizeof(value));
+    } while (n < 0 && errno == EINTR);
+    if (n != static_cast<ssize_t>(sizeof(value)))
+      ::_exit(127);
+  };
+  auto exec_child = [&](int status_fd) {
     ::setsid();
-    if (!wdir.empty())
-      (void)::chdir(wdir.c_str());
+    if (!wdir.empty() && ::chdir(wdir.c_str()) < 0 && status_fd >= 0) {
+      send_status(status_fd, -errno);
+      ::_exit(127);
+    }
     const int devnull = ::open("/dev/null", O_RDONLY);
-    if (devnull >= 0) {
+    if (devnull > STDIN_FILENO) {
       ::dup2(devnull, STDIN_FILENO);
       ::close(devnull);
     }
     ::execve(exe.c_str(), args.data(), envp.data());
+    if (status_fd >= 0)
+      send_status(status_fd, -errno);
     ::_exit(127);
   };
 
@@ -1885,18 +2715,20 @@ std::int64_t spawn_detached_process_with_env(
     if (pid < 0)
       return -1;
     if (pid == 0)
-      exec_child();
+      exec_child(-1);
     return static_cast<std::int64_t>(pid);
   }
 
-  int pid_pipe[2] = {-1, -1};
+  int pid_pipe[2];
   if (::pipe2(pid_pipe, O_CLOEXEC) != 0)
     return -1;
 
   const pid_t child1 = ::fork();
   if (child1 < 0) {
+    const int error = errno;
     ::close(pid_pipe[0]);
     ::close(pid_pipe[1]);
+    errno = error;
     return -1;
   }
   if (child1 == 0) {
@@ -1904,29 +2736,43 @@ std::int64_t spawn_detached_process_with_env(
     ::setsid();
     const pid_t child2 = ::fork();
     if (child2 < 0) {
-      ::close(pid_pipe[1]);
+      send_status(pid_pipe[1], -errno);
       ::_exit(1);
     }
     if (child2 == 0) {
-      ::close(pid_pipe[1]);
-      exec_child();
+      send_status(pid_pipe[1], ::getpid());
+      exec_child(pid_pipe[1]);
     }
-    (void)::write(pid_pipe[1], &child2, sizeof(child2));
-    ::close(pid_pipe[1]);
     ::_exit(0);
   }
 
   ::close(pid_pipe[1]);
   pid_t grandchild_pid = -1;
-  const ssize_t got    = ::read(pid_pipe[0], &grandchild_pid, sizeof(grandchild_pid));
-  ::close(pid_pipe[0]);
-
-  int status = 0;
-  while (::waitpid(child1, &status, 0) < 0 && errno == EINTR) {
+  int error = EIO;
+  for (;;) {
+    pid_t value;
+    const ssize_t n = ::read(pid_pipe[0], &value, sizeof(value));
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n == 0 && grandchild_pid > 0) {
+      error = 0;
+      break;
+    }
+    if (n != static_cast<ssize_t>(sizeof(value)))
+      break;
+    if (value < 0) {
+      error = -value;
+      break;
+    }
+    grandchild_pid = value;
   }
-
-  if (got != static_cast<ssize_t>(sizeof(grandchild_pid)) || grandchild_pid <= 0)
+  ::close(pid_pipe[0]);
+  while (::waitpid(child1, nullptr, 0) < 0 && errno == EINTR) {
+  }
+  if (error) {
+    errno = error;
     return -1;
+  }
   return static_cast<std::int64_t>(grandchild_pid);
 }
 
@@ -2024,6 +2870,653 @@ void write_raw_fd(int fd, const char *data, std::size_t size) {
 
 void close_raw_fd(int fd) {
   ::close(fd);
+}
+
+CgroupHandle create_launch_cgroup(const std::string &name) {
+  namespace fs = std::filesystem;
+  const auto uid = std::to_string(getuid());
+  const fs::path base = "/sys/fs/cgroup/user.slice/user-" + uid + ".slice/user@" +
+                        uid + ".service";
+  // Never create a delegation base or adopt a previous session directory.
+  for (const auto &parent : {base / "app.slice", base}) {
+    auto path = (parent / ("gmm-" + fs::path(name).filename().string() + "-XXXXXX")).string();
+    if (mkdtemp(path.data()))
+      return {path};
+  }
+  return {};
+}
+
+Membership launch_membership(const CgroupHandle &h) {
+  if (h.path.empty())
+    return Membership::Empty;
+  const int fd = open((h.path + "/cgroup.procs").c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0)
+    return Membership::Unknown;
+  char byte;
+  const auto count = read(fd, &byte, 1);
+  close(fd);
+  if (count < 0)
+    return Membership::Unknown;
+  if (count > 0)
+    return Membership::Populated;
+  // populated includes nested groups. Missing, malformed or unreadable
+  // events never authorize session cleanup.
+  std::ifstream events(h.path + "/cgroup.events");
+  std::string key;
+  int value;
+  while (events >> key >> value) {
+    if (key == "populated")
+      return value ? Membership::Populated : Membership::Empty;
+  }
+  return Membership::Unknown;
+}
+
+bool cgroup_kill(const CgroupHandle &h) {
+  if (h.path.empty())
+    return false;
+  const int fd = open((h.path + "/cgroup.kill").c_str(), O_WRONLY | O_CLOEXEC);
+  if (fd < 0)
+    return false;
+  const auto written = write(fd, "1", 1);
+  return close(fd) == 0 && written == 1;
+}
+
+void cgroup_remove(const CgroupHandle &h) {
+  if (h.path.empty())
+    return;
+  // Remove only an empty directory, never a file, symlink or populated group.
+  (void)::rmdir(h.path.c_str());
+}
+
+static bool peek_child(int64_t pid, siginfo_t &info) {
+  if (pid <= 0)
+    return false;
+  int result;
+  do {
+    result = waitid(P_PID, pid, &info, WEXITED | WNOHANG | WNOWAIT);
+  } while (result < 0 && errno == EINTR);
+  return result == 0;
+}
+
+SupervisorState supervisor_state(int64_t pid) {
+  siginfo_t info{};
+  if (!peek_child(pid, info))
+    return SupervisorState::Unknown;
+  if (!info.si_pid)
+    return SupervisorState::Running;
+  if (info.si_code == CLD_KILLED || info.si_code == CLD_DUMPED)
+    return SupervisorState::Signaled;
+  // A normal exit carries the command status after ECHILD, including failures.
+  return info.si_code == CLD_EXITED ? SupervisorState::Finished : SupervisorState::Unknown;
+}
+
+std::string request_launch_stop(int64_t pid, const CgroupHandle &h) {
+  const auto state = supervisor_state(pid);
+  const auto members = session_membership(state, h);
+  if (members == Membership::Unknown)
+    return "Cannot verify launch processes. Close the game and its helpers manually.";
+  if (members == Membership::Populated && !cgroup_kill(h))
+    return "Could not write cgroup.kill.";
+  // Also cover children handed off outside the original cgroup. The
+  // unreaped direct child pins this PID even if it exits before kill().
+  if (state == SupervisorState::Running && kill(pid, SIGTERM) != 0)
+    return std::string("Could not stop the launch supervisor: ") + std::strerror(errno);
+  return {};
+}
+
+namespace {
+// POD-only wire format for the launch result pipe. LaunchResult contains a
+// std::string (cgroup_path) whose internal heap pointers are only valid in the
+// child's address space after fork(); serializing the whole struct across the
+// pipe leaves the parent with garbage pointers, and a later std::string
+// assignment operator-deletes memory it never allocated (ASan
+// alloc-dealloc-mismatch). Only the trivially copyable fields cross the pipe;
+// the parent rebuilds cgroup_path from its own local CgroupHandle.
+struct LaunchResultWire {
+  int64_t pid           = -1;
+  bool joined_cgroup    = false;
+  bool overlay_launched = false;
+  char error[512]       = {};  // NUL-terminated, truncated; POD so it survives fork
+};
+
+constexpr char helper_name[] = "gmm-internal-launch-supervisor";
+constexpr char logged_helper_name[] = "gmm-internal-launch-supervisor-with-log";
+constexpr int control_fd = 3;
+constexpr int helper_log_fd = 4;
+
+bool send_all(int fd, const void *data, size_t size) {
+  auto *bytes = static_cast<const char *>(data);
+  while (size) {
+    const auto n = send(fd, bytes, size, MSG_NOSIGNAL);
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n <= 0)
+      return false;
+    bytes += n;
+    size -= n;
+  }
+  return true;
+}
+
+bool receive_result(int fd, LaunchResultWire &wire) {
+  auto *bytes = reinterpret_cast<char *>(&wire);
+  size_t remaining = sizeof(wire);
+  while (remaining) {
+    const auto n = recv(fd, bytes, remaining, 0);
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n <= 0)
+      return false;
+    bytes += n;
+    remaining -= n;
+  }
+  return true;
+}
+
+// Only signal direct, waitable children. This single-threaded subreaper
+// cannot reuse their PIDs until it reaps them. On each parent's exit its
+// surviving children (including setsid helpers) become direct children.
+static void stop_children(int sig, std::unordered_set<pid_t> &requested,
+                          LaunchDescendants descendants) {
+  auto signal_child = [&](pid_t child) {
+    siginfo_t info{};
+    if (!peek_child(child, info) || info.si_pid || (sig == SIGTERM && requested.count(child)))
+      return;
+    if (kill(child, sig) == 0)
+      requested.insert(child);
+  };
+  std::ifstream children("/proc/thread-self/children");
+  if (children) {
+    pid_t child;
+    while (children >> child)
+      signal_child(child);
+  } else {
+    // Older kernels may lack CONFIG_PROC_CHILDREN. The snapshot only
+    // supplies candidates, never authority to signal a numeric PID.
+    for (auto pid : descendants(getpid()))
+      signal_child(static_cast<pid_t>(pid));
+  }
+}
+
+[[noreturn]] void supervise_launch(bool has_log, LaunchSetup setup, LaunchLog adopt,
+                                   LaunchTrace trace, LaunchDescendants descendants) {
+  if (fcntl(control_fd, F_SETFD, FD_CLOEXEC) < 0)
+    _exit(1);
+  if (has_log) {
+    if (fcntl(helper_log_fd, F_SETFD, FD_CLOEXEC) < 0)
+      _exit(1);
+    adopt(helper_log_fd);
+  }
+  // HeadlessLauncher reads a normal exit code. Use shell convention for signals.
+  const auto exit_code = [](int status) {
+    if (WIFEXITED(status))
+      return WEXITSTATUS(status);
+    return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1;
+  };
+
+  sigset_t events, previous;
+  sigemptyset(&events);
+  sigaddset(&events, SIGTERM);
+  sigaddset(&events, SIGCHLD);
+  if (prctl(PR_SET_CHILD_SUBREAPER, 1) != 0 || setpgid(0, 0) != 0 ||
+      sigprocmask(SIG_BLOCK, &events, &previous) != 0 ||
+      signal(SIGCHLD, SIG_DFL) == SIG_ERR || signal(SIGTERM, SIG_DFL) == SIG_ERR)
+    _exit(1);
+
+  pid_t game = fork();
+  if (game < 0)
+    _exit(1);
+
+  if (game == 0) {
+    if (sigprocmask(SIG_SETMASK, &previous, nullptr) != 0)
+      _exit(1);
+    std::vector<uint8_t> request;
+    uint8_t buffer[8192];
+    for (;;) {
+      const auto n = recv(control_fd, buffer, sizeof(buffer), 0);
+      if (n < 0 && errno == EINTR)
+        continue;
+      if (n < 0)
+        _exit(1);
+      if (!n)
+        break;
+      request.insert(request.end(), buffer, buffer + n);
+    }
+    LaunchResultWire wire;
+    bool wait_for_child = false;
+    try {
+      LinuxPlatform platform;
+      const auto result = setup(request, platform, wire.joined_cgroup, wait_for_child);
+      wire.pid = result.pid;
+      wire.overlay_launched = result.overlay_launched;
+      std::strncpy(wire.error, result.error.c_str(), sizeof(wire.error) - 1);
+    } catch (const std::exception &) {
+      std::strcpy(wire.error, "The launch helper could not prepare the game.");
+    }
+    const bool reported = send_all(control_fd, &wire, sizeof(wire));
+    close(control_fd);
+    if (wait_for_child && wire.pid > 0 && wire.pid != getpid()) {
+      int status;
+      pid_t waited;
+      do {
+        waited = waitpid(static_cast<pid_t>(wire.pid), &status, 0);
+      } while (waited < 0 && errno == EINTR);
+      _exit(waited > 0 ? exit_code(status) : 1);
+    }
+    _exit(reported && wire.pid > 0 ? 0 : 1);
+  }
+  close(control_fd);
+  // Only the launcher supplies the exit code. Reap adopted descendants too.
+  int result = 1;
+  using Clock = std::chrono::steady_clock;
+  auto deadline = Clock::time_point::max();
+  std::unordered_set<pid_t> requested;
+  while (true) {
+    int status;
+    pid_t p = waitpid(-1, &status, WNOHANG);
+    if (p < 0) {
+      if (errno == ECHILD)
+        break;
+      if (errno == EINTR)
+        continue;
+      std::abort();
+    }
+    if (!p) {
+      // Synchronous signal consumption avoids a lost TERM between
+      // checking for children and sleeping. Never reset the grace period.
+      const bool stopping = deadline != Clock::time_point::max();
+      if (stopping)
+        stop_children(Clock::now() >= deadline ? SIGKILL : SIGTERM, requested, descendants);
+      const timespec interval{0, 100000000};
+      if (sigtimedwait(&events, nullptr, stopping ? &interval : nullptr) == SIGTERM &&
+          !stopping)
+        deadline = Clock::now() + std::chrono::seconds(3);
+      continue;
+    }
+    if (p == game) {
+      result = exit_code(status);
+      game = -1;
+    }
+    requested.erase(p);
+    std::string line;
+    if (WIFEXITED(status)) {
+      line = "[INF] [supervisor] reaped child " + std::to_string(p) +
+             " exited with code " + std::to_string(WEXITSTATUS(status));
+    } else if (WIFSIGNALED(status)) {
+      line = "[WRN] [supervisor] child " + std::to_string(p) + " killed by signal " +
+             std::to_string(WTERMSIG(status));
+    } else {
+      line = "[INF] [supervisor] reaped child " + std::to_string(p) + " status " +
+             std::to_string(status);
+    }
+    trace(line + "\n");
+  }
+  _exit(result);
+}
+}  // namespace
+
+void dispatch_launch_helper(const char *name, LaunchSetup setup, LaunchLog adopt,
+                            LaunchTrace trace, LaunchDescendants descendants) {
+  if (!name)
+    return;
+  const bool logged = std::strcmp(name, logged_helper_name) == 0;
+  if (logged || std::strcmp(name, helper_name) == 0)
+    supervise_launch(logged, setup, adopt, trace, descendants);
+}
+
+int duplicate_launch_descriptor(int fd) {
+  return fd < 0 ? -1 : fcntl(fd, F_DUPFD_CLOEXEC, 5);
+}
+
+bool join_launch_group(const std::string &path) {
+  if (path.empty())
+    return false;
+  std::ofstream membership(path + "/cgroup.procs");
+  membership << getpid();
+  membership.close();
+  return bool(membership);
+}
+
+std::filesystem::path launch_executable_path(const std::filesystem::path &exec_path) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  // Resolve linked game directories to match the overlay mount, but keep
+  // the final name (including an explicit executable symlink) for sibling
+  // lookup. A copied loader under a linked directory gets the same real
+  // parent. Missing staging-only components remain in the logical path.
+  const auto directory = exec_path.has_parent_path() ? exec_path.parent_path() : fs::path(".");
+  const auto parent = fs::weakly_canonical(directory, ec);
+  return !ec && !parent.empty() ? parent / exec_path.filename() : exec_path;
+}
+
+LaunchResult spawn_launch_supervisor(const std::vector<uint8_t> &request,
+                                     CgroupHandle cgroup, int log) {
+  const auto launch_failure = [](const std::string &why) {
+    LaunchResult failed;
+    failed.error = why;
+    return failed;
+  };
+  const long limit = sysconf(_SC_OPEN_MAX);
+  int channel[2];
+  if (limit < 0 || socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, channel) != 0) {
+    const int error = errno;
+    if (log >= 0)
+      close(log);
+    cgroup_remove(cgroup);
+    return launch_failure(std::string("Could not prepare launch: ") + std::strerror(error));
+  }
+
+  const char *name = log >= 0 ? logged_helper_name : helper_name;
+  char *const argv[] = {const_cast<char *>(name), nullptr};
+  const pid_t supervisor = fork();
+  if (supervisor == 0) {
+    // No locks, callbacks, allocations or filesystem traversal in the
+    // threaded parent's child. dup2(fd, fd) would leave CLOEXEC set.
+    if (dup2(channel[1], control_fd) < 0 || fcntl(control_fd, F_SETFD, 0) < 0)
+      _exit(1);
+    if (channel[0] < control_fd)
+      close(channel[0]);
+    if (channel[1] < control_fd)
+      close(channel[1]);
+    if (log >= 0 && dup2(log, helper_log_fd) < 0)
+      _exit(1);
+    close_child_descriptors(log >= 0 ? 5 : 4, limit);
+    execv("/proc/self/exe", argv);
+    _exit(1);
+  }
+  const int fork_error = errno;
+  if (log >= 0)
+    close(log);
+  close(channel[1]);
+  if (supervisor < 0) {
+    close(channel[0]);
+    cgroup_remove(cgroup);
+    return launch_failure(std::string("Could not fork the launch supervisor: ") +
+                          std::strerror(fork_error));
+  }
+
+  LaunchResultWire wire;
+  const bool sent = send_all(channel[0], request.data(), request.size());
+  shutdown(channel[0], SHUT_WR);
+  const bool received = sent && receive_result(channel[0], wire);
+  close(channel[0]);
+
+  // Never publish the supervisor PID for a failed or incomplete launch.
+  if (!received || wire.pid <= 0) {
+    // A reporter can die with live descendants. Request cancellation and
+    // retain ownership of the child and group until the final reap.
+    (void)kill(supervisor, SIGTERM);
+    const auto reap = [supervisor, cgroup] {
+      int status;
+      pid_t waited;
+      do {
+        waited = waitpid(supervisor, &status, 0);
+      } while (waited < 0 && errno == EINTR);
+      const bool finished = waited == supervisor && WIFEXITED(status) &&
+                            launch_membership(cgroup) == Membership::Empty;
+      cgroup_remove(cgroup);
+      return finished;
+    };
+    // A negative reply is safe to unwind only after the subreaper has
+    // collected every descendant. Bound the wait even if a child is stuck.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+    auto state = supervisor_state(supervisor);
+    while (state == SupervisorState::Running && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      state = supervisor_state(supervisor);
+    }
+    bool finished = false;
+    if (state == SupervisorState::Finished || state == SupervisorState::Signaled) {
+      finished = reap();
+    } else {
+      try {
+        std::thread(reap).detach();
+      } catch (const std::system_error &) {
+        finished = reap();
+      }
+    }
+    wire.error[sizeof(wire.error) - 1] = '\0';
+    const char *reason = wire.error[0] ? wire.error : "The game could not be started.";
+    auto failed = launch_failure(received ? reason :
+        "The launch process ended before reporting a result.");
+    failed.ownership_uncertain = !received || !finished;
+    return failed;
+  }
+
+  // Rebuild the full result from the POD wire data + local state:
+  // cgroup_path is already held by the parent, and
+  // the tracked PID is the subreaper supervisor (existing behavior).
+  LaunchResult result;
+  result.pid              = static_cast<int64_t>(supervisor);
+  result.overlay_launched = wire.overlay_launched;
+  if (!wire.joined_cgroup) {
+    cgroup_remove(cgroup);
+    cgroup.path.clear();
+  }
+  result.cgroup_path = cgroup.path;
+  return result;
+}
+
+int64_t spawn_overlay(OverlayLaunchArgs ca, const std::filesystem::path &log_path,
+                      int &setup_code, bool &capturing) {
+  setup_code = -1;
+  // Publish a private file without truncating through a link or sharing an
+  // inode with a previous session that may still have the file open.
+  auto temporary = log_path.string() + ".XXXXXX";
+  int stderr_fd = mkostemp(temporary.data(), O_CLOEXEC);
+  if (stderr_fd >= 0 && rename(temporary.c_str(), log_path.c_str()) != 0) {
+    close(stderr_fd);
+    unlink(temporary.c_str());
+    stderr_fd = -1;
+  }
+  capturing = stderr_fd >= 0;
+
+  // A setup error writes one byte. Successful exec closes the pipe even
+  // when the new executable immediately exits with a setup-like exit code.
+  int setup[2];
+  if (pipe2(setup, O_CLOEXEC) != 0) {
+    if (stderr_fd >= 0)
+      close(stderr_fd);
+    return -1;
+  }
+
+  // Redirection below may replace any standard descriptor that was closed
+  // on entry. Keep the setup writer outside that range.
+  if (setup[1] <= STDERR_FILENO) {
+    const int writer = fcntl(setup[1], F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+    close(setup[1]);
+    if (writer < 0) {
+      close(setup[0]);
+      if (stderr_fd >= 0)
+        close(stderr_fd);
+      return -1;
+    }
+    setup[1] = writer;
+  }
+
+  ca.stderr_fd = stderr_fd;
+  ca.setup_fd = setup[1];
+  constexpr size_t STACK_SIZE = 256U * 1024U;
+
+  // Clone into new user + mount namespace.
+  // With CLONE_NEWUSER the child starts with the parent's UID in the new
+  // namespace, and IS the namespace owner, so it can write its own uid_map.
+  // CLONE_VFORK blocks the parent until the child execs or exits - after
+  // clone() returns the child's stack is no longer live, so we can unmap it
+  // immediately (no waiting needed).
+  GuardedStack stack = allocate_guarded_stack(STACK_SIZE);
+  if (!stack.valid()) {
+    close(setup[0]);
+    close(setup[1]);
+    if (stderr_fd >= 0)
+      close(stderr_fd);
+    return -1;
+  }
+
+  pid_t pid = clone(
+      [](void *arg) -> int {
+        auto *ca       = static_cast<const OverlayLaunchArgs *>(arg);
+        auto write_str = [](const char *s) {
+          if (!s)
+            return;
+          size_t n = 0;
+          while (s[n] != '\0')
+            ++n;
+          (void)write(STDERR_FILENO, s, n);
+        };
+        auto write_err = [&write_str](const char *prefix, int err) {
+          write_str(prefix);
+          char buf[24];
+          size_t pos     = sizeof(buf);
+          unsigned int u = err >= 0 ? static_cast<unsigned int>(err) : 0U;
+          if (err < 0) {
+            write_str("-");
+            u = static_cast<unsigned int>(-(err + 1)) + 1U;
+          }
+          do {
+            buf[--pos] = static_cast<char>('0' + (u % 10U));
+            u /= 10U;
+          } while (u > 0U && pos > 0U);
+          (void)write(STDERR_FILENO, buf + pos, sizeof(buf) - pos);
+          write_str("\n");
+        };
+
+        // ---- In new user + mount namespace ----
+        // Namespace zero maps to the invoking host UID/GID. An executable
+        // sees namespace root, with no additional privileges on the host.
+        auto fail = [ca](unsigned char code) {
+          ssize_t n;
+          do {
+            n = write(ca->setup_fd, &code, sizeof(code));
+          } while (n < 0 && errno == EINTR);
+          _exit(code);
+        };
+        if (ca->stderr_fd >= 0) {
+          if (ca->stderr_fd == STDERR_FILENO) {
+            if (fcntl(STDERR_FILENO, F_SETFD, 0) < 0)
+              fail(17);
+          } else {
+            if (dup2(ca->stderr_fd, STDERR_FILENO) < 0)
+              fail(17);
+            close(ca->stderr_fd);
+          }
+        }
+        int fd = open("/proc/self/setgroups", O_WRONLY);
+        if (fd >= 0) {
+          if (write(fd, "deny", 4) < 0) {
+            close(fd);
+            fail(12);
+          }
+          close(fd);
+        }
+
+        fd = open("/proc/self/uid_map", O_WRONLY);
+        if (fd < 0)
+          fail(6);
+        if (write(fd, ca->uid_map, ca->uid_map_len) < 0) {
+          close(fd);
+          fail(13);
+        }
+        close(fd);
+
+        fd = open("/proc/self/gid_map", O_WRONLY);
+        if (fd < 0)
+          fail(7);
+        if (write(fd, ca->gid_map, ca->gid_map_len) < 0) {
+          close(fd);
+          fail(14);
+        }
+        close(fd);
+
+        // We retain full ns-owner capabilities - mount overlay
+        if (mount("none", "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0) {
+          write_err("Overlay: mount(MS_PRIVATE) failed, errno=", errno);
+          fail(8);
+        }
+
+        if (ca->has_extra_lowerdirs) {
+          if (mount(ca->game_dir, ca->orig_dir, "", MS_BIND, NULL) != 0) {
+            write_err("Overlay: mount(bind orig game_dir) failed, errno=", errno);
+            fail(16);
+          }
+        }
+
+        if (mount("overlay", ca->mount_point, "overlay", 0, ca->overlay_data) != 0) {
+          write_str("Overlay: mount(overlay) failed, data=");
+          write_str(ca->overlay_data);
+          write_err(" errno=", errno);
+          fail(9);
+        }
+
+        if (mount(ca->mount_point, ca->game_dir, "", MS_BIND, NULL) != 0) {
+          write_err("Overlay: mount(bind overlay mount over game_dir) failed, errno=",
+                    errno);
+          fail(10);
+        }
+
+        // Never start the game against the shared saves when a profile
+        // requested its own directory. Report setup failure before exec.
+        if (ca->bind_mount_source[0] || ca->bind_mount_target[0]) {
+          if (!ca->bind_mount_source[0] || !ca->bind_mount_target[0]) {
+            write_str("Overlay: incomplete local save mount\n");
+            fail(18);
+          }
+          if (access(ca->bind_mount_source, R_OK | W_OK | X_OK) != 0 ||
+              mount(ca->bind_mount_source, ca->bind_mount_target, "", MS_BIND,
+                    nullptr) != 0) {
+            write_err("Overlay: bind mount (local saves) failed, errno=", errno);
+            fail(18);
+          }
+          write_str("Overlay: bind mount (local saves) installed\n");
+        }
+
+        setsid();
+
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+          dup2(devnull, STDIN_FILENO);
+          dup2(devnull, STDOUT_FILENO);
+          if (devnull > STDERR_FILENO)
+            close(devnull);
+        }
+
+        // Per-executable working directory (cwd, empty = game_dir). The
+        // overlay mount is already in place at this point, so a cwd inside
+        // the game dir resolves to the merged view.
+        (void)chdir(ca->cwd);
+
+        execv(ca->exec_argv[0], ca->exec_argv);
+
+        if (!ca->is_wrapper && ca->sh_argv)
+          execv("/bin/sh", ca->sh_argv);
+        write_err("Overlay: exec failed, errno=", errno);
+        fail(11);
+        return 11;
+      },
+      stack.top, CLONE_VFORK | CLONE_NEWUSER | CLONE_NEWNS | SIGCHLD, &ca);
+
+  close(setup[1]);
+  if (stderr_fd >= 0)
+    close(stderr_fd);
+  free_guarded_stack(stack);
+  if (pid < 0) {
+    close(setup[0]);
+    return -1;
+  }
+
+  unsigned char code = 0;
+  ssize_t n;
+  do {
+    n = read(setup[0], &code, sizeof(code));
+  } while (n < 0 && errno == EINTR);
+  close(setup[0]);
+  if (n > 0) {
+    while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
+    setup_code = code;
+    return -1;
+  }
+  setup_code = n < 0 ? -1 : 0;
+  return pid;
 }
 
 }  // namespace engine

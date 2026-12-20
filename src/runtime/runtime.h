@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -64,9 +65,14 @@ public:
   std::string name() const override { return "proton"; }
   int64_t last_pid() const override { return last_pid_; }
 
+  // Use the same compatibility directory as launch-time plugin discovery.
+  void set_compat_data(const std::optional<std::filesystem::path> &path) {
+    compat_data_ = path;
+  }
+
   // Pin this runtime to a specific Proton runner (display name or absolute
   // path to a `proton` script). Empty = automatic (Steam per-game override,
-  // then latest installed Proton).
+  // then Steam global default, then installed runner preference).
   void set_runner_override(const std::string &runner) { runner_override_ = runner; }
   [[nodiscard]] const std::string &runner_override() const { return runner_override_; }
 
@@ -76,10 +82,9 @@ public:
     return stderr_log_path_;
   }
 
-  // Find the Proton binary for a game (respects per-game compat tool
-  // override). Returns empty path if none found. All discovery goes through
-  // `platform`. `runner_override`, when non-empty, wins over every
-  // automatic resolution.
+  // Find the Proton binary for a game (respects per-game and global Steam
+  // compatibility mappings). Returns an empty path if none is found.
+  // Explicit pins disable automatic selection even when missing.
   static std::filesystem::path
   find_proton_binary(const Platform *platform, uint32_t steam_appid = 0,
                      const std::string &runner_override = {});
@@ -95,13 +100,14 @@ public:
   // and a value the user chose must survive. Applying them here, as this
   // function used to, overwrote exactly those.
   static std::vector<std::pair<std::string, std::string>>
-  proton_environment_defaults(const Platform *platform,
-                              const std::filesystem::path &game_dir,
-                              uint32_t steam_appid);
+  proton_environment_defaults(
+      const Platform *platform, const std::filesystem::path &game_dir,
+      uint32_t steam_appid, const std::optional<std::filesystem::path> &compat_data = {});
 
 private:
   const Platform *platform_;
   std::string runner_override_;
+  std::optional<std::filesystem::path> compat_data_;
   std::filesystem::path stderr_log_path_;
   int64_t last_pid_ = -1;
 };

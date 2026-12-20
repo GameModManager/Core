@@ -7,6 +7,7 @@
 #include "engine/network/network_manager.h"
 #include "engine/plugin_host/category_factory.h"
 #include "engine/plugin_host/plugin_loader.h"
+#include "ui/controllers/settings_controller.h"
 #include "engine/profile/profile.h"
 #include "ui/widgets/rolling_chart.h"
 
@@ -181,6 +182,12 @@ DebugWindow::DebugWindow(const fs::path &instance_root, const std::string &game_
   reset_btn->setToolTip(tr("Re-show every panel and restore the tabbed layout"));
   connect(reset_btn, &QPushButton::clicked, this, &DebugWindow::reset_dock_layout);
   toolbar->addWidget(reset_btn);
+  if (plugin_loader_) {
+    auto *discovery = new QPushButton(tr("Plugin discovery"), this);
+    connect(discovery, &QPushButton::clicked, this,
+            [this] { show_plugin_discovery(this, *plugin_loader_); });
+    toolbar->addWidget(discovery);
+  }
   auto *close_btn = new QPushButton(tr("Close"), this);
   connect(close_btn, &QPushButton::clicked, this, [this]() {
     hide();
@@ -694,15 +701,13 @@ void DebugWindow::populate_info() {
   // caller wired one in via set_instance_registry(), use it. Otherwise
   // lazily build a temporary one from the on-disk file (load() is silent
   // on missing files, so this is cheap on a clean install).
-  engine::InstanceRegistry local_registry;
   engine::InstanceRegistry *reg = instance_registry_;
   std::unique_ptr<engine::InstanceRegistry> owned_reg;
   if (!reg) {
     owned_reg = std::make_unique<engine::InstanceRegistry>();
-    (void)owned_reg->load();
     reg = owned_reg.get();
   }
-  if (reg) {
+  if (!reg->load_failed()) {
     auto all    = reg->all_entries();
     reg_total   = static_cast<int>(all.size());
     active_name = QString::fromStdString(reg->active_name());
@@ -712,6 +717,17 @@ void DebugWindow::populate_info() {
       created_at  = QString::fromStdString(entry->created_at);
       last_used   = QString::fromStdString(entry->last_used_at);
       auto status = reg->validate(*entry);
+      // Game registration is independent of optional features. Defer the
+      // warning until the loader has populated its game list.
+      if (status == engine::InstanceRegistry::ValidationStatus::Valid &&
+          plugin_loader_ && !entry->game_id.empty()) {
+        const auto games = plugin_loader_->game_plugins();
+        if (!games.empty() &&
+            std::none_of(games.begin(), games.end(), [&](const auto &game) {
+              return game.game_id == entry->game_id;
+            }))
+          status = engine::InstanceRegistry::ValidationStatus::UnregisteredGame;
+      }
       switch (status) {
       case engine::InstanceRegistry::ValidationStatus::Valid:
         validation = tr("Valid");
@@ -733,8 +749,8 @@ void DebugWindow::populate_info() {
       validation = tr("(not in registry)");
     }
   } else {
-    entry_type = tr("(no registry)");
-    validation = tr("(no registry)");
+    entry_type = tr("(registry load failed)");
+    validation = tr("(registry load failed)");
   }
   add_kv_row(info_table_, tr("Entry type"), entry_type, false);
   add_kv_row(info_table_, tr("Created at"), created_at, true);

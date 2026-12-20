@@ -1,15 +1,19 @@
 #ifdef _WIN32
 
 #include "platform/windows/windows_platform.h"
+#include "engine/game/detect/game_detector.h"
 
+#include "engine/deploy/launch/launcher.h"
 #include <algorithm>
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
+#include <memory>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
 #include <string>
+#include <utility>
 #include <vector>
 
 // Windows headers
@@ -21,8 +25,15 @@
 #include <shellapi.h>
 #include <sys/stat.h>
 #include <windows.h>
+#include <sddl.h>
+#include <shobjidl.h>
+#include <versionhelpers.h>
 
 namespace engine {
+
+std::filesystem::path application_data_dir() {
+  return safe_home_dir() / ".local/share/GameModManager";
+}
 
 // --- Helper: expand environment variables ---
 
@@ -76,17 +87,30 @@ namespace {
   }
 
   std::wstring expand_env(const wchar_t *pattern) {
-    wchar_t buf[MAX_PATH];
-    DWORD len = ExpandEnvironmentStringsW(pattern, buf, MAX_PATH);
-    if (len == 0 || len > MAX_PATH)
-      return {};
-    return buf;
+    DWORD size = ExpandEnvironmentStringsW(pattern, nullptr, 0);
+    while (size != 0) {
+      std::wstring buf(size, L'\0');
+      const DWORD len = ExpandEnvironmentStringsW(pattern, buf.data(), size);
+      if (len != 0 && len <= size) {
+        buf.resize(len - 1);  // Expansion counts the terminator.
+        return buf;
+      }
+      size = len;
+    }
+    return {};
   }
 
   std::filesystem::path env_path(const wchar_t *var) {
-    auto *val = _wgetenv(var);
-    if (val && val[0] != L'\0')
-      return val;
+    DWORD size = GetEnvironmentVariableW(var, nullptr, 0);
+    while (size != 0) {
+      std::wstring buf(size, L'\0');
+      const DWORD len = GetEnvironmentVariableW(var, buf.data(), size);
+      if (len < size) {
+        buf.resize(len);  // A successful read excludes the terminator.
+        return buf;
+      }
+      size = len;
+    }
     return {};
   }
 
@@ -108,6 +132,10 @@ std::filesystem::path WindowsPlatform::localappdata_dir() const {
     path = expand_env(LR"(%USERPROFILE%\AppData\Local)");
   }
   return path / L"gamemodmanager";
+}
+
+std::filesystem::path configured_data_dir() {
+  return WindowsPlatform{}.data_dir();
 }
 
 std::filesystem::path WindowsPlatform::data_dir() const {
@@ -156,21 +184,16 @@ std::filesystem::path WindowsPlatform::steam_userdata_dir() const {
 
 // --- Steam discovery ---
 
+std::vector<std::filesystem::path> WindowsPlatform::steam_library_paths() const {
+  const auto root = find_steam_root();
+  if (root.empty())
+    return {};
+  return steam_metadata::libraries(root);
+}
+
 std::filesystem::path WindowsPlatform::find_steam_root() const {
   // 1. Try registry first
   auto reg_path = registry_read_string(LR"(SOFTWARE\Valve\Steam)", L"SteamPath");
-  if (!reg_path.empty()) {
-    // Registry stores forward slashes; normalize
-    std::string s = reg_path.string();
-    for (auto &c : s) {
-      if (c == '/')
-        c = '\\';
-    }
-    auto root = std::filesystem::path(s);
-    auto vdf  = root / "steamapps" / "libraryfolders.vdf";
-    if (std::filesystem::exists(vdf))
-      return root;
-  }
 
   // 2. Try common Windows install paths
   std::vector<std::filesystem::path> candidates = {
@@ -180,13 +203,23 @@ std::filesystem::path WindowsPlatform::find_steam_root() const {
       expand_env(LR"(%PROGRAMFILES%\Steam)"),
   };
 
-  for (const auto &root : candidates) {
-    auto vdf = root / "steamapps" / "libraryfolders.vdf";
-    if (std::filesystem::exists(vdf))
-      return root;
-  }
+  if (!reg_path.empty())
+    candidates.insert(candidates.begin(), reg_path.make_preferred());
 
-  return {};
+  std::filesystem::path fallback;
+  for (const auto &root : candidates) {
+    if (!root.is_absolute())
+      continue;
+    std::error_code ec;
+    const auto apps = root / L"steamapps";
+    if (!std::filesystem::is_directory(apps, ec))
+      continue;
+    if (std::filesystem::is_regular_file(apps / L"libraryfolders.vdf", ec))
+      return root;
+    if (fallback.empty() && std::filesystem::is_directory(apps / "common", ec))
+      fallback = root;
+  }
+  return fallback;
 }
 
 // --- Registry access ---
@@ -194,23 +227,26 @@ std::filesystem::path WindowsPlatform::find_steam_root() const {
 std::filesystem::path
 WindowsPlatform::registry_read_string(const std::wstring &key_path,
                                       const std::wstring &value_name) {
-  HKEY hkey;
-  LONG result = RegOpenKeyExW(HKEY_CURRENT_USER, key_path.c_str(), 0, KEY_READ, &hkey);
-  if (result != ERROR_SUCCESS)
+  constexpr DWORD flags = RRF_RT_REG_SZ | RRF_NOEXPAND;
+  DWORD bytes = 0;
+  if (RegGetValueW(HKEY_CURRENT_USER, key_path.c_str(), value_name.c_str(),
+                   flags, nullptr, nullptr, &bytes) != ERROR_SUCCESS ||
+      bytes == 0 || bytes % sizeof(wchar_t) != 0)
     return {};
 
-  wchar_t buf[MAX_PATH];
-  DWORD buf_size = sizeof(buf);
-  DWORD type     = REG_SZ;
-
-  result = RegQueryValueExW(hkey, value_name.c_str(), nullptr, &type,
-                            reinterpret_cast<LPBYTE>(buf), &buf_size);
-
-  RegCloseKey(hkey);
-
-  if (result != ERROR_SUCCESS || type != REG_SZ)
+  // RegGetValueW adds a terminator if the stored string lacks one.
+  std::wstring value(bytes / sizeof(wchar_t) + 1, L'\0');
+  bytes = static_cast<DWORD>(value.size() * sizeof(wchar_t));
+  if (RegGetValueW(HKEY_CURRENT_USER, key_path.c_str(), value_name.c_str(),
+                   flags, nullptr, value.data(), &bytes) != ERROR_SUCCESS ||
+      bytes % sizeof(wchar_t) != 0)
     return {};
-  return std::filesystem::path(std::wstring(buf, buf_size / sizeof(wchar_t)));
+  value.resize(bytes / sizeof(wchar_t));
+  if (!value.empty() && value.back() == L'\0')
+    value.pop_back();
+  if (value.find(L'\0') != std::wstring::npos)
+    return {};
+  return value;
 }
 
 // --- Process launch ---
@@ -260,29 +296,39 @@ bool WindowsPlatform::is_elevated() const {
 
 // --- Symlink availability ---
 
+bool probe_file_symlink(const std::filesystem::path &directory) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  for (int attempt = 0; attempt < 16; ++attempt) {
+    const auto probe = directory / (".gmm-probe-" + std::to_string(GetCurrentProcessId()) +
+                                    "-" + std::to_string(attempt));
+    const auto destination = probe.filename().string() + ".target";
+    fs::create_symlink(destination, probe, ec);
+    if (ec == std::errc::file_exists)
+      continue;
+    if (ec || fs::read_symlink(probe, ec) != destination || ec)
+      return false;
+    return fs::remove(probe, ec) && !ec;
+  }
+  return false;
+}
+
 bool WindowsPlatform::symlinks_available() const {
-  // Symlinks on Windows require either:
-  // - SeCreateSymbolicLinkPrivilege (admin or Developer Mode enabled)
-  // - The process is elevated
-  return is_elevated();
+  std::error_code ec;
+  const auto dir = std::filesystem::temp_directory_path(ec);
+  return !ec && probe_file_symlink(dir);
 }
 
 // --- Home / temp / thread priority ---
 
 std::filesystem::path WindowsPlatform::home_dir() const {
-  wchar_t buf[MAX_PATH];
-  DWORD len = GetEnvironmentVariableW(L"USERPROFILE", buf, MAX_PATH);
-  if (len > 0 && len <= MAX_PATH)
-    return std::filesystem::path(std::wstring(buf, len));
-  return std::filesystem::temp_directory_path();
+  auto path = env_path(L"USERPROFILE");
+  return path.empty() ? std::filesystem::temp_directory_path() : path;
 }
 
 std::filesystem::path WindowsPlatform::temp_dir() const {
-  wchar_t buf[MAX_PATH];
-  DWORD len = GetEnvironmentVariableW(L"TEMP", buf, MAX_PATH);
-  if (len > 0 && len <= MAX_PATH)
-    return std::filesystem::path(std::wstring(buf, len));
-  return std::filesystem::temp_directory_path();
+  auto path = env_path(L"TEMP");
+  return path.empty() ? std::filesystem::temp_directory_path() : path;
 }
 
 void WindowsPlatform::set_thread_low_priority() const {
@@ -520,6 +566,43 @@ std::string WindowsPlatform::current_protocol_handler(ProtocolHandler protocol) 
 
 // --- Free-function forms (see platform.h) ---
 
+std::unique_ptr<Platform> make_platform() {
+  return std::make_unique<WindowsPlatform>();
+}
+
+bool supports_fakeroot() {
+  return false;
+}
+
+std::vector<std::filesystem::path> executable_fallback_roots() {
+  return {};
+}
+
+std::filesystem::path epic_manifest_dir() {
+  const auto data = env_path(L"ProgramData");
+  if (!data.is_absolute())
+    return {};
+  return data / L"Epic/EpicGamesLauncher/Data/Manifests";
+}
+
+std::filesystem::path gog_install(const std::string &id) {
+  if (id.empty() || id.find_first_not_of("0123456789") != std::string::npos)
+    return {};
+  const auto key = LR"(SOFTWARE\GOG.com\Games\)" + utf8_to_wide(id);
+  for (DWORD view : {RRF_SUBKEY_WOW6432KEY, RRF_SUBKEY_WOW6464KEY}) {
+    wchar_t buffer[32768];
+    DWORD size = sizeof(buffer);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, key.c_str(), L"path", RRF_RT_REG_SZ | view,
+                     nullptr, buffer, &size) != ERROR_SUCCESS)
+      continue;
+    const std::filesystem::path path(buffer);
+    std::error_code ec;
+    if (path.is_absolute() && std::filesystem::is_directory(path, ec))
+      return path;
+  }
+  return {};
+}
+
 std::string platform_id() {
   return WindowsPlatform().platform_name();
 }
@@ -534,6 +617,10 @@ std::filesystem::path default_cache_dir() {
 
 std::filesystem::path find_wine() {
   return WindowsPlatform().find_wine();
+}
+
+DownloadHandlerPolicy download_handler_policy() {
+  return {};
 }
 
 bool register_protocol_handler(ProtocolHandler protocol,
@@ -575,10 +662,10 @@ void set_thread_low_priority() {
   WindowsPlatform().set_thread_low_priority();
 }
 
-ExclusiveWriteResult write_exclusive_file(const std::filesystem::path &path,
-                                          const std::string &content,
-                                          std::filesystem::perms) {
-  HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+static ExclusiveWriteResult write_new_file(const std::filesystem::path &path,
+                                            const std::string &content,
+                                            SECURITY_ATTRIBUTES *security) {
+  HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, security, CREATE_NEW,
                             FILE_ATTRIBUTE_NORMAL, nullptr);
   if (file == INVALID_HANDLE_VALUE) {
     const auto error = GetLastError();
@@ -604,6 +691,43 @@ ExclusiveWriteResult write_exclusive_file(const std::filesystem::path &path,
   return ExclusiveWriteResult::Written;
 }
 
+ExclusiveWriteResult write_exclusive_file(const std::filesystem::path &path,
+                                          const std::string &content,
+                                          std::filesystem::perms) {
+  return write_new_file(path, content, nullptr);
+}
+
+ExclusiveWriteResult write_private_file(const std::filesystem::path &path,
+                                         const std::string &content) {
+  PSECURITY_DESCRIPTOR descriptor = nullptr;
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+          L"D:P(A;;FA;;;OW)", SDDL_REVISION_1, &descriptor, nullptr))
+    return ExclusiveWriteResult::Failed;
+  SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), descriptor, FALSE};
+  const auto result = write_new_file(path, content, &security);
+  LocalFree(descriptor);
+  return result;
+}
+
+IpcPaths resolve_ipc_paths(const std::filesystem::path &runtime,
+                           const std::filesystem::path &,
+                           const std::filesystem::path &local_data,
+                           const std::string &profile_id) {
+  const auto &dir = runtime.empty() ? local_data : runtime;
+  if (!dir.is_absolute())
+    return {};
+  std::error_code ec;
+  std::filesystem::create_directories(dir, ec);
+  if (ec)
+    return {};
+  // Named pipes have a flat namespace. Separate profiles and restrict the ACL.
+  return {dir, profile_id + "-gmm.sock", profile_id + "-gmm-focus.sock"};
+}
+
+IpcListenAction ipc_listen_action(const std::filesystem::path &) {
+  return IpcListenAction::ProbeAndRestrict;
+}
+
 bool sync_replacement_directory(const std::filesystem::path &) {
   // atomic_replace already requested MOVEFILE_WRITE_THROUGH.
   return true;
@@ -613,6 +737,74 @@ bool atomic_replace(const std::filesystem::path &from,
                     const std::filesystem::path &to) {
   return MoveFileExW(from.c_str(), to.c_str(),
                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+}
+
+namespace {
+  std::shared_ptr<void> open_directory(const std::filesystem::path &path,
+                                       BY_HANDLE_FILE_INFORMATION &info) {
+    HANDLE handle = ::CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                  nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS |
+                                                              FILE_FLAG_OPEN_REPARSE_POINT,
+                                  nullptr);
+    if (handle == INVALID_HANDLE_VALUE)
+      return {};
+    std::shared_ptr<void> held(handle, ::CloseHandle);
+    if (!::GetFileInformationByHandle(handle, &info) ||
+        !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+      return {};
+    return held;
+  }
+}  // namespace
+
+DirectoryMatch pin_directory(const std::filesystem::path &path) {
+  BY_HANDLE_FILE_INFORMATION expected{};
+  auto held = open_directory(path, expected);
+  if (!held)
+    return {};
+  return [held, expected](const std::filesystem::path &candidate) {
+    BY_HANDLE_FILE_INFORMATION actual{};
+    return held && open_directory(candidate, actual) &&
+           actual.dwVolumeSerialNumber == expected.dwVolumeSerialNumber &&
+           actual.nFileIndexHigh == expected.nFileIndexHigh &&
+           actual.nFileIndexLow == expected.nFileIndexLow;
+  };
+}
+
+bool create_private_directory(const std::filesystem::path &path) {
+  // Protected DACL with an inheritable full-access ACE for the owner.
+  PSECURITY_DESCRIPTOR descriptor = nullptr;
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+          L"D:P(A;OICI;FA;;;OW)", SDDL_REVISION_1, &descriptor, nullptr))
+    return false;
+  SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), descriptor, FALSE};
+  const bool created = CreateDirectoryW(path.c_str(), &attributes) != FALSE;
+  LocalFree(descriptor);
+  return created;
+}
+
+std::FILE *open_archive_input(const std::filesystem::path &path) {
+  return _wfopen(path.c_str(), L"rb");
+}
+
+std::FILE *create_archive_output(const std::filesystem::path &path) {
+  return _wfopen(path.c_str(), L"wbx");
+}
+
+int64_t seek_archive_input(std::FILE *file, int64_t offset, int origin) {
+  if (_fseeki64(file, offset, origin) != 0)
+    return -1;
+  return _ftelli64(file);
+}
+
+std::size_t filename_limit(const std::filesystem::path &directory) {
+  wchar_t root[MAX_PATH];
+  DWORD limit = 0;
+  if (!GetVolumePathNameW(directory.c_str(), root, MAX_PATH) ||
+      !GetVolumeInformationW(root, nullptr, 0, nullptr, &limit, nullptr, nullptr, 0))
+    return 0;
+  return limit;
 }
 
 std::error_code rename_no_replace(const std::filesystem::path &from,
@@ -638,19 +830,148 @@ bool create_truncated_file(const std::filesystem::path &path, std::error_code &e
   return true;
 }
 
-bool move_to_recycle_bin(const std::filesystem::path &path) {
-  // SHFileOperationW takes a double-NUL-terminated multi-string of paths;
-  // FOF_ALLOWUNDO is what routes it to the Recycle Bin instead of deleting.
-  const std::wstring w = path.wstring();
-  std::vector<wchar_t> from(w.begin(), w.end());
-  from.push_back(L'\0');
-  from.push_back(L'\0');
+namespace {
 
-  SHFILEOPSTRUCTW op{};
-  op.wFunc  = FO_DELETE;
-  op.pFrom  = from.data();
-  op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT;
-  return SHFileOperationW(&op) == 0;
+  // DeleteItem holds this sink through PerformOperations. Veto a permanent
+  // deletion before the Shell touches the item, including a fallback attempt.
+  class RecycleSink final : public IFileOperationProgressSink {
+  public:
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override {
+      if (!out)
+        return E_POINTER;
+      *out = nullptr;
+      if (iid != IID_IUnknown && iid != __uuidof(IFileOperationProgressSink))
+        return E_NOINTERFACE;
+      *out = static_cast<IFileOperationProgressSink *>(this);
+      AddRef();
+      return S_OK;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&refs_); }
+    ULONG STDMETHODCALLTYPE Release() override {
+      const auto refs = InterlockedDecrement(&refs_);
+      if (!refs)
+        delete this;
+      return refs;
+    }
+
+    HRESULT STDMETHODCALLTYPE PreDeleteItem(DWORD flags, IShellItem *) override {
+      if (!(flags & TSF_DELETE_RECYCLE_IF_POSSIBLE)) {
+        failed_ = true;
+        return E_ABORT;
+      }
+      return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE PostDeleteItem(DWORD, IShellItem *, HRESULT result,
+                                             IShellItem *recycled) override {
+      completed_ = true;
+      if (result != S_OK || !recycled)
+        failed_ = true;
+      return S_OK;
+    }
+
+    bool succeeded() const { return completed_ && !failed_; }
+
+    HRESULT STDMETHODCALLTYPE StartOperations() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE FinishOperations(HRESULT) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PreRenameItem(DWORD, IShellItem *, LPCWSTR) override {
+      return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE PostRenameItem(DWORD, IShellItem *, LPCWSTR, HRESULT,
+                                             IShellItem *) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PreMoveItem(DWORD, IShellItem *, IShellItem *,
+                                          LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PostMoveItem(DWORD, IShellItem *, IShellItem *, LPCWSTR,
+                                           HRESULT, IShellItem *) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PreCopyItem(DWORD, IShellItem *, IShellItem *,
+                                          LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PostCopyItem(DWORD, IShellItem *, IShellItem *, LPCWSTR,
+                                           HRESULT, IShellItem *) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PreNewItem(DWORD, IShellItem *, LPCWSTR) override {
+      return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE PostNewItem(DWORD, IShellItem *, LPCWSTR, LPCWSTR,
+                                          DWORD, HRESULT, IShellItem *) override {
+      return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE UpdateProgress(UINT, UINT) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE ResetTimer() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PauseTimer() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE ResumeTimer() override { return S_OK; }
+
+  private:
+    LONG refs_ = 1;
+    bool completed_ = false;
+    bool failed_ = false;
+  };
+
+  struct ReleaseCom {
+    void operator()(IUnknown *object) const { object->Release(); }
+  };
+
+}  // namespace
+
+bool move_to_recycle_bin(const std::filesystem::path &path) {
+  // FOFX_RECYCLEONDELETE requires Windows 8. Older shells can ignore it.
+  if (!IsWindows8OrGreater() || path.empty() ||
+      path.native().find(L'\0') != std::wstring::npos)
+    return false;
+  std::error_code ec;
+  auto absolute = std::filesystem::absolute(path, ec);
+  if (ec || !absolute.is_absolute())
+    return false;
+  absolute.make_preferred();
+  if (absolute == absolute.root_path() || path.filename() == L"." ||
+      path.filename() == L"..")
+    return false;
+
+  if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)))
+    return false;
+  struct Apartment {
+    ~Apartment() { CoUninitialize(); }
+  } apartment;
+
+  IShellItem *item = nullptr;
+  if (SHCreateItemFromParsingName(absolute.c_str(), nullptr, IID_PPV_ARGS(&item)) != S_OK)
+    return false;
+  std::unique_ptr<IShellItem, ReleaseCom> target(item);
+  // Shell parsing can normalize an ambiguous name to a different target.
+  PWSTR parsed = nullptr;
+  if (target->GetDisplayName(SIGDN_FILESYSPATH, &parsed) != S_OK || !parsed)
+    return false;
+  const bool same_target = absolute.native() == parsed;
+  CoTaskMemFree(parsed);
+  if (!same_target)
+    return false;
+
+  IFileOperation *operation = nullptr;
+  if (CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_INPROC_SERVER,
+                       IID_PPV_ARGS(&operation)) != S_OK)
+    return false;
+  std::unique_ptr<IFileOperation, ReleaseCom> op(operation);
+  std::unique_ptr<RecycleSink, ReleaseCom> sink(new RecycleSink);
+  // Some MinGW headers omit the Windows 8 flag.
+#ifdef FOFX_RECYCLEONDELETE
+  constexpr DWORD recycle = FOFX_RECYCLEONDELETE;
+#else
+  constexpr DWORD recycle = 0x00080000;
+#endif
+  BOOL aborted = TRUE;
+  return op->SetOperationFlags(recycle | FOF_SILENT | FOF_NOERRORUI |
+                               FOF_NO_CONNECTED_ELEMENTS | FOF_WANTNUKEWARNING) == S_OK &&
+         op->DeleteItem(target.get(), sink.get()) == S_OK &&
+         op->PerformOperations() == S_OK &&
+         op->GetAnyOperationsAborted(&aborted) == S_OK && !aborted &&
+         sink->succeeded();
+}
+
+bool supports_wine_tools() {
+  return false;
+}
+
+std::filesystem::path find_wine_helper(const std::string &) {
+  return {};
 }
 
 bool path_is_executable(const std::filesystem::path &path) {
@@ -772,12 +1093,230 @@ std::filesystem::path home_dir_or_empty() {
   // USERPROFILE is what Windows sets for an interactive user; HOME is the
   // fallback some tooling (git bash, MSYS) sets instead. Empty when neither is
   // there, so a caller can tell "no home configured" from "home is temp".
-  const char *profile = std::getenv("USERPROFILE");
-  if (profile && profile[0] != '\0')
-    return std::filesystem::path(profile);
-  const char *home = std::getenv("HOME");
-  return (home && home[0] != '\0') ? std::filesystem::path(home)
-                                   : std::filesystem::path{};
+  auto profile = env_path(L"USERPROFILE");
+  return profile.empty() ? env_path(L"HOME") : profile;
+}
+
+bool OutputDirectory::remove_empty(const std::filesystem::path &path) {
+  OutputDirectory parent;
+  bool created = false;
+  if (!parent.open_tree(path.parent_path(), false, created))
+    return false;
+  const auto dir = parent.path_ / path.filename();
+  const auto attr = GetFileAttributesW(dir.c_str());
+  return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) &&
+         !(attr & FILE_ATTRIBUTE_REPARSE_POINT) && RemoveDirectoryW(dir.c_str());
+}
+
+OutputDirectory::~OutputDirectory() {
+  for (HANDLE parent : parents_)
+    CloseHandle(parent);
+}
+
+bool OutputDirectory::open_tree(const std::filesystem::path &path, bool create,
+                                bool &created) {
+  if (!path_.empty() || path.empty() || path.native().find(L'\0') != std::wstring::npos)
+    return false;
+  std::error_code ec;
+  const auto full = std::filesystem::absolute(path, ec);
+  const auto drive = full.root_name().native();
+  if (ec || drive.size() != 2 || drive.back() != L':' || !full.is_absolute())
+    return false;
+  path_ = L"\\\\?\\" + drive + L"\\";
+  created = false;
+  // Hold every ancestor without write/delete sharing through publication.
+  // OPEN_REPARSE_POINT opens the link itself, including directory junctions.
+  for (const auto &part : full.relative_path()) {
+    if (part.empty() || part == L".")
+      continue;
+    if (part == L".." || part.native().find(L':') != std::wstring::npos)
+      return false;
+    path_ /= part;
+    created = false;
+    const auto pin = [&]() {
+      return CreateFileW(path_.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                         nullptr, OPEN_EXISTING,
+                         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                         nullptr);
+    };
+    HANDLE h = pin();
+    if (h == INVALID_HANDLE_VALUE && create && GetLastError() == ERROR_FILE_NOT_FOUND) {
+      if (!CreateDirectoryW(path_.c_str(), nullptr))
+        return false;
+      created = true;
+      h = pin();
+    }
+    if (h == INVALID_HANDLE_VALUE)
+      return false;
+    parents_.push_back(h);
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(h, &info) ||
+        !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+      return false;
+  }
+  return true;
+}
+
+bool OutputDirectory::matches(const std::filesystem::path &path) const {
+  OutputDirectory current;
+  bool created = false;
+  BY_HANDLE_FILE_INFORMATION before{}, after{};
+  return current.open_tree(path, false, created) &&
+         !parents_.empty() && !current.parents_.empty() &&
+         GetFileInformationByHandle(parents_.back(), &before) &&
+         GetFileInformationByHandle(current.parents_.back(), &after) &&
+         before.dwVolumeSerialNumber == after.dwVolumeSerialNumber &&
+         before.nFileIndexHigh == after.nFileIndexHigh &&
+         before.nFileIndexLow == after.nFileIndexLow;
+}
+
+bool OutputDirectory::create_mod(const std::filesystem::path &name,
+                                 const std::filesystem::path &temp,
+                                 const std::filesystem::path &metadata,
+                                 const std::string &contents) {
+  if (name.has_parent_path() || temp.has_parent_path() || metadata.has_parent_path() ||
+      name == temp || contents.size() > MAXDWORD)
+    return false;
+  const auto staging = path_ / temp;
+  const auto dest = path_ / name;
+  if (!CreateDirectoryW(staging.c_str(), nullptr))
+    return false;
+  HANDLE dir = CreateFileW(staging.c_str(), GENERIC_READ | DELETE, FILE_SHARE_READ,
+                           nullptr, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (dir == INVALID_HANDLE_VALUE)
+    return false;
+  BY_HANDLE_FILE_INFORMATION info{};
+  if (!GetFileInformationByHandle(dir, &info) ||
+      !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+      (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+    CloseHandle(dir);
+    return false;
+  }
+  HANDLE file = CreateFileW((staging / metadata).c_str(), GENERIC_WRITE | DELETE,
+                            FILE_SHARE_DELETE, nullptr, CREATE_NEW,
+                            FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  DWORD written = 0;
+  bool ok = file != INVALID_HANDLE_VALUE &&
+            WriteFile(file, contents.data(), static_cast<DWORD>(contents.size()),
+                      &written, nullptr) && written == contents.size() && FlushFileBuffers(file);
+  FILE_DISPOSITION_INFO discard{TRUE};
+  if (file != INVALID_HANDLE_VALUE) {
+    if (!ok)
+      SetFileInformationByHandle(file, FileDispositionInfo, &discard, sizeof(discard));
+    ok = CloseHandle(file) && ok;
+  }
+  if (ok) {
+    const auto bytes = dest.native().size() * sizeof(wchar_t);
+    std::vector<unsigned char> storage(sizeof(FILE_RENAME_INFO) + bytes);
+    auto *rename = reinterpret_cast<FILE_RENAME_INFO *>(storage.data());
+    rename->ReplaceIfExists = FALSE;
+    rename->FileNameLength = static_cast<DWORD>(bytes);
+    std::memcpy(rename->FileName, dest.c_str(), bytes);
+    ok = SetFileInformationByHandle(dir, FileRenameInfo, rename,
+                                    static_cast<DWORD>(storage.size())) != FALSE;
+  }
+  if (!ok)
+    SetFileInformationByHandle(dir, FileDispositionInfo, &discard, sizeof(discard));
+  CloseHandle(dir);
+  return ok;
+}
+
+bool OutputDirectory::list_children(std::vector<Child> &children) const {
+  std::error_code ec;
+  std::filesystem::directory_iterator it(path_, ec), end;
+  for (; !ec && it != end; it.increment(ec)) {
+    const auto attr = GetFileAttributesW(it->path().c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_REPARSE_POINT))
+      return false;
+    const bool directory = (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    if (!directory && (!it->is_regular_file(ec) || ec ||
+                       std::filesystem::hard_link_count(it->path(), ec) != 1 || ec))
+      return false;
+    children.push_back({it->path().filename(), directory});
+  }
+  return !ec;
+}
+
+bool OutputDirectory::move_child_exclusive(const OutputDirectory &from,
+                                            const Child &child) const {
+  const auto &name = child.name;
+  if (name.has_parent_path() || name == L"." || name == L".." ||
+      name.native().find(L':') != std::wstring::npos)
+    return false;
+  const auto src = from.path_ / name;
+  const auto attr = GetFileAttributesW(src.c_str());
+  if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_REPARSE_POINT) ||
+      ((attr & FILE_ATTRIBUTE_DIRECTORY) != 0) != child.directory)
+    return false;
+  return MoveFileExW(src.c_str(), (path_ / name).c_str(), 0) != 0;
+}
+
+bool OutputDirectory::move_in(const std::filesystem::path &source,
+                              const std::filesystem::path &name) {
+  OutputDirectory from;
+  bool created = false;
+  if (name.has_parent_path() || !from.open_tree(source.parent_path(), false, created))
+    return false;
+  const auto dest = path_ / name;
+  const DWORD attr = GetFileAttributesW(dest.c_str());
+  if (attr == INVALID_FILE_ATTRIBUTES ? GetLastError() != ERROR_FILE_NOT_FOUND
+                                      : (attr & (FILE_ATTRIBUTE_DIRECTORY |
+                                                 FILE_ATTRIBUTE_REPARSE_POINT)) != 0)
+    return false;
+  HANDLE in = CreateFileW((from.path_ / source.filename()).c_str(), GENERIC_READ | DELETE,
+                          FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                          FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (in == INVALID_HANDLE_VALUE)
+    return false;
+  from.parents_.push_back(in);
+  BY_HANDLE_FILE_INFORMATION info{};
+  if (!GetFileInformationByHandle(in, &info) || info.nNumberOfLinks != 1 ||
+      (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
+    return false;
+
+  // Rename the open file itself. No destination file is opened for writing.
+  const auto publish = [&](HANDLE file) {
+    const auto bytes = dest.native().size() * sizeof(wchar_t);
+    std::vector<unsigned char> storage(sizeof(FILE_RENAME_INFO) + bytes);
+    auto *rename = reinterpret_cast<FILE_RENAME_INFO *>(storage.data());
+    rename->ReplaceIfExists = TRUE;
+    rename->FileNameLength = static_cast<DWORD>(bytes);
+    std::memcpy(rename->FileName, dest.c_str(), bytes);
+    if (SetFileInformationByHandle(file, FileRenameInfo, rename,
+                                   static_cast<DWORD>(storage.size())))
+      return static_cast<DWORD>(ERROR_SUCCESS);
+    return GetLastError();
+  };
+  const auto result = publish(in);
+  if (result == ERROR_SUCCESS)
+    return true;
+  if (result != ERROR_NOT_SAME_DEVICE)
+    return false;
+
+  const auto temp = path_ / (L".gmm-output-" + std::to_wstring(GetCurrentProcessId()) +
+                             L"-" + std::to_wstring(info.nFileIndexLow));
+  HANDLE out = CreateFileW(temp.c_str(), GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW,
+                           FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (out == INVALID_HANDLE_VALUE)
+    return false;
+  char buffer[65536];
+  DWORD count = 0, written = 0;
+  bool ok = false;
+  while (ReadFile(in, buffer, sizeof(buffer), &count, nullptr)) {
+    if (!count) {
+      ok = FlushFileBuffers(out) && publish(out) == ERROR_SUCCESS;
+      break;
+    }
+    if (!WriteFile(out, buffer, count, &written, nullptr) || written != count)
+      break;
+  }
+  FILE_DISPOSITION_INFO discard{TRUE};
+  if (!ok)
+    SetFileInformationByHandle(out, FileDispositionInfo, &discard, sizeof(discard));
+  return CloseHandle(out) && ok &&
+         SetFileInformationByHandle(in, FileDispositionInfo, &discard, sizeof(discard));
 }
 
 bool path_is_writable(const std::filesystem::path &dir) {
@@ -852,14 +1391,98 @@ void unload_shared_library(void *handle) noexcept {
     FreeLibrary(static_cast<HMODULE>(handle));
 }
 
+namespace {
+  bool wait_for_pid(std::int64_t pid, DWORD timeout, int &status) {
+    status = -1;
+    if (pid <= 0)
+      return true;
+    HANDLE proc = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                              FALSE, static_cast<DWORD>(pid));
+    if (!proc)
+      return true;
+    const DWORD result = WaitForSingleObject(proc, timeout);
+    DWORD code;
+    if (result == WAIT_OBJECT_0 && GetExitCodeProcess(proc, &code))
+      status = static_cast<int>(code);
+    CloseHandle(proc);
+    return result != WAIT_TIMEOUT;
+  }
+}  // namespace
+
 bool poll_process_exit(std::int64_t pid, int &status) {
-  (void)pid;
-  (void)status;
-  return true;  // Windows launch path is not wired yet
+  return wait_for_pid(pid, 0, status);
+}
+
+int wait_process_exit(std::int64_t pid) {
+  int status;
+  wait_for_pid(pid, INFINITE, status);
+  return status;
+}
+
+int process_exit_code(int status, bool) {
+  return status;
+}
+
+bool process_alive(std::int64_t pid) {
+  int status;
+  return !poll_process_exit(pid, status);
+}
+
+std::error_code terminate_process_group(std::int64_t, bool) {
+  return std::make_error_code(std::errc::operation_not_supported);
+}
+
+std::vector<ProcessInfo>
+process_snapshot(const std::optional<std::vector<std::int64_t>> &) {
+  return {};
+}
+
+std::vector<GameProcessInfo> game_process_info(const std::vector<std::int64_t> &) {
+  return {};
+}
+
+bool poll_game_exit(std::int64_t pid, int &code) {
+  code = -1;
+  HANDLE proc = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                            FALSE, static_cast<DWORD>(pid));
+  if (!proc)
+    return GetLastError() == ERROR_INVALID_PARAMETER;
+  const bool finished = WaitForSingleObject(proc, 0) == WAIT_OBJECT_0;
+  DWORD result = 0;
+  if (finished && GetExitCodeProcess(proc, &result))
+    code = result > 0x7fffffffUL ? 1 : static_cast<int>(result);
+  CloseHandle(proc);
+  return finished;
+}
+
+bool terminate_game_group(std::int64_t pid) {
+  HANDLE proc = OpenProcess(PROCESS_TERMINATE, FALSE, static_cast<DWORD>(pid));
+  if (!proc)
+    return GetLastError() == ERROR_INVALID_PARAMETER;
+  const bool stopped = TerminateProcess(proc, 1) != FALSE;
+  CloseHandle(proc);
+  return stopped;
 }
 
 void terminate_process(std::int64_t pid) {
   (void)pid;
+}
+
+namespace {
+  thread_local std::shared_ptr<void> *game_process_slot = nullptr;
+}
+
+GameProcessCapture::GameProcessCapture()
+    : previous_(std::exchange(game_process_slot, &process_)) {}
+
+GameProcessCapture::~GameProcessCapture() {
+  game_process_slot = previous_;
+}
+
+std::shared_ptr<void> GameProcessCapture::take(std::int64_t pid) {
+  if (!process_ || GetProcessId(process_.get()) != pid)
+    return {};
+  return std::move(process_);
 }
 
 std::int64_t spawn_detached_process(const std::filesystem::path &executable,
@@ -910,9 +1533,10 @@ std::int64_t spawn_detached_process(const std::filesystem::path &executable,
 
   CloseHandle(pi.hThread);
   const auto pid = static_cast<std::int64_t>(pi.dwProcessId);
-  // Closed rather than kept: nothing here waits on the child, and holding it
-  // would leak one handle per launch.
-  CloseHandle(pi.hProcess);
+  if (game_process_slot)
+    game_process_slot->reset(pi.hProcess, CloseHandle);
+  else
+    CloseHandle(pi.hProcess);
   return pid;
 }
 
@@ -1053,6 +1677,27 @@ void write_raw_fd(int fd, const char *data, std::size_t size) {
 
 void close_raw_fd(int fd) {
   ::_close(fd);
+}
+
+int duplicate_launch_descriptor(int) { return -1; }
+void dispatch_launch_helper(const char *, LaunchSetup, LaunchLog, LaunchTrace,
+                            LaunchDescendants) {}
+LaunchResult spawn_launch_supervisor(const std::vector<uint8_t> &, CgroupHandle, int) {
+  return {};
+}
+bool join_launch_group(const std::string &) { return false; }
+std::filesystem::path launch_executable_path(const std::filesystem::path &path) {
+  std::error_code ec;
+  const auto canonical = std::filesystem::canonical(path, ec);
+  return ec ? path : canonical;
+}
+SupervisorState supervisor_state(int64_t) { return SupervisorState::Unknown; }
+Membership launch_membership(const CgroupHandle &h) {
+  return h.path.empty() ? Membership::Empty : Membership::Unknown;
+}
+std::string request_launch_stop(int64_t pid, const CgroupHandle &) {
+  terminate_process(pid);
+  return {};
 }
 
 }  // namespace engine

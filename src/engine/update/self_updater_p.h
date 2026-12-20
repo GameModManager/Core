@@ -16,12 +16,12 @@ namespace engine::update {
 // otherwise hand back whichever asset GitHub happens to list first.
 // include_prereleases selects the endpoint - see GitHub::releases_endpoint -
 // and is honoured, not ignored. Returns UpdateInfo with available=true only
-// when the remote tag is strictly newer.
+// when the remote tag is strictly newer and has a unique compatible asset.
 UpdateInfo fetch_update_info(const std::string &asset_suffix,
                              bool include_prereleases = false);
 
-// Find the download URL of the first asset whose name ends with suffix.
-// Returns empty for an empty suffix or when no asset matches.
+// Require a nonempty suffix and exactly one asset explicitly labelled for
+// the build architecture. A filename match does not authenticate the file.
 std::string find_asset_url(const engine::GitHub::Release &release,
                            const std::string &suffix);
 

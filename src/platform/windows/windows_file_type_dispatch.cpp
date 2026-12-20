@@ -26,7 +26,7 @@ bool WindowsFileTypeDispatcher::can_launch(FileType type) const {
   return false;
 }
 
-LaunchResult WindowsFileTypeDispatcher::launch(const std::filesystem::path &file,
+FileTypeLaunchResult WindowsFileTypeDispatcher::launch(const std::filesystem::path &file,
                                                const LaunchOptions &options) const {
   if (!std::filesystem::exists(file))
     return {};
@@ -45,7 +45,7 @@ LaunchResult WindowsFileTypeDispatcher::launch(const std::filesystem::path &file
       ShellExecuteW(nullptr, L"open", file_str.c_str(), nullptr, dir_str.c_str(),
                     options.background ? SW_SHOWNOACTIVATE : SW_SHOWNORMAL);
 
-  LaunchResult result;
+  FileTypeLaunchResult result;
   result.ok = reinterpret_cast<intptr_t>(hInst) > 32;
   return result;
 }

@@ -77,10 +77,10 @@ static void deploy_and_merge(const fs::path &base, bool case_sensitive,
 
   // CI-equal FILENAME collision across two mods: one ships 0_Master.hxk,
   // the other ships 0_master.hxk. Under case-insensitive deploy exactly ONE
-  // staged file must survive (lowest priority value wins) - never side-by-side.
+  // staged file must survive (highest priority value wins) - never side-by-side.
   write_file(mods / "ModA" / "Actors" / "0_master.hxk", "A");
   write_file(mods / "ModB" / "Actors" / "0_Master.hxk", "B");
-  write_file(mods / "ModA" / "meta.ini", "[GameModManager]\npriority=0\n");
+  write_file(mods / "ModA" / "meta.ini", "[GameModManager]\npriority=20\n");
   write_file(mods / "ModB" / "meta.ini", "[GameModManager]\npriority=10\n");
 
   const fs::path staging = root / ".gmm_staging";
@@ -118,11 +118,14 @@ static void deploy_and_merge(const fs::path &base, bool case_sensitive,
     check(fs::exists(dir / "UppercaseSub" / "deep.nif"),
           (l + ": deep subdir survives the merge").c_str());
 
-    // The non-canonical spelling resolves through the alias symlink.
-    const fs::path alias =
-        real_upper ? staging / "Data" / "meshes" : staging / "Data" / "Meshes";
-    check(fs::is_symlink(alias),
-          (l + ": non-canonical spelling is a lowercase alias symlink").c_str());
+    // A lowercase canonical directory needs no alternate spelling.
+    const fs::path alias = staging / "Data" / "meshes";
+    if (real_upper)
+      check(fs::is_symlink(alias) && fs::equivalent(alias, dir),
+            (l + ": lowercase alias points to Meshes").c_str());
+    else
+      check(fs::symlink_status(staging / "Data" / "Meshes").type() == fs::file_type::not_found,
+            (l + ": no mixed-case alias for canonical meshes").c_str());
     check(fs::exists(alias / "a.nif") && fs::exists(alias / "b.nif") &&
               fs::exists(alias / "c.nif"),
           (l + ": files are reachable through the lowercase alias").c_str());
@@ -131,48 +134,23 @@ static void deploy_and_merge(const fs::path &base, bool case_sensitive,
               fs::exists(alias / "uppercasesub" / "deep.nif"),
           (l + ": deep dir has its own lowercase alias at every level").c_str());
 
-    // UPPERCASE aliases exist alongside the lowercase ones.
-    const fs::path upper_alias =
-        real_upper ? staging / "Data" / "MESHES" : staging / "Data" / "MESHES";
-    check(fs::is_symlink(upper_alias),
-          (l + ": UPPERCASE alias exists for the merged dir").c_str());
-    check(fs::exists(upper_alias / "a.nif") && fs::exists(upper_alias / "b.nif") &&
-              fs::exists(upper_alias / "c.nif"),
-          (l + ": files are reachable through the UPPERCASE alias").c_str());
-    check(fs::is_symlink(dir / "UPPERCASESUB") &&
-              fs::exists(dir / "UPPERCASESUB" / "deep.nif"),
-          (l + ": deep dir has its own UPPERCASE alias").c_str());
-
-    // Root-level `data` -> `Data` alias (games resolve "data/..." relative
-    // to their cwd == the overlay root).
-    check(fs::is_symlink(staging / "data"),
+    check(fs::is_symlink(staging / "data") &&
+              fs::equivalent(staging / "data", staging / "Data"),
           (l + ": root data -> Data alias exists").c_str());
-    check(fs::is_symlink(staging / "DATA"),
-          (l + ": root DATA -> Data alias exists").c_str());
     check(fs::exists(staging / "data" / "meshes" / "a.nif") &&
-              fs::exists(staging / "data" / "Meshes" / "b.nif"),
+              fs::exists(staging / "data" / dir.filename() / "b.nif"),
           (l + ": files resolve through the root data alias").c_str());
-    check(fs::exists(staging / "DATA" / "MESHES" / "a.nif") &&
-              fs::exists(staging / "DATA" / "meshes" / "b.nif"),
-          (l + ": files resolve through the root DATA alias").c_str());
 
-    // Self-referential alias: Data/Data resolves back into Data itself.
-    check(fs::is_symlink(staging / "Data" / "Data"),
-          (l + ": self-referential Data/Data alias exists").c_str());
-    check(fs::exists(staging / "Data" / "Data"),
-          (l + ": self-referential Data/Data resolves").c_str());
-    check(fs::exists(staging / "Data" / "Data" / "Meshes" / "a.nif"),
-          (l + ": files resolve through the Data/Data alias").c_str());
-
-    // No lowercase alias for an already-lowercase dir name, but the
-    // UPPERCASE variant is created.
-    const fs::path real_dir_for_lower =
-        real_upper ? staging / "Data" / "Meshes" : staging / "Data" / "meshes";
-    check(!fs::is_symlink(real_dir_for_lower / "lowercase"),
-          (l + ": no alias created for an already-lowercase dir").c_str());
-    check(fs::is_symlink(real_dir_for_lower / "LOWERCASE"),
-          (l + ": UPPERCASE alias exists for an all-lowercase dir").c_str());
-    check(fs::exists(real_dir_for_lower / "lowercase" / "plain.nif"),
+    // symlink_status also catches dangling aliases.
+    for (const auto &path : {staging / "DATA", staging / "Data" / "Data",
+                             staging / "Data" / "MESHES", dir / "UPPERCASESUB",
+                             dir / "LOWERCASE"}) {
+      check(fs::symlink_status(path).type() == fs::file_type::not_found,
+            (l + ": unexpected uppercase or self alias " + path.string()).c_str());
+    }
+    check(is_real_dir(dir / "lowercase"),
+          (l + ": already-lowercase directory stays real").c_str());
+    check(fs::exists(dir / "lowercase" / "plain.nif"),
           (l + ": lowercase dir content survives").c_str());
 
     check(!fs::exists(dir / "Hidden.nif.gmmhidden"),
@@ -182,7 +160,7 @@ static void deploy_and_merge(const fs::path &base, bool case_sensitive,
           (l + ": no hidden file anywhere in the staging tree").c_str());
 
     // CI-equal FILENAMES collapse to exactly one staged file, won by the
-    // mod with the lowest priority value (ModA), at its casing, with its content.
+    // mod with the highest priority value (ModA), at its casing, with its content.
     // Never side-by-side.
     check(fs::exists(staging / "Data" / "Actors" / "0_master.hxk"),
           (l + ": CI filename collision resolves to one survivor").c_str());

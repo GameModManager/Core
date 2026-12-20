@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <random>
 #include <string>
 #include <thread>
 
@@ -606,6 +607,53 @@ TEST_CASE("mirrored mod is not pruned when its source is gone", "[engine]") {
   fs::remove_all(root);
 }
 
+TEST_CASE("prune preserves uncertain, nested and newly added content", "[engine]") {
+  const auto root = fs::temp_directory_path() /
+      ("gmm-prune-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  REQUIRE(fs::create_directory(root));
+  struct Cleanup {
+    fs::path path;
+    ~Cleanup() {
+      std::error_code ec;
+      fs::remove_all(path, ec);
+    }
+  } cleanup{root};
+  gmm_test::TrashRedirect trash(root / "fakehome");
+  const auto mods = root / "mods";
+  const auto instance = root / "instance";
+  fs::create_directories(instance);
+  fs::create_directories(mods / "Unknown");
+  fs::create_symlink(root / "missing", mods / "Unknown" / "link");
+  write_file(mods / "Nested" / "data" / "meta.ini", "payload");
+  write_file(mods / "Stale" / "meta.ini", "[General]\n");
+
+  engine::ModStateTracker tracker(instance);
+  tracker.record_install("Unknown");
+  tracker.record_install("Nested");
+  tracker.record_install("Stale");
+  REQUIRE(tracker.save());
+
+  engine::GameKnowledge knowledge;
+  auto scanned = engine::ModScanner::scan_dir(knowledge, "testgame", mods);
+  const auto *unknown = by_folder(scanned, "Unknown");
+  const auto *nested = by_folder(scanned, "Nested");
+  const auto *stale = by_folder(scanned, "Stale");
+  REQUIRE(unknown != nullptr);
+  REQUIRE(unknown->content_unknown);
+  REQUIRE_FALSE(unknown->is_empty);
+  REQUIRE(nested != nullptr);
+  REQUIRE_FALSE(nested->is_empty);
+  REQUIRE_FALSE(nested->content_unknown);
+  REQUIRE(stale != nullptr);
+  REQUIRE(stale->is_empty);
+
+  write_file(mods / "Stale" / "new.txt", "payload");
+  REQUIRE(engine::ModScanner::prune_orphaned_empty_mods(scanned, mods, instance).empty());
+  REQUIRE(fs::is_symlink(mods / "Unknown" / "link"));
+  REQUIRE(fs::is_regular_file(mods / "Nested" / "data" / "meta.ini"));
+  REQUIRE(fs::is_regular_file(mods / "Stale" / "new.txt"));
+}
+
 TEST_CASE("prune seeds tracker for healthy mods, prunes on a later scan", "[engine]") {
   // Workspace-5jk3 follow-up: nothing in production ever called
   // record_install, so mod_state.json stayed empty and the tracked-entry
@@ -915,4 +963,76 @@ TEST_CASE("set_priority writes the game-native name prefix", "[engine]") {
           "set_priority never creates a metadata.xml it did not find");
 
   fs::remove_all(root);
+}
+
+TEST_CASE("mod state distinguishes empty state from failed loads", "[engine]") {
+  const auto root = fs::temp_directory_path() /
+                    ("gmm_mod_state_" + std::to_string(std::random_device{}()));
+  REQUIRE(fs::create_directory(root));
+  struct Cleanup {
+    fs::path dir;
+    ~Cleanup() {
+      std::error_code ec;
+      fs::remove_all(dir, ec);
+    }
+  } cleanup{root};
+
+  const auto path = root / "mod_state.json";
+  engine::ModStateTracker tracker(root);
+  tracker.set_hidden("Existing", true);
+
+  bool expect_empty = false;
+  std::string bad;
+  SECTION("missing file starts empty and can be created") {
+    expect_empty = true;
+  }
+  SECTION("legacy null entries represent an empty map") {
+    write_file(path, R"({"entries":null})");
+    expect_empty = true;
+  }
+  SECTION("wrong field type") {
+    bad = R"({"entries":{"A":{},"B":{"hidden":"false"}}})";
+  }
+  SECTION("install order exceeds uint32") {
+    bad = R"({"entries":{"B":{"install_order":4294967296}}})";
+  }
+  SECTION("unsupported version") {
+    bad = R"({"version":2,"entries":{}})";
+  }
+  SECTION("state path is a directory") {
+    REQUIRE(fs::create_directory(path));
+  }
+
+  if (expect_empty) {
+    REQUIRE(tracker.load());
+    REQUIRE(tracker.all_entries().empty());
+    REQUIRE(tracker.save());
+    REQUIRE(fs::is_regular_file(path));
+    return;
+  }
+  if (!bad.empty())
+    write_file(path, bad);
+  REQUIRE_FALSE(tracker.load());
+  REQUIRE_FALSE(tracker.save());
+  REQUIRE(tracker.all_entries().size() == 1);
+  REQUIRE(tracker.all_entries().at("Existing").hidden);
+  if (bad.empty()) {
+    REQUIRE(fs::is_directory(path));
+    REQUIRE(fs::remove(path));
+  } else {
+    REQUIRE_FALSE(engine::ModStateTracker(root).save());
+    std::ifstream in(path, std::ios::binary);
+    const std::string bytes(std::istreambuf_iterator<char>{in}, {});
+    REQUIRE(bytes == bad);
+  }
+
+  write_file(path, R"({"version":1,"entries":{"Restored":{"depth":2}}})");
+  REQUIRE(tracker.load());
+  REQUIRE(tracker.all_entries().size() == 1);
+  REQUIRE(tracker.all_entries().at("Restored").depth == 2);
+  tracker.set_disabled("Restored", true);
+  REQUIRE(tracker.save());
+  engine::ModStateTracker back(root);
+  REQUIRE(back.load());
+  REQUIRE(back.all_entries().at("Restored").disabled);
 }
