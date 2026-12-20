@@ -43,7 +43,7 @@ struct ScannedMod {
   bool validated = false;
   // Folder contains files hidden via .gmmhidden/.mohidden suffix.
   bool has_hidden_files = false;
-  // No real files outside meta.ini/metadata.xml (empty mod shell).
+  // Verified empty apart from root meta.ini/metadata.xml bookkeeping.
   bool is_empty = false;
   // Category IDs auto-assigned from Steam Workshop tags via the
   // workshop_tag_categories hook. Empty when no mapping is available.
@@ -62,6 +62,10 @@ struct ScannedMod {
   // in game_dir/mods/ while instance/mods/ only has a meta.ini stub.
   // Used by path resolution for mod info, file open, and file manager.
   std::filesystem::path content_dir;
+  // Neither proof of prior content for tracker seeding nor safe to prune.
+  bool content_unknown = false;
+  std::string xml_tags_csv;
+  bool has_native_name = false;
 };
 
 // Generic mod scanner - reads ALL game-specific config from GameKnowledge.
@@ -69,6 +73,12 @@ struct ScannedMod {
 // Each game plugin tells the engine how to discover and parse its mods.
 class ModScanner {
 public:
+  static int64_t workshop_id(const GameKnowledge &knowledge, const std::string &game_id,
+                             const std::string &folder);
+  static std::vector<int> workshop_categories(const GameKnowledge &knowledge,
+                                              const std::string &game_id,
+                                              const std::string &tags_csv);
+
   // Scan a game's mods directory using settings from GameKnowledge.
   // game_id is used to look up hooks in knowledge.
   // Mods-dir resolution goes through resolve_game_mods_dir: the per-instance
@@ -106,12 +116,7 @@ public:
   // Read the disable sentinel for a mod: true when the sentinel is ABSENT,
   // i.e. the mod is enabled. One stat, no write.
   //
-  // This is the deploy's own test (deploy_utils.cpp:390), named, so a caller
-  // deciding whether a write is needed reads the same truth the deploy will
-  // read. enable_mod/disable_mod both write unconditionally - create_empty_file
-  // is O_CREAT|O_TRUNC, so it rewrites a sentinel that already says the right
-  // thing - and a caller converging a whole mod list has to pay that once per
-  // mod unless it asks this first.
+  // Reads the compatibility marker independently of profile membership.
   [[nodiscard]] static bool
   mod_enabled_on_disk(const GameKnowledge &knowledge, const std::string &game_id,
                       const std::filesystem::path &mod_folder);

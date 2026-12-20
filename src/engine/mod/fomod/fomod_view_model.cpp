@@ -5,8 +5,9 @@
 
 #include <algorithm>
 #include <iterator>
-#include <ranges>
 #include <sstream>
+#include <stdexcept>
+#include <unordered_map>
 #include <utility>
 
 namespace engine {
@@ -98,7 +99,9 @@ FomodViewModel::create(FomodFileStateResolver *fileStateResolver,
   viewModel->processPluginConditions(-1);
   viewModel->enforceGroupConstraints();
   viewModel->updateVisibleSteps();
-  viewModel->mInitialized      = true;
+  viewModel->mInitialized = true;
+  if (viewModel->mVisibleStepIndices.empty())
+    return viewModel;
   viewModel->mCurrentStepIndex = viewModel->mVisibleStepIndices.front();
   viewModel->mActiveStep = viewModel->mSteps.at(viewModel->mVisibleStepIndices.front());
   viewModel->mActivePlugin = viewModel->getFirstPluginForActiveStep();
@@ -411,13 +414,10 @@ void FomodViewModel::updateVisibleSteps() const {
   mFlags->clearAll();
 
   for (int i = 0; i < static_cast<int>(mSteps.size()); ++i) {
-    if (i == 0) {
-      rebuildConditionFlagsForStep(i);
-    }
-
-    // This also depends on previous flags that may have set this particular flag.
-    if (mConditionTester.isStepVisible(mFlags, mSteps[i]->getVisibilityConditions(), i,
-                                       mSteps)) {
+    // Only earlier visible steps have contributed flags. This also gives
+    // nested groups and unset flags the same semantics as direct conditions.
+    if (mConditionTester.testCompositeDependency(mFlags,
+                                                mSteps[i]->getVisibilityConditions())) {
       mVisibleStepIndices.push_back(i);
       rebuildConditionFlagsForStep(i);
     }
@@ -453,7 +453,7 @@ void FomodViewModel::stepBack() {
 }
 
 void FomodViewModel::stepForward() {
-  if (mSteps.empty()) {
+  if (mVisibleStepIndices.empty()) {
     return;  // No steps to move forward to
   }
 
@@ -468,18 +468,12 @@ void FomodViewModel::stepForward() {
 }
 
 bool FomodViewModel::isLastVisibleStep() const {
-  if (mSteps.empty()) {
-    return true;  // Legacy FOMODs are always "last step"
-  }
-  return !mVisibleStepIndices.empty() &&
+  return mVisibleStepIndices.empty() ||
          mCurrentStepIndex == mVisibleStepIndices.back();
 }
 
 bool FomodViewModel::isFirstVisibleStep() const {
-  if (mSteps.empty()) {
-    return true;  // Legacy FOMODs are always "first step"
-  }
-  return !mVisibleStepIndices.empty() &&
+  return mVisibleStepIndices.empty() ||
          mCurrentStepIndex == mVisibleStepIndices.front();
 }
 
@@ -538,94 +532,144 @@ void FomodViewModel::resetToDefaults() {
 
   // Reset to first step
   mCurrentStepIndex = mVisibleStepIndices.empty() ? 0 : mVisibleStepIndices.front();
-  mActiveStep       = mSteps.empty() ? nullptr : mSteps.at(mCurrentStepIndex);
+  mActiveStep       = mVisibleStepIndices.empty() ? nullptr : mSteps.at(mCurrentStepIndex);
   mActivePlugin     = getFirstPluginForActiveStep();
   if (mActiveStep) {
     mActiveStep->setVisited(true);
   }
 }
 
+void FomodViewModel::previewChoices(const nlohmann::json &json,
+                                    const ChoiceVisitor &visitor) const {
+  processChoices(json, &visitor);
+}
+
 void FomodViewModel::selectFromJson(nlohmann::json json) const {
-  if (!json.contains("steps") || !json["steps"].is_array()) {
+  processChoices(json, nullptr);
+}
+
+void FomodViewModel::processChoices(const nlohmann::json &json,
+                                    const ChoiceVisitor *preview) const {
+  // The exporter includes every step (even hidden ones) and every selected
+  // plugin. Only explicitly unchecked plugins appear in "deselected".
+  const auto &steps = json.at("steps");
+  if (!steps.is_array() || steps.size() != mSteps.size())
+    throw std::invalid_argument("Saved FOMOD steps do not match this installer");
+
+  struct Choice {
+    std::shared_ptr<GroupViewModel> group;
+    std::shared_ptr<PluginViewModel> plugin;
+    PluginTypeEnum type;
+    bool selected;
+    bool deselected;
+    bool enabled;
+  };
+  std::vector<Choice> choices;
+  std::vector<int> visibleSteps;
+  auto flags = std::make_shared<FlagMap>();
+
+  for (size_t i = 0; i < mSteps.size(); ++i) {
+    const auto &step = mSteps[i];
+    const auto &groups = steps[i].at("groups");
+    if (steps[i].at("name") != step->getName() || !groups.is_array() ||
+        groups.size() != step->getGroups().size())
+      throw std::invalid_argument("Saved FOMOD step or groups have changed");
+
+    const bool visible = mConditionTester.testCompositeDependency(
+        flags, step->getVisibilityConditions());
+    const auto firstChoice = choices.size();
+    for (size_t j = 0; j < groups.size(); ++j) {
+      const auto &group = step->getGroups()[j];
+      const auto &saved = groups[j];
+      if (saved.at("name") != group->getName())
+        throw std::invalid_argument("Saved FOMOD group has changed");
+
+      const auto &plugins = group->getPlugins();
+      std::unordered_map<std::string, size_t> byName;
+      for (size_t k = 0; k < plugins.size(); ++k) {
+        auto [it, inserted] = byName.emplace(plugins[k]->getName(), k);
+        if (!inserted)
+          it->second = plugins.size();  // Ambiguous only if referenced.
+      }
+
+      enum class State { Unchecked, Selected, Deselected };
+      std::vector<State> states(plugins.size(), State::Unchecked);
+      const auto resolve = [&](const nlohmann::json &names, State state) {
+        if (!names.is_array())
+          throw std::invalid_argument("Expected FOMOD plugin names");
+        for (const auto &name : names) {
+          const auto it = byName.find(name.get<std::string>());
+          if (it == byName.end() || it->second == plugins.size() ||
+              states[it->second] != State::Unchecked)
+            throw std::invalid_argument("Unknown, ambiguous or repeated FOMOD plugin");
+          states[it->second] = state;
+        }
+      };
+      resolve(saved.at("plugins"), State::Selected);
+      if (saved.contains("deselected"))
+        resolve(saved.at("deselected"), State::Deselected);
+
+      const auto count = saved.at("plugins").size();
+      const auto kind = group->getType();
+      const bool needsOne = kind == SelectExactlyOne || kind == SelectAtLeastOne;
+      // Hidden steps may still be awaiting a mandatory wizard choice.
+      if ((visible && needsOne && count == 0) ||
+          ((kind == SelectExactlyOne || kind == SelectAtMostOne) && count > 1) ||
+          (kind == SelectAll && count != plugins.size()))
+        throw std::invalid_argument("Invalid number of FOMOD selections");
+
+      for (size_t k = 0; k < plugins.size(); ++k) {
+        const auto &plugin = plugins[k];
+        const bool selected = states[k] == State::Selected;
+        const auto type = mConditionTester.getPluginTypeDescriptorState(
+            plugin->getPlugin(), flags);
+        const bool required = type == PluginTypeEnum::Required;
+        const bool unavailable = type == PluginTypeEnum::NotUsable;
+        if (visible && kind != SelectAll &&
+            ((required && !selected) || (unavailable && selected)))
+          throw std::invalid_argument("Incompatible FOMOD plugin selection");
+
+        const bool enabled = kind != SelectAll && !required && !unavailable &&
+                             !(needsOne && plugins.size() == 1);
+        choices.push_back({group, plugin, type, selected,
+                           states[k] == State::Deselected, enabled});
+      }
+    }
+
+    // Only earlier visible steps can supply flags for subsequent choices.
+    if (visible) {
+      visibleSteps.push_back(static_cast<int>(i));
+      for (auto k = firstChoice; k < choices.size(); ++k) {
+        if (choices[k].selected)
+          flags->setFlagsForPlugin(choices[k].plugin);
+      }
+    }
+  }
+
+  if (preview) {
+    for (const auto &choice : choices) {
+      if (choice.selected || choice.deselected)
+        (*preview)(choice.group, choice.plugin, choice.selected);
+    }
     return;
   }
 
-  const auto jsonSteps = json["steps"];
-  const auto stepCount = jsonSteps.size();
-
-  for (int stepIndex = 0; stepIndex < static_cast<int>(stepCount); ++stepIndex) {
-    if (stepIndex > static_cast<int>(mSteps.size()) - 1) {
-      continue;
-    }
-
-    const auto currentStep = mSteps[stepIndex];
-    const auto step        = jsonSteps[stepIndex];
-    if (!step.contains("groups") || !step["groups"].is_array()) {
-      continue;
-    }
-    const auto groupCount = step["groups"].size();
-
-    for (int groupIndex = 0; groupIndex < static_cast<int>(groupCount); ++groupIndex) {
-      if (groupIndex > static_cast<int>(currentStep->getGroups().size()) - 1) {
-        continue;
-      }
-
-      const auto group        = step["groups"][groupIndex];
-      const auto currentGroup = currentStep->getGroups()[groupIndex];
-
-      if (group.contains("plugins") && group["plugins"].is_array()) {
-        for (const auto &jsonPlugin : group["plugins"]) {
-          const auto &allPlugins = currentGroup->getPlugins();
-          const auto searchName  = jsonPlugin.get<std::string>();
-
-          const auto currentPlugin = std::find_if(allPlugins.begin(), allPlugins.end(),
-                                                  [searchName](PluginRef p) {
-                                                    return p->getName() == searchName;
-                                                  });
-
-          if (currentPlugin == allPlugins.end()) {
-            continue;
-          }
-
-          if ((*currentPlugin)->isSelected()) {
-            continue;
-          }
-          if (!(*currentPlugin)->isEnabled()) {
-            continue;
-          }
-          togglePlugin(currentGroup, *currentPlugin, true);
-        }
-      }
-
-      if (!group.contains("deselected")) {
-        continue;
-      }
-
-      // Do the opposite of the above. For unchecked plugins, disable them.
-      for (const auto &jsonPlugin : group["deselected"]) {
-        const auto &allPlugins = currentGroup->getPlugins();
-        const auto searchName  = jsonPlugin.get<std::string>();
-
-        const auto currentPlugin = std::find_if(allPlugins.begin(), allPlugins.end(),
-                                                [searchName](PluginRef p) {
-                                                  return p->getName() == searchName;
-                                                });
-
-        if (currentPlugin == allPlugins.end()) {
-          continue;
-        }
-
-        if (!(*currentPlugin)->isSelected()) {
-          continue;
-        }
-        if (!(*currentPlugin)->isEnabled()) {
-          continue;
-        }
-        togglePlugin(currentGroup, *currentPlugin, false);
-        (*currentPlugin)->manuallySet =
-            true;  // To preserve this state when serializing JSON.
-      }
-    }
+  // Publish only after every reference and constraint has been checked.
+  for (const auto &choice : choices) {
+    choice.plugin->setCurrentPluginType(choice.type);
+    choice.plugin->setEnabled(choice.enabled);
+    choice.plugin->setSelected(choice.selected);
+    choice.plugin->manuallySet = choice.deselected;
+  }
+  *mFlags = std::move(*flags);
+  mVisibleStepIndices = std::move(visibleSteps);
+  if (!std::binary_search(mVisibleStepIndices.begin(), mVisibleStepIndices.end(),
+                          mCurrentStepIndex)) {
+    mCurrentStepIndex = mVisibleStepIndices.empty() ? 0 : mVisibleStepIndices.front();
+    mActiveStep       = mVisibleStepIndices.empty() ? nullptr : mSteps[mCurrentStepIndex];
+    mActivePlugin     = getFirstPluginForActiveStep();
+    if (mActiveStep)
+      mActiveStep->setVisited(true);
   }
 }
 

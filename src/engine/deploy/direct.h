@@ -52,6 +52,8 @@ public:
     bool case_sensitive = true;
     std::filesystem::path ledger_file;
     std::filesystem::path backup_root;  // Original_Files dir
+    bool conflict_reversed = false;
+    std::string game_id;
   };
 
   explicit Direct(Config config);

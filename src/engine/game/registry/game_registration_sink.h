@@ -86,8 +86,7 @@ public:
   // fire() path). fn is the raw ABI hook pointer (GmmHookFn == GmmHookFnV2).
   void hook_register(const std::string &hook_tag, const std::string &hook_data,
                      void *fn, int priority, void *user_data);
-  // v2-only: also registers the raw ABI hook into the process-wide v2
-  // HookRegistry singleton (the dispatch() path).
+  // Both ABI versions use the same raw callback signature for runtime events.
   void hook_register_v2(const char *tag, void *fn, int priority, void *user_data,
                         const char *plugin_path);
 

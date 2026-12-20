@@ -14,8 +14,8 @@
 //   - The payload is a single JSON object string. The host builds it with the
 //     json_obj() helper below; a C plugin parses it with its own JSON code, a
 //     Python plugin receives a dict (the pybind mirror json.loads it).
-//   - Any thread may emit (pipeline worker, scan worker, main thread); the bus
-//     never blocks the UI - emission is a vector copy + direct calls.
+//   - Any thread may emit. Inline handlers delay the publisher and subsequent
+//     handlers. Opt-in Python background subscriptions only enqueue here.
 
 #include <chrono>
 #include <cstdint>

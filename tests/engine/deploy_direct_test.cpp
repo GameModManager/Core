@@ -198,12 +198,12 @@ TEST_CASE("direct strategy sync is O(delta)", "[engine]") {
   fs::create_directories(base);
   auto strategy = make_strategy(base);
 
-  // Run 1: AMod and CMod fight over Data/shared.esp; AMod has the lower
+  // Run 1: AMod and CMod fight over Data/shared.esp; AMod has the higher
   // priority value and wins. CMod also owns cunique.esp.
   write_file(base / "mods" / "AMod" / "shared.esp", "A");
   write_file(base / "mods" / "CMod" / "shared.esp", "C");
   write_file(base / "mods" / "CMod" / "cunique.esp", "C");
-  write_file(base / "mods" / "AMod" / "meta.ini", "[GameModManager]\npriority=1\n");
+  write_file(base / "mods" / "AMod" / "meta.ini", "[GameModManager]\npriority=11\n");
   write_file(base / "mods" / "CMod" / "meta.ini", "[GameModManager]\npriority=10\n");
 
   auto result = strategy.sync();
@@ -222,11 +222,11 @@ TEST_CASE("direct strategy sync is O(delta)", "[engine]") {
   check(result.files_removed == 0, "unchanged sync removes nothing");
   check(result.files_unchanged == 2, "unchanged sync counts both as unchanged");
 
-  // Run 3: DMod appears with the same file plus a unique file and a lower
+  // Run 3: DMod appears with the same file plus a unique file and a higher
   // priority value, so it wins the contest and owns dunique.esp.
   write_file(base / "mods" / "DMod" / "shared.esp", "D");
   write_file(base / "mods" / "DMod" / "dunique.esp", "D");
-  write_file(base / "mods" / "DMod" / "meta.ini", "[GameModManager]\npriority=0\n");
+  write_file(base / "mods" / "DMod" / "meta.ini", "[GameModManager]\npriority=20\n");
   result = strategy.sync();
   check(result.files_failed == 0, "winner-change sync succeeds");
   check(result.files_deployed == 2,
@@ -316,6 +316,10 @@ TEST_CASE("failed replacement retains the previous copy ledger entry", "[engine]
   REQUIRE(after.kind == before.kind);
   REQUIRE(after.size == before.size);
   REQUIRE(after.mtime == before.mtime);
+  REQUIRE_FALSE(before.digest.empty());
+  REQUIRE(after.digest == before.digest);
+  REQUIRE(after.owner == before.owner);
+  REQUIRE(after.staged.empty());
 }
 
 TEST_CASE("rename_no_replace moves only to a vacant destination", "[engine]") {
@@ -366,8 +370,26 @@ TEST_CASE("direct strategy undeploy restores originals", "[engine]") {
   check(read_file(backup) == "original", "backup preserves original content");
   check(strategy.is_deployed(original_target), "collided path is deployed");
 
-  // undeploy: mod artifacts gone, originals restored, ledger dropped.
+  const auto ledger_file = base / ".gmm_deploy_ledger";
+  const auto journal = base / ".gmm_deploy_ledger.pending";
+  SECTION("committed deployment") {
+    REQUIRE(fs::is_regular_file(ledger_file));
+    REQUIRE(fs::symlink_status(journal).type() == fs::file_type::not_found);
+  }
+  SECTION("published deployment awaiting ledger commit") {
+    auto pending = engine::DeployLedger::load(ledger_file);
+    REQUIRE(pending.valid());
+    REQUIRE(pending.entries.size() == 2);
+    REQUIRE(pending.entries.at(original_target).parked == fs::path("Data/original.esp"));
+    pending.entries.at(original_target).staged = ".gmm-pending-0/0";
+    pending.entries.at(base / "game" / "Data" / "newfile.esp").staged = ".gmm-pending-0/1";
+    REQUIRE(pending.save(journal));
+    REQUIRE(fs::remove(ledger_file));
+  }
+
+  // undeploy: recover both published artifacts, restore the original and retire the journal.
   check(strategy.undeploy(), "undeploy succeeds");
+  REQUIRE(fs::symlink_status(journal).type() == fs::file_type::not_found);
   check(fs::is_regular_file(original_target) && !fs::is_symlink(original_target),
         "collided path restored as the original file");
   check(read_file(original_target) == "original", "undeploy leaves original content");

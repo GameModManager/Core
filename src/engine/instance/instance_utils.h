@@ -6,8 +6,11 @@
 #include "engine/instance/instance.h"
 #include "engine/profile/profile_creation.h"
 #include "engine/game/registry/game_knowledge.h"
+#include "engine/game/esp/plugin_database.h"
 
 #include <filesystem>
+#include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -18,7 +21,11 @@ class Platform;
 
 namespace engine {
 
-// Canonical instances directory: ~/.local/share/GameModManager/instances/
+// Resolve the instance edition before consulting the cross-store game catalog.
+[[nodiscard]] uint32_t instance_steam_appid(const Instance::Info &info,
+                                            const GameKnowledge *knowledge);
+
+// Defaults to the instances subdirectory of application_data_dir().
 [[nodiscard]] std::filesystem::path default_instances_dir();
 
 // Override the canonical instances directory (from app Settings at startup).
@@ -44,7 +51,7 @@ void write_last_instance(const std::string &name);
 // the default is ignored.
 void register_instance_root(const std::filesystem::path &root);
 
-// True when `root` is one of instance_roots().
+// True for a registered root or its direct child after canonicalization.
 [[nodiscard]] bool is_allowed_instance_root(const std::filesystem::path &root);
 
 // Sanitize a user-chosen instance name into a filesystem-safe folder name
@@ -53,8 +60,7 @@ void register_instance_root(const std::filesystem::path &root);
 // The existence check goes through the filesystem, so it is case-aware on
 // case-insensitive volumes (macOS). Degenerate names ("...", "") fall back
 // to "New Instance". Never returns empty.
-// The creation dialog calls this for live validation; create_instance_for_game
-// calls it before creating the directory.
+// Advisory only. Creation reserves the directory independently.
 [[nodiscard]] std::string
 unique_instance_name(const std::string &display_name,
                      const std::filesystem::path &instances_root);
@@ -84,24 +90,33 @@ instance_display_name(const std::filesystem::path &instance_root);
 // Clone an instance: copy its root folder to a new folder named from
 // `new_display_name`, with a fresh display name. External override folders are
 // NOT cloned - the clone gets default paths under its own root. Returns an
-// Instance with empty game_id on failure.
+// Instance with empty root on failure. The clone retains the pack identity,
+// game installation, deployment target and symlink contents.
 [[nodiscard]] Instance clone_instance(const std::string &source_name,
-                                     const std::string &new_display_name);
+                                      const std::string &new_display_name);
+// Cancellation leaves error empty unless cleanup fails.
+[[nodiscard]] Instance clone_instance(
+    const std::string &source_name, const std::string &new_display_name,
+    const std::function<bool()> &cancelled, std::string *error = nullptr);
 
 // Resolve an instance path from a short name or absolute path.
-// If name_or_path is absolute, checks if instance.toml exists at that path.
-// If relative, checks under default_instances_dir()/name_or_path.
+// If name_or_path is absolute, checks for a regular instance.toml there.
+// If relative, searches all registered roots in order.
 // Returns empty path if not found.
 [[nodiscard]] std::filesystem::path
 resolve_instance_path(const std::string &name_or_path);
+
+// Use the same leaf for previews, duplicate checks, cloning and creation.
+// Empty means the requested name cannot be used as an instance folder.
+[[nodiscard]] std::string instance_folder_name(const std::string &display_name);
 
 // Create an instance for a detected game under the given instances root.
 // Returns the fully initialized Instance (dirs created, toml written).
 // Returns an Instance with empty game_id on failure.
 //
 // display_name (Workspace-4fu): user-chosen instance name. It is sanitized
-// with sanitize_directory_name() (spaces preserved) and becomes the folder
-// name; creation fails when an instance with that folder already exists.
+// with instance_folder_name() (spaces preserved) and becomes the folder
+// name. Creation requires a new folder of at most 255 bytes.
 // An empty or dot-only display_name is refused (returns an Instance with
 // empty game_id).
 [[nodiscard]] Instance
@@ -143,7 +158,7 @@ struct InstanceCreationOptions {
     const std::string &display_name, const InstanceCreationOptions &options);
 
 // Legacy form: no custom name - folder derived from the game name via
-// Instance::to_instance_name (spaces folded to underscores).
+// Instance::to_instance_name (internal spaces preserved), numbered on collision.
 [[nodiscard]] Instance
 create_instance_for_game(const DetectedGame &game,
                          const std::filesystem::path &instances_root);
@@ -169,7 +184,7 @@ struct LaunchPrepRequest {
   // rewrites the game INI to save under __MO_Saves and installs the profile
   // dir bind mount into LaunchParams. Only honored for Windows executables
   // when the overlay launcher is available (a bind mount needs the mount
-  // namespace). Empty platform = skipped.
+  // namespace). Unsupported redirects block launch.
   bool local_saves_enabled       = false;
   const class Platform *platform = nullptr;
   // Per-executable environment overrides ("KEY=VALUE"), forwarded verbatim to
@@ -184,12 +199,29 @@ struct LaunchPrepRequest {
   // Per-executable extra privilege, forwarded verbatim to LaunchParams.
   // Fakeroot is the usual choice on Linux and macOS; Root is discouraged.
   Elevation elevation = Elevation::None;
+  // GUI snapshots the selected directory. Headless callers can select a name
+  // under the instance profiles override, defaulting to the persisted selection.
+  std::filesystem::path profile_dir;
+  std::string profile_name;
+  std::string argument_error;
+  // Snapshot registry hooks and UI preferences before worker dispatch.
+  // Non-launch callers can prepare deployment without plugin discovery.
+  std::optional<PluginDb::DiscoverySettings> plugin_settings;
+  std::string plugin_profile;
 };
 
 // THE launch-argument splitter (GUI, CLI and the executables-entry lookup all
 // call it). POSIX word rules without expansion: '...' literal; inside "..." only
 // \" and \\ are escapes, so Windows paths keep their backslashes; quoted parts
 // may abut plain text; "" is an empty argument. Empty input -> empty vector.
+// Tokens are literal argv values. No shell expansion or Steam %command% wrapper.
+// The checked form reports unmatched delimiters before deployment.
+struct LaunchArguments {
+  std::vector<std::string> values;
+  std::string error;
+};
+[[nodiscard]] LaunchArguments parse_launch_arguments(const std::string &args);
+// Compatibility API for vector-only callers. Logs malformed input.
 [[nodiscard]] std::vector<std::string> split_launch_arguments(const std::string &args);
 
 // Working-directory resolver (Qt-free mirror of the GUI resolve_start_in in
@@ -204,16 +236,12 @@ struct ExecutableLaunchConfig {
   std::vector<std::string> args;
   std::vector<std::string> environment;
   std::filesystem::path cwd;
+  std::string argument_error;
 };
 
-// GUI parity lookup (MO2 getByBinary): the first executables entry whose
-// game-relative path matches the launched binary (case-insensitive via a
-// UTF-8-aware lowercase fold matching QString::toLower for the ASCII and
-// Latin-1 ranges, symlink-canonicalized, first match wins). Args are split,
-// cwd is resolved against game_dir, env is forwarded verbatim. No match (or
-// no file) yields found=false with empty fields; legacy plain-string entries
-// carry no config and are skipped (also found=false, same empty request as
-// no match - zero behavioral delta).
+// Match the logical game-relative filename first, then a unique folded
+// spelling. Resolve parent directories for containment, never the leaf link.
+// A legacy string has no settings. Lookup does not authorize the launch.
 [[nodiscard]] ExecutableLaunchConfig
 lookup_executable_launch_config(const std::filesystem::path &instance_root,
                                 const std::filesystem::path &game_dir,
@@ -241,6 +269,9 @@ struct DeployConfig {
   // Where originals displaced by the deploy are parked (<game_dir>/
   // kOriginalFilesDirName); empty when a caller opts out of backup/restore.
   std::filesystem::path backup_root;
+  bool conflict_reversed = false;
+  std::string error;  // Nonempty means deployment must not proceed.
+  std::string game_id;
 
   // Effective deploy root for direct/symlink strategies: the override when
   // set, else game_dir. The single resolution point every deploy consumer
@@ -252,12 +283,18 @@ struct DeployConfig {
 
 // Gather the DeployConfig for a direct-symlink deploy of an instance's enabled
 // mods into its game dir. Honors the same knowledge keys and GMM_CASE_SENSITIVE
-// override as prepare_launch_params, so a UI-initiated re-deploy or removal
-// behaves exactly like the launch-time deploy.
+// override as prepare_launch_params. Unset uses game knowledge, exactly "1"
+// enables case sensitivity and any other set value disables it.
 [[nodiscard]] DeployConfig deploy_config_for(const std::filesystem::path &instance_root,
                                              const std::filesystem::path &game_dir,
                                              const GameKnowledge &knowledge,
                                              const std::string &game_id);
+
+// Repoint only verified deployed links belonging to a renamed mod. A false
+// result requires deployment reconciliation before playing outside the manager.
+[[nodiscard]] bool retarget_deployed_mod(const DeployConfig &config,
+                                          const std::filesystem::path &old_path,
+                                          const std::filesystem::path &new_path);
 
 // Effective deploy strategy for an instance: the per-instance
 // "deploy_strategy" override in instance.toml when set, else the game plugin's

@@ -114,7 +114,7 @@ SavesTab::SavesTab(QWidget *parent) : QWidget(parent) {
   layout->addWidget(empty_label_);
 
   // Debounced directory watch (Workspace-69xt, MO2 savestab.cpp:21-27
-  // parity): directoryChanged restarts a 500ms single-shot; the timeout
+  // parity): visible changes restart a 500ms single-shot; the timeout
   // re-scans only while the tab is visible (refreshSavesIfOpen). The old
   // watcher was removed for spamming 1-per-second re-scans on Proton-prefix
   // churn; the visible-only gate plus debounce plus the in-flight coalescer
@@ -125,6 +125,11 @@ SavesTab::SavesTab(QWidget *parent) : QWidget(parent) {
   rescan_debounce_->setInterval(500);
   connect(dir_watcher_, &QFileSystemWatcher::directoryChanged, this,
           [this](const QString &) {
+            if (!isVisible()) {
+              rescan_debounce_->stop();
+              scanned_once_ = false;
+              return;
+            }
             rescan_debounce_->start();
           });
   connect(rescan_debounce_, &QTimer::timeout, this, &SavesTab::on_watcher_timeout);
@@ -231,7 +236,12 @@ void SavesTab::on_watcher_timeout() {
   // MO2 refreshSavesIfOpen parity: a change on disk re-scans only while
   // the user is looking at the tab. Hidden tabs stay quiet no matter how
   // much the watched dir churns.
-  if (!isVisible() || saves_dir_.empty()) {
+  if (saves_dir_.empty()) {
+    return;
+  }
+  if (!isVisible()) {
+    // The tab was hidden during the debounce interval.
+    scanned_once_ = false;
     return;
   }
   emit scan_requested();

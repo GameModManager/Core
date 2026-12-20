@@ -40,7 +40,7 @@ inline constexpr const char *kLocalUseMyGamesKey = "bUseMyGamesDirectory";
 struct LocalSavesConfig {
   bool enabled = false;                     // resolved from the toggle (default off)
   std::filesystem::path ini_path;           // absolute game INI path (MyGames/<ini>)
-  std::filesystem::path backup_path;        // <profile>/savepath.ini (MO2 parity)
+  std::filesystem::path backup_path;        // game INI sidecar or legacy profile backup
   std::filesystem::path profile_saves_dir;  // real destination (profile dir "saves")
   std::filesystem::path local_saves_dir;    // game-facing dir (MyGames/__MO_Saves)
 };
@@ -55,6 +55,20 @@ struct LocalSavesConfig {
     const std::string &ini_file_name,            // e.g. "Skyrimcustom.ini"
     bool enabled);
 
+enum class LocalSavesResult { Changed, Unchanged, Error };
+
+// Launches share a game INI across profiles. Keep its restore point beside it.
+[[nodiscard]] LocalSavesConfig resolve_profile_saves(
+    const std::filesystem::path &my_games_dir, const std::filesystem::path &profile_dir,
+    const std::string &ini_file_name, bool enabled);
+
+[[nodiscard]] LocalSavesResult prepare_local_saves(const LocalSavesConfig &cfg);
+
+// Only the launcher knows the instance root used by pre-sidecar versions.
+[[nodiscard]] LocalSavesResult prepare_local_saves(
+    const LocalSavesConfig &cfg, const std::filesystem::path &instance_root,
+    std::string &recovery);
+
 // MO2 GamebryoLocalSavegames::prepareProfile equivalent. When `enable`:
 //   - creates the local saves dir,
 //   - backs up the current sLocalSavePath/bUseMyGamesDirectory into
@@ -62,7 +76,7 @@ struct LocalSavesConfig {
 //   - writes sLocalSavePath=__MO_Saves\ and bUseMyGamesDirectory=1 into the ini.
 // When already local and `enabled` is false: restores the backed-up values
 // and removes savepath.ini (MO2 deletes-on-no-backup parity).
-// Returns whether the ini changed state (caller mounts on true).
+// Returns whether the ini changed state (legacy API).
 [[nodiscard]] bool apply_local_saves(const LocalSavesConfig &cfg);
 
 // The bind mount a launch needs so the game's writes to the dummy dir land in

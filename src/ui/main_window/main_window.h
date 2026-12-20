@@ -343,6 +343,8 @@ private:
   // "Set Game Path" banner (Workspace-tnj): visible while a game-less
   // instance is loaded; lives at the top of the main area.
   GamePathBanner *game_path_banner_    = nullptr;
+  QPointer<QWidget> close_after_modal_;
+  bool install_pending_ = false;
   PipelineThread *pipeline_thread_     = nullptr;
   engine::GameKnowledge *knowledge_    = nullptr;
   engine::PluginLoader *plugin_loader_ = nullptr;
@@ -358,6 +360,7 @@ private:
   std::string current_game_name_;
   std::string current_profile_name_ = "Default";
   std::filesystem::path current_game_dir_;
+  quint64 instance_generation_ = 0;
   std::filesystem::path current_instance_root_;
   bool loading_ = false;
   // The active profile's engine model (modlist.txt state). Owned by the
@@ -474,6 +477,8 @@ private:
   engine::Instance
       current_instance_;  // loaded per-folder overrides for the active instance
   QPointer<ui::ModInfoDialog> modinfo_dialog_;  // alive while the dialog is open
+  // Keep the validated directories together across metadata-only TOML reloads.
+  engine::Instance::Paths instance_paths_;
   // --- Path helpers (inlined: the composer stays thin, Issue #16) ---
   // NOTE: per-mod meta.ini lives in-folder at mods/{folder}/meta.ini
   // (MO2-compatible); there is no meta_dir_path() anymore.
@@ -482,7 +487,7 @@ private:
       return {};
     // MO2-style: mods managed from instance root (even if mods_subpath is set)
     if (!current_instance_root_.empty())
-      return current_instance_.path_for(engine::InstanceKind::Mods);
+      return instance_paths_.mods;
     auto subpath =
         knowledge_ ? knowledge_->get(current_game_id_, "mods_subpath", "") : "";
     if (!subpath.empty())
@@ -492,27 +497,27 @@ private:
   std::filesystem::path downloads_dir_path() const {
     if (current_instance_root_.empty())
       return {};
-    return current_instance_.path_for(engine::InstanceKind::Downloads);
+    return instance_paths_.downloads;
   }
   std::filesystem::path cache_dir_path() const {
     if (current_instance_root_.empty())
       return {};
-    return current_instance_.path_for(engine::InstanceKind::Cache);
+    return instance_paths_.cache;
   }
   std::filesystem::path cache_thumbnails_dir_path() const {
     if (current_instance_root_.empty())
       return {};
-    return current_instance_.path_for(engine::InstanceKind::CacheThumbnails);
+    return instance_paths_.cache / "thumbnails";
   }
   std::filesystem::path profiles_dir_path() const {
     if (current_instance_root_.empty())
       return {};
-    return current_instance_.path_for(engine::InstanceKind::Profiles);
+    return instance_paths_.profiles;
   }
   std::filesystem::path overwrite_dir_path() const {
     if (current_instance_root_.empty())
       return {};
-    return current_instance_.path_for(engine::InstanceKind::Overwrite);
+    return instance_paths_.overwrite;
   }
   // Game's My Games folder (MO2's documentsDirectory): native games resolve
   // under the host Documents dir, Proton games inside the prefix. Empty when
@@ -566,11 +571,10 @@ private:
                                            const std::string &content_dir_str) const {
     // If the mod has an explicit content_dir (external mods: Isaac
     // game_dir/mods/), use it directly. The content_dir IS the mod folder.
-    if (!content_dir_str.empty()) {
-      auto content = std::filesystem::path(content_dir_str);
-      if (std::filesystem::exists(content))
-        return content;
-    }
+    // A vanished external source must fail at its own path. Falling back
+    // would mutate an unrelated instance stub or backup during queue flush.
+    if (!content_dir_str.empty())
+      return std::filesystem::path(content_dir_str);
     auto folder = mods_dir_path() / mod_id;
     if (std::filesystem::exists(folder))
       return folder;
@@ -639,6 +643,7 @@ private:
   // Drag-and-drop highlight for .gmmpack imports. Lazily created, shown
   // while a pack file is dragged over the window, hidden on leave/drop.
   QLabel *drop_overlay_ = nullptr;
+  void route_dropped_files(const QStringList &paths);
   void set_drop_overlay_visible(bool visible);
 
   // Game-lock overlay
@@ -664,6 +669,10 @@ private:
   ui::InstallProgressDialog *install_progress_dialog_ = nullptr;
   QTimer *install_progress_show_timer_                = nullptr;
   std::string active_install_progress_id_;
+  // OutputRequired spans both Downloads installs and mod-list reinstalls.
+  std::optional<std::filesystem::path> install_instance_root_;
+  std::string install_game_id_;
+  bool install_matches_instance() const;
 
   // Issue #16 controllers - the composer delegates behavior to these.
   friend class ModListController;
@@ -701,6 +710,8 @@ private:
   // window, so the subscription has to be dropped in the destructor or a
   // dispatch during shutdown would call through a dangling pointer.
   uint64_t game_finished_sub_ = 0;
+  bool draining_pipeline_ = false;
+  bool close_confirmed_   = false;
   // Set for the duration of a deliberate shutdown (tray Quit). Keeps
   // closeEvent from treating the shutdown as a close-to-tray request, and
   // still routes it through the normal close path so the manifest, settings

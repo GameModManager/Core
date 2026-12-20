@@ -13,6 +13,11 @@
 #include "engine/instance/instance_utils.h"
 #include "ui/main_window/main_window.h"
 
+namespace engine::profile {
+struct ModRename;
+struct ModRenamePlan;
+}
+
 namespace ui {
 
 namespace Executables {
@@ -140,7 +145,11 @@ public:
   // Applies a full entry set to the executables combo: replaces the combo
   // content, restores the previous selection and persists. Shared by the
   // popup dialog accept and the Full UI tab Save.
+  [[nodiscard]] bool apply_exec_entries_checked(const QVector<Executables::Entry> &entries);
   void apply_exec_entries(const QVector<Executables::Entry> &entries);
+  [[nodiscard]] bool prepare_output_rename(const engine::profile::ModRename &rename,
+                                            engine::profile::ModRenamePlan &plan) const;
+  void publish_exec_entries(const QVector<Executables::Entry> &entries);
   // Game-lock overlay
   void create_game_lock_overlay();
   void show_game_lock_overlay(const QString &binary_name, int64_t pid);
@@ -170,25 +179,22 @@ public:
   void flush_deferred_disable_queue();
 
 private:
+  [[nodiscard]] bool apply_deferred_queue();
+  std::string launch_profile_;
+
   void finish_launch(const std::filesystem::path &exec_path,
                      const engine::LaunchResult &lresult);
+
   // Migration + materialization for toolbar shortcuts (Issue #34): after the
   // executables combo is populated, every pinned path that has no matching
   // Executables::Entry gets a minimal path-only entry materialized so the reference
   // resolves and stays editable; legacy per-shortcut icons recorded by
   // add_toolbar_shortcut_from_path are folded into the referenced entry.
   void materialize_toolbar_shortcuts();
-  // Writes a shell wrapper (under the instance cache) that exports the
-  // entry's environment variables and execs the real command with the
-  // working directory. Used by add_shortcut_to_desktop for entries with env
-  // vars - a .desktop Exec= line cannot set environment variables. Returns
-  // the wrapper path, or empty on failure. `base_name` keys the wrapper
-  // filename so it matches the .desktop file it belongs to.
-  QString write_desktop_wrapper(const Executables::Entry &entry,
-                                const std::filesystem::path &exec_path,
-                                const std::filesystem::path &work_dir,
-                                const QString &base_name);
   MainWindow *w_ = nullptr;
+  std::filesystem::path pending_profile_dir_;
+  std::filesystem::path pending_instance_root_;
+  quint64 launch_plugin_generation_ = 0;
   QElapsedTimer empty_group_timer_;
   bool tracking_error_ = false;
   // Transient legacy-icon handoff between load_order() (toolbar restore runs

@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -99,14 +100,8 @@ public:
   // --- Mirror/backup tracking (Workspace-0pi5) ---
   // External mods (e.g. Steam Workshop) can vanish without user consent.
   // Mirroring copies the source folder into instance/mods/ as a backup.
-  // The [Mirror] section records the backup's source: sourcePath is the
-  // absolute path of the original mod folder, sourceTimestamp is that
-  // folder's mtime at mirror time. Re-mirroring compares the live source
-  // mtime against sourceTimestamp and refreshes the backup on mismatch.
-  // The section lives in BOTH the source meta and the backup meta: the
-  // source copy drives the mirrored badge while the source is present,
-  // the backup copy drives source-missing detection and the prune skip
-  // after the source is gone.
+  // Only the instance backup receives [Mirror]. Refresh compares the
+  // content tree, retaining sourceTimestamp for legacy readers.
   [[nodiscard]] bool is_mirrored() const;
   [[nodiscard]] std::string mirror_source_path() const;
   [[nodiscard]] int64_t mirror_source_timestamp() const;
@@ -132,6 +127,12 @@ public:
                       const std::string &folder_name);
   bool save(const std::filesystem::path &mods_dir,
             const std::string &folder_name) const;
+
+  // Reload and merge under the same lock as save/save_file. Return false
+  // from merge to discard a stale result. No network or nested saves here.
+  static bool update_existing(const std::filesystem::path &mods_dir,
+                              const std::string &folder_name,
+                              const std::function<bool(ModMeta &)> &merge);
 
   // Load/save meta at an explicit .ini path (e.g. a mod's own meta.ini
   // inside the mod folder, or a legacy sidecar path).
@@ -198,6 +199,23 @@ private:
   // Section order: General → (provider sections, insertion order) → GameModManager
   std::vector<std::pair<std::string, std::unordered_map<std::string, std::string>>>
       sections_;
+};
+
+// An external mod can have a legacy game-folder record. Read it only as a
+// fallback. New records belong to the instance, outside the legacy meta/ sweep.
+struct ManagerMetadata {
+  std::filesystem::path source;
+  std::filesystem::path target;
+  // Resolve the external record even while a backup shadows it.
+  static ManagerMetadata external(const std::filesystem::path &instance_root,
+                                  const std::string &folder,
+                                  const std::filesystem::path &content_dir);
+  static ManagerMetadata resolve(const std::filesystem::path &mods_dir,
+                                 const std::filesystem::path &instance_root,
+                                 const std::string &folder,
+                                 const std::filesystem::path &content_dir);
+  bool read(ModMeta &meta, std::string *original = nullptr) const;
+  bool save(const ModMeta &meta) const;
 };
 
 }  // namespace engine
