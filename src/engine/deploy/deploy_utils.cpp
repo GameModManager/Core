@@ -11,6 +11,7 @@
 #include "engine/mod/meta/mod_meta.h"
 #include "engine/mod/meta/priority_store.h"
 
+#include <ctime>
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -163,10 +164,29 @@ namespace {
   // Targets the deploy already owns (present in old_ledger) are left alone: they
   // are mod artifacts, and a game overwrite of one (e.g. Pandora replacing a
   // deployed symlink with a generated .hkx) is derived data, not an original.
+  // Stable per-process stamp for the _drift folder, so one deploy's parked
+  // files land together.
+  std::string drift_stamp() {
+    static const std::string stamp = [] {
+      const auto t = std::time(nullptr);
+      char buf[32] = {};
+      std::tm tm{};
+      localtime_r(&t, &tm);
+      std::strftime(buf, sizeof(buf), "%Y%m%d-%H%M%S", &tm);
+      return std::string(buf);
+    }();
+    return stamp;
+  }
+
+  // Failures of the last deploy; see deploy_utils.h.
+  std::mutex g_failures_mutex;
+  std::vector<DeployFailure> g_failures;
+
   bool backup_original(
       const std::filesystem::path &target, const std::filesystem::path &deploy_root,
       const std::filesystem::path &backup_root,
-      const std::map<std::filesystem::path, std::filesystem::path> &old_ledger) {
+      const std::map<std::filesystem::path, std::filesystem::path> &old_ledger,
+      std::string *why = nullptr) {
     if (backup_root.empty() || is_within(target, backup_root))
       return true;
     std::error_code ec;
@@ -178,18 +198,56 @@ namespace {
       return true;
 
     const auto rel = target.lexically_relative(deploy_root);
-    if (rel.empty())
+    if (rel.empty()) {
+      if (why)
+        *why = "the target is outside the game directory";
       return false;
-    const auto backup = backup_root / rel;
-    if (std::filesystem::exists(backup, ec) || ec)
-      return false;
+    }
+    auto backup = backup_root / rel;
+    if (std::filesystem::exists(backup, ec) || ec) {
+      // An original is already parked here, yet a real file sits at the target
+      // again (interrupted restore, Steam re-creating a vanilla file, a lost
+      // ledger). Failing would block every launch until the user deletes the
+      // backup by hand, so decide by content: a same-size, same-mtime file is a
+      // duplicate of the parked original and can go; anything else is parked
+      // separately under _drift/<stamp>/ - nothing of the user's is destroyed.
+      std::error_code e1, e2, e3, e4;
+      const bool dup =
+          std::filesystem::is_regular_file(target, e1) &&
+          std::filesystem::is_regular_file(backup, e2) &&
+          std::filesystem::file_size(target, e3) == std::filesystem::file_size(backup, e4) &&
+          !e1 && !e2 && !e3 && !e4 &&
+          std::filesystem::last_write_time(target, e1) ==
+              std::filesystem::last_write_time(backup, e2) &&
+          !e1 && !e2;
+      if (dup) {
+        std::filesystem::remove(target, ec);
+        if (ec) {
+          if (why)
+            *why = "could not remove the duplicate of the parked original: " + ec.message();
+          return false;
+        }
+        return true;
+      }
+      backup = backup_root / "_drift" / drift_stamp() / rel;
+      Logger::instance().warn("deploy: an original for " + target.string() +
+                              " is already parked; the current file is kept in " +
+                              backup.string());
+    }
     std::filesystem::create_directories(backup.parent_path(), ec);
-    if (ec)
+    if (ec) {
+      if (why)
+        *why = "could not create the backup folder " + backup.parent_path().string() +
+               ": " + ec.message();
       return false;
+    }
     std::filesystem::rename(target, backup, ec);
     if (ec) {
       Logger::instance().error("deploy: failed to back up original " + target.string() +
                                " to " + backup.string() + ": " + ec.message());
+      if (why)
+        *why = "could not move the original file to " + backup.string() + ": " +
+               ec.message();
       return false;
     }
     return true;
@@ -656,6 +714,8 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
   int work_failed = 0;
   std::map<std::filesystem::path, std::filesystem::path> failed_removals;
   std::mutex failed_removals_mutex;
+  std::mutex failures_mutex;
+  std::vector<DeployFailure> failures;
   if (!work.empty()) {
     std::atomic<int> done{0};
     std::atomic<int> failed{0};
@@ -675,13 +735,23 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
       } else {
         // Direct mode: park any real game file at the target before the
         // strategy overwrites it, so original files are never deleted.
-        ok = backup_original(w.target, deploy_root, backup_root, old_ledger);
-        if (ok)
+        std::string why;
+        ok = backup_original(w.target, deploy_root, backup_root, old_ledger, &why);
+        if (ok) {
           ok = strategy.deploy(w.source, w.target);
+          if (!ok)
+            why = "could not place the mod file (link/copy failed)";
+        }
+        if (!ok) {
+          std::lock_guard<std::mutex> lock(failures_mutex);
+          failures.push_back({w.target, w.source, why});
+        }
       }
       if (!ok && w.remove) {
         std::lock_guard<std::mutex> lock(failed_removals_mutex);
         failed_removals[w.target] = w.source;
+        std::lock_guard<std::mutex> lock2(failures_mutex);
+        failures.push_back({w.target, w.source, "could not remove the deployed file"});
       }
       if (!ok)
         failed.fetch_add(1, std::memory_order_relaxed);
@@ -749,11 +819,22 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
   size_t file_count = 0;
   for (const auto &m : mods)
     file_count += m.files.size();
+  for (const auto &f : failures)
+    Logger::instance().error("deploy: " + f.target.string() + ": " + f.reason);
+  {
+    std::lock_guard<std::mutex> lock(g_failures_mutex);
+    g_failures = std::move(failures);
+  }
   Logger::instance().debug("deploy_all_enabled_mods: " + std::to_string(mods.size()) +
                            " mods processed, " + std::to_string(file_count) +
                            " files staged, " + std::to_string(work.size()) +
                            " touched (" + std::to_string(work_failed) + " failed)");
   return work_failed == 0;
+}
+
+std::vector<DeployFailure> last_deploy_failures() {
+  std::lock_guard<std::mutex> lock(g_failures_mutex);
+  return g_failures;
 }
 
 bool deploy_all_enabled_mods_parallel(const path &mods_dir, const path &staging_dir,

@@ -150,6 +150,17 @@ resolve_registry_file(const std::filesystem::path &mods_dir, const std::string &
 // num_threads: 0 (default) = std::thread::hardware_concurrency(), capped at
 // 16. progress (if set) is invoked with (done, total) as link operations
 // complete; total==0 means nothing to do.
+// One item a deploy could not place or remove, with the reason. A deploy that
+// returns false leaves its failures here so the caller can show WHICH files
+// failed instead of a bare "one or more mods failed".
+struct DeployFailure {
+  std::filesystem::path target;
+  std::filesystem::path source;
+  std::string reason;
+};
+// Failures of the most recent deploy (any variant). Cleared by the next deploy.
+[[nodiscard]] std::vector<DeployFailure> last_deploy_failures();
+
 [[nodiscard]] bool deploy_all_enabled_mods_parallel(
     const path &mods_dir, const path &staging_dir, const std::string &deploy_prefix,
     bool deploy_include_mod_id, const std::string &disable_mechanism,

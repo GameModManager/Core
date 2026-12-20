@@ -767,6 +767,29 @@ ExecutableLaunchConfig lookup_executable_launch_config(const fs::path &instance_
   return none;
 }
 
+namespace {
+// "\n\n<target>: <reason>" for the first failures of the deploy that just
+// ran (the full list is in the log), so the launch-blocked dialog names the
+// files instead of leaving the user to guess.
+std::string deploy_failure_details() {
+  const auto failures = last_deploy_failures();
+  if (failures.empty())
+    return {};
+  constexpr size_t kShown = 20;
+  std::string out = "\n\n";
+  size_t n        = 0;
+  for (const auto &f : failures) {
+    if (n++ == kShown) {
+      out += "... and " + std::to_string(failures.size() - kShown) +
+             " more (see the log).";
+      break;
+    }
+    out += f.target.string() + ": " + f.reason + "\n";
+  }
+  return out;
+}
+}  // namespace
+
 LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
                                    const DeployProgressFn &progress) {
   LaunchParams params;
@@ -891,7 +914,8 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
       Logger::instance().warn("Some mods failed to deploy to staging");
       params.launch_blocked = true;
       params.launch_block_reason =
-          "One or more mods failed to deploy to the staging view.";
+          "One or more mods failed to deploy to the staging view." +
+          deploy_failure_details();
     }
     params.extra_lowerdirs.push_back(staging_dir);
     Logger::instance().debug("Launch: OverlayFS staging at " + staging_dir.string());
@@ -917,7 +941,8 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
       Logger::instance().warn("Some mods failed to deploy into game_dir");
       params.launch_blocked = true;
       params.launch_block_reason =
-          "One or more mods failed to deploy into the game directory.";
+          "One or more mods failed to deploy into the game directory." +
+          deploy_failure_details();
     }
     Logger::instance().debug("Launch: direct deploy into " +
                              deploy_cfg.deploy_target().string());
@@ -937,7 +962,8 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
       Logger::instance().warn("Some mods failed to deploy into game_dir");
       params.launch_blocked = true;
       params.launch_block_reason =
-          "One or more mods failed to deploy into the game directory.";
+          "One or more mods failed to deploy into the game directory." +
+          deploy_failure_details();
     }
     Logger::instance().debug("Launch: direct-symlink deploy into " +
                              deploy_cfg.deploy_target().string());

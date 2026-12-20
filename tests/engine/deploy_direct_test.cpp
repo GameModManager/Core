@@ -294,6 +294,34 @@ TEST_CASE("direct strategy undeploy restores originals", "[engine]") {
   fs::remove_all(base);
 }
 
+TEST_CASE("direct strategy parks a re-created original instead of failing", "[engine]") {
+  const fs::path base =
+      fs::current_path() / ("gmm_test_direct_drift_" + std::to_string(getpid()));
+  fs::create_directories(base);
+  auto strategy = make_strategy(base);
+
+  // An original is already parked (e.g. an interrupted restore), and the game
+  // (Steam verify) put a different real file back at the target.
+  write_file(base / "game" / "Original_Files" / "Data" / "original.esp", "parked");
+  write_file(base / "game" / "Data" / "original.esp", "recreated");
+  write_file(base / "mods" / "AMod" / "original.esp", "modded");
+
+  check(strategy.deploy_all(), "deploy succeeds despite an existing parked original");
+  check(fs::is_symlink(base / "game" / "Data" / "original.esp"), "mod wins the path");
+  check(read_file(base / "game" / "Original_Files" / "Data" / "original.esp") == "parked",
+        "the parked original is untouched");
+  bool found_drift = false;
+  const fs::path drift = base / "game" / "Original_Files" / "_drift";
+  if (fs::exists(drift)) {
+    for (const auto &e : fs::recursive_directory_iterator(drift))
+      if (e.is_regular_file() && read_file(e.path()) == "recreated")
+        found_drift = true;
+  }
+  check(found_drift, "the re-created file is kept under _drift");
+
+  fs::remove_all(base);
+}
+
 TEST_CASE("direct strategy include-mod-id layout", "[engine]") {
   const fs::path base =
       fs::current_path() / ("gmm_test_direct_bymod_" + std::to_string(getpid()));
