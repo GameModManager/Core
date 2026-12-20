@@ -4,6 +4,7 @@
 #include "ui/panels/downloads_tab.h"
 #include "ui/widgets/mod_list_sort_proxy.h"
 #include "engine/backup/backup_service.h"
+#include "engine/game/registry/game_knowledge.h"
 #include "engine/instance/instance_utils.h"
 #include "engine/log/logger.h"
 #include "engine/mod/meta/categories.h"
@@ -552,7 +553,10 @@ void ModActions::restore_hidden_files(const QStringList &mod_ids) {
 
 void ModActions::create_mod_backup(const QString &mod_id) {
   const auto folder = w_->mods_dir_path() / mod_id.toStdString();
-  const auto result = engine::backup::create_mod_backup(folder);
+  const auto marker = w_->knowledge_
+                          ? engine::disable_mechanism_for(*w_->knowledge_, w_->current_game_id_)
+                          : engine::kDefaultDisableMechanism;
+  const auto result = engine::backup::create_mod_backup(folder, marker);
   if (!result.ok) {
     QMessageBox::warning(w_, QObject::tr("Failed"),
                          QObject::tr("Failed to create backup of \"%1\":\n%2")
@@ -575,21 +579,23 @@ void ModActions::restore_mod_backup(const QString &mod_id) {
     return;
   const auto mods_dir   = w_->mods_dir_path();
   const auto backup_dir = mods_dir / mod_id.toStdString();
-  const auto target     = mods_dir / restored_name;
-  std::error_code ec;
-  // MO2 asks only when the original is still there (modlistviewactions.cpp:
-  // 1325-1329), and the answer decides between replacing and doing nothing at
-  // all, so there is nothing to ask about when there is no original.
-  if (std::filesystem::is_directory(target, ec) &&
-      QMessageBox::question(
-          w_, QObject::tr("Overwrite?"),
-          QObject::tr("This will replace the existing mod \"%1\". Continue?")
-              .arg(QString::fromStdString(restored_name)),
-          QMessageBox::Yes | QMessageBox::No) != QMessageBox::Yes)
-    return;
+  bool cancelled = false;
+  const auto confirm = [&] {
+    cancelled = QMessageBox::question(
+                    w_, QObject::tr("Overwrite?"),
+                    QObject::tr("This will replace the existing mod \"%1\". Continue?")
+                        .arg(QString::fromStdString(restored_name)),
+                    QMessageBox::Yes | QMessageBox::No) != QMessageBox::Yes;
+    return !cancelled;
+  };
 
+  const auto marker = w_->knowledge_
+                          ? engine::disable_mechanism_for(*w_->knowledge_, w_->current_game_id_)
+                          : engine::kDefaultDisableMechanism;
   const auto result =
-      engine::backup::restore_mod_backup(mods_dir, backup_dir, restored_name);
+      engine::backup::restore_mod_backup(mods_dir, backup_dir, restored_name, marker, confirm);
+  if (cancelled)
+    return;
   if (!result.ok) {
     QMessageBox::warning(w_, QObject::tr("Failed"),
                          QObject::tr("Failed to restore \"%1\":\n%2")
