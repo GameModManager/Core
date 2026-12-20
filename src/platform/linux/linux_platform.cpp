@@ -1560,10 +1560,170 @@ std::filesystem::path trash_root() {
   return LinuxPlatform().home_dir() / ".local" / "share" / "Trash";
 }
 
+// Distinguish bind mounts too when the kernel exposes mount IDs.
+static bool same_mount(const std::filesystem::path &a, const std::filesystem::path &b) {
+#ifdef STATX_MNT_ID
+  struct statx x {}, y {};
+  if (::statx(AT_FDCWD, a.c_str(), 0, STATX_MNT_ID, &x) == 0 &&
+      ::statx(AT_FDCWD, b.c_str(), 0, STATX_MNT_ID, &y) == 0 &&
+      (x.stx_mask & y.stx_mask & STATX_MNT_ID))
+    return x.stx_mnt_id == y.stx_mnt_id;
+#endif
+  struct stat left {}, right {};
+  return ::stat(a.c_str(), &left) == 0 && ::stat(b.c_str(), &right) == 0 &&
+         left.st_dev == right.st_dev;
+}
+
+static bool private_trash_dir(const std::filesystem::path &dir) {
+  if (::mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST)
+    return false;
+  struct stat st {};
+  return ::lstat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode) &&
+         st.st_uid == ::geteuid() && !(st.st_mode & 0077) &&
+         ::access(dir.c_str(), W_OK | X_OK) == 0;
+}
+
+static std::filesystem::path volume_trash(const std::filesystem::path &top) {
+  const auto uid = std::to_string(::geteuid());
+  const auto shared = top / ".Trash";
+  struct stat st {};
+  if (::lstat(shared.c_str(), &st) == 0 && S_ISDIR(st.st_mode) &&
+      (st.st_mode & S_ISVTX) && same_mount(top, shared) &&
+      private_trash_dir(shared / uid))
+    return shared / uid;
+
+  const auto local = top / (".Trash-" + uid);
+  return private_trash_dir(local) ? local : std::filesystem::path{};
+}
+
+// A parked directory can still be modified through open handles. Record every
+// approved name before copying and never recursively delete an enumerated path.
+struct TrashEntry {
+  std::filesystem::path name;
+  struct stat source {}, copy {};
+  std::vector<TrashEntry> children;
+};
+
+static bool same_entry(const struct stat &a, const struct stat &b) {
+  return a.st_dev == b.st_dev && a.st_ino == b.st_ino && a.st_mode == b.st_mode;
+}
+
+static bool same_version(const struct stat &a, const struct stat &b) {
+  return same_entry(a, b) && a.st_size == b.st_size &&
+         a.st_ctim.tv_sec == b.st_ctim.tv_sec && a.st_ctim.tv_nsec == b.st_ctim.tv_nsec &&
+         a.st_mtim.tv_sec == b.st_mtim.tv_sec && a.st_mtim.tv_nsec == b.st_mtim.tv_nsec;
+}
+
+static bool snapshot_trash_entry(const std::filesystem::path &path, TrashEntry &item) {
+  if (::lstat(path.c_str(), &item.source) != 0)
+    return false;
+  item.name = path.filename();
+  if (!S_ISDIR(item.source.st_mode))
+    return S_ISREG(item.source.st_mode) || S_ISLNK(item.source.st_mode);
+  if (!same_mount(path.parent_path(), path))
+    return false;
+
+  std::error_code ec;
+  for (std::filesystem::directory_iterator it(path, ec), end; !ec && it != end;
+       it.increment(ec)) {
+    if (!snapshot_trash_entry(it->path(), item.children.emplace_back()))
+      return false;
+  }
+  return !ec;
+}
+
+static bool equal_trash_files(const std::filesystem::path &a,
+                              const std::filesystem::path &b) {
+  std::ifstream left(a, std::ios::binary), right(b, std::ios::binary);
+  char x[16384], y[16384];
+  for (;;) {
+    left.read(x, sizeof(x));
+    right.read(y, sizeof(y));
+    if (left.bad() || right.bad() || left.gcount() != right.gcount() ||
+        std::memcmp(x, y, left.gcount()) != 0)
+      return false;
+    if (!left || !right)
+      return left.eof() && right.eof();
+  }
+}
+
+static bool has_entry_count(const std::filesystem::path &path, size_t expected) {
+  std::error_code ec;
+  size_t count = 0;
+  for (std::filesystem::directory_iterator it(path, ec), end; !ec && it != end;
+       it.increment(ec))
+    ++count;
+  return !ec && count == expected;
+}
+
+static bool verify_trash_copy(const std::filesystem::path &source,
+                              const std::filesystem::path &copy, TrashEntry &item) {
+  namespace fs = std::filesystem;
+  struct stat current {};
+  if (::lstat(source.c_str(), &current) != 0 || !same_version(current, item.source) ||
+      ::lstat(copy.c_str(), &item.copy) != 0 ||
+      (current.st_mode & S_IFMT) != (item.copy.st_mode & S_IFMT))
+    return false;
+  if (S_ISREG(current.st_mode))
+    return current.st_size == item.copy.st_size && equal_trash_files(source, copy);
+  std::error_code ec;
+  if (S_ISLNK(current.st_mode)) {
+    const auto link = fs::read_symlink(source, ec);
+    return !ec && link.native() == fs::read_symlink(copy, ec).native() && !ec;
+  }
+  if (!has_entry_count(copy, item.children.size()))
+    return false;
+  for (auto &child : item.children)
+    if (!verify_trash_copy(source / child.name, copy / child.name, child))
+      return false;
+  return true;
+}
+
+static bool trash_tree_unchanged(const std::filesystem::path &source,
+                                 const std::filesystem::path &copy, const TrashEntry &item) {
+  struct stat a {}, b {};
+  if (::lstat(source.c_str(), &a) != 0 || !same_version(a, item.source) ||
+      ::lstat(copy.c_str(), &b) != 0 || !same_version(b, item.copy))
+    return false;
+  if (S_ISDIR(a.st_mode) && (!has_entry_count(source, item.children.size()) ||
+                           !has_entry_count(copy, item.children.size())))
+    return false;
+  for (const auto &child : item.children)
+    if (!trash_tree_unchanged(source / child.name, copy / child.name, child))
+      return false;
+  return true;
+}
+
+static bool remove_verified_entry(int parent, const std::filesystem::path &copy,
+                                  const TrashEntry &item) {
+  struct stat a {}, b {};
+  const auto *name = item.name.c_str();
+  if (::fstatat(parent, name, &a, AT_SYMLINK_NOFOLLOW) != 0 || !same_version(a, item.source) ||
+      ::lstat(copy.c_str(), &b) != 0 || !same_version(b, item.copy))
+    return false;
+  if (!S_ISDIR(a.st_mode))
+    return ::unlinkat(parent, name, 0) == 0;
+
+  const int dir = ::openat(parent, name, O_DIRECTORY | O_NOFOLLOW | O_RDONLY | O_CLOEXEC);
+  if (dir < 0)
+    return false;
+  bool ok = ::fstat(dir, &a) == 0 && same_version(a, item.source);
+  for (const auto &child : item.children) {
+    if (!ok)
+      break;
+    ok = remove_verified_entry(dir, copy / child.name, child);
+  }
+  ::close(dir);
+  // Removing children changes timestamps. AT_REMOVEDIR rejects late arrivals.
+  return ok && ::fstatat(parent, name, &a, AT_SYMLINK_NOFOLLOW) == 0 &&
+         same_entry(a, item.source) && ::unlinkat(parent, name, AT_REMOVEDIR) == 0;
+}
+
 // Copy into a private directory so a concurrent arrival at the final name
 // cannot turn a cross-device copy into a merge with an existing directory.
 static std::error_code copy_to_trash(const std::filesystem::path &path,
-                                     const std::filesystem::path &target) {
+                                     const std::filesystem::path &target,
+                                     TrashEntry &tree) {
   namespace fs = std::filesystem;
   auto staging = (target.parent_path() / ".gmm-XXXXXX").string();
   if (!::mkdtemp(staging.data()))
@@ -1572,6 +1732,8 @@ static std::error_code copy_to_trash(const std::filesystem::path &path,
   const auto copy = fs::path(staging) / "item";
   std::error_code ec;
   fs::copy(path, copy, fs::copy_options::recursive | fs::copy_options::copy_symlinks, ec);
+  if (!ec && !verify_trash_copy(path, copy, tree))
+    ec = std::make_error_code(std::errc::io_error);
   if (!ec)
     ec = rename_no_replace(copy, target);
   std::error_code cleanup_ec;
@@ -1579,27 +1741,77 @@ static std::error_code copy_to_trash(const std::filesystem::path &path,
   return ec;
 }
 
-// freedesktop.org Trash spec (home.trashinfo is the per-volume fallback; the
-// home trash covers every path the user can delete from the UI, which is all
-// this is ever asked to handle).
 bool move_to_recycle_bin(const std::filesystem::path &path) {
-  const auto trash = trash_root();
-  if (trash.empty())
+  std::filesystem::path recovery;
+  return recycle_with_recovery(path, recovery);
+}
+
+bool recycle_with_recovery(const std::filesystem::path &path,
+                           std::filesystem::path &recovery) {
+  namespace fs = std::filesystem;
+  recovery.clear();
+  if (path.empty() || path.native().find('\0') != std::string::npos)
+    return false;
+  const auto leaf = path.filename().empty() ? path.parent_path() : path;
+  if (leaf.filename().empty() || leaf.filename() == "." || leaf.filename() == "..")
     return false;
 
-  const auto files_dir = trash / "files";
-  const auto info_dir  = trash / "info";
-
+  // Resolve only the parent. Trashing a link must never trash its referent.
   std::error_code ec;
-  std::filesystem::create_directories(files_dir, ec);
+  const auto parent = fs::canonical(leaf.has_parent_path() ? leaf.parent_path() : ".", ec);
   if (ec)
     return false;
-  std::filesystem::create_directories(info_dir, ec);
-  if (ec)
+  const auto source = parent / leaf.filename();
+  struct stat before {};
+  if (::lstat(source.c_str(), &before) != 0 ||
+      (S_ISDIR(before.st_mode) && !same_mount(parent, source)))
     return false;
 
-  // The .trashinfo sidecar is what makes the entry restorable rather than just
-  // a file in a folder: it records the original absolute path and the time.
+  auto trash = trash_root();
+  if (!trash.is_absolute())
+    return false;
+  auto ancestor = trash;
+  struct stat existing {};
+  while (::stat(ancestor.c_str(), &existing) != 0) {
+    if (errno != ENOENT || ancestor == ancestor.root_path())
+      return false;
+    ancestor = ancestor.parent_path();
+  }
+
+  auto original = source;
+  if (!same_mount(parent, ancestor)) {
+    auto top = parent;
+    while (top != top.root_path() && same_mount(top, top.parent_path()))
+      top = top.parent_path();
+    const auto local = volume_trash(top);
+    if (!local.empty() && same_mount(top, local)) {
+      trash = local;
+      original = source.lexically_relative(top);
+    }
+  }
+
+  // Never stage a recursive copy inside the tree being removed.
+  const auto resolved = fs::weakly_canonical(trash, ec);
+  if (ec)
+    return false;
+  const auto relative = resolved.lexically_relative(source);
+  if (relative.empty() || *relative.begin() != "..")
+    return false;
+  fs::create_directories(trash.parent_path(), ec);
+  if (ec)
+    return false;
+  const auto files_dir = trash / "files";
+  const auto info_dir = trash / "info";
+  for (const auto &dir : {trash, files_dir, info_dir}) {
+    if (::mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST)
+      return false;
+    struct stat st {};
+    if (::lstat(dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) ||
+        st.st_uid != ::geteuid() || (st.st_mode & 0022) || !same_mount(dir, trash))
+      return false;
+  }
+
+  // Home entries use absolute paths, volume entries are relative to the mount.
   char date_buf[32];
   char offset_buf[16];
   const auto now   = std::time(nullptr);
@@ -1610,13 +1822,10 @@ bool move_to_recycle_bin(const std::filesystem::path &path) {
   if (offset.size() == 5 && (offset[0] == '+' || offset[0] == '-'))
     offset = offset.substr(0, 3) + ":" + offset.substr(3);
 
-  const auto original = std::filesystem::absolute(path, ec);
-  if (ec)
-    return false;
   const auto info = "[Trash Info]\nPath=" + url_encode_path(original) +
                     "\nDeletionDate=" + date_buf + offset + "\n";
 
-  const auto base = path.filename().string();
+  const auto base = source.filename().string();
   for (size_t n = 0;; ++n) {
     const auto name = n == 0 ? base : base + "." + std::to_string(n);
     const auto target = files_dir / name;
@@ -1639,8 +1848,16 @@ bool move_to_recycle_bin(const std::filesystem::path &path) {
       ::close(fd);
       return false;
     }
-    const bool written =
-        ::write(fd, info.data(), info.size()) == static_cast<ssize_t>(info.size());
+    std::size_t done = 0;
+    while (done < info.size()) {
+      const auto count = ::write(fd, info.data() + done, info.size() - done);
+      if (count < 0 && errno == EINTR)
+        continue;
+      if (count <= 0)
+        break;
+      done += static_cast<std::size_t>(count);
+    }
+    const bool written = done == info.size() && ::fsync(fd) == 0;
     const bool closed = ::close(fd) == 0;
     const auto owns_info = [&] {
       return ::lstat(info_path.c_str(), &entry) == 0 &&
@@ -1653,24 +1870,71 @@ bool move_to_recycle_bin(const std::filesystem::path &path) {
       return false;
     }
 
-    ec = rename_no_replace(path, target);
-    const bool cross_device = ec == std::errc::cross_device_link;
-    if (cross_device)
-      ec = copy_to_trash(path, target);
-    if (ec) {
-      if (!owns_info() || ::unlink(info_path.c_str()) != 0)
-        return false;
-      if (ec == std::errc::file_exists)
-        continue;
+    const auto unchanged = [&](const fs::path &file, const struct stat &expected) {
+      struct stat current {};
+      return ::lstat(file.c_str(), &current) == 0 &&
+             current.st_dev == expected.st_dev && current.st_ino == expected.st_ino;
+    };
+    if (!unchanged(source, before)) {
+      if (owns_info())
+        ::unlink(info_path.c_str());
       return false;
     }
-    // Once parked, keep the recovery record even if source cleanup fails.
-    if (cross_device) {
-      if (!owns_info())
-        return false;
-      std::filesystem::remove_all(path, ec);
+    ec = rename_no_replace(source, target);
+    if (!ec)
+      return true;
+    if (ec == std::errc::cross_device_link) {
+      auto parking = (parent / ".gmm-XXXXXX").string();
+      if (::mkdtemp(parking.data())) {
+        const auto parked = fs::path(parking) / "item";
+        ec = rename_no_replace(source, parked);
+        if (!ec) {
+          TrashEntry tree;
+          if (!snapshot_trash_entry(parked, tree) || !same_entry(tree.source, before))
+            ec = std::make_error_code(std::errc::io_error);
+          else
+            ec = copy_to_trash(parked, target, tree);
+
+          if (!ec) {
+            // Publication changes the root ctime. Keep the sidecar and both
+            // locations on uncertainty, including a recreated original name.
+            struct stat published {};
+            recovery = parked;
+            if (!owns_info() || ::lstat(target.c_str(), &published) != 0 ||
+                !same_entry(published, tree.copy) || ::lstat(source.c_str(), &entry) == 0 ||
+                errno != ENOENT)
+              return false;
+            tree.copy.st_ctim = published.st_ctim;
+            if (!trash_tree_unchanged(parked, target, tree) || !owns_info())
+              return false;
+            const int dir = ::open(parking.c_str(),
+                                   O_DIRECTORY | O_NOFOLLOW | O_RDONLY | O_CLOEXEC);
+            if (dir < 0)
+              return false;
+            const bool removed = remove_verified_entry(dir, target, tree);
+            ::close(dir);
+            if (!removed) {
+              // Restore any remaining children when the old name is free.
+              // Otherwise report the parked remainder, keeping the trash copy.
+              if (rename_no_replace(parked, source))
+                return false;
+              recovery = target;
+            } else {
+              recovery.clear();
+            }
+            ::rmdir(parking.c_str());
+            return removed;
+          }
+          // A failed copy must never overwrite a replacement at the old name.
+          if (rename_no_replace(parked, source))
+            recovery = parked;
+        }
+        ::rmdir(parking.c_str());
+      }
     }
-    return !ec;
+    if (!owns_info() || ::unlink(info_path.c_str()) != 0 || !recovery.empty() ||
+        ec != std::errc::file_exists)
+      return false;
   }
 }
 

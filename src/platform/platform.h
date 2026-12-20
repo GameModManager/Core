@@ -349,11 +349,21 @@ using DirectoryMatch = std::function<bool(const std::filesystem::path &)>;
 [[nodiscard]] bool create_truncated_file(const std::filesystem::path &path,
                                          std::error_code &ec);
 
-// Move `path` to the OS trash, so it stays recoverable: the Recycle Bin via
-// SHFileOperationW on Windows, the freedesktop.org Trash spec on Linux, and the
-// volume-local .Trashes/<uid> (falling back to ~/.Trash) on macOS. False when
-// the OS refused, in which case nothing was removed.
+// Move the entry to the OS trash. A failed cross-device cleanup may
+// leave an incomplete source alongside a complete, restorable trash entry.
 [[nodiscard]] bool move_to_recycle_bin(const std::filesystem::path &path);
+
+// On failure, report the parked original or published copy when available.
+#ifdef __linux__
+[[nodiscard]] bool recycle_with_recovery(const std::filesystem::path &path,
+                                         std::filesystem::path &recovery);
+#else
+[[nodiscard]] inline bool recycle_with_recovery(const std::filesystem::path &path,
+                                                std::filesystem::path &recovery) {
+  recovery.clear();
+  return move_to_recycle_bin(path);
+}
+#endif
 
 // Open `path` with the OS default handler for its file type: xdg-open on
 // Linux, `open` (LaunchServices) on macOS, ShellExecuteW "open" on Windows.
