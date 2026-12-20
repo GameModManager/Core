@@ -40,6 +40,8 @@
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
+#include "engine/profile/profile.h"
+#include "engine/profile/profile_creation.h"
 #include <iterator>
 #include <sstream>
 #include <thread>
@@ -1705,6 +1707,67 @@ QVector<QPair<QString, QString>> LaunchController::output_mod_list() const {
 }
 
 void LaunchController::apply_exec_entries(const QVector<Executables::Entry> &entries) {
+  (void)apply_exec_entries_checked(entries);
+}
+
+// Update only saved output references. Rebuilding the array from the combo
+// would discard entries not currently displayed and unrecognized fields.
+bool LaunchController::prepare_output_rename(const engine::profile::ModRename &rename,
+                                             engine::profile::ModRenamePlan &plan) const {
+  namespace fs = std::filesystem;
+  const auto path = w_->current_instance_root_ / "instance.toml";
+  std::error_code ec;
+  const auto status = fs::symlink_status(path, ec);
+  if (status.type() == fs::file_type::not_found)
+    return true;
+  if (ec || !fs::is_regular_file(status))
+    return false;
+  const auto size = fs::file_size(path, ec);
+  if (ec || size > 16 * 1024 * 1024)
+    return false;
+  std::ifstream input(path, std::ios::binary);
+  std::string bytes(size, '\0');
+  if (!input.read(bytes.data(), static_cast<std::streamsize>(size)) ||
+      input.peek() != std::char_traits<char>::eof() || input.bad())
+    return false;
+  auto table = engine::parse_instance_toml_content(bytes);
+  if (!table)
+    return false;
+  auto *entries = (*table)["executables"].as_array();
+  if (!entries)
+    return !table->contains("executables");
+  bool changed = false;
+  for (auto &entry : *entries) {
+    auto *item = entry.as_table();
+    if (!item)
+      continue;
+    const auto output = (*item)["mod"].value<std::string>();
+    if (!output)
+      continue;
+    const auto match = rename.match(*output);
+    if (match == engine::profile::ModRename::Match::Conflict)
+      return false;
+    if (match == engine::profile::ModRename::Match::Source) {
+      item->insert_or_assign("mod", rename.to);
+      changed = true;
+    }
+  }
+  if (changed) {
+    std::fstream writable(path, std::ios::in | std::ios::out | std::ios::binary);
+    auto after = engine::serialize_instance_toml(*table);
+    if (!writable || after.empty() || !engine::parse_instance_toml_content(after))
+      return false;
+    plan.edits.push_back({path, std::move(bytes), std::move(after)});
+  }
+  return true;
+}
+
+bool LaunchController::apply_exec_entries_checked(const QVector<Executables::Entry> &entries) {
+  publish_exec_entries(entries);
+  return save_executables();
+}
+
+void LaunchController::publish_exec_entries(const QVector<Executables::Entry> &entries) {
   // Replace the entire combo content, then re-apply the selection the user
   // had before opening the editor. Editing must not move the combo to the
   // first or last entry - the selection follows the user until app close.
@@ -1716,7 +1779,6 @@ void LaunchController::apply_exec_entries(const QVector<Executables::Entry> &ent
   }
   if (!prev_selection.isEmpty())
     bar->select_executable(prev_selection);
-  save_executables();
 }
 
 void LaunchController::create_game_lock_overlay() {
