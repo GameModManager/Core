@@ -757,7 +757,20 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
   // Per-instance Proton runner override (empty = automatic). Read from
   // instance.toml so every launch path (GUI + CLI) honors the selection.
   Instance inst = Instance::from_root(req.instance_root);
-  if (inst.read_toml()) {
+  const bool toml_read = inst.read_toml();
+  std::error_code toml_ec;
+  if (!toml_read && fs::exists(inst.toml_path(), toml_ec)) {
+    // The file is there but unreadable/damaged. Launching anyway silently drops
+    // the instance's Proton runner and environment, i.e. runs a different
+    // configuration than the one the user chose.
+    params.launch_blocked      = true;
+    params.launch_block_reason = "instance.toml could not be read (" +
+                                 inst.toml_path().string() +
+                                 "). Fix or restore the file, then launch again.";
+    Logger::instance().error("prepare_launch_params: " + params.launch_block_reason);
+    return params;
+  }
+  if (toml_read) {
     params.proton_runner = inst.info().proton_runner;
 
     // Instance-wide environment applies to every executable. Per-executable
@@ -787,8 +800,10 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
 
   // Validate inputs
   if (!fs::is_directory(req.game_dir)) {
-    Logger::instance().error("prepare_launch_params: game_dir not found: " +
-                             req.game_dir.string());
+    params.launch_blocked      = true;
+    params.launch_block_reason = "The game directory does not exist: " +
+                                 req.game_dir.string();
+    Logger::instance().error("prepare_launch_params: " + params.launch_block_reason);
     return params;
   }
 
@@ -836,7 +851,10 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
     auto staging_dir = req.instance_root / ".gmm_staging";
     fs::create_directories(staging_dir, ec);
     if (ec) {
-      Logger::instance().error("Failed to create staging dir: " + ec.message());
+      params.launch_blocked      = true;
+      params.launch_block_reason = "Could not create the staging directory " +
+                                   staging_dir.string() + ": " + ec.message();
+      Logger::instance().error(params.launch_block_reason);
       return params;
     }
     deployed = deploy_all_enabled_mods_parallel(

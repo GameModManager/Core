@@ -209,6 +209,13 @@ HeadlessLauncher::StartedLaunch HeadlessLauncher::start() {
   auto req     = build_launch_request(config_);
   req.platform = platform_;
   auto lparams = engine::prepare_launch_params(req);
+  if (lparams.launch_blocked) {
+    // Same stop the GUI applies: the prepared params describe a wrong or empty
+    // target (missing game dir, unreadable instance.toml, deploy refused).
+    engine::Logger::instance().error("Headless: launch blocked: " +
+                                     lparams.launch_block_reason);
+    return started;
+  }
   if (!lparams.args.empty()) {
     std::string joined;
     for (const auto &a : lparams.args) {
@@ -249,7 +256,9 @@ HeadlessLauncher::StartedLaunch HeadlessLauncher::start() {
   auto result         = engine::launch_game(lparams);
 
   if (result.pid <= 0) {
-    engine::Logger::instance().error("Headless: failed to launch game");
+    engine::Logger::instance().error("Headless: failed to launch game" +
+                                     (result.error.empty() ? std::string()
+                                                           : ": " + result.error));
     return started;
   }
 
