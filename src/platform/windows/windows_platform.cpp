@@ -575,14 +575,54 @@ void set_thread_low_priority() {
   WindowsPlatform().set_thread_low_priority();
 }
 
+ExclusiveWriteResult write_exclusive_file(const std::filesystem::path &path,
+                                          const std::string &content,
+                                          std::filesystem::perms) {
+  HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                            FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) {
+    const auto error = GetLastError();
+    return error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS
+               ? ExclusiveWriteResult::Exists
+               : ExclusiveWriteResult::Failed;
+  }
+
+  std::size_t offset = 0;
+  while (offset < content.size()) {
+    const auto chunk = std::min<std::size_t>(content.size() - offset, 1 << 20);
+    DWORD written = 0;
+    if (!WriteFile(file, content.data() + offset, static_cast<DWORD>(chunk),
+                   &written, nullptr) || written == 0)
+      break;
+    offset += written;
+  }
+  const bool synced = offset == content.size() && FlushFileBuffers(file);
+  if (!CloseHandle(file) || !synced) {
+    DeleteFileW(path.c_str());
+    return ExclusiveWriteResult::Failed;
+  }
+  return ExclusiveWriteResult::Written;
+}
+
+bool sync_replacement_directory(const std::filesystem::path &) {
+  // atomic_replace already requested MOVEFILE_WRITE_THROUGH.
+  return true;
+}
+
 bool atomic_replace(const std::filesystem::path &from,
                     const std::filesystem::path &to) {
-  // MOVEFILE_WRITE_THROUGH is what makes this a data-integrity guarantee
-  // rather than a rename: it does not return until the rename has been
-  // flushed to disk, so a power loss immediately afterwards cannot leave the
-  // old contents sitting under the new name.
   return MoveFileExW(from.c_str(), to.c_str(),
                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+}
+
+std::error_code rename_no_replace(const std::filesystem::path &from,
+                                  const std::filesystem::path &to) {
+  if (::MoveFileExW(from.c_str(), to.c_str(), 0))
+    return {};
+  const DWORD error = ::GetLastError();
+  if (error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS)
+    return std::make_error_code(std::errc::file_exists);
+  return {static_cast<int>(error), std::system_category()};
 }
 
 bool create_truncated_file(const std::filesystem::path &path, std::error_code &ec) {

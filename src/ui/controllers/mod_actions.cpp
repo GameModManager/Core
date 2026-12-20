@@ -596,6 +596,9 @@ void ModActions::restore_mod_backup(const QString &mod_id) {
                              .arg(mod_id, QString::fromStdString(result.error)));
     return;
   }
+  if (!result.error.empty())
+    QMessageBox::warning(w_, QObject::tr("Backup cleanup"),
+                         QString::fromStdString(result.error));
   reload_mod_list();
   if (refresh_data_tab_cb_)
     refresh_data_tab_cb_();
