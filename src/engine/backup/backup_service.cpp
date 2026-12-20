@@ -4,6 +4,7 @@
 #include "platform/platform.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <ctime>
 #include <fstream>
@@ -130,6 +131,35 @@ namespace {
   bool file_is_openable(const std::filesystem::path &file) {
     std::fstream probe(file, std::ios::in | std::ios::out);
     return probe.is_open();
+  }
+
+  // Claim a fresh sibling directory so safe_write_file can replace only our
+  // staging file. The live name may have reappeared since the safety copy.
+  std::error_code recreate_missing(const std::filesystem::path &file,
+                                   const std::string &bytes) {
+    static std::atomic<unsigned long long> counter{0};
+    const auto prefix =
+        ".restore-" + std::to_string(engine::current_process_id()) + "-";
+    for (int attempt = 0; attempt < 32; ++attempt) {
+      const auto scratch =
+          file.parent_path() / (prefix + std::to_string(counter.fetch_add(1)));
+      std::error_code ec;
+      if (!std::filesystem::create_directory(scratch, ec)) {
+        if (!ec || ec == std::errc::file_exists)
+          continue;
+        return ec;
+      }
+
+      const auto staged = scratch / "content";
+      const auto error = profile::safe_write_file(staged, bytes)
+                             ? engine::rename_no_replace(staged, file)
+                             : std::make_error_code(std::errc::io_error);
+      if (error)
+        std::filesystem::remove(staged, ec);
+      std::filesystem::remove(scratch, ec);
+      return error;
+    }
+    return std::make_error_code(std::errc::file_exists);
   }
 
   // Every `<live file name>.<suffix>` regular sibling of `live`.
@@ -470,9 +500,11 @@ RestoreResult restore_backup(const std::vector<std::filesystem::path> &files,
   //    to capture the on-disk bytes as they are right now. The stamp being
   //    restored is protected from the sweep so the copy cannot push the backup
   //    the user picked out of history.
-  const auto safety   = copy_with_stamp(files, unique_stamp(files, now), {stamp});
-  result.safety_stamp = safety.stamp;
-  result.safety_ok    = safety.ok();
+  const auto safety = copy_with_stamp(files, unique_stamp(files, now), {stamp});
+  if (std::any_of(safety.files.begin(), safety.files.end(),
+                  [](const FileResult &copy) { return copy.ok; }))
+    result.safety_stamp = safety.stamp;
+  result.safety_ok = safety.ok();
 
   // 3. Write each file independently. Never short-circuit: MO2 ||-chains its
   //    three copies (mainwindow.cpp:3904-3906), so a plugins.txt failure skips
@@ -484,7 +516,16 @@ RestoreResult restore_backup(const std::vector<std::filesystem::path> &files,
     FileResult fr;
     fr.file = file.filename().string();
 
-    if (!safety.files[i].ok) {
+    // MissingLiveFile also covers non-files and failed status queries. Only
+    // recreate a confirmed absent entry, never replace a dangling symlink.
+    std::error_code ec;
+    const bool can_recreate =
+        safety.files[i].failure == RestoreFailure::MissingLiveFile &&
+        reads[i].readable &&
+        std::filesystem::symlink_status(file, ec).type() ==
+            std::filesystem::file_type::not_found &&
+        (!ec || ec == std::errc::no_such_file_or_directory);
+    if (!safety.files[i].ok && !can_recreate) {
       // The safety copy of THIS file failed. Writing it now would destroy a
       // state there is no copy of, which is the one outcome the safety backup
       // exists to prevent - so leave it alone and say so. Its siblings still
@@ -496,6 +537,15 @@ RestoreResult restore_backup(const std::vector<std::filesystem::path> &files,
       fr.detail  = stamp;
     } else if (!reads[i].readable) {
       fr.failure = RestoreFailure::UnreadableBackup;
+    } else if (can_recreate) {
+      if (const auto error = recreate_missing(file, reads[i].bytes)) {
+        fr.failure = error == std::errc::permission_denied
+                         ? RestoreFailure::NotWritable
+                         : RestoreFailure::WriteFailed;
+        fr.detail = error.message();
+      } else {
+        fr.ok = true;
+      }
     } else if (!profile::safe_write_file(file, reads[i].bytes)) {
       // safe_write_file reports a bool and nothing else; re-probe the target so
       // the report can name the reason instead of shrugging with "failed". The

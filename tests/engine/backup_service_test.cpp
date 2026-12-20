@@ -642,23 +642,86 @@ TEST_CASE("the safety stamp never collides with the stamp being restored",
   fs::remove_all(dir);
 }
 
-// A file the safety copy could not capture is SPARED, not overwritten. MO2 has
-// no safety copy at all; once one exists, overwriting a file whose copy failed
-// destroys a state nothing holds - the exact outcome the safety backup is there
-// to prevent. The live lockedorder.txt is absent here, so there is nothing to
-// capture and nothing to clobber, while its two siblings restore normally.
+TEST_CASE("restore recreates missing load order files and protects existing siblings",
+          "[engine][backup]") {
+  const fs::path dir = make_temp_dir("recreate");
+  engine::profile::ProfileManager profile(dir, std::chrono::milliseconds{50});
+  const auto files =
+      engine::backup::backup_files(engine::backup::BackupKind::LoadOrder, profile);
+  write_text(dir / ("plugins.txt." + kStamp), "saved plugins\n");
+  write_text(dir / ("loadorder.txt." + kStamp), "saved order\n");
+  write_text(dir / ("lockedorder.txt." + kStamp), "saved locks\n");
+
+  bool had_plugins = false;
+  SECTION("one sibling needs a safety copy") {
+    had_plugins = true;
+    write_text(profile.plugins_path(), "current plugins\n");
+  }
+  SECTION("all live files are missing") {
+    REQUIRE_FALSE(fs::exists(profile.plugins_path()));
+  }
+
+  const auto result =
+      engine::backup::restore_backup(files, kStamp, at(kStampInstant + 3600));
+
+  REQUIRE(result.files.size() == 3);
+  CHECK(result.ok());
+  CHECK_FALSE(result.safety_ok);
+  CHECK(read_text(profile.plugins_path()) == "saved plugins\n");
+  CHECK(read_text(profile.loadorder_path()) == "saved order\n");
+  CHECK(read_text(profile.lockedorder_path()) == "saved locks\n");
+  if (had_plugins) {
+    REQUIRE_FALSE(result.safety_stamp.empty());
+    CHECK(read_text(dir / ("plugins.txt." + result.safety_stamp)) ==
+          "current plugins\n");
+    CHECK_FALSE(fs::exists(dir / ("loadorder.txt." + result.safety_stamp)));
+    CHECK_FALSE(fs::exists(dir / ("lockedorder.txt." + result.safety_stamp)));
+  } else {
+    CHECK(result.safety_stamp.empty());
+  }
+
+  fs::remove_all(dir);
+}
+
+TEST_CASE("restore leaves a dangling live symlink and its missing target alone",
+          "[engine][backup]") {
+  const fs::path dir = make_temp_dir("dangling");
+  const auto live = dir / "modlist.txt";
+  const auto target = dir / "missing";
+  std::error_code ec;
+  fs::create_symlink(target, live, ec);
+  if (ec) {
+    fs::remove_all(dir);
+    SKIP("Cannot create symlink on this host: " << ec.message());
+  }
+  write_text(dir / ("modlist.txt." + kStamp), "saved mods\n");
+
+  const auto result =
+      engine::backup::restore_backup({live}, kStamp, at(kStampInstant + 3600));
+
+  REQUIRE(result.files.size() == 1);
+  CHECK_FALSE(result.any_restored());
+  CHECK(result.files.front().failure ==
+        engine::backup::RestoreFailure::SafetyBackupFailed);
+  REQUIRE(fs::is_symlink(live));
+  CHECK(fs::read_symlink(live) == target);
+  CHECK_FALSE(fs::exists(target));
+
+  fs::remove_all(dir);
+}
+
 TEST_CASE("a file whose safety copy failed is spared, not overwritten",
           "[engine][backup]") {
   const fs::path dir = make_temp_dir("safetymiss");
   engine::profile::ProfileManager profile(dir, std::chrono::milliseconds{50});
   write_text(profile.plugins_path(), "current plugins\n");
   write_text(profile.loadorder_path(), "current order\n");
-  // lockedorder.txt is deliberately absent from disk.
+  REQUIRE(fs::create_directory(profile.lockedorder_path()));
+  write_text(profile.lockedorder_path() / "keep", "original");
 
   const auto files =
       engine::backup::backup_files(engine::backup::BackupKind::LoadOrder, profile);
-  // A backup of it exists, so the refusal is about the SAFETY copy alone, not
-  // about the chosen stamp.
+  write_text(dir / ("lockedorder.txt." + kStamp), "saved locks\n");
   write_text(dir / (std::string("plugins.txt.") + kStamp), "backed up plugins\n");
   write_text(dir / (std::string("loadorder.txt.") + kStamp), "backed up order\n");
 
@@ -675,8 +738,8 @@ TEST_CASE("a file whose safety copy failed is spared, not overwritten",
   CHECK_FALSE(result.files[2].ok);
   CHECK(result.files[2].file == "lockedorder.txt");
   CHECK(result.files[2].failure == engine::backup::RestoreFailure::SafetyBackupFailed);
-  // SPARED: not created, not written.
-  CHECK_FALSE(fs::exists(profile.lockedorder_path()));
+  CHECK(fs::is_directory(profile.lockedorder_path()));
+  CHECK(read_text(profile.lockedorder_path() / "keep") == "original");
 
   // The two that DID change are recoverable, and restorable, from the safety
   // stamp the same call reported.

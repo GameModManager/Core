@@ -134,7 +134,8 @@ struct RestoreResult {
   // Stamp of the pre-restore safety backup, taken before the first write.
   // Empty when no copy was made at all.
   std::string safety_stamp;
-  // True when the safety copy succeeded for EVERY file. Per-file truth lives in
+  // True when the safety copy succeeded for EVERY file. Recreating an absent
+  // file leaves this false even on success. Per-file failures appear in
   // files[] (RestoreFailure::SafetyBackupFailed), not here: a set-wide flag
   // cannot describe a set where one file's copy failed and another's did not,
   // and a UI that turns it into "nothing was overwritten" would then be lying
@@ -197,7 +198,8 @@ list_backups(const std::filesystem::path &anchor);
 //      the point is to capture the on-disk bytes as they are;
 //   3. write each file independently and report every failure by name.
 //
-// A file whose safety copy FAILED is not overwritten: writing it would destroy
+// An absent live file can be recreated from a readable backup without a
+// safety copy. Overwriting an existing file after a failed copy would destroy
 // a state there is no copy of, which is the one outcome the safety backup
 // exists to prevent. Its siblings still restore. Both facts are reported per
 // file, so no report can claim a blanket "nothing was overwritten" over a set
