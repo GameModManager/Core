@@ -2,6 +2,7 @@
 
 #include "engine/source/interface.h"
 
+#include <functional>
 #include <string>
 
 namespace engine::Source::LoversLab {
@@ -59,6 +60,8 @@ public:
   // budget readout to lean on.
   bool can_check_updates() const override;
   SourceUpdateReport check_updates(const UpdateSweepContext &ctx) const override;
+  SourceUpdateReport check_updates(const UpdateSweepContext &ctx,
+                                   const std::function<bool()> &cancelled) const;
 
   // URL helpers (pure, unit-tested, reused by the future browser-extension
   // flow that will hand GMM a bare file-page link).
@@ -77,7 +80,8 @@ public:
   // HTTP != 200, parse failure). Never throws. Pure: does not touch any
   // member state, so callers can dispatch through the registry handle
   // (`Provider::fetch_mod_info(...)`) without holding a Provider*.
-  static ModInfoResult fetch_mod_info(const std::string &file_id_or_url);
+  static ModInfoResult fetch_mod_info(const std::string &file_id_or_url,
+                                      const std::function<bool()> &cancelled = {});
 
   // Pure body parser for the fetched page - extracted so the mapping is
   // unit-testable without the network. Pulls the schema.org WebApplication

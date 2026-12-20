@@ -137,6 +137,19 @@ void seed_row_state(const fs::path &mods_dir, const std::string &folder,
   REQUIRE(meta.save_file(mods_dir / folder / "meta.ini"));
 }
 
+// Unattended replacement requires the same Nexus mod in the same game.
+void match_installed_source(const fs::path &mods_dir, Mod &mod) {
+  const auto path = mods_dir / mod.name / "meta.ini";
+  auto meta = ModMeta::load_file(path);
+  meta.set("GameModManager", "source_type", "nexus");
+  meta.set("GameModManager", "source_id", "59818");
+  meta.set("Nexusmods", "gameDomain", "skyrimspecialedition");
+  REQUIRE(meta.save_file(path));
+  mod.download_source_type = "nexus";
+  mod.download_source_id = "59818";
+  mod.download_nxm.nexus_domain = "skyrimspecialedition";
+}
+
 // Replace the folder with a fresh install of `archive`. The decision is
 // Replace unless `headless` says otherwise (no callback at all = the CLI's
 // silent replace, a different branch of the same install). `ships_meta` makes
@@ -157,7 +170,9 @@ void run_replace(const fs::path &mods_dir, const fs::path &root,
 
   PipelineContext ctx;
   ctx.mods_dir = mods_dir.string();
-  if (!headless) {
+  if (headless) {
+    match_installed_source(mods_dir, mod);
+  } else {
     ctx.overwrite_query_cb = [](const std::string &) {
       OverwriteDecision d;
       d.action = OverwriteAction::Replace;
@@ -413,6 +428,7 @@ TEST_CASE("an overwrite keeps a disabled mod disabled",
     mod.state            = ModState::Extracted;
     mod.archive_filename = "MetaMod 1.25.0 new.7z";
     ModFile staged;
+    match_installed_source(mods_dir, mod);
     staged.relative_path = seed_staging(tmp.root, "headless").string();
     mod.files.push_back(staged);
 
@@ -669,8 +685,7 @@ TEST_CASE("an overwrite carries the mod row's own state forward",
   }
 
   SECTION("the headless silent replace carries it too") {
-    // No overwrite_query_cb at all: the CLI branch, which takes its own
-    // remove_all. It used to carry nothing whatsoever, so a headless update
+    // The verified CLI path used to carry nothing, so a headless update
     // lost the sentinel, the position AND the row state.
     TempDir tmp("row_state_headless");
     const fs::path mods_dir = tmp.root / "mods";

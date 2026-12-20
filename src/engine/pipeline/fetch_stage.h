@@ -1,7 +1,10 @@
 #pragma once
 
 #include <filesystem>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <utility>
 
 #include "engine/pipeline/stage.h"
 #include "engine/source/interface.h"
@@ -9,22 +12,8 @@
 
 namespace engine {
 
-// Check a freshly downloaded archive against the digest the pack declared for
-// it (Mod::expected_sha256 / expected_file_size). Only the bytes actually on
-// disk and the filesystem's own size are used as evidence - the file id the pin
-// also carries is the pin restated, so comparing it would be a tautology, not a
-// verification.
-//
-// Returns NoPin when the pack declared nothing to check (no digest, or a
-// "latest" policy, which is a promise to take whatever the source has now),
-// Incomplete when it declared a digest the file cannot be hashed against, and
-// Match or Mismatch otherwise. Mismatch is the answer the caller must treat as
-// fatal: those bytes are not the ones the pack named.
-//
-// A Mismatch means the staged archive is deleted rather than kept, so the next
-// attempt starts from byte 0 instead of resuming a complete-but-wrong file
-// (MO2's rule for an errored download, downloadmanager.cpp:1082-1089 and
-// :2429).
+// Verify every declared archive field. Missing evidence and mismatches are fatal.
+// The two-argument helper has no provider evidence for a Nexus fileId.
 Source::VerifyResult verify_downloaded_archive(const Mod &mod,
                                                const std::filesystem::path &archive);
 
@@ -39,14 +28,38 @@ Source::VerifyResult verify_downloaded_archive(const Mod &mod,
 // host names no known source.
 [[nodiscard]] Source::Interface *fetch_provider_for(const Mod &mod);
 
+// A live download row keeps both names reserved through pause, retry and
+// queued cancellation. Standalone fetches and file imports use a scoped claim.
+class DownloadReservation {
+public:
+  ~DownloadReservation();
+  [[nodiscard]] bool reserve(const std::filesystem::path &archive);
+  [[nodiscard]] bool can_remove(const std::filesystem::path &archive);
+
+private:
+  friend class FetchStage;
+  std::mutex transfer_;
+  std::filesystem::path archive_;
+  std::string key_;
+};
+
 class FetchStage : public Stage {
 public:
+  FetchStage() = default;
+  explicit FetchStage(std::shared_ptr<DownloadReservation> reservation)
+      : reservation_(std::move(reservation)) {}
+
   bool execute(Mod &mod, PipelineContext &ctx) override;
+  bool execute_to(Mod &mod, PipelineContext &ctx, const std::filesystem::path &dest_dir,
+                  bool size_declared = false);
   std::string name() const override { return "Fetch"; }
   std::string description() const override {
     return "Downloads the mod archive into the instance download cache";
   }
   std::string condition() const override { return "Archive downloaded"; }
+
+private:
+  std::shared_ptr<DownloadReservation> reservation_;
 };
 
 }  // namespace engine

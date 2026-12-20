@@ -42,25 +42,36 @@ TEST_CASE("ledger v2 round-trips kinds and awkward paths", "[deploy][ledger]") {
   copy.kind   = LedgerEntry::Kind::Copy;
   copy.size   = 1234;
   copy.mtime  = -42;
+  copy.owner = "Mod A";
+  copy.root = "/game";
+  copy.backup_root = "/game/Original_Files";
+  copy.parked = "_drift/1/we\tird\nname\\.exe";
+  copy.staged = ".gmm-pending-1/0";
   l.entries["/game/Data/b.esp"]        = link;
   l.entries["/game/we\tird\nname\\.exe"] = copy;
   REQUIRE(l.save(d.path / "ledger"));
 
   const auto r = DeployLedger::load(d.path / "ledger");
+  REQUIRE(r.valid());
   REQUIRE(r.entries.size() == 2);
   const auto &c = r.entries.at("/game/we\tird\nname\\.exe");
   REQUIRE(c.kind == LedgerEntry::Kind::Copy);
   REQUIRE(c.size == 1234);
   REQUIRE(c.mtime == -42);
+  REQUIRE(c.owner == copy.owner);
+  REQUIRE(c.root == copy.root);
+  REQUIRE(c.backup_root == copy.backup_root);
+  REQUIRE(c.parked == copy.parked);
+  REQUIRE(c.staged == copy.staged);
   REQUIRE(c.source == fs::path("/mods/a/x.exe"));
   REQUIRE(r.entries.at("/game/Data/b.esp").kind == LedgerEntry::Kind::Link);
-  
 }
 
 TEST_CASE("ledger v1 files still load", "[deploy][ledger]") {
   TempDir d;
   write(d.path / "ledger", "/game/a.esp\t/mods/m/a.esp\n/game/b.esp\t/mods/m/b.esp\n");
   const auto r = DeployLedger::load(d.path / "ledger");
+  REQUIRE(r.valid());
   REQUIRE(r.entries.size() == 2);
   REQUIRE(r.entries.at("/game/a.esp").kind == LedgerEntry::Kind::Unknown);
   REQUIRE(r.sources().at("/game/b.esp") == fs::path("/mods/m/b.esp"));

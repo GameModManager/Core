@@ -22,16 +22,6 @@ namespace ui {
 
 namespace {
 
-  QStringList supported_image_suffixes() {
-    QStringList suffixes;
-    const auto formats = QImageReader::supportedImageFormats();
-    for (const auto &f : formats)
-      suffixes << QLatin1Char('.') + f.toLower();
-    if (!suffixes.contains(QStringLiteral(".dds")))
-      suffixes << QStringLiteral(".dds");
-    return suffixes;
-  }
-
   // Full-size preview window (double-click on a thumbnail).
   class FullSizePreview : public QDialog {
   public:
@@ -107,13 +97,11 @@ void ImagesTab::set_mod(const ModInfoData &data) {
   // appends mods_subpath ("Data") which mods never contain.
   const QDir root = data.mod_dir;
   if (root.exists()) {
-    const auto suffixes = supported_image_suffixes();
     QDirIterator it(root.absolutePath(), QDir::Files | QDir::NoDotAndDotDot,
                     QDirIterator::Subdirectories);
     while (it.hasNext()) {
-      const QString full   = it.next();
-      const QString suffix = QFileInfo(full).suffix().toLower();
-      if (!suffix.isEmpty() && suffixes.contains(QLatin1Char('.') + suffix)) {
+      const QString full = it.next();
+      if (FileViewer::kind_for(full) == FileViewer::Kind::Image) {
         files_.push_back({full, root.relativeFilePath(full)});
       }
     }

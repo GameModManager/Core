@@ -67,6 +67,11 @@ public:
   // line including trailing newline.
   void raw_append(const std::string &line) const;
 
+  // Pass the open log description across helper exec without reopening or
+  // truncating a path that may since have been replaced.
+  int duplicate_launch_log() const;
+  void adopt_launch_log(int fd);
+
 private:
   Logger();
   std::string make_timestamp() const;

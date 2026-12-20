@@ -79,8 +79,10 @@ public:
   // "Archives", "Hidden files"). Each setter is the checkbox handler and also
   // the programmatic entry point; each re-filters the rows already in the tree
   // rather than rebuilding it, so a toggle never costs a rescan.
+  void set_filter_text(const QString &text);
   void set_conflicts_only(bool on);
   void set_archives(bool on);
+  void refresh_archive_indicators();
   void set_hidden_files(bool on);
   [[nodiscard]] bool archives_shown() const { return show_archives_; }
 
@@ -179,21 +181,22 @@ private:
   // "Enable archive parsing" setting (Settings::archiveParsing gates archive
   // display there too: filetreemodel.cpp:270), show_hidden_files_ is on, which
   // is MO2's own default (mainwindow.ui:1195).
+  QString filter_text_;
   bool conflicts_only_    = false;
   bool show_archives_     = true;
   bool show_hidden_files_ = true;
   // Hide/show the rows the current filters exclude, then collapse any folder
   // left with nothing visible under it. One pass over the tree, no rebuild.
   void apply_filters();
-  void apply_filters_to(QTreeWidgetItem *parent);
+  bool apply_filters_to(QTreeWidgetItem *item);
   // Build an archive row's children from the archive on disk (MO2's archive
   // contents under the archive node, filetreemodel.cpp:1006).
   void expand_archive(QTreeWidgetItem *item);
   // One level of an archive listing into `parent`, recursing into directories.
   void fill_archive_level(QTreeWidgetItem *parent,
                           const std::shared_ptr<const engine::FileTree> &tree);
-  // Drop every row an expand added, so turning "Archives" off removes what it
-  // showed. Walks the whole tree: an archive can sit at any depth.
+  void upsert_row(const DataTabRow &row);
+  void update_archive_indicator(QTreeWidgetItem *item);
   static void clear_archive_children(QTreeWidgetItem *parent);
   // True when at least one child row is visible (the folder rule: a folder
   // survives the filter only if something under it does).
@@ -223,7 +226,7 @@ private:
   // Fill the next chunk of pending_rows_ into the tree (one event-loop turn
   // each) so the main thread stays responsive while a large instance's tree
   // materializes.
-  void apply_chunk_step();
+  void apply_chunk_step(quint64 generation);
   DataTabBuildRequest build_request() const;
 
   // Stored show_data inputs so switch_view() can rebuild without the caller

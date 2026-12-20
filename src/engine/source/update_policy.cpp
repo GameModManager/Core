@@ -1,9 +1,6 @@
 #include "engine/source/update_policy.h"
 
-#include <algorithm>
-#include <cstring>
 #include <fstream>
-#include <sstream>
 
 #include <nlohmann/json.hpp>
 #include <openssl/evp.h>
@@ -16,109 +13,67 @@ namespace engine::Source {
 
 SourcePin parse_source_pin(const std::string &source_json) {
   SourcePin pin;
+  pin.policy = UpdatePolicy::Invalid;
   try {
-    auto j = nlohmann::json::parse(source_json);
+    const auto j = nlohmann::json::parse(source_json);
     if (!j.is_object())
       return pin;
-
-    // updatePolicy: "exact" or "latest", default "exact"
-    if (j.contains("updatePolicy")) {
-      auto policy_str = j["updatePolicy"].get<std::string>();
-      if (policy_str == "latest")
-        pin.policy = UpdatePolicy::Latest;
-      else
-        pin.policy = UpdatePolicy::Exact;  // "exact" or unknown → exact
+    const auto policy = j.value("updatePolicy", std::string("exact"));
+    if (j.contains("version") && !j.at("version").is_null())
+      pin.version = j.at("version").get<std::string>();
+    pin.file_name = j.value("fileName", std::string{});
+    if (j.contains("sha256")) {
+      pin.sha256 = j.at("sha256").get<std::string>();
+      if (pin.sha256.size() != 64 ||
+          pin.sha256.find_first_not_of("0123456789abcdef") != std::string::npos)
+        return pin;
     }
-
-    // Common fields across all providers
-    if (j.contains("version") && j["version"].is_string())
-      pin.version = j["version"].get<std::string>();
-    if (j.contains("sha256") && j["sha256"].is_string())
-      pin.sha256 = j["sha256"].get<std::string>();
-    if (j.contains("fileId") && j["fileId"].is_number_integer())
-      pin.file_id = j["fileId"].get<int64_t>();
-    if (j.contains("fileSize") && j["fileSize"].is_number_integer())
-      pin.file_size = j["fileSize"].get<int64_t>();
-    if (j.contains("fileName") && j["fileName"].is_string())
-      pin.file_name = j["fileName"].get<std::string>();
-
+    if (j.contains("fileId")) {
+      if (!j.at("fileId").is_number_integer())
+        return pin;
+      pin.file_id = j.at("fileId").get<int64_t>();
+      if (pin.file_id <= 0)
+        return pin;
+    }
+    if (j.contains("fileSize")) {
+      if (!j.at("fileSize").is_number_integer())
+        return pin;
+      pin.file_size = j.at("fileSize").get<int64_t>();
+      pin.size_declared = true;
+      if (pin.file_size < 0)
+        return pin;
+    }
+    if (policy == "exact")
+      pin.policy = UpdatePolicy::Exact;
+    else if (policy == "prefer")
+      pin.policy = UpdatePolicy::Prefer;
+    else if (policy == "latest")
+      pin.policy = UpdatePolicy::Latest;
   } catch (const nlohmann::json::exception &) {
-    // Malformed JSON → return empty pin (all defaults)
+    pin.policy = UpdatePolicy::Invalid;
   }
   return pin;
 }
 
-// ---------------------------------------------------------------------------
-// verify_resolved
-// ---------------------------------------------------------------------------
-
 VerifyResult verify_resolved(const SourcePin &pin, const ResolvedIdentity &resolved) {
-  VerifyResult result;
+  if (pin.policy == UpdatePolicy::Invalid)
+    return {PinVerdict::Mismatch, "invalid source pin"};
+  // Latest chooses the current file ID, but supplied byte constraints still bind.
+  const bool check_id = pin.policy != UpdatePolicy::Latest && pin.file_id > 0;
+  const bool size = pin.size_declared || pin.file_size > 0;
+  if (pin.sha256.empty() && !check_id && !size)
+    return {PinVerdict::NoPin, "no archive identity declared"};
 
-  if (pin.policy == UpdatePolicy::Latest) {
-    result.verdict = PinVerdict::NoPin;
-    result.message = "latest policy - no pin to verify";
-    return result;
-  }
-
-  // Exact policy: check sha256, file_id, file_size in priority order
-  bool has_sha256  = !pin.sha256.empty();
-  bool has_file_id = pin.file_id > 0;
-  bool has_size    = pin.file_size > 0;
-
-  if (!has_sha256 && !has_file_id && !has_size) {
-    result.verdict = PinVerdict::Incomplete;
-    result.message = "exact policy but pin has no hash, fileId, or fileSize";
-    return result;
-  }
-
-  bool any_match = false;
-
-  if (has_sha256 && !resolved.sha256.empty()) {
-    if (pin.sha256 == resolved.sha256) {
-      any_match = true;
-    } else {
-      result.verdict = PinVerdict::Mismatch;
-      result.message =
-          "SHA-256 mismatch: expected " + pin.sha256 + " but got " + resolved.sha256;
-      return result;
-    }
-  }
-
-  if (has_file_id && resolved.file_id > 0) {
-    if (pin.file_id == resolved.file_id) {
-      any_match = true;
-    } else if (!has_sha256) {
-      // fileId mismatch and no sha256 to override → mismatch
-      result.verdict = PinVerdict::Mismatch;
-      result.message = "fileId mismatch: expected " + std::to_string(pin.file_id) +
-                       " but got " + std::to_string(resolved.file_id);
-      return result;
-    }
-  }
-
-  if (has_size && resolved.file_size > 0) {
-    if (pin.file_size == resolved.file_size) {
-      any_match = true;
-    } else if (!has_sha256 && !has_file_id) {
-      result.verdict = PinVerdict::Mismatch;
-      result.message = "fileSize mismatch: expected " + std::to_string(pin.file_size) +
-                       " but got " + std::to_string(resolved.file_size);
-      return result;
-    }
-  }
-
-  if (any_match) {
-    result.verdict = PinVerdict::Match;
-    result.message = "pin verified successfully";
-  } else {
-    // Pin fields present but none could be compared (resolved has no data)
-    result.verdict = PinVerdict::Incomplete;
-    result.message = "exact policy pin could not be verified - no comparable data in "
-                     "resolved identity";
-  }
-
-  return result;
+  if (!pin.sha256.empty() && !resolved.sha256.empty() && pin.sha256 != resolved.sha256)
+    return {PinVerdict::Mismatch, "SHA-256 mismatch"};
+  if (check_id && resolved.file_id > 0 && pin.file_id != resolved.file_id)
+    return {PinVerdict::Mismatch, "fileId mismatch"};
+  if (size && resolved.file_size >= 0 && pin.file_size != resolved.file_size)
+    return {PinVerdict::Mismatch, "fileSize mismatch"};
+  if ((!pin.sha256.empty() && resolved.sha256.empty()) ||
+      (check_id && resolved.file_id <= 0) || (size && resolved.file_size < 0))
+    return {PinVerdict::Incomplete, "missing archive identity data"};
+  return {PinVerdict::Match, "pin verified successfully"};
 }
 
 // ---------------------------------------------------------------------------
@@ -149,6 +104,11 @@ std::string compute_file_sha256(const std::string &file_path) {
         return {};
       }
     }
+  }
+
+  if (file.bad() || !file.eof()) {
+    EVP_MD_CTX_free(ctx);
+    return {};
   }
 
   unsigned char hash[EVP_MAX_MD_SIZE];
