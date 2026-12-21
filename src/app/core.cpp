@@ -61,6 +61,7 @@
 #include "platform/platform.h"
 #include "ui/app/multi_process.h"
 #include "ui/controllers/settings_controller.h"
+#include "ui/update/update_controller.h"
 #include "ui/game_selection/game_selection_widget.h"
 #include "ui/controllers/settings_controller.h"
 #include "ui/main_window/main_window.h"
@@ -1307,6 +1308,13 @@ int Application::run() {
 
   window.show();
   window.apply_initial_geometry();
+
+  // Scheduled app-update check (a no-op unless the setting is on and one is
+  // due). Deferred so it never competes with window start-up.
+  auto *update_controller = new ui::UpdateController(&window);
+  QTimer::singleShot(5000, update_controller, [update_controller] {
+    update_controller->check_if_due();
+  });
 
   // MO2 CommandLine::pick() / profile(): the startup flags run once the
   // window is up, so the modal selector has a real parent and the profile

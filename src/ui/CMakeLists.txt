@@ -22,6 +22,8 @@ set(UI_SOURCES
     main_window/saves_scan_worker.cpp
     main_window/data_tab_build_worker.cpp
     main_window/deploy_worker.cpp
+    update/update_controller.cpp
+    update/update_dialog.cpp
     controllers/launch_controller.cpp
     controllers/queue_controller.cpp
     controllers/overwrite_controller.cpp

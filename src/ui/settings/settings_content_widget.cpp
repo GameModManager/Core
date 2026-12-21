@@ -1,3 +1,4 @@
+#include "ui/update/update_controller.h"
 #include "ui/settings/settings_content_widget.h"
 #include "engine/instance/instance.h"
 #include "engine/instance/instance_utils.h"
@@ -277,6 +278,18 @@ QWidget *SettingsContentWidget::build_general_tab() {
   update_cadence_label_ = new QLabel(gen_group);
   update_cadence_label_->setWordWrap(true);
   gen_grid->addWidget(update_cadence_label_, 1, 0, 1, 2);
+  // A manual check ignores the 24h cadence and any skipped version. The
+  // controller hangs off the main window, so look for it rather than thread a
+  // pointer through the settings tree.
+  auto *check_now_btn = new QPushButton(tr("Check for updates now"), gen_group);
+  gen_grid->addWidget(check_now_btn, 1, 2);
+  connect(check_now_btn, &QPushButton::clicked, this, [] {
+    for (QWidget *top : QApplication::topLevelWidgets())
+      if (auto *c = top->findChild<UpdateController *>()) {
+        c->check_now();
+        return;
+      }
+  });
   refresh_update_cadence();
   // Eleven toggles in two columns, filled row-major: read left to right, then
   // down. Qt's focus chain follows child order rather than layout order, and

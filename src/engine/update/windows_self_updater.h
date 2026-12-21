@@ -12,6 +12,7 @@ public:
   install_update(const UpdateInfo &info,
                  std::function<void(float progress)> progress_cb) override;
   void restart() override;
+  bool can_install(const UpdateInfo &) const override { return false; }
 };
 
 }  // namespace engine::update

@@ -1,6 +1,7 @@
 #include "engine/update/self_updater.h"
 #include "engine/update/self_updater_p.h"
 #include "engine/update/install_method.h"
+#include "engine/update/update_signature.h"
 
 #include <QRegularExpression>
 #include <QSysInfo>
@@ -106,6 +107,10 @@ UpdateInfo fetch_update_info(const std::string &asset_suffix,
     return info;
 
   info.version      = tag;
+  static const QRegularExpression safe_tag(QStringLiteral("^[A-Za-z0-9._+-]+$"));
+  if (safe_tag.match(QString::fromStdString(tag)).hasMatch())
+    info.release_url = std::string("https://github.com/") + kFeedOwner + "/" +
+                       kFeedRepo + "/releases/tag/" + tag;
   info.changelog    = release->body;
   info.download_url = find_asset_url(*release, asset_suffix);
   info.signature_url = find_signature_url(*release, info.download_url);
@@ -120,6 +125,10 @@ UpdateInfo fetch_update_info(const std::string &asset_suffix,
 // ---------------------------------------------------------------------------
 // Factory
 // ---------------------------------------------------------------------------
+
+bool SelfUpdater::can_install(const UpdateInfo &info) const {
+  return info.available && !info.signature_url.empty() && update_signing_enabled();
+}
 
 std::unique_ptr<SelfUpdater> SelfUpdater::create() {
   // Detection is read-only and returns a method, not a guess: a layout we do

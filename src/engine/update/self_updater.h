@@ -19,6 +19,8 @@ struct UpdateInfo {
   std::string download_url;
   // The asset's "<name>.sig" Ed25519 signature; empty when the release has none.
   std::string signature_url;
+  // The release's page, for platforms/builds that cannot install in place.
+  std::string release_url;
   std::string changelog;
   int64_t download_size = 0;
   // Empty for a successful check, including when already up to date.
@@ -42,6 +44,11 @@ public:
   virtual InstallResult
   install_update(const UpdateInfo &info,
                  std::function<void(float progress)> progress_cb = {}) = 0;
+
+  // Whether install_update() can run for this update on this build: a signing
+  // key is compiled in and the release carries a signature. Otherwise the UI
+  // offers the release page instead of an install.
+  virtual bool can_install(const UpdateInfo &info) const;
 
   // Only call after a successful installation that requires a restart.
   virtual void restart() = 0;
