@@ -1,0 +1,30 @@
+# State
+
+Last updated: 2026-12-21.
+
+## Done recently
+- Round-1 review: resolved.
+- Mod list: ModStore, id-based actions, one-file priority store, debounced
+  off-thread sync.
+- Launch error reporting, argument splitter, deploy ledger v2.
+- App updater: Ed25519 verification, verified download, macOS and AppImage
+  install, skip-version policy, update dialog. Windows install still off.
+- Icon manager: SF Symbols mapping moved behind the `Platform` adaptor.
+
+## Next
+1. [`reviews/round-2.md`](reviews/round-2.md) N3: Statistics tab freezes the UI
+   (single pass, thread pool). Deprioritised by the maintainer for now.
+2. N4: `modl://` provider should refuse loopback and private addresses.
+3. Not yet audited: Windows platform layer, Nexus update check, LoversLab
+   auth, Python plugin host trust model, downloads-tab directory scans.
+
+## Needs the maintainer
+- To enable app auto-install: create the Ed25519 key, set secret
+  `UPDATE_SIGNING_KEY` and variable `UPDATE_PUBLIC_KEY` (commands in
+  `reviews/round-2.md`, N1).
+- The updater install paths have not been run end to end (no release exists).
+
+## Open leftovers from round 1
+Lock directory for NXM IPC, ledger consistency check, eager undeploy of stale
+entries, MimeApps handling, a few smaller items. Re-derive from a fresh review
+rather than trusting this list.
