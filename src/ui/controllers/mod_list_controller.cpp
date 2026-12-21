@@ -181,19 +181,11 @@ void apply_scanned_source(ModList *model, const QString &id,
         std::filesystem::remove(meta_path, ec);
         return true;
       }
-      std::ofstream out(meta_path);
-      if (!out)
-        return false;
-      out << rebuilt.serialize();
-      return out.good();
+      return engine::profile::safe_write_file(meta_path, rebuilt.serialize());
     }
 
     meta.set("General", "color", color.toStdString());
-    std::ofstream out(meta_path);
-    if (!out)
-      return false;
-    out << meta.serialize();
-    return out.good();
+    return engine::profile::safe_write_file(meta_path, meta.serialize());
   }
 
   // Per-row UI state persisted in the mod's in-folder meta.ini
