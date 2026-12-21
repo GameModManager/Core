@@ -50,6 +50,24 @@ jobs:
           name: linux-build
           path: release-artifact/
 
+      # Sign every asset with the update key (secrets.UPDATE_SIGNING_KEY, a PEM
+      # Ed25519 private key); the app downloads "<asset>.sig" and verifies it
+      # before installing. Skipped when the secret is not set.
+      - name: Sign update assets
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          if [ -z "$UPDATE_SIGNING_KEY" ]; then
+            echo "UPDATE_SIGNING_KEY not set; releasing unsigned (auto-install disabled)."
+            exit 0
+          fi
+          umask 077
+          printf '%s\n' "$UPDATE_SIGNING_KEY" > "$RUNNER_TEMP/update.pem"
+          for f in release-artifact/*; do
+            openssl pkeyutl -sign -inkey "$RUNNER_TEMP/update.pem" -rawin -in "$f" -out "$f.sig"
+          done
+          rm -f "$RUNNER_TEMP/update.pem"
+
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag }}

@@ -25,4 +25,9 @@ UpdateInfo fetch_update_info(const std::string &asset_suffix,
 std::string find_asset_url(const engine::GitHub::Release &release,
                            const std::string &suffix);
 
+// URL of "<asset name>.sig" for the asset whose download_url is `asset_url`,
+// or empty when the release carries no signature for it.
+std::string find_signature_url(const engine::GitHub::Release &release,
+                               const std::string &asset_url);
+
 }  // namespace engine::update

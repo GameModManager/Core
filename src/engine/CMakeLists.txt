@@ -172,6 +172,8 @@ install/conflict_resolver.cpp
     network/nexus_v2/collection_revision.cpp
     update/self_updater.cpp
     update/install_method.cpp
+    update/update_signature.cpp
+    update/update_download.cpp
     update/windows_self_updater.cpp
     update/macos_self_updater.cpp
     update/appimage_updater.cpp
@@ -220,6 +222,10 @@ target_include_directories(gmm_engine PUBLIC
 # Version is declared once (project(VERSION ...) in the top-level CMakeLists)
 # and flows to every consumer through this PUBLIC definition.
 target_compile_definitions(gmm_engine PUBLIC VERSION="${PROJECT_VERSION}")
+# Ed25519 public key (64 hex chars) that update assets must be signed with.
+# Empty = no key shipped = automatic install stays disabled (see update_signature.h).
+set(GMM_UPDATE_PUBLIC_KEY "" CACHE STRING "Ed25519 public key (hex) for update signatures")
+target_compile_definitions(gmm_engine PRIVATE GMM_UPDATE_PUBLIC_KEY_HEX="${GMM_UPDATE_PUBLIC_KEY}")
 
 # nlohmann_json is header-only and leaks through the PUBLIC engine header
 # mod/fomod/fomod_view_model.h, so consumers compiling that header need its

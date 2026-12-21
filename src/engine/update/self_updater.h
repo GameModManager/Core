@@ -17,6 +17,8 @@ struct UpdateInfo {
   bool available = false;
   std::string version;
   std::string download_url;
+  // The asset's "<name>.sig" Ed25519 signature; empty when the release has none.
+  std::string signature_url;
   std::string changelog;
   int64_t download_size = 0;
   // Empty for a successful check, including when already up to date.

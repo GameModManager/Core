@@ -67,6 +67,20 @@ std::string find_asset_url(const engine::GitHub::Release &release,
   return candidate ? candidate->download_url : std::string{};
 }
 
+std::string find_signature_url(const engine::GitHub::Release &release,
+                               const std::string &asset_url) {
+  std::string name;
+  for (const auto &asset : release.assets)
+    if (asset.download_url == asset_url)
+      name = asset.name;
+  if (name.empty())
+    return {};
+  for (const auto &asset : release.assets)
+    if (asset.name == name + ".sig")
+      return asset.download_url;
+  return {};
+}
+
 UpdateInfo fetch_update_info(const std::string &asset_suffix,
                              bool include_prereleases) {
   UpdateInfo info;
@@ -94,6 +108,7 @@ UpdateInfo fetch_update_info(const std::string &asset_suffix,
   info.version      = tag;
   info.changelog    = release->body;
   info.download_url = find_asset_url(*release, asset_suffix);
+  info.signature_url = find_signature_url(*release, info.download_url);
   info.available    = !info.download_url.empty();
   if (!info.available)
     info.error_message =

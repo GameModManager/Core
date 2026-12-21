@@ -55,7 +55,9 @@ jobs:
             libtomlplusplus-dev zlib1g-dev liblz4-dev icoutils
 
       - name: Configure
-        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR"
+        # vars.UPDATE_PUBLIC_KEY: Ed25519 public key (hex) the app verifies updates
+        # against. Unset = no key shipped = auto-install stays disabled.
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR" -DGMM_UPDATE_PUBLIC_KEY="${{ vars.UPDATE_PUBLIC_KEY }}"
 
       - name: Build
         run: cmake --build build -j$(nproc) -- -k   # app + plugins + intercept libs
