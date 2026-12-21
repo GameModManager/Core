@@ -13,7 +13,7 @@ nothing real.
 |---|------|----------|--------|
 | N1 | App updater installed unauthenticated code | high | **Fixed** (see below) |
 | N3 | Statistics tab freezes the UI on large instances | medium | Open |
-| N6 | No cross-process lock per instance: headless launch and the GUI can deploy at once | medium-high | Open |
+| N6 | No cross-process lock per instance: headless launch and the GUI can deploy at once | medium-high | **Fixed** |
 | N4 | `modl://` provider fetches any https host | low | Open |
 | N5 | Platform ratchet drift from `icon_manager.cpp` OS branches | low | **Fixed** (SF Symbols mapping moved behind `Platform::native_icon_names`) |
 
@@ -61,7 +61,7 @@ Sparkle/WinSparkle.
 Not yet exercised end to end: no release exists, so the install paths were only
 syntax-checked and the signature/policy code unit-tested.
 
-## N6. Nothing stops two processes from changing one instance at once
+## N6. Nothing stopped two processes from changing one instance at once (fixed)
 
 **Problem.** The single-instance guard (`MultiProcess`, `QLockFile` in the config
 dir) is app-wide and only applies to GUI launches. Headless launches
@@ -90,6 +90,16 @@ GUI, headless, `--multiple`, and any future CLI command. It is one small
 class used at the few mutation choke points (the pipeline and `ModStore`
 already funnel them), reuses `QLockFile`, and turns silent corruption into a
 visible, recoverable "busy" message.
+
+**As built.** `engine/instance/instance_lock.*` (`QLockFile` on
+`<instance_root>/.gmm.lock`, live holder never stolen, dead owner cleaned up).
+Taken by `prepare_launch_params` for the whole deploy/staging step (GUI and
+headless), by the Deploy Management redeploy/remove task, and around the
+headless profile reconcile. Wait up to 5 s, then refuse with "This instance is
+busy: another GameModManager process (PID n) is deploying or changing it."
+(through `launch_blocked` for launches, a warning box in the GUI). Not held for
+the game's runtime. Tests: `tests/engine/instance_lock_test.cpp`. Not yet
+covered: game-exit undeploy and mod install/remove do not take the lock.
 
 ## N3. Statistics tab freezes the UI on large instances
 

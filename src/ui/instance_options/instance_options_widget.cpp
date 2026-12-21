@@ -1,3 +1,4 @@
+#include "engine/instance/instance_lock.h"
 #include "ui/instance_options/instance_options_widget.h"
 
 #include "engine/deploy/deploy_utils.h"
@@ -856,12 +857,13 @@ void InstanceOptionsWidget::run_deploy_task(DeployTaskKind kind) {
   deploy_status_->show();
 
   const engine::DeployConfig config = deploy_config_;
+  const std::filesystem::path root = instance_root_;
   // Guard against the widget being destroyed while the task runs (tab closed
   // mid-deploy): the worker captures a QPointer instead of a raw `this`, so
   // once the widget is gone the pointer is null and every queued callback is
   // a no-op instead of a use-after-free.
   QPointer<InstanceOptionsWidget> self(this);
-  auto *thread = QThread::create([self, kind, config, remove_only]() {
+  auto *thread = QThread::create([self, kind, config, remove_only, root]() {
     const auto on_progress = [self](int done, int total) {
       if (!self)
         return;  // widget destroyed while the task was running
@@ -879,8 +881,21 @@ void InstanceOptionsWidget::run_deploy_task(DeployTaskKind kind) {
           },
           Qt::QueuedConnection);
     };
-    bool ok;
-    if (remove_only) {
+    // Another process (a headless launch, a second GUI) may be deploying the
+    // same instance; never interleave with it.
+    std::string busy_reason;
+    auto instance_lock = engine::InstanceLock::acquire(root, 5000, &busy_reason);
+    bool ok = false;
+    if (!instance_lock) {
+      QMetaObject::invokeMethod(
+          self,
+          [self, busy_reason]() {
+            if (self)
+              QMessageBox::warning(self, tr("Deploy Management"),
+                                   QString::fromStdString(busy_reason));
+          },
+          Qt::QueuedConnection);
+    } else if (remove_only) {
       ok = engine::remove_deployed_files(config.deploy_target(), config.backup_root,
                                          config.ledger_file, 0, on_progress);
     } else {

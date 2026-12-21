@@ -1,3 +1,4 @@
+#include "engine/instance/instance_lock.h"
 #include "cli/headless_launcher.h"
 
 #include "engine/instance/instance_utils.h"
@@ -191,6 +192,16 @@ HeadlessLauncher::StartedLaunch HeadlessLauncher::start() {
   if (active_profile.empty())
     active_profile = engine::PluginDb::Database::kDefaultProfile;
   try {
+    // Applying a profile rewrites instance state, so it takes the instance
+    // lock too. It is released before prepare_launch_params, which takes its
+    // own for the deploy.
+    std::string busy_reason;
+    auto profile_lock =
+        engine::InstanceLock::acquire(config_.instance_root, 5000, &busy_reason);
+    if (!profile_lock) {
+      engine::Logger::instance().error("Headless: launch blocked: " + busy_reason);
+      return started;
+    }
     if (!engine::profile::is_valid_profile_name(active_profile) ||
         fs::path(active_profile).has_root_path() ||
         !reconcile_profile(config_, inst, active_profile)) {

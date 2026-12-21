@@ -28,6 +28,13 @@ is `namespace ui` widgets and controllers, `src/app` wires startup.
   `Original_Files/_drift/<stamp>/` instead of failing.
 - A deploy that persists after a failed launch is by design.
 
+## Instance lock
+`engine::InstanceLock` (`<instance_root>/.gmm.lock`) serialises operations that
+rewrite deploy state across processes: launch preparation, Deploy Management
+redeploy/remove, headless profile apply. Waits 5 s then refuses with a busy
+reason. Not held while the game runs. Game-exit undeploy and mod install/remove
+are not covered yet.
+
 ## Launch
 - `LaunchResult::error` crosses the fork pipe as a fixed `char error[512]`.
 - `prepare_launch_params` blocks the launch (with a reason) on an unreadable

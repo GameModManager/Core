@@ -1,3 +1,4 @@
+#include "engine/instance/instance_lock.h"
 #include "engine/instance/instance_utils.h"
 
 #include "engine/instance/toml_utils.h"
@@ -1337,6 +1338,20 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
   if (!params.launch_block_reason.empty()) {
     params.launch_blocked = true;
     Logger::instance().error("prepare_launch_params: " + params.launch_block_reason);
+    return params;
+  }
+
+  // Everything below deploys and stages into the instance. Hold the
+  // per-instance lock until this function returns so a second process (the
+  // GUI, a headless launch, --multiple) cannot rewrite the ledger meanwhile.
+  // The wait covers a deploy that is just finishing; a longer one is refused
+  // with a clear reason instead of interleaving.
+  std::string busy_reason;
+  auto instance_lock = InstanceLock::acquire(req.instance_root, 5000, &busy_reason);
+  if (!instance_lock) {
+    params.launch_blocked      = true;
+    params.launch_block_reason = busy_reason;
+    Logger::instance().error("prepare_launch_params: " + busy_reason);
     return params;
   }
   if (toml_read) {
