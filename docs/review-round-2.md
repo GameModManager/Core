@@ -1,0 +1,104 @@
+# Core review, round 2
+
+Living document. Round 1 is resolved and no longer tracked. Each item: Problem /
+Solution / Why this is the best option. Status is updated as work lands.
+
+Scope: new issues found on `main` after the round-1 reconciliation (PR #470).
+cppcheck (warning + performance) on engine, platform, runtime, app and cli found
+nothing real.
+
+## Status
+
+| # | Item | Severity | Status |
+|---|------|----------|--------|
+| N1 | App updater installed unauthenticated code | high | **Fixed** (see below) |
+| N3 | Statistics tab freezes the UI on large instances | medium | Open |
+| N4 | `modl://` provider fetches any https host | low | Open |
+| N5 | Platform ratchet baseline stale on `main` (`ui/theme/icon_manager.cpp`, 2 OS branches) | low | Open |
+
+Dropped: "CI never runs the tests" - intentional, builds are manual.
+
+## N1. App updater installed unauthenticated code (fixed)
+
+**Problem.** The macOS updater downloaded a `.dmg`, mounted it at a fixed
+`/Volumes/...` path through `std::system` with concatenated shell strings and
+copied it into `/Applications` with no authenticity check. Windows and AppImage
+were disabled for exactly this reason.
+
+**Solution (as built).**
+- `engine/update/update_signature.*`: Ed25519 verification (OpenSSL). The public
+  key is compiled in via `-DGMM_UPDATE_PUBLIC_KEY=<64 hex>`; an empty key
+  verifies nothing, so installs stay off until a key is provisioned.
+- `engine/update/update_download.*`: the only place an update is fetched.
+  Signature first, then the asset into a private `0700` directory, verified
+  before it is returned; any failure deletes the staging directory.
+- Release workflow signs every asset to `<asset>.sig` with
+  `secrets.UPDATE_SIGNING_KEY`; the Linux build reads `vars.UPDATE_PUBLIC_KEY`.
+- macOS: `QProcess` argument lists, read-only mount inside the staging dir,
+  `ditto` beside the target, swap by rename with rollback. No `system()` left.
+- AppImage: copy beside `$APPIMAGE`, rename over it, relaunch.
+- Windows: stays off until the packaging repo ships an installer with a defined
+  silent-install command; the UI offers the release page.
+- `engine/update/update_offer.h`: skip-this-version and 24h cadence policy
+  (tested). `Settings::skipped_update_version`.
+- `ui/update/`: `UpdateController` (scheduled check, off the UI thread) and
+  `UpdateDialog`: **Download and Restart** / **Skip This Version** / **Cancel**.
+  Builds that cannot install show **Open Release Page** instead. Settings has a
+  "Check for updates now" button.
+
+**Why this is the best option.** One verified-download path for every platform,
+no shell, nothing unauthenticated is ever installed, and the prompt behaves like
+Sparkle/WinSparkle.
+
+**To switch auto-install on (one-time, outside the code).**
+1. `openssl genpkey -algorithm ed25519 -out update.pem`
+2. Repo secret `UPDATE_SIGNING_KEY` = contents of `update.pem`.
+3. Repo variable `UPDATE_PUBLIC_KEY` =
+   `openssl pkey -in update.pem -pubout -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \n'`
+4. Cut a release; the next build verifies against that key.
+
+Not yet exercised end to end: no release exists, so the install paths were only
+syntax-checked and the signature/policy code unit-tested.
+
+## N3. Statistics tab freezes the UI on large instances
+
+**Problem.** `StatsContentWidget::refresh()` runs from `showEvent` and walks five
+directory trees on the UI thread (the instance root already contains mods and
+downloads, so they are counted twice), then writes `statistics.ini`.
+
+**Solution.** One pass over the instance root, files classified by top-level
+directory, on the thread pool with a "Calculating..." state and a generation
+counter to drop stale results.
+
+**Why.** One walk instead of five, no double counting, UI thread never blocks.
+
+## N4. `modl://` provider fetches any https host
+
+**Problem.** `engine/uri/modl/provider.cpp` downloads from any https URL in a
+link, including loopback and private ranges.
+
+**Solution.** Reject loopback, link-local and private addresses after DNS
+resolution and on every redirect, in the shared download validator.
+
+**Why.** One check in one place covers every provider.
+
+## N5. Platform ratchet baseline is stale on `main`
+
+**Problem.** `tests/platform_abstraction_scan.py` reports 2 new OS branches in
+`ui/theme/icon_manager.cpp` that are not in the baseline (merged upstream in
+85abdb1).
+
+**Solution.** Route them through `src/platform/`, or, if intended, regenerate
+the baseline with `--update`.
+
+**Why.** The ratchet only means something while it is green.
+
+## Verified on `main`, nothing to do
+
+Priority store, ModStore removal path, launch error reporting, argument
+splitter, deploy ledger v2, framed NXM IPC, keyring (QtKeychain is live; the XOR
+file keyring is read-only migration), archive extraction, download URL
+validation and the network layer.
+
+Not yet audited: Windows platform layer, Nexus update check, LoversLab auth,
+Python plugin host trust model, downloads-tab directory scans.
