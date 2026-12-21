@@ -1,5 +1,6 @@
 #include "ui/widgets/exec_controls_bar.h"
 #include "engine/log/logger.h"
+#include "ui/theme/icon_manager.h"
 #include "ui/workers/exe_icon_worker.h"
 
 #include <QApplication>
@@ -195,7 +196,8 @@ ExecControlsBar::ExecControlsBar(QWidget *parent) : QWidget(parent) {
 
   run_btn_ = new QToolButton(this);
   run_btn_->setText(tr("&Run"));
-  run_btn_->setIcon(style()->standardIcon(QStyle::SP_MediaPlay));
+  run_btn_->setIcon(engine::IconManager::instance().resolve_icon(
+      "gmm-run", QStyle::SP_MediaPlay));
   run_btn_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
   run_btn_->setMinimumHeight(24);
   run_btn_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);

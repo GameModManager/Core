@@ -12,13 +12,14 @@
 #include "ui/widgets/line_edit_clear.h"
 
 class QLabel;
+class QFrame;
 
 namespace ui {
 
-// Game selection screen (Workspace-4fu): a filter bar over an alphabetically
-// sorted, scrollable list of games; the game-less "Generic Instance" entry is
-// always last. Shown first-run (main.cpp) and by the in-app create flow
-// (settings_controller).
+// Game selection screen (Workspace-4fu): a filter bar over available games,
+// followed by a divider and unavailable games. The game-less "Generic
+// Instance" entry is always in the available group. Shown first-run (main.cpp)
+// and by the in-app create flow (settings_controller).
 class GameSelectionWidget : public QWidget {
   Q_OBJECT
 
@@ -43,6 +44,7 @@ private:
   LineEditClear *filter_ = nullptr;
   QWidget *list_         = nullptr;
   QLabel *status_        = nullptr;
+  QFrame *list_divider_  = nullptr;
   std::vector<QPointer<GameCard>> cards_;
 };
 

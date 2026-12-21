@@ -88,18 +88,25 @@ ProfileBar::ProfileBar(QWidget *parent) : QWidget(parent) {
       m->exec(folders_btn_->mapToGlobal(QPoint(0, folders_btn_->height())));
   });
 
-  // Combined Import/Export button (replaces the old export to CSV)
-  QPixmap up_px   = style()->standardIcon(QStyle::SP_ArrowUp).pixmap(12, 12);
-  QPixmap down_px = style()->standardIcon(QStyle::SP_ArrowDown).pixmap(12, 12);
-  QPixmap combined(16, 16);
-  combined.fill(Qt::transparent);
-  QPainter p(&combined);
-  p.drawPixmap(2, 0, up_px);
-  p.drawPixmap(2, 4, down_px);
-  p.end();
+  // Combined Import/Export button (replaces the old export to CSV). macOS
+  // uses its native folder transfer symbol; other platforms keep the paired
+  // arrows.
+  QIcon import_export_icon = engine::IconManager::instance().resolve_icon(
+      "gmm-profile-import-export");
+  if (import_export_icon.isNull()) {
+    QPixmap up_px   = style()->standardIcon(QStyle::SP_ArrowUp).pixmap(12, 12);
+    QPixmap down_px = style()->standardIcon(QStyle::SP_ArrowDown).pixmap(12, 12);
+    QPixmap combined(16, 16);
+    combined.fill(Qt::transparent);
+    QPainter p(&combined);
+    p.drawPixmap(2, 0, up_px);
+    p.drawPixmap(2, 4, down_px);
+    p.end();
+    import_export_icon = QIcon(combined);
+  }
 
   import_export_btn_ = new QToolButton(this);
-  import_export_btn_->setIcon(QIcon(combined));
+  import_export_btn_->setIcon(import_export_icon);
   import_export_btn_->setToolButtonStyle(Qt::ToolButtonIconOnly);
   import_export_btn_->setPopupMode(QToolButton::MenuButtonPopup);
 
@@ -120,7 +127,8 @@ ProfileBar::ProfileBar(QWidget *parent) : QWidget(parent) {
 
   // Create dropdown (icon only, no text)
   create_btn_ = new QToolButton(this);
-  create_btn_->setIcon(style()->standardIcon(QStyle::SP_FileDialogNewFolder));
+  create_btn_->setIcon(engine::IconManager::instance().resolve_icon(
+      "gmm-profile-create", QStyle::SP_FileDialogNewFolder));
   create_btn_->setToolButtonStyle(Qt::ToolButtonIconOnly);
   create_btn_->setPopupMode(QToolButton::MenuButtonPopup);
 

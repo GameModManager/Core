@@ -38,6 +38,7 @@ public:
 
   void set_vertical(bool vertical);
   void set_icon_size(int size);
+  void set_tool_button_style(Qt::ToolButtonStyle style);
 
   // The pinned executable shortcuts in toolbar order, with the path, title and
   // icon the buttons already carry. Feeds the Run menu.
@@ -60,6 +61,7 @@ signals:
 private:
   bool vertical_         = false;
   int current_icon_size_ = 24;  // last icon size applied via set_icon_size
+  Qt::ToolButtonStyle current_tool_button_style_ = Qt::ToolButtonIconOnly;
   QBoxLayout *layout_    = nullptr;
   QFrame *separator_     = nullptr;
   QToolButton *instance_options_button_ = nullptr;

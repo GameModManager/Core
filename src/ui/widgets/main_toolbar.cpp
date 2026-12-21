@@ -92,16 +92,25 @@ void MainToolbar::set_icon_size(int size) {
     btn->setIconSize(QSize(size, size));
 }
 
+void MainToolbar::set_tool_button_style(Qt::ToolButtonStyle style) {
+  current_tool_button_style_ = style;
+  for (auto *btn : gmm_buttons_)
+    btn->setToolButtonStyle(style);
+  for (auto *btn : exec_buttons_)
+    btn->setToolButtonStyle(style);
+}
+
 QToolButton *MainToolbar::add_gmm_button(const QString &tooltip,
                                          const QString &icon_name) {
   auto *btn = new QToolButton(this);
+  btn->setText(tooltip);
   btn->setToolTip(tooltip);
   btn->setIcon(
       engine::IconManager::instance().resolve_icon(icon_name, QStyle::SP_ComputerIcon));
   btn->setProperty("gmm_icon_name", icon_name);
   btn->setAutoRaise(true);
   btn->setIconSize(QSize(current_icon_size_, current_icon_size_));
-  btn->setToolButtonStyle(Qt::ToolButtonIconOnly);
+  btn->setToolButtonStyle(current_tool_button_style_);
   gmm_buttons_.append(btn);
   return btn;
 }
@@ -124,11 +133,12 @@ void MainToolbar::reapply_icons() {
 
 QToolButton *MainToolbar::add_instance_options_button(const QIcon &icon) {
   instance_options_button_ = new QToolButton(this);
+  instance_options_button_->setText(tr("Instance Options"));
   instance_options_button_->setToolTip(tr("Instance Options"));
   instance_options_button_->setIcon(icon);
   instance_options_button_->setAutoRaise(true);
   instance_options_button_->setIconSize(QSize(current_icon_size_, current_icon_size_));
-  instance_options_button_->setToolButtonStyle(Qt::ToolButtonIconOnly);
+  instance_options_button_->setToolButtonStyle(current_tool_button_style_);
   // A split button: the body opens the Instance Options panel, the side arrow
   // opens the dropdown menu. MenuButtonPopup is the only mode that keeps both
   // halves alive - "In this mode the tool button displays a special arrow to
@@ -167,11 +177,12 @@ void MainToolbar::set_instance_options_menu(QMenu *menu) {
 
 QToolButton *MainToolbar::add_exec_button(const QString &tooltip, const QIcon &icon) {
   auto *btn = new QToolButton(this);
+  btn->setText(tooltip);
   btn->setToolTip(tooltip);
   btn->setIcon(icon);
   btn->setAutoRaise(true);
   btn->setIconSize(QSize(current_icon_size_, current_icon_size_));
-  btn->setToolButtonStyle(Qt::ToolButtonIconOnly);
+  btn->setToolButtonStyle(current_tool_button_style_);
   exec_buttons_.append(btn);
   layout_->addWidget(btn);
 

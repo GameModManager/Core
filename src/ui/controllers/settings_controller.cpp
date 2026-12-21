@@ -1063,15 +1063,13 @@ void SettingsController::connect_menu_actions() {
     w_->toolbar_->set_icon_size(size);
   });
 
-  // MO2 setToolbarButtonStyle (mainwindow.cpp:899) walks every tool button in
-  // the window. QToolBar::setToolButtonStyle would not: the main toolbar is a
-  // QWidget of QToolButtons hosted inside toolbar_area_, and a QToolBar only
-  // styles the buttons it creates itself.
+  // Apply the display mode only to the buttons owned by the main toolbar.
+  // Other tool buttons (profile, status, dialogs, etc.) have their own layout
+  // and should keep their explicit presentation.
   connect(w_->menu_bar_, &AppMenuBar::tool_button_style_requested, this,
           [this](int style) {
-            const auto s = static_cast<Qt::ToolButtonStyle>(style);
-            for (auto *b : w_->findChildren<QToolButton *>())
-              b->setToolButtonStyle(s);
+            w_->toolbar_->set_tool_button_style(
+                static_cast<Qt::ToolButtonStyle>(style));
           });
 
   // Transparency checkerboard for image previews: persist the choice and
@@ -1514,11 +1512,11 @@ void SettingsController::offer_nxm_registration(const std::string &runtime_defau
       runtime_default + ") - prompting");
   QMessageBox msg(w_);
   msg.setWindowTitle(tr("NXM Protocol Handler"));
-  msg.setText(tr("GameModManager is no longer the default app for "
-                 "<b>nxm://</b> download links from Nexus Mods.\n\n"
-                 "Current handler: <b>%1</b>\n\n"
-                 "Make GameModManager the default again?")
-                  .arg(current_handler));
+  msg.setText(tr("GameModManager is no longer the default app for Nexus Mods download links."
+                 "<p><b>Protocol:</b> <code>nxm://</code><br>"
+                 "<b>Current handler:</b><br><code>%1</code></p>"
+                 "<p>Make GameModManager the default again?</p>")
+                  .arg(current_handler.toHtmlEscaped()));
   msg.setTextFormat(Qt::RichText);
   msg.setIcon(QMessageBox::Question);
   auto *yes       = msg.addButton(tr("Yes"), QMessageBox::YesRole);
@@ -1550,13 +1548,6 @@ void SettingsController::offer_nxm_registration(const std::string &runtime_defau
 void SettingsController::show_settings_dialog() {
   SettingsDialog dlg(w_->style_manager_, w_->native_style_name_,
                      w_->current_instance_root_, w_->plugin_loader_, this, w_);
-  if (w_->plugin_loader_) {
-    auto *button = new QPushButton(tr("Plugin discovery"), &dlg);
-    button->setAutoDefault(false);
-    dlg.layout()->addWidget(button);
-    connect(button, &QPushButton::clicked, &dlg,
-            [&] { show_plugin_discovery(&dlg, *w_->plugin_loader_); });
-  }
   dlg.exec();
   apply_settings_changes();
 }

@@ -356,7 +356,6 @@ void RegistrationSink::hook_register_v2(const char *tag, void *fn, int priority,
 
 void RegistrationSink::order_encoding_register(void *fn, void *user_data) {
   const std::string &game_id = plugin_->game_id;
-  Logger::instance().warn("Runtime order encoding unsupported for " + plugin_->path);
   auto &registry = OrderEncodingRegistry::instance();
   const bool already_owned = registry.get_provider(game_id) != nullptr;
   registry.register_provider(game_id, reinterpret_cast<GmmOrderEncodingFnV2>(fn),

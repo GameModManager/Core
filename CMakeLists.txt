@@ -73,7 +73,7 @@ if(APPLE)
 endif()
 
 # Qt6 — required components plus optional modules
-find_package(Qt6 REQUIRED COMPONENTS Widgets Network Test LinguistTools)
+find_package(Qt6 6.7 REQUIRED COMPONENTS Widgets Network Test LinguistTools)
 
 # Optional QtMultimedia (video playback in the FileViewer). The video viewer
 # page is compiled only when available; the container degrades to the

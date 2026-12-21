@@ -211,6 +211,8 @@ void GameSelectionWidget::on_icon_ready(const QString &game_id) {
 void GameSelectionWidget::apply_filter(const QString &text) {
   const QString needle = text.trimmed();
   bool any_visible     = false;
+  bool available_visible   = false;
+  bool unavailable_visible = false;
   for (auto &card : cards_) {
     if (!card)
       continue;
@@ -219,7 +221,13 @@ void GameSelectionWidget::apply_filter(const QString &text) {
                                 .contains(needle, Qt::CaseInsensitive);
     card->setVisible(match);
     any_visible = any_visible || match;
+    if (card->entry().installed)
+      available_visible = available_visible || match;
+    else
+      unavailable_visible = unavailable_visible || match;
   }
+  if (list_divider_)
+    list_divider_->setVisible(available_visible && unavailable_visible);
   status_->setVisible(!any_visible);
   if (!any_visible) {
     status_->setText(tr("No games match \"%1\"").arg(needle));
@@ -230,6 +238,7 @@ void GameSelectionWidget::set_games(const std::vector<GameEntry> &installed,
                                     const std::vector<GameEntry> &available) {
   // Cards are rebuilt below; drop the old QPointers and the old rows.
   cards_.clear();
+  list_divider_ = nullptr;
   if (auto *old_layout = list_->layout()) {
     while (auto *item = old_layout->takeAt(0)) {
       if (item->widget())
@@ -239,26 +248,23 @@ void GameSelectionWidget::set_games(const std::vector<GameEntry> &installed,
     delete old_layout;
   }
 
-  // One merged, alphabetically sorted list (Workspace-4fu). The game-less
-  // "Generic Instance" entry (game_id "generic", no install path - creation
-  // flows treat an empty path as valid) is always appended LAST.
-  std::vector<GameEntry> all = installed;
-  all.insert(all.end(), available.begin(), available.end());
-  std::sort(all.begin(), all.end(), [](const GameEntry &a, const GameEntry &b) {
+  // Detected games and Generic Instance are immediately available, so keep
+  // them above the divider. Registered games without a detected install stay
+  // below it as the unavailable choices.
+  std::vector<GameEntry> available_games = installed;
+  std::vector<GameEntry> unavailable_games = available;
+  auto by_name = [](const GameEntry &a, const GameEntry &b) {
     return QString::fromStdString(a.display_name)
                .compare(QString::fromStdString(b.display_name), Qt::CaseInsensitive) <
            0;
-  });
-  GameEntry generic;
-  generic.game_id      = "generic";
-  generic.installed    = true;  // always shown in normal color
-  generic.display_name = "Generic Instance";
-  all.push_back(generic);
+  };
+  std::sort(available_games.begin(), available_games.end(), by_name);
+  std::sort(unavailable_games.begin(), unavailable_games.end(), by_name);
 
   auto *list_layout = new QVBoxLayout(list_);
   list_layout->setContentsMargins(0, 0, 0, 0);
   list_layout->setSpacing(2);
-  for (const auto &entry : all) {
+  auto add_card = [&](const GameEntry &entry) {
     auto *card = new GameCard(entry, list_);
     if (entry.game_id == "generic") {
       card->setProperty("isGeneric", true);
@@ -267,7 +273,24 @@ void GameSelectionWidget::set_games(const std::vector<GameEntry> &installed,
     cards_.push_back(card);
     connect(card, &GameCard::clicked, this, &GameSelectionWidget::game_selected);
     list_layout->addWidget(card);
+  };
+  for (const auto &entry : available_games)
+    add_card(entry);
+
+  GameEntry generic;
+  generic.game_id      = "generic";
+  generic.installed    = true;  // always shown in the available section
+  generic.display_name = "Generic Instance";
+  add_card(generic);
+
+  if (!unavailable_games.empty()) {
+    list_divider_ = new QFrame(list_);
+    list_divider_->setFrameShape(QFrame::HLine);
+    list_divider_->setFrameShadow(QFrame::Sunken);
+    list_layout->addWidget(list_divider_);
   }
+  for (const auto &entry : unavailable_games)
+    add_card(entry);
   list_layout->addStretch(1);
 
   apply_filter(filter_->text());

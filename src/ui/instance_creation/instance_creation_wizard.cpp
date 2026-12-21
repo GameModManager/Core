@@ -7,6 +7,7 @@
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFrame>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMap>
@@ -15,8 +16,10 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMessageBox>
+#include <QPalette>
 #include <QPushButton>
 #include <QFormLayout>
+#include <QSize>
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QStandardPaths>
@@ -156,7 +159,7 @@ namespace {
     GameEntry g;
     g.game_id      = "";
     g.display_name = "Generic Instance";
-    g.installed    = false;
+    g.installed    = true;  // selectable without a game install
     out.push_back(g);
     return out;
   }
@@ -437,7 +440,10 @@ void InstanceCreationWizard::refresh_chrome() {
       continue;
     QString label = steps_[i].title;
     QFont font    = item->font();
+    font.setStrikeOut(false);
+    auto flags = item->flags() | Qt::ItemIsSelectable | Qt::ItemIsEnabled;
     if (steps_[i].skipped) {
+      flags &= ~Qt::ItemIsSelectable & ~Qt::ItemIsEnabled;
       font.setStrikeOut(true);
       item->setForeground(dim);
     } else if (i == current_) {
@@ -450,6 +456,7 @@ void InstanceCreationWizard::refresh_chrome() {
       font.setBold(false);
       label = QStringLiteral("\u25CB ") + label;
     }
+    item->setFlags(flags);
     item->setFont(font);
     item->setText(label);
   }
@@ -606,32 +613,72 @@ QWidget *InstanceCreationWizard::build_game_page() {
   auto *layout = new QVBoxLayout(page);
   layout->addWidget(new QLabel(tr("Select a game:"), page));
   auto *list = new QListWidget(page);
-  for (const auto &e : installed_entries_) {
+  std::vector<GameEntry> available_games = installed_entries_;
+  std::vector<GameEntry> unavailable_games;
+  for (const auto &entry : available_entries_) {
+    if (entry.installed)
+      available_games.push_back(entry);
+    else
+      unavailable_games.push_back(entry);
+  }
+  const auto generic = [](const GameEntry &entry) {
+    return entry.game_id.empty() || entry.display_name == "Generic Instance";
+  };
+  const auto by_name = [&generic](const GameEntry &a, const GameEntry &b) {
+    if (generic(a) != generic(b))
+      return !generic(a);  // Keep Generic Instance last in the available group.
+    return QString::fromStdString(a.display_name)
+               .compare(QString::fromStdString(b.display_name), Qt::CaseInsensitive) <
+           0;
+  };
+  std::sort(available_games.begin(), available_games.end(), by_name);
+  std::sort(unavailable_games.begin(), unavailable_games.end(), by_name);
+
+  std::vector<GameEntry> displayed_entries;
+  auto add_entry = [&](const GameEntry &entry) {
+    const QString name = QString::fromStdString(entry.display_name);
     auto *item = new QListWidgetItem(
-        QString::fromStdString(e.display_name) + tr(" (installed)"), list);
-    item->setData(Qt::UserRole, QString::fromStdString(e.game_id));
-    item->setIcon(ui::GameSelectionWidget::resolve_icon_public(e));
+        entry.installed && !generic(entry) ? name + tr(" (installed)") : name, list);
+    item->setData(Qt::UserRole, static_cast<qulonglong>(displayed_entries.size()));
+    item->setData(Qt::UserRole + 1, QString::fromStdString(entry.game_id));
+    item->setIcon(ui::GameSelectionWidget::resolve_icon_public(entry));
+    if (!entry.installed)
+      item->setForeground(list->palette().color(QPalette::Disabled, QPalette::Text));
+    displayed_entries.push_back(entry);
+  };
+  for (const auto &entry : available_games)
+    add_entry(entry);
+
+  if (!unavailable_games.empty()) {
+    auto *divider_item = new QListWidgetItem(list);
+    divider_item->setFlags(Qt::NoItemFlags);
+    divider_item->setSizeHint(QSize(0, 1));
+    auto *divider = new QFrame(list);
+    divider->setFrameShape(QFrame::HLine);
+    divider->setFrameShadow(QFrame::Sunken);
+    list->setItemWidget(divider_item, divider);
   }
-  for (const auto &e : available_entries_) {
-    auto *item = new QListWidgetItem(QString::fromStdString(e.display_name), list);
-    item->setData(Qt::UserRole, QString::fromStdString(e.game_id));
-    item->setIcon(ui::GameSelectionWidget::resolve_icon_public(e));
-  }
+  for (const auto &entry : unavailable_games)
+    add_entry(entry);
+
   layout->addWidget(list, 1);
   connect(list, &QListWidget::itemClicked, this,
-          [this, list, choices = QMap<QString, QString>{}](QListWidgetItem *item) mutable {
-    const auto row = static_cast<std::size_t>(list->row(item));
-    const auto &entry = row < installed_entries_.size()
-                            ? installed_entries_[row]
-                            : available_entries_[row - installed_entries_.size()];
+          [this, entries = std::move(displayed_entries),
+           choices = QMap<QString, QString>{}](QListWidgetItem *item) mutable {
+    const auto index = item->data(Qt::UserRole).toULongLong();
+    if (index >= entries.size())
+      return;  // The divider is intentionally not selectable.
+    const auto &entry = entries[static_cast<std::size_t>(index)];
     if (entry.game_id == chosen_game_.game_id)
       return;
     choices.insert(QString::fromStdString(chosen_game_.game_id), game_dir_edit_->text());
     chosen_game_ = entry;
     variant_combo_->clear();
-    game_dir_edit_->setText(choices.value(item->data(Qt::UserRole).toString(),
-                                          QFileInfo(entry.install_path).filePath()));
+    game_dir_edit_->setText(
+        choices.value(item->data(Qt::UserRole + 1).toString(),
+                      QFileInfo(entry.install_path).filePath()));
     build_steps();
+    refresh_chrome();
   });
   return page;
 }

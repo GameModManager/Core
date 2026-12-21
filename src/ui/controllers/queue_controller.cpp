@@ -29,23 +29,44 @@ QueueController::QueueController(MainWindow *w, QObject *parent)
     : QObject(parent), w_(w) {}
 
 namespace {
-bool read_journal(const QString &path, QJsonObject &records, QByteArray *original = nullptr) {
-  if (path.isEmpty())
+bool read_journal(const QString &path, QJsonObject &records, QByteArray *original = nullptr,
+                  QString *failure = nullptr) {
+  auto fail = [failure](const QString &reason) {
+    if (failure)
+      *failure = reason;
     return false;
+  };
+  if (path.isEmpty())
+    return fail(QStringLiteral("journal path is unavailable (instance or game context is incomplete)"));
+  if (failure)
+    failure->clear();
   const QFileInfo info(path);
   if (info.isSymLink())
-    return false;
+    return fail(QStringLiteral("journal path is a symbolic link"));
   std::error_code ec;
   const auto status = std::filesystem::symlink_status(info.filesystemFilePath(), ec);
-  if (status.type() == std::filesystem::file_type::not_found)
+  if (status.type() == std::filesystem::file_type::not_found &&
+      (!ec || ec == std::errc::no_such_file_or_directory))
     return true;
+  if (ec)
+    return fail(QStringLiteral("could not inspect journal: %1")
+                    .arg(QString::fromLocal8Bit(ec.message().c_str())));
+  if (!std::filesystem::is_regular_file(status))
+    return fail(QStringLiteral("journal path is not a regular file"));
   QFile file(path);
-  if (ec || !std::filesystem::is_regular_file(status) || !file.open(QIODevice::ReadOnly))
-    return false;
+  if (!file.open(QIODevice::ReadOnly))
+    return fail(QStringLiteral("could not open journal: %1").arg(file.errorString()));
   const auto bytes = file.readAll();
-  const auto doc = QJsonDocument::fromJson(bytes);
-  if (file.error() != QFileDevice::NoError || !doc.isObject())
-    return false;
+  if (file.error() != QFileDevice::NoError)
+    return fail(QStringLiteral("could not read journal: %1").arg(file.errorString()));
+  QJsonParseError parse_error;
+  const auto doc = QJsonDocument::fromJson(bytes, &parse_error);
+  if (parse_error.error != QJsonParseError::NoError)
+    return fail(QStringLiteral("invalid JSON at byte %1: %2")
+                    .arg(parse_error.offset)
+                    .arg(parse_error.errorString()));
+  if (!doc.isObject())
+    return fail(QStringLiteral("journal JSON root is not an object"));
   records = doc.object();
   if (original)
     *original = bytes;
@@ -268,9 +289,12 @@ bool QueueController::reconcile(Replay mode) {
   unresolved_toggles_ = false;
   if (!w_->active_profile_)
     return w_->pending_changes_.empty() && w_->deferred_disable_queue_.empty();
-  if (!read_journal(path, records)) {
+  QString read_failure;
+  if (!read_journal(path, records, nullptr, &read_failure)) {
     unresolved_toggles_ = true;
-    engine::Logger::instance().warn("Could not read pending mod changes");
+    engine::Logger::instance().warn(
+        "Could not read pending mod changes (path=" + path.toStdString() + ", reason=" +
+        read_failure.toStdString() + ")");
     return false;
   }
   w_->pending_changes_.clear();

@@ -61,7 +61,7 @@ Adding a new game requires only a new plugin file.
 
 | Library | Version | Purpose |
 |---------|---------|---------|
-| Qt 6 | >= 6.0 | UI framework |
+| Qt 6 | >= 6.7 | UI framework |
 | Qt6Keychain | >= 0.14 | OS keyring backend |
 | libzip | - | Archive extraction |
 | sqlite3 | - | Mod cache |
