@@ -13,6 +13,7 @@ nothing real.
 |---|------|----------|--------|
 | N1 | App updater installed unauthenticated code | high | **Fixed** (see below) |
 | N3 | Statistics tab freezes the UI on large instances | medium | Open |
+| N6 | No cross-process lock per instance: headless launch and the GUI can deploy at once | medium-high | Open |
 | N4 | `modl://` provider fetches any https host | low | Open |
 | N5 | Platform ratchet drift from `icon_manager.cpp` OS branches | low | **Fixed** (SF Symbols mapping moved behind `Platform::native_icon_names`) |
 
@@ -59,6 +60,36 @@ Sparkle/WinSparkle.
 
 Not yet exercised end to end: no release exists, so the install paths were only
 syntax-checked and the signature/policy code unit-tested.
+
+## N6. Nothing stops two processes from changing one instance at once
+
+**Problem.** The single-instance guard (`MultiProcess`, `QLockFile` in the config
+dir) is app-wide and only applies to GUI launches. Headless launches
+(`--headless`, the Steam-shortcut path) skip it entirely, and `--multiple`
+skips it on purpose. No code takes a lock on the instance itself (a search for
+file locks finds only the app guard). So a headless launch can run its
+deploy/undeploy while the open GUI deploys, undeploys, installs or reorders the
+same instance. The ledger, the `Original_Files` backups and the staging tree are
+read-modify-write on disk, so interleaving can lose ledger entries, park the
+wrong "original", or leave a half-undeployed game folder. Two headless launches
+race the same way. In-process mutexes do not help across processes.
+
+**Solution.** One `InstanceLock` in `engine/instance/`: an exclusive lock on
+`<instance_root>/.gmm.lock` (`QLockFile`, which is already a dependency, with a
+live-holder check so a crash never leaves it stuck). Take it around every
+operation that mutates deploy state: deploy, undeploy, install/remove of mods,
+restore. Hold it for the operation only, not for the game's runtime.
+Headless waits a bounded time, then refuses with a clear reason ("this instance
+is busy: GameModManager is deploying"), through the existing
+`launch_blocked` + reason path. The GUI shows the same reason instead of
+starting a second deploy.
+
+**Why this is the best option.** A lock on the thing being protected (the
+instance), rather than on the app, is correct for every entry point at once:
+GUI, headless, `--multiple`, and any future CLI command. It is one small
+class used at the few mutation choke points (the pipeline and `ModStore`
+already funnel them), reuses `QLockFile`, and turns silent corruption into a
+visible, recoverable "busy" message.
 
 ## N3. Statistics tab freezes the UI on large instances
 
