@@ -173,6 +173,7 @@ install/conflict_resolver.cpp
     update/self_updater.cpp
     update/install_method.cpp
     update/update_signature.cpp
+    instance/instance_lock.cpp
     update/update_download.cpp
     update/windows_self_updater.cpp
     update/macos_self_updater.cpp
