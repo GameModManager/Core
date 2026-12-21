@@ -24,6 +24,6 @@ and contributor docs are in the parent folder.
 | [`state.md`](state.md) | Current status, next steps, known open items |
 | [`conventions.md`](conventions.md) | Rules a change must follow: layering guards, commits, CI, code principles |
 | [`architecture-notes.md`](architecture-notes.md) | How the subsystems fit together and which invariants hold |
-| [`reviews/`](reviews/) | Review rounds: findings with Problem / Solution / Why, and their status |
+| [`reviews/`](reviews/) | Review rounds (findings, status) and [`coverage.md`](reviews/coverage.md), the map of which files have actually been read |
 
 Keep each file focused: one thing per file, no duplicated facts (link instead).
