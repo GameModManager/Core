@@ -130,5 +130,12 @@ splitter, deploy ledger v2, framed NXM IPC, keyring (QtKeychain is live; the XOR
 file keyring is read-only migration), archive extraction, download URL
 validation and the network layer.
 
+Also checked in the second pass: plugins load only from the app's own install
+folder; credentials and cookies are redacted and not forwarded across hosts;
+load-order and profile writers are atomic; mutable statics in the engine are
+mutex-guarded; deploy refuses to degrade across volumes (EXDEV) and never
+overwrites an unparked original; the long file walks in `ModActions` are behind
+explicit user actions.
+
 Not yet audited: Windows platform layer, Nexus update check, LoversLab auth,
 Python plugin host trust model, downloads-tab directory scans.
