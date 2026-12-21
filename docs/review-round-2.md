@@ -14,7 +14,7 @@ nothing real.
 | N1 | App updater installed unauthenticated code | high | **Fixed** (see below) |
 | N3 | Statistics tab freezes the UI on large instances | medium | Open |
 | N4 | `modl://` provider fetches any https host | low | Open |
-| N5 | Platform ratchet baseline stale on `main` (`ui/theme/icon_manager.cpp`, 2 OS branches) | low | Open |
+| N5 | Platform ratchet drift from `icon_manager.cpp` OS branches | low | **Fixed** (SF Symbols mapping moved behind `Platform::native_icon_names`) |
 
 Dropped: "CI never runs the tests" - intentional, builds are manual.
 
@@ -81,17 +81,6 @@ link, including loopback and private ranges.
 resolution and on every redirect, in the shared download validator.
 
 **Why.** One check in one place covers every provider.
-
-## N5. Platform ratchet baseline is stale on `main`
-
-**Problem.** `tests/platform_abstraction_scan.py` reports 2 new OS branches in
-`ui/theme/icon_manager.cpp` that are not in the baseline (merged upstream in
-85abdb1).
-
-**Solution.** Route them through `src/platform/`, or, if intended, regenerate
-the baseline with `--update`.
-
-**Why.** The ratchet only means something while it is green.
 
 ## Verified on `main`, nothing to do
 
