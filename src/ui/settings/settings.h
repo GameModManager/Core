@@ -421,6 +421,10 @@ public:
   // the panel can say when it last looked. Invalid = never checked.
   QDateTime last_update_check() const;  // key: general/last_update_check
   void set_last_update_check(const QDateTime &when);
+  // Release tag the user chose "Skip this version" for; empty = none. Only the
+  // automatic prompt honours it (see engine/update/update_offer.h).
+  QString skipped_update_version() const;  // key: general/skipped_update_version
+  void set_skipped_update_version(const QString &version);
   // Prerelease channel selection. There is no channel concept on the release
   // feed, so the panel keeps this control disabled with a tooltip naming the
   // prerequisite. The value is still stored so nothing is lost. Deliberately

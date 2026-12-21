@@ -332,6 +332,14 @@ void Settings::set_last_update_check(const QDateTime &when) {
   settings_.setValue("general/last_update_check", when);
 }
 
+QString Settings::skipped_update_version() const {
+  return settings_.value("general/skipped_update_version").toString();
+}
+
+void Settings::set_skipped_update_version(const QString &version) {
+  settings_.setValue("general/skipped_update_version", version);
+}
+
 bool Settings::use_prereleases() const {
   return settings_.value("general/use_prereleases", false).toBool();
 }

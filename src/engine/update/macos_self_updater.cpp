@@ -2,17 +2,55 @@
 
 #ifdef __APPLE__
 
-#include <algorithm>
-#include <cstdlib>
+#include <QCoreApplication>
+#include <QProcess>
+#include <QString>
+#include <QStringList>
+
 #include <filesystem>
-#include <fstream>
+#include <system_error>
 
 #include "engine/log/logger.h"
-#include "engine/source/download/curl_download.h"
-#include "engine/network/network_manager.h"
+#include "engine/update/update_download.h"
 #include "engine/update/self_updater_p.h"
 
 namespace engine::update {
+
+namespace fs = std::filesystem;
+
+namespace {
+
+  // Argument-list process run: nothing is ever passed through a shell.
+  bool run_tool(const QString &program, const QStringList &args, int timeout_ms,
+                QString *err = nullptr) {
+    QProcess p;
+    p.start(program, args);
+    if (!p.waitForFinished(timeout_ms)) {
+      p.kill();
+      p.waitForFinished(2000);
+      if (err)
+        *err = QStringLiteral("timed out");
+      return false;
+    }
+    if (p.exitStatus() != QProcess::NormalExit || p.exitCode() != 0) {
+      if (err)
+        *err = QString::fromUtf8(p.readAllStandardError()).trimmed();
+      return false;
+    }
+    return true;
+  }
+
+  // Detaches the image on scope exit, whatever path leaves the install.
+  struct MountGuard {
+    QString mount_point;
+    ~MountGuard() {
+      if (!mount_point.isEmpty() &&
+          !run_tool(QStringLiteral("hdiutil"), {"detach", mount_point}, 30000))
+        run_tool(QStringLiteral("hdiutil"), {"detach", "-force", mount_point}, 30000);
+    }
+  };
+
+}  // namespace
 
 std::unique_ptr<SelfUpdater> create_macos_updater() {
   return std::make_unique<MacOSSelfUpdater>();
@@ -26,97 +64,107 @@ InstallResult
 MacOSSelfUpdater::install_update(const UpdateInfo &info,
                                  std::function<void(float progress)> progress_cb) {
   InstallResult result;
-
-  if (!info.available || info.download_url.empty()) {
-    result.error_message = "No update available or download URL missing.";
+  if (!info.error_message.empty()) {
+    result.error_message = info.error_message;
     return result;
   }
 
-  // Download the DMG.
-  const auto dmg_path = std::filesystem::temp_directory_path() / "gmm.dmg";
-
-  if (progress_cb)
-    progress_cb(0.0f);
-
-  namespace dl   = engine::download;
-  long http_code = 0;
-  dl::Options opts;
-  opts.user_agent = "GameModManager/SelfUpdater";
-
-  dl::Progress dl_progress;
-  dl_progress.callback = [&progress_cb](int64_t current, int64_t total,
-                                        double /*speed*/) {
-    if (total > 0 && progress_cb) {
-      progress_cb(static_cast<float>(current) / static_cast<float>(total));
+  // Downloaded into a private directory and signature-checked before anything
+  // below touches it.
+  auto dl = download_verified_update(info, "GameModManager.dmg", progress_cb);
+  if (!dl.ok) {
+    result.error_message = dl.error_message;
+    return result;
+  }
+  struct Cleanup {
+    fs::path dir;
+    ~Cleanup() {
+      std::error_code ec;
+      fs::remove_all(dir, ec);
     }
-  };
-  dl_progress.start = std::chrono::steady_clock::now();
+  } cleanup{dl.staging_dir};
 
-  bool ok = dl::curl_download(info.download_url, dmg_path, http_code, opts,
-                              &dl_progress, 0, nullptr, NET_CALLER);
-  if (!ok || http_code >= 400) {
-    result.error_message = "Download failed (HTTP " + std::to_string(http_code) + ")";
+  // Mount read-only inside the private directory, not at a fixed /Volumes name.
+  const fs::path mount_dir = dl.staging_dir / "mnt";
+  std::error_code ec;
+  fs::create_directory(mount_dir, ec);
+  if (ec) {
+    result.error_message = "Could not prepare the update: " + ec.message();
     return result;
   }
-
-  if (progress_cb)
-    progress_cb(1.0f);
-
-  // Mount the DMG, copy the .app, unmount.
-  const std::string mount_point = "/Volumes/GameModManagerUpdate";
-
-  // hdiutil attach -nobrowse -mountpoint <mp> <dmg>
-  std::string attach_cmd = "hdiutil attach -nobrowse -mountpoint \"" + mount_point +
-                           "\" \"" + dmg_path.string() + "\"";
-  int rc                 = std::system(attach_cmd.c_str());
-  if (rc != 0) {
-    result.error_message =
-        "Failed to mount DMG (hdiutil exit " + std::to_string(rc) + ")";
+  QString tool_err;
+  if (!run_tool(QStringLiteral("hdiutil"),
+                {"attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint",
+                 QString::fromStdString(mount_dir.string()),
+                 QString::fromStdString(dl.file.string())},
+                120000, &tool_err)) {
+    result.error_message = "Failed to mount the update image: " + tool_err.toStdString();
     return result;
   }
+  MountGuard mounted{QString::fromStdString(mount_dir.string())};
 
-  // Find the .app inside the mounted volume.
-  std::filesystem::path app_src;
-  auto it = std::find_if(std::filesystem::directory_iterator(mount_point),
-                         std::filesystem::directory_iterator{}, [](const auto &entry) {
-                           return entry.path().extension() == ".app";
-                         });
-  if (it != std::filesystem::directory_iterator{}) {
-    app_src = it->path();
+  fs::path app_src;
+  for (const auto &entry : fs::directory_iterator(mount_dir, ec)) {
+    if (entry.path().extension() == ".app") {
+      app_src = entry.path();
+      break;
+    }
   }
-
   if (app_src.empty()) {
-    result.error_message = "No .app found in mounted DMG.";
-    std::system(("hdiutil detach \"" + mount_point + "\"").c_str());
+    result.error_message = "No application found in the update image.";
     return result;
   }
 
-  const std::string app_name = app_src.filename().string();
-  const auto app_dst         = std::filesystem::path("/Applications") / app_name;
-
-  // cp -R to /Applications (overwrites existing).
-  std::string cp_cmd =
-      "cp -R \"" + app_src.string() + "\" \"" + app_dst.string() + "\"";
-  rc = std::system(cp_cmd.c_str());
-
-  // Unmount regardless of copy outcome.
-  std::system(("hdiutil detach \"" + mount_point + "\"").c_str());
-
-  if (rc != 0) {
-    result.error_message =
-        "Failed to copy .app to /Applications (exit " + std::to_string(rc) + ")";
+  // Copy beside the target first, then swap by rename: the installed app is
+  // only moved aside once a complete new copy exists, and put back if the
+  // swap fails.
+  const fs::path app_dst = fs::path("/Applications") / app_src.filename();
+  fs::path app_new       = app_dst;
+  app_new += ".update";
+  fs::remove_all(app_new, ec);
+  if (!run_tool(QStringLiteral("ditto"),
+                {QString::fromStdString(app_src.string()),
+                 QString::fromStdString(app_new.string())},
+                300000, &tool_err)) {
+    fs::remove_all(app_new, ec);
+    result.error_message = "Failed to copy the new version: " + tool_err.toStdString();
     return result;
   }
 
+  const fs::path app_old = dl.staging_dir / "previous.app";
+  const bool had_old     = fs::exists(app_dst);
+  if (had_old) {
+    fs::rename(app_dst, app_old, ec);
+    if (ec) {
+      fs::remove_all(app_new, ec);
+      result.error_message = "Could not replace the installed application: " + ec.message();
+      return result;
+    }
+  }
+  fs::rename(app_new, app_dst, ec);
+  if (ec) {
+    const std::string why = ec.message();
+    if (had_old)
+      fs::rename(app_old, app_dst, ec);
+    fs::remove_all(app_new, ec);
+    result.error_message = "Could not install the new version: " + why;
+    return result;
+  }
+
+  installed_app_          = app_dst;
   result.success          = true;
   result.requires_restart = true;
   return result;
 }
 
 void MacOSSelfUpdater::restart() {
-  // open -a GameModManager then exit.
-  std::system("open -a GameModManager");
-  std::exit(0);
+  if (installed_app_.empty()) {
+    Logger::instance().warn("SelfUpdater: restart requested before an install.");
+    return;
+  }
+  QProcess::startDetached(QStringLiteral("open"),
+                          {"-n", QString::fromStdString(installed_app_.string())});
+  QCoreApplication::quit();
 }
 
 }  // namespace engine::update

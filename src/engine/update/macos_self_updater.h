@@ -1,5 +1,7 @@
 #pragma once
 
+#include <filesystem>
+
 #include "engine/update/self_updater.h"
 
 namespace engine::update {
@@ -12,6 +14,9 @@ public:
   install_update(const UpdateInfo &info,
                  std::function<void(float progress)> progress_cb) override;
   void restart() override;
+
+private:
+  std::filesystem::path installed_app_;  // set by a successful install
 };
 
 }  // namespace engine::update
