@@ -27,10 +27,12 @@ InstallResult WindowsSelfUpdater::install_update(
     return result;
   }
 
-  // Re-enable only with fresh private staging and authenticated artifacts.
+  // Verification and private staging now exist (download_verified_update); what
+  // is missing is a Windows installer with a defined silent-install command.
+  // Enable this once the packaging repo ships one.
   result.error_message =
-      "Automatic installation is unsupported because the update's authenticity "
-      "cannot be verified.";
+      "Automatic installation is not available on Windows yet. Download the "
+      "update from the release page.";
   return result;
 }
 
