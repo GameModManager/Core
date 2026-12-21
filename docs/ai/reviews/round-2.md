@@ -14,6 +14,7 @@ nothing real.
 | N1 | App updater installed unauthenticated code | high | **Fixed** (see below) |
 | N3 | Statistics tab freezes the UI on large instances | medium | Open |
 | N6 | No cross-process lock per instance: headless launch and the GUI can deploy at once | medium-high | **Fixed** |
+| N7 | LoversLab URL check disagreed with the HTTP client: session cookie could go to another host | medium | **Fixed** |
 | N4 | `modl://` provider fetches any https host | low | Open |
 | N5 | Platform ratchet drift from `icon_manager.cpp` OS branches | low | **Fixed** (SF Symbols mapping moved behind `Platform::native_icon_names`) |
 
@@ -100,6 +101,25 @@ busy: another GameModManager process (PID n) is deploying or changing it."
 (through `launch_blocked` for launches, a warning box in the GUI). Not held for
 the game's runtime. Tests: `tests/engine/instance_lock_test.cpp`. Not yet
 covered: game-exit undeploy and mod install/remove do not take the lock.
+
+## N7. LoversLab URL check could be fooled into sending the session cookie elsewhere (fixed)
+
+**Problem.** `Provider::is_loverslab_url` found the host by slicing the string
+at `/?#` and `:`. A pasted link such as
+`https://a.loverslab.com:x@evil.com/files/file/1/?do=download` has the userinfo
+`a.loverslab.com:x`, so the check saw `a.loverslab.com` and passed, while the
+HTTP client connected to `evil.com` and sent the stored LoversLab session cookie
+there. It also accepted plain `http://`. Reachable only by pasting a crafted
+link into Downloads > From URL, so it needs social engineering, but the result
+is a stolen login session.
+
+**Solution (as built).** Parse with `QUrl` in strict mode and require https, no
+userinfo, port 443 or none, host `loverslab.com` or a subdomain, and a
+`/files/file/` path. `tests/engine/loverslab_url_test.cpp` covers the userinfo,
+fragment, lookalike-domain, http and port cases.
+
+**Why this is the best option.** The check now uses the same URL grammar as the
+client instead of a hand-rolled slicer, so the two cannot disagree.
 
 ## N3. Statistics tab freezes the UI on large instances
 

@@ -1,3 +1,6 @@
+#include <QString>
+#include <QUrl>
+
 #include "engine/source/loverslab/provider.h"
 #include "engine/source/download/curl_download.h"
 #include "engine/source/loverslab/auth.h"
@@ -46,20 +49,21 @@ namespace {
 }  // namespace
 
 bool Provider::is_loverslab_url(const std::string &url) {
-  std::size_t start     = url.find("://");
-  start                 = (start == std::string::npos) ? 0 : start + 3;
-  const std::size_t end = url.find_first_of("/?#", start);
-  std::string host =
-      url.substr(start, (end == std::string::npos) ? std::string::npos : end - start);
-  const std::size_t colon = host.find(':');
-  if (colon != std::string::npos)
-    host = host.substr(0, colon);
-  host = to_lower(host);
+  // Parse the way the HTTP client will, not by slicing the string: the session
+  // cookie is attached to whatever host this URL really names, so a lookalike
+  // such as "https://a.loverslab.com:x@evil.com/files/file/1/" (userinfo that
+  // ends in .loverslab.com, real host evil.com) must not pass. HTTPS only, so
+  // the cookie never travels in clear text.
+  const QUrl parsed(QString::fromStdString(url), QUrl::StrictMode);
+  if (!parsed.isValid() || parsed.scheme() != QLatin1String("https") ||
+      !parsed.userInfo().isEmpty() || (parsed.port() != -1 && parsed.port() != 443))
+    return false;
 
+  const std::string host = to_lower(parsed.host().toStdString());
   if (host != "loverslab.com" &&
       !(host.size() > 14 && host.compare(host.size() - 14, 14, ".loverslab.com") == 0))
     return false;
-  return url.find("/files/file/") != std::string::npos;
+  return parsed.path().contains(QLatin1String("/files/file/"));
 }
 
 std::string Provider::extract_file_id(const std::string &url) {

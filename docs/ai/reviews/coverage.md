@@ -22,7 +22,7 @@ Update this file whenever a file is read. Add the date.
 | `engine/update/` | 16 | **R** all of it (2026-12-21) |
 | `engine/keyring/` | 4 | `keyring.cpp` P (storage and migration); QtKeychain default confirmed. `qtkeychain_keyring.cpp` **-** |
 | `engine/network/` | 7 | `network_manager.cpp` P (redaction, redirects, cookie scoping); `nexus_v2/` **-** |
-| `engine/source/` | 46 | `download/curl_download.cpp` P; `loverslab/*`, `modpub/*`, nexus **-** |
+| `engine/source/` | 46 | `download/curl_download.cpp` P; `loverslab/auth.cpp` P (cookie storage), `loverslab/fetch.cpp` R (URL check, download call, 2026-12-22), `loverslab/provider.cpp` P; `modpub/*`, nexus **-** |
 | `engine/uri/` | 4 | `modl/provider.cpp` R (N4) |
 | `engine/deploy/` | 30 | `deploy_utils.*`, `deploy_ledger.*`, `launch/*` R (R1+R2 fixes); `order_hook.cpp` P; `strategy_*` P (callers only); `vfs/overlay` **-** |
 | `engine/instance/` | 20 | `instance_utils.cpp` R around launch preparation; `instance_lock.*` R (new); `toml_utils.cpp` P (cache mutex); rest R1 |
@@ -50,8 +50,7 @@ Update this file whenever a file is read. Add the date.
 
 ## Not visited at all (start here)
 
-Windows platform layer, Nexus provider and update check, LoversLab auth and
-fetch, ModPub, FOMOD installer, overlay/VFS strategies, plugin host ABI
+Windows platform layer, Nexus provider and update check, ModPub, FOMOD installer, overlay/VFS strategies, plugin host ABI
 adapters, sorter (LOOT), modpack code, most UI panels, downloads persistence.
 
 ## Analysis done without reading
