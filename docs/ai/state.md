@@ -18,6 +18,10 @@ Last updated: 2026-12-21.
 3. Not yet audited: Windows platform layer, Nexus update check, LoversLab
    auth, Python plugin host trust model, downloads-tab directory scans.
 
+## Known red
+- `scripts/check_featuremap.py` fails on `main` (3+ pointers that no longer
+  resolve as baselined, e.g. rows 15, 24, U071). Fix the pointers or re-baseline.
+
 ## Needs the maintainer
 - To enable app auto-install: create the Ed25519 key, set secret
   `UPDATE_SIGNING_KEY` and variable `UPDATE_PUBLIC_KEY` (commands in
