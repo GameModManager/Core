@@ -527,6 +527,7 @@ Application::Application(int &argc, char **argv)
   // resolves through the pack chain.
   {
     auto &icon_mgr = engine::IconManager::instance();
+    icon_mgr.set_platform(platform_.get());
     icon_mgr.discover_packs(QCoreApplication::applicationDirPath().toStdString());
     icon_mgr.set_mode(ui::effective_icon_pack(startup_instance_root_).toStdString());
     icon_mgr.set_current_theme(

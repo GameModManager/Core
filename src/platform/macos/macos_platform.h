@@ -24,6 +24,7 @@ public:
   [[nodiscard]] std::filesystem::path find_steam_root() const override;
   [[nodiscard]] std::vector<std::filesystem::path> steam_library_paths() const override;
   [[nodiscard]] std::filesystem::path find_proton() const override { return {}; }
+  [[nodiscard]] std::vector<std::string> native_icon_names(std::string_view key) const override;
   [[nodiscard]] std::filesystem::path native_documents_dir() const override;
   [[nodiscard]] std::filesystem::path steam_userdata_dir() const override;
 

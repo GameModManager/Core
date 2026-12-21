@@ -10,6 +10,8 @@
 
 namespace engine {
 
+class Platform;
+
 // Map a source identity - a provider source_type ("nexus", "steam",
 // "loverslab") or a Downloads-tab display string ("Nexus Mods", "Steam
 // Workshop") - to the vendor icon key, which resolves from
@@ -69,6 +71,10 @@ public:
   QIcon resolve_icon(const QString &key,
                      QStyle::StandardPixmap sp = QStyle::SP_CustomBase) const;
 
+  // The platform adaptor that supplies native icon names. Not owned; must
+  // outlive the manager's use. Unset = no native artwork.
+  void set_platform(const Platform *platform) { platform_ = platform; }
+
 private:
   IconManager() = default;
 
@@ -81,6 +87,7 @@ private:
   std::string mode_ = "default";
   std::string current_theme_;
   std::vector<std::string> packs_;
+  const Platform *platform_ = nullptr;
 };
 
 }  // namespace engine

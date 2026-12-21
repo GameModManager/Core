@@ -70,6 +70,14 @@ public:
     std::filesystem::path binary;
   };
 
+  // Native theme-icon names for a semantic app icon key, best first; empty
+  // when the platform has no native artwork for it (the default). macOS maps
+  // keys to SF Symbols here so UI code never branches on the OS.
+  [[nodiscard]] virtual std::vector<std::string> native_icon_names(std::string_view key) const {
+    (void)key;
+    return {};
+  }
+
   // Proton discovery - returns path to proton script/binary, empty if
   // unavailable. On Windows this always returns empty (no Proton on Windows).
   // On Linux this searches Steam tools for Proton installations.

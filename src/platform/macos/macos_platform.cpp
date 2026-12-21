@@ -523,6 +523,29 @@ std::string MacOSPlatform::current_protocol_handler(ProtocolHandler protocol) co
 
 // --- Free-function forms (see platform.h) ---
 
+std::vector<std::string> MacOSPlatform::native_icon_names(std::string_view key) const {
+  // Keep semantic app keys stable across the UI while allowing macOS to use
+  // the exact SF Symbols requested for controls where the platform artwork
+  // differs. Qt 6.7+ passes unknown theme names through to the native symbol
+  // library on macOS. Later entries are fallbacks for older macOS releases.
+  struct MacSymbol {
+    std::string_view key;
+    std::vector<std::string> names;
+  };
+  static const MacSymbol kSymbols[] = {
+      {"update-available", {"arrowshape.down.circle"}},
+      {"document-open-folder", {"folder.fill"}},
+      // These symbols are absent from the SF Symbols set on older macOS.
+      {"gmm-profile-import-export", {"arrow.up.folder.fill", "square.and.arrow.up"}},
+      {"gmm-profile-create", {"folder.fill.badge.plus"}},
+      {"gmm-run", {"play.diamond.fill", "play.fill"}},
+  };
+  for (const auto &entry : kSymbols)
+    if (entry.key == key)
+      return entry.names;
+  return {};
+}
+
 std::unique_ptr<Platform> make_platform() {
   return std::make_unique<MacOSPlatform>();
 }

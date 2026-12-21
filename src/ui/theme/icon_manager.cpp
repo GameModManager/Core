@@ -1,5 +1,6 @@
 #include "ui/theme/icon_manager.h"
 #include "engine/theme/theme_manager.h"
+#include "platform/platform.h"
 
 #include <QApplication>
 #include <QFileInfo>
@@ -138,39 +139,17 @@ QIcon IconManager::resolve_icon(const QString &key, QStyle::StandardPixmap sp) c
     if (bundled.isNull())
       bundled = load_from_dir(resources_dir_ / "icons" / "vendor", key);
   }
-  QString theme_key = key;
-#ifdef Q_OS_MACOS
-  // Keep semantic app keys stable across the UI while allowing macOS to use
-  // the exact SF Symbols requested for controls where the platform artwork
-  // differs. Qt 6.7+ passes unknown theme names through to the native symbol
-  // library on macOS.
-  struct MacSymbol {
-    const char *key;
-    const char *symbol;
-    const char *fallback;
-  };
-  const MacSymbol mac_symbols[] = {
-      {"update-available", "arrowshape.down.circle", nullptr},
-      {"document-open-folder", "folder.fill", nullptr},
-      // These symbols are absent from the SF Symbols set on older macOS.
-      {"gmm-profile-import-export", "arrow.up.folder.fill", "square.and.arrow.up"},
-      {"gmm-profile-create", "folder.fill.badge.plus", nullptr},
-      {"gmm-run", "play.diamond.fill", "play.fill"},
-  };
-  const auto native_symbol = std::find_if(
-      std::begin(mac_symbols), std::end(mac_symbols), [&key](const auto &entry) {
-        return key == QLatin1String(entry.key);
-      });
-  if (native_symbol != std::end(mac_symbols))
-    theme_key = QLatin1String(native_symbol->symbol);
-#endif
-  QIcon theme_icon = QIcon::fromTheme(theme_key);
-#ifdef Q_OS_MACOS
-  if (theme_icon.isNull() && native_symbol != std::end(mac_symbols) &&
-      native_symbol->fallback) {
-    theme_icon = QIcon::fromTheme(QLatin1String(native_symbol->fallback));
+  // Platform-native artwork first (SF Symbols on macOS), then the semantic key.
+  QIcon theme_icon;
+  if (platform_) {
+    for (const auto &name : platform_->native_icon_names(key.toStdString())) {
+      theme_icon = QIcon::fromTheme(QString::fromStdString(name));
+      if (!theme_icon.isNull())
+        break;
+    }
   }
-#endif
+  if (theme_icon.isNull())
+    theme_icon = QIcon::fromTheme(key);
   if (mode_ == "system") {
     if (!theme_icon.isNull())
       return theme_icon;
