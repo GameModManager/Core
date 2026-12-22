@@ -622,7 +622,7 @@ port - their cited GMM symbol names were invented, the features are not.
 | Plugin order persistence | ✅ | ✅ `save_profile()` / `load_profile()` - `plugin_database.cpp:1076` | ✅ · |
 | Delayed file writer | ✅ `DelayedFileWriter` | ✅ `delayed_file_writer` - `delayed_file_writer.cpp:1` | ✅ · |
 | Safe write file | ✅ | ✅ `safe_write_file` - `safe_write_file.cpp:50` | ✅ · |
-| Local INI settings | ✅ `Profile::localSettingsEnabled` | ✅ `local_settings()` + UI checkbox - `profile.cpp:357` | ✅ · |
+| Local INI settings | ✅ `Profile::localSettingsEnabled` | ⚠️ flag + checkbox + archive-invalidation edit of the profile INI ship; no launch-time mapping of the profile's game INIs into My Games found - `instance_utils.cpp:1237`, GameModManager/Core#483 | ⚠️ · |
 | Profile INI tweaks | ✅ `Profile::getProfileTweaks` | ✅ `write_tweaked_ini()` writes initweaks.ini - `profile_switching.cpp:34` | ✅ · |
 | Archive invalidation toggle | ✅ `Profile::invalidationActive` | ✅ `automatic_archive_invalidation()` + UI - `profile.cpp:360` | ✅ · |
 | Profile locking (plugin order) | ✅ `Profile::getLockedOrderFileName` | ✅ `read/write_locked_order()` - `profile.cpp:543` | ✅ · |
