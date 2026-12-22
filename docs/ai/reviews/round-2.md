@@ -1,3 +1,5 @@
+> Frozen history. Open items moved to Jira project KAN (see `../README.md`).
+
 # Core review, round 2
 
 Living document. Round 1 is resolved and no longer tracked. Each item: Problem /

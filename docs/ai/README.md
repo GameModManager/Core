@@ -17,6 +17,13 @@ and contributor docs are in the parent folder.
 4. **Never store** secrets, tokens, personal data or conversation/session links.
    This repository is public.
 
+## Tracking
+
+Open problems are tracked as individual Jira issues in project **KAN**
+(https://gicasamadau.atlassian.net/jira/software/projects/KAN/boards/1), one
+issue per problem with Problem / Solution / Why. Do not add new findings to
+`reviews/round-2.md`; it is frozen history. Reference the KAN key in commits.
+
 ## Files
 
 | File | Holds |

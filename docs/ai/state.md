@@ -12,18 +12,12 @@ Last updated: 2026-12-21.
 - Icon manager: SF Symbols mapping moved behind the `Platform` adaptor.
 
 ## Next
-0a. N9: recover a running game session from OS state (supervisor argv + cgroup name) on start (most serious open item).
-0. Extend the instance lock to game-exit undeploy and mod install/remove.
-1. [`reviews/round-2.md`](reviews/round-2.md) N3: Statistics tab freezes the UI
-   (single pass, thread pool). Deprioritised by the maintainer for now.
-2. N8: delete the dead install-time deploy plumbing.
-3. N4: `modl://` provider should refuse loopback and private addresses.
-3. Not yet audited: Windows platform layer, Nexus update check, LoversLab
-   auth, Python plugin host trust model, downloads-tab directory scans.
-
-## Known red
-- `scripts/check_featuremap.py` fails on `main` (3+ pointers that no longer
-  resolve as baselined, e.g. rows 15, 24, U071). Fix the pointers or re-baseline.
+Open work is in Jira (project KAN); query it instead of this file:
+KAN-1 overlay whiteouts/opaque dirs persist in Overwrite (high), KAN-2 stats
+tab freeze, KAN-3 modl private hosts, KAN-4 dead deploy plumbing, KAN-5 extend
+the instance lock, KAN-6 updater key/e2e/Windows, KAN-7 featuremap guard.
+Not yet audited: see `reviews/coverage.md`. Current focus: Linux/MO2 parity.
+N9 (session recovery) was reviewed and dropped by the maintainer.
 
 ## Needs the maintainer
 - To enable app auto-install: create the Ed25519 key, set secret
