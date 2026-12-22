@@ -12,6 +12,7 @@ Last updated: 2026-12-21.
 - Icon manager: SF Symbols mapping moved behind the `Platform` adaptor.
 
 ## Next
+0a. N9: persist the launch session and adopt/clean it on start (most serious open item).
 0. Extend the instance lock to game-exit undeploy and mod install/remove.
 1. [`reviews/round-2.md`](reviews/round-2.md) N3: Statistics tab freezes the UI
    (single pass, thread pool). Deprioritised by the maintainer for now.

@@ -15,7 +15,7 @@ Update this file whenever a file is read. Add the date.
 
 | Area | Files | Status |
 |------|------:|--------|
-| `platform/` | 14 | `linux/linux_platform.cpp` R (R1); `macos/macos_platform.*` P (icon names, 2026-12-21); `windows/*` **-** |
+| `platform/` | 14 | `linux/linux_platform.cpp` R (R1; 2026-12-22: cgroup helpers and `supervise_launch` re-read); `macos/macos_platform.*` P (icon names, 2026-12-21); `windows/*` **-** |
 | `runtime/` | 4 | R1 touched; cppcheck only in R2 (G) |
 | `app/` | 2 | `core.cpp` P (startup, instance guard, update hook, plugin load); cppcheck G |
 | `cli/` | 4 | `headless_launcher.cpp` P (launch path, profile apply); `command_line.cpp` G |
@@ -36,8 +36,8 @@ Update this file whenever a file is read. Add the date.
 | `engine/plugin_host/` | 27 | `plugin_loader.cpp` P (where plugins load from); `tool_registry.cpp` P (mutex); rest **-** |
 | `engine/backup/` | 2 | `backup_service.cpp` P |
 | `engine/sort/`, `proton/`, `theme/`, `tools/`, `trace/`, `util/`, `vfs/`, `events/`, `filter/`, `log/`, `parallel/` | ~35 | cppcheck G only; `proton/proton_tweaks.cpp` P (`run_sync` timeouts; callers are background tasks) |
-| `ui/controllers/` | - | `mod_actions.cpp`, `mod_list_controller.*`, `launch_controller.cpp`, `downloads_controller.cpp` R (R1+R2); `settings_controller.cpp` P |
-| `ui/main_window/` | - | `deploy_worker.cpp` P |
+| `ui/controllers/` | - | `launch_controller.cpp` watchdog (~1288-1395) and stop path re-read 2026-12-22; `mod_actions.cpp`, `mod_list_controller.*`, `launch_controller.cpp`, `downloads_controller.cpp` R (R1+R2); `settings_controller.cpp` P |
+| `ui/main_window/` | - | `deploy_worker.cpp` P; `main_window.cpp` `closeEvent` P |
 | `ui/instance_options/` | - | `instance_options_widget.cpp` R (deploy task, R1+R2) |
 | `ui/nxm/` | - | `nxm_ipc.cpp` R |
 | `ui/app/` | - | `multi_process.*` P (guard, scope) |

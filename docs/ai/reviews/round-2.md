@@ -16,6 +16,7 @@ nothing real.
 | N6 | No cross-process lock per instance: headless launch and the GUI can deploy at once | medium-high | **Fixed** |
 | N7 | LoversLab URL check disagreed with the HTTP client: session cookie could go to another host | medium | **Fixed** |
 | N8 | Dead install-time deploy plumbing (`DeployStage`, strategy object, `.gmm_staging` root) | low | Open |
+| N9 | A running game is forgotten if GMM quits or crashes: no session record, no adoption, leaked staging | medium-high | Open |
 | N4 | `modl://` provider fetches any https host | low | Open |
 | N5 | Platform ratchet drift from `icon_manager.cpp` OS branches | low | **Fixed** (SF Symbols mapping moved behind `Platform::native_icon_names`) |
 
@@ -143,6 +144,64 @@ ABI. Fix the stale comment.
 a second (wrong) notion of "the staging directory", and a stage that can only
 fail. The real deploy path (`prepare_launch_params` + ledger) stays the single
 owner of deployment.
+
+## N9. A game launched by one GMM run is invisible to the next
+
+**What was checked first (and is sound).** Accounting for descendants is correct
+by construction. The launch supervisor
+(`platform/linux/linux_platform.cpp`, `supervise_launch`) is a subreaper in its
+own process group; the game is set up in its child, which joins the launch
+cgroup before starting anything; the supervisor exits only when `waitpid(-1)`
+returns `ECHILD`, i.e. when no descendant is left. So the SKSE case is covered:
+when the loader dies after starting Skyrim, Skyrim is re-parented to the
+supervisor and keeps the session open. A standalone replica of the reap loop
+(loader that double-forks a `setsid` grandchild and exits at once) confirmed the
+supervisor only sees `ECHILD` after the grandchild ends. The stop path walks the
+tree level by level (TERM, then KILL after 3 s, each new orphan becomes a direct
+child), `cgroup.kill` is atomic, and an unverifiable state fails safe ("Cannot
+verify game exit. Changes are on hold."). What can never be caught is a process
+that leaves the tree by asking another daemon to start it (`systemd-run`, D-Bus
+activation, the Flatpak portal, an already-running Steam client). Nothing in the
+launch path does that today.
+
+**Problem.** The accounting lives only in memory of the GMM process that
+launched the game (`running_process_pid_`, `cgroup_path_`, the
+`OverlayStaging` object). The supervisor deliberately outlives GMM, so if GMM is
+closed (nothing warns or blocks: `MainWindow::closeEvent` never looks at a
+running game) or crashes while the game runs:
+- the next GMM start sees no game (`running_process_pid_ <= 0`), so everything
+  guarded by it is allowed: removing mods (`ModStore`), toggling, reordering,
+  redeploy and undeploy under the running game, and the queued-changes flush;
+- `create_launch_cgroup` explicitly never adopts an old session, and nothing
+  scans for populated `gmm-launch-*` cgroups, so the session is never closed;
+- `OverlayStaging` logs "Game exit unconfirmed. Staging retained" and nothing
+  ever removes `.gmm_staging/session-*` afterwards (the directory is the live
+  lowerdir of the running game, so it must not be deleted blindly either), and
+  the empty `gmm-launch-*` cgroup directories also stay behind.
+
+**Solution.** Persist the session and recover it.
+1. After a successful launch, atomically write
+   `<instance_root>/.gmm_session.json` with the supervisor PID plus its start
+   time (field 22 of `/proc/<pid>/stat`, so a reused PID is not mistaken for it),
+   the cgroup path, the staging root and the boot id. Delete it only when the
+   session is confirmed finished (the existing end-of-session path).
+2. On start and on instance switch, one `SessionRecovery` step (engine, with the
+   `/proc` and cgroup reads behind the `Platform` interface) reads the record:
+   - session alive (cgroup populated, or PID and start time match): adopt it.
+     The watchdog then runs in "adopted" mode, polling membership instead of
+     `waitid` (the supervisor is no longer our child), and every existing
+     running-game guard keeps working unchanged;
+   - session gone: clean up what it left (staging directory verified by its
+     ownership marker, empty cgroup directory, the record) and log it.
+3. Adopted sessions end through the normal path (cgroup removal, staging
+   cleanup, queue flush), so there is one finish path, not two.
+
+**Why this is the best option.** It reuses the supervisor/cgroup design that is
+already correct and only fixes who remembers it. The record is the single source
+of truth for "is a game running in this instance", which also lets the instance
+lock (N6) and every `running_process_pid_ > 0` guard rely on one answer. No new
+kill logic and no polling of `/proc` snapshots. Without it, quitting or crashing
+mid-game silently disables the safety rules that protect the deployed files.
 
 ## N3. Statistics tab freezes the UI on large instances
 
