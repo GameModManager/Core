@@ -179,27 +179,32 @@ running game) or crashes while the game runs:
   lowerdir of the running game, so it must not be deleted blindly either), and
   the empty `gmm-launch-*` cgroup directories also stay behind.
 
-**Solution.** Persist the session and recover it.
-1. After a successful launch, atomically write
-   `<instance_root>/.gmm_session.json` with the supervisor PID plus its start
-   time (field 22 of `/proc/<pid>/stat`, so a reused PID is not mistaken for it),
-   the cgroup path, the staging root and the boot id. Delete it only when the
-   session is confirmed finished (the existing end-of-session path).
-2. On start and on instance switch, one `SessionRecovery` step (engine, with the
-   `/proc` and cgroup reads behind the `Platform` interface) reads the record:
-   - session alive (cgroup populated, or PID and start time match): adopt it.
-     The watchdog then runs in "adopted" mode, polling membership instead of
-     `waitid` (the supervisor is no longer our child), and every existing
-     running-game guard keeps working unchanged;
-   - session gone: clean up what it left (staging directory verified by its
-     ownership marker, empty cgroup directory, the record) and log it.
-3. Adopted sessions end through the normal path (cgroup removal, staging
+**Solution.** Recover the session from live OS state, with no file of our own.
+In-memory state cannot work (it dies with the process that has to remember it),
+but the kernel already remembers every running process, so identify the session
+there:
+1. Give the supervisor an identity: pass `--instance=<hash of instance root>
+   --session=<uuid>` in its argv (it is already a re-exec of the GMM binary), and
+   use the same uuid in the cgroup name (`gmm-launch-<uuid>`) and the staging
+   directory name (`session-<uuid>`).
+2. On start and on instance switch, one `SessionRecovery` step (the `/proc` and
+   cgroup reads behind the `Platform` interface) lists same-user processes whose
+   cmdline is a GMM supervisor for this instance, and cross-checks populated
+   `gmm-launch-*` cgroups. A match is a live session: adopt it. The watchdog then
+   polls membership instead of `waitid` (the supervisor is no longer our child),
+   and every existing running-game guard keeps working.
+3. Staging directories and empty cgroup directories whose uuid has no live
+   supervisor or populated cgroup are leftovers: verify the ownership marker,
+   then remove them.
+4. An adopted session ends through the normal path (cgroup removal, staging
    cleanup, queue flush), so there is one finish path, not two.
 
 **Why this is the best option.** It reuses the supervisor/cgroup design that is
-already correct and only fixes who remembers it. The record is the single source
-of truth for "is a game running in this instance", which also lets the instance
-lock (N6) and every `running_process_pid_ > 0` guard rely on one answer. No new
+already correct and only fixes who remembers it. The kernel is the single source
+of truth for "is a game running in this instance" and cannot go stale the way a
+file can (a crash would otherwise leave a record that needs PID-reuse checks);
+it also lets the instance lock (N6) and every `running_process_pid_ > 0` guard
+rely on one answer. No new
 kill logic and no polling of `/proc` snapshots. Without it, quitting or crashing
 mid-game silently disables the safety rules that protect the deployed files.
 
