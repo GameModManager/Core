@@ -15,7 +15,8 @@ Last updated: 2026-12-21.
 0. Extend the instance lock to game-exit undeploy and mod install/remove.
 1. [`reviews/round-2.md`](reviews/round-2.md) N3: Statistics tab freezes the UI
    (single pass, thread pool). Deprioritised by the maintainer for now.
-2. N4: `modl://` provider should refuse loopback and private addresses.
+2. N8: delete the dead install-time deploy plumbing.
+3. N4: `modl://` provider should refuse loopback and private addresses.
 3. Not yet audited: Windows platform layer, Nexus update check, LoversLab
    auth, Python plugin host trust model, downloads-tab directory scans.
 

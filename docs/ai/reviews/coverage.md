@@ -24,8 +24,8 @@ Update this file whenever a file is read. Add the date.
 | `engine/network/` | 7 | `network_manager.cpp` P (redaction, redirects, cookie scoping); `nexus_v2/` **-** |
 | `engine/source/` | 46 | `download/curl_download.cpp` P; `loverslab/auth.cpp` P (cookie storage), `loverslab/fetch.cpp` R (URL check, download call, 2026-12-22), `loverslab/provider.cpp` P; `nexus/provider.cpp` P (API URL construction, signed query, domain validation; no raw curl handles, all calls go through the network manager; 2026-12-22), rest of `nexus/*` **-**; `modpub/*` **-** |
 | `engine/uri/` | 4 | `modl/provider.cpp` R (N4) |
-| `engine/deploy/` | 30 | `deploy_utils.*`, `deploy_ledger.*`, `launch/*` R (R1+R2 fixes); `order_hook.cpp` P; `strategy_*` P (callers only); `vfs/overlay` **-** |
-| `engine/instance/` | 20 | `instance_utils.cpp` R around launch preparation; `instance_lock.*` R (new); `toml_utils.cpp` P (cache mutex); rest R1 |
+| `engine/deploy/` | 30 | `deploy_utils.*`, `deploy_ledger.*`, `launch/*` R (R1+R2 fixes); `order_hook.cpp` P; `strategy_overlayfs_deploy.cpp` R, `launch/overlay_launcher.cpp` P (launch, escaping, clone child; probe not read), `pipeline/deploy_stage.cpp` R; `strategy_direct/symlink`, `launch/preload_interceptor.cpp` **-** |
+| `engine/instance/` | 20 | `instance_utils.cpp` R around launch preparation and `OverlayStaging`; `instance_lock.*` R (new); `toml_utils.cpp` P (cache mutex); rest R1 |
 | `engine/pipeline/` | 27 | `install_stage.cpp`, `staging_layout.*` R (R1); rest **-** |
 | `engine/install/` | 10 | **-** in R2 |
 | `engine/mod/` | 44 | `meta/priority_store.*` R (new); `meta/mod_meta.*` P (save path); `archive/archive_extractor.cpp` P (traversal, space check); `fomod/*` **-** |
@@ -50,7 +50,7 @@ Update this file whenever a file is read. Add the date.
 
 ## Not visited at all (start here)
 
-Windows platform layer, Nexus update check, ModPub, FOMOD installer, overlay/VFS strategies, plugin host ABI
+Windows platform layer, Nexus update check, ModPub, FOMOD installer, symlink/direct strategies, `preload_interceptor`, overlay support probe, plugin host ABI
 adapters, sorter (LOOT), modpack code, most UI panels, downloads persistence.
 
 ## Analysis done without reading

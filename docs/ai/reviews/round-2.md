@@ -15,6 +15,7 @@ nothing real.
 | N3 | Statistics tab freezes the UI on large instances | medium | Open |
 | N6 | No cross-process lock per instance: headless launch and the GUI can deploy at once | medium-high | **Fixed** |
 | N7 | LoversLab URL check disagreed with the HTTP client: session cookie could go to another host | medium | **Fixed** |
+| N8 | Dead install-time deploy plumbing (`DeployStage`, strategy object, `.gmm_staging` root) | low | Open |
 | N4 | `modl://` provider fetches any https host | low | Open |
 | N5 | Platform ratchet drift from `icon_manager.cpp` OS branches | low | **Fixed** (SF Symbols mapping moved behind `Platform::native_icon_names`) |
 
@@ -121,6 +122,28 @@ fragment, lookalike-domain, http and port cases.
 **Why this is the best option.** The check now uses the same URL grammar as the
 client instead of a hand-rolled slicer, so the two cannot disagree.
 
+## N8. Dead install-time deploy plumbing
+
+**Problem.** `DeployStage` is never added to any pipeline (the template is
+Extract / FOMOD / Install) and its `execute()` always fails with "use the
+instance deployment workflow". Yet `SettingsController` still builds a
+`Deploy::Core` strategy for every pipeline, runs the OverlayFS support probe
+(which forks `unshare`) to decide which one, stores `ctx.deploy_strategy`, which
+nothing reads, and points `w_->staging_dir_` at the `.gmm_staging` parent, which
+is not where launches stage (they use `.gmm_staging/session-<uuid>`). A stale
+comment there also says FOMOD installs abort with a warning; they are supported.
+
+**Solution.** Delete `deploy_stage.{h,cpp}` (and its assertion in
+`tests/engine/pipeline_test.cpp`), the strategy construction and probe in
+`SettingsController`, and `staging_dir_`/`ctx.deploy_strategy`. Keep
+`ctx.staging_dir` and `gmm_stage_deploy_target`, which are part of the plugin
+ABI. Fix the stale comment.
+
+**Why this is the best option.** It removes a process fork per instance load,
+a second (wrong) notion of "the staging directory", and a stage that can only
+fail. The real deploy path (`prepare_launch_params` + ledger) stays the single
+owner of deployment.
+
 ## N3. Statistics tab freezes the UI on large instances
 
 **Problem.** `StatsContentWidget::refresh()` runs from `showEvent` and walks five
@@ -156,6 +179,11 @@ load-order and profile writers are atomic; mutable statics in the engine are
 mutex-guarded; deploy refuses to degrade across volumes (EXDEV) and never
 overwrites an unparked original; the long file walks in `ModActions` are behind
 explicit user actions.
+
+Overlay launch path (second pass): one `lowerdir` (a per-launch staging tree of
+symlinks), so the 4 KiB mount-option limit and the 500-layer limit never apply;
+the `clone()` child allocates nothing; overlay option values are escaped; each
+session has an ownership marker and is cleaned only after confirmed exit.
 
 Not yet audited: Windows platform layer, Nexus update check, LoversLab auth,
 Python plugin host trust model, downloads-tab directory scans.
