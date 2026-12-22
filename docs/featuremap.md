@@ -535,6 +535,7 @@ port - their cited GMM symbol names were invented, the features are not.
 | Feature | MO2 | GMM | Status |
 |---------|-----|-----|--------|
 | Plugin list | ✅ profile plugins.txt - `profile.cpp` | ✅ `plugin_database` - `plugin_database.h:18` | ✅ · |
+| Plugins.txt reaches the game without touching its real AppData | ✅ served per profile through the VFS | ⚠️ written into the real prefix, never restored - `plugin_database.cpp:1531`, GameModManager/Core#484 | ⚠️ · |
 | Load order sorting (LOOT) | ✅ `LOOT` | ✅ `gmm_lootcli` - `mod_list_controller.cpp:2909` | ✅ · |
 | Plugin enable/disable | ✅ | ✅ `plugin_database.cpp:719` | ✅ · |
 | ESP header parsing | ✅ `ESPInfo` | ✅ `esp_header` - `esp_header.cpp:1` | ✅ · |
