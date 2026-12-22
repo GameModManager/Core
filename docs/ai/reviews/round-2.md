@@ -1,4 +1,4 @@
-> Frozen history. Open items moved to Jira project KAN (see `../README.md`).
+> Frozen history. Open items moved to GitHub issues (see `../README.md`).
 
 # Core review, round 2
 

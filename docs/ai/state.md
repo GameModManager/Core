@@ -12,10 +12,10 @@ Last updated: 2026-12-21.
 - Icon manager: SF Symbols mapping moved behind the `Platform` adaptor.
 
 ## Next
-Open work is in Jira (project KAN); query it instead of this file:
-KAN-1 overlay whiteouts/opaque dirs persist in Overwrite (high), KAN-2 stats
-tab freeze, KAN-3 modl private hosts, KAN-4 dead deploy plumbing, KAN-5 extend
-the instance lock, KAN-6 updater key/e2e/Windows, KAN-7 featuremap guard.
+Open work is in GitHub issues; query them instead of this file. At the time of
+writing: #476 overlay whiteouts/opaque dirs persist in Overwrite (high), #477
+stats tab freeze, #478 modl private hosts, #479 dead deploy plumbing, #480
+extend the instance lock, #481 updater key/e2e/Windows, #482 featuremap guard.
 Not yet audited: see `reviews/coverage.md`. Current focus: Linux/MO2 parity.
 N9 (session recovery) was reviewed and dropped by the maintainer.
 

@@ -19,10 +19,11 @@ and contributor docs are in the parent folder.
 
 ## Tracking
 
-Open problems are tracked as individual Jira issues in project **KAN**
-(https://gicasamadau.atlassian.net/jira/software/projects/KAN/boards/1), one
-issue per problem with Problem / Solution / Why. Do not add new findings to
-`reviews/round-2.md`; it is frozen history. Reference the KAN key in commits.
+Open problems are GitHub issues in this repository, one issue per problem with
+Problem / Solution / Why (labels: area such as `linux`, `deploy`, `ui`, plus
+`priority: high|medium|low`). Query them with `gh api repos/GameModManager/Core/issues`
+(GraphQL is blocked in agent sessions; use REST). Do not add new findings to
+`reviews/round-2.md`; it is frozen history. Reference the issue number in commits.
 
 ## Files
 
