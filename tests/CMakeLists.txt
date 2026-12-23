@@ -234,6 +234,7 @@ gmm_catch2_test(update_signature_test engine/update_signature_test.cpp)
 gmm_catch2_test(update_offer_test engine/update_offer_test.cpp)
 gmm_catch2_test(instance_lock_test engine/instance_lock_test.cpp)
 gmm_catch2_test(profile_ini_mounts_test engine/profile_ini_mounts_test.cpp)
+gmm_catch2_test(ini_edit_test engine/ini_edit_test.cpp)
 gmm_catch2_test(loverslab_url_test engine/loverslab_url_test.cpp)
 gmm_catch2_test(split_launch_arguments_test engine/split_launch_arguments_test.cpp)
 # The --list-games document: derived from plugin registration plus

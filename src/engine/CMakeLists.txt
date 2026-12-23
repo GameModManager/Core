@@ -25,6 +25,7 @@ set(FOMOD_ENGINE_SOURCES
 
 set(ENGINE_SOURCES
     instance/instance.cpp
+    instance/ini_edit.cpp
     instance/instance_utils.cpp
     instance/instance_registry.cpp
     instance/toml_utils.cpp

@@ -115,7 +115,7 @@ instead. See the USVFS note at the top of this file.
 | Local saves redirect | ✅ `LocalSavegames::mappings` | ✅ bind-mount install - `overlay_launcher.cpp:358` | ✅ · |
 | Plugin file-mapper mappings | ✅ `IPluginFileMapper::mappings` | ✅ `cb_v2_register_file_mapper` - `plugin_loader.cpp:1202` | ✅ · |
 | VFS auto-mapping (BSA-aware) | ✅ `DirectoryEntry::addFromBSA` | ⏳ BSA mapping arrives with the port - Workspace-vuam | ⏳ · [win] |
-| Archive load order injection | ✅ `enabledArchives` priority | ⚠️ archives.txt is written, never injected - `profile_switching.cpp:76` | ⚠️ · |
+| Archive load order injection | ✅ `enabledArchives` priority | ✅ vanilla + archives.txt written to the game INI key a game registers (`archive_list_key`); games must opt in - `instance_utils.cpp` `apply_archive_list`, GameModManager/Core#485 | ⚠️ · |
 | Forced library loading | ✅ `usvfs::setForcedLibraries` | ⚠️ profile copy only, no runtime load - `profile_creation.cpp:199` | ⚠️ · |
 | OverlayFS (Linux) | ❌ | 🚀 `OverlayFsLauncher` - `overlay_launcher.h:14` | 🚀 · |
 | LD_PRELOAD intercept (Linux) | ❌ | 🚀 `PreloadInterceptor` - `preload_interceptor.h:23` | 🚀 · |

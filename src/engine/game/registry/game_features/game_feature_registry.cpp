@@ -382,7 +382,10 @@ bool register_game_feature_data(
   if (feature_type == "data_archives") {
     std::vector<std::string> archives;
     split_csv(kv_get(kv, "vanilla_archives"), archives);
-    feature = std::make_shared<DataArchivesFeature>(std::move(archives));
+    auto section = kv_get(kv, "archive_list_section");
+    feature = std::make_shared<DataArchivesFeature>(
+        std::move(archives), section.empty() ? "Archive" : section,
+        kv_get(kv, "archive_list_key"));
   } else if (feature_type == "script_extender") {
     feature = std::make_shared<ScriptExtenderFeature>(
         kv_get(kv, "binary"), kv_get(kv, "plugin_path"), kv_get(kv, "loader_name"),

@@ -181,16 +181,25 @@ struct ModContentId {
 // invalidation wiring that consume this land in P2.6.
 class DataArchivesFeature : public GameFeature {
 public:
-  explicit DataArchivesFeature(std::vector<std::string> vanilla_archives)
-      : vanilla_archives_(std::move(vanilla_archives)) {}
+  // `list_section`/`list_key` name the game INI setting the engine reads its
+  // archive list from (e.g. [Archive] sResourceArchiveList2). Empty key = the
+  // game takes no injected list, and the Archives tab order is informational.
+  explicit DataArchivesFeature(std::vector<std::string> vanilla_archives,
+                               std::string list_section = {}, std::string list_key = {})
+      : vanilla_archives_(std::move(vanilla_archives)),
+        list_section_(std::move(list_section)),
+        list_key_(std::move(list_key)) {}
 
   static constexpr const char *type_key() { return "data_archives"; }
   const char *type_name() const override { return type_key(); }
 
   const std::vector<std::string> &vanilla_archives() const { return vanilla_archives_; }
+  const std::string &list_section() const { return list_section_; }
+  const std::string &list_key() const { return list_key_; }
 
 private:
   std::vector<std::string> vanilla_archives_;
+  std::string list_section_, list_key_;
 };
 
 // Port of MO2's ScriptExtender: the binary that wraps the game to load

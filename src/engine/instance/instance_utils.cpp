@@ -4,6 +4,10 @@
 #include "engine/instance/toml_utils.h"
 #include "engine/log/logger.h"
 #include "engine/modpack/gmmpack/uuid.h"
+#include <functional>
+#include <set>
+
+#include "engine/instance/ini_edit.h"
 #include "engine/profile/profile_ini_mounts.h"
 #include "engine/profile/safe_write_file.h"
 #include "engine/util/fs_utils.h"
@@ -1126,69 +1130,11 @@ bool safe_ini_subpath(const std::string &name) {
   return true;
 }
 
-// Keep offsets into the original bytes. Never serialize unrelated settings,
-// including the local-save redirect, through a parsed INI representation.
 ArchiveInvalidationResult edit_archive_flag(std::string &bytes, bool active) {
-  using View = std::string_view;
-  constexpr auto none = View::npos;
-  if (bytes.find('\0') != none)
-    return {};
-  const auto trim = [](View v) {
-    const auto first = v.find_first_not_of(" \t");
-    return first == View::npos ? View{} :
-        v.substr(first, v.find_last_not_of(" \t") - first + 1);
-  };
-  bool archive = false;
-  size_t insert = none, value = none;
-  std::string newline;
-  for (size_t pos = bytes.starts_with("\xef\xbb\xbf") ? 3 : 0; pos < bytes.size();) {
-    auto end = bytes.find_first_of("\r\n", pos);
-    if (end == none)
-      end = bytes.size();
-    View line(bytes.data() + pos, end - pos);
-    pos = end;
-    if (pos < bytes.size() && bytes[pos] == '\r')
-      ++pos;
-    if (pos < bytes.size() && bytes[pos] == '\n')
-      ++pos;
-    line = trim(line.substr(0, line.find_first_of(";#")));
-    if (line.empty())
-      continue;
-    if (line.front() == '[') {
-      if (line.back() != ']')
-        return {false, "Malformed game INI section."};
-      archive = toLower(std::string(trim(line.substr(1, line.size() - 2)))) == "archive";
-      if (archive) {
-        if (insert != none)
-          return {false, "Ambiguous [Archive] sections in game INI."};
-        insert = pos;
-        newline = bytes.substr(end, pos - end);
-      }
-      continue;
-    }
-    const auto eq = line.find('=');
-    if (!archive ||
-        toLower(std::string(trim(line.substr(0, eq)))) != "binvalidateolderfiles")
-      continue;
-    if (eq == none || value != none)
-      return {false, "Invalid or duplicate bInvalidateOlderFiles in game INI."};
-    const auto flag = trim(line.substr(eq + 1));
-    if (flag != "0" && flag != "1")
-      return {false, "Unrecognized bInvalidateOlderFiles value in game INI."};
-    value = static_cast<size_t>(flag.data() - bytes.data());
-  }
-  if (insert == none)
-    return {};
-  if (value != none)
-    bytes[value] = active ? '1' : '0';
-  else {
-    const std::string setting = active ? "bInvalidateOlderFiles=1" : "bInvalidateOlderFiles=0";
-    if (newline.empty())
-      bytes.append(bytes.find("\r\n") == none ? "\n" : "\r\n").append(setting);
-    else
-      bytes.insert(insert, setting + newline);
-  }
-  return {true, {}};
+  const auto result = edit_ini_value(bytes, "Archive", "bInvalidateOlderFiles",
+                                     active ? "1" : "0",
+                                     [](std::string_view v) { return v == "0" || v == "1"; });
+  return {result.supported, result.error};
 }
 }  // namespace
 
@@ -1207,28 +1153,19 @@ static fs::path launch_mygames_dir(const std::string &game_id, const GameKnowled
   return documents / parent / leaf;
 }
 
-ArchiveInvalidationResult archive_invalidation(
+namespace {
+// Locate the game's registered INI for the selected profile (the profile's own
+// copy with local settings, else the one in My Games), read it safely, apply
+// `edit`, and write it back atomically when `apply` is set. Shared by archive
+// invalidation and the archive list so both go through the same checks.
+ArchiveInvalidationResult edit_registered_ini(
     const profile::ProfileManager &selected, const std::string &game_id,
-    const GameKnowledge &knowledge, const Platform *platform, bool is_windows_exe,
-    bool apply, const std::optional<fs::path> &compat_data) {
-  if (game_id.empty())
-    return {};
-  const auto feature = std::dynamic_pointer_cast<const LocalSavegamesFeature>(
-      Game::Features::Registry::instance().resolve(game_id, LocalSavegamesFeature::type_key()));
-  if (!feature || feature->ini_file().empty())
-    return {};
-  if (!selected.settings_readable())
-    return {false, "Cannot read archive invalidation preference."};
-  const auto preference = selected.archive_invalidation_preference();
-  if (!preference)
-    return {};
+    const std::string &registered_ini_file, const GameKnowledge &knowledge,
+    const Platform *platform, bool is_windows_exe, bool apply,
+    const std::optional<fs::path> &compat_data,
+    const std::function<ArchiveInvalidationResult(std::string &)> &edit) {
   std::error_code ec;
-  const auto settings = fs::symlink_status(selected.settings_path(), ec);
-  if (ec == std::errc::no_such_file_or_directory || settings.type() == fs::file_type::not_found)
-    return {};
-  if (ec || !fs::is_regular_file(settings))
-    return {false, "Cannot verify profile settings for archive invalidation."};
-  const auto name = toLower(feature->ini_file());
+  const auto name = toLower(registered_ini_file);
   if (!safe_ini_subpath(name) || name.find('/') != std::string::npos ||
       !name.ends_with(".ini") || name == "settings.ini" || name == "initweaks.ini" ||
       name == "savepath.ini" || name.ends_with(".gmm-savepath.ini"))
@@ -1297,7 +1234,7 @@ ArchiveInvalidationResult archive_invalidation(
   if (!read(original))
     return {false, "Cannot safely read archive INI " + target.string()};
   auto updated = original;
-  auto result = edit_archive_flag(updated, *preference);
+  auto result = edit(updated);
   if (apply && result.supported && updated != original) {
     std::string current;
     if (!read(current) || current != original || !regular() ||
@@ -1305,6 +1242,69 @@ ArchiveInvalidationResult archive_invalidation(
       return {true, "Cannot update archive invalidation in " + target.string()};
   }
   return result;
+}
+}  // namespace
+
+ArchiveInvalidationResult archive_invalidation(
+    const profile::ProfileManager &selected, const std::string &game_id,
+    const GameKnowledge &knowledge, const Platform *platform, bool is_windows_exe,
+    bool apply, const std::optional<fs::path> &compat_data) {
+  if (game_id.empty())
+    return {};
+  const auto feature = std::dynamic_pointer_cast<const LocalSavegamesFeature>(
+      Game::Features::Registry::instance().resolve(game_id, LocalSavegamesFeature::type_key()));
+  if (!feature || feature->ini_file().empty())
+    return {};
+  if (!selected.settings_readable())
+    return {false, "Cannot read archive invalidation preference."};
+  const auto preference = selected.archive_invalidation_preference();
+  if (!preference)
+    return {};
+  std::error_code ec;
+  const auto settings = fs::symlink_status(selected.settings_path(), ec);
+  if (ec == std::errc::no_such_file_or_directory || settings.type() == fs::file_type::not_found)
+    return {};
+  if (ec || !fs::is_regular_file(settings))
+    return {false, "Cannot verify profile settings for archive invalidation."};
+  return edit_registered_ini(selected, game_id, feature->ini_file(), knowledge, platform,
+                             is_windows_exe, apply, compat_data,
+                             [&](std::string &bytes) { return edit_archive_flag(bytes, *preference); });
+}
+
+ArchiveInvalidationResult apply_archive_list(
+    const profile::ProfileManager &selected, const std::string &game_id,
+    const GameKnowledge &knowledge, const Platform *platform, bool is_windows_exe,
+    bool apply, const std::optional<fs::path> &compat_data) {
+  if (game_id.empty())
+    return {};
+  const auto &registry = Game::Features::Registry::instance();
+  const auto ini = std::dynamic_pointer_cast<const LocalSavegamesFeature>(
+      registry.resolve(game_id, LocalSavegamesFeature::type_key()));
+  const auto archives = std::dynamic_pointer_cast<const DataArchivesFeature>(
+      registry.resolve(game_id, DataArchivesFeature::type_key()));
+  if (!ini || ini->ini_file().empty() || !archives || archives->list_key().empty())
+    return {};
+  const auto listed = selected.read_archives();
+  if (listed.empty())
+    return {};
+  std::vector<std::string> ordered;
+  std::set<std::string> seen;
+  for (const auto *source : {&archives->vanilla_archives(), &listed})
+    for (const auto &name : *source)
+      if (!name.empty() && name.find_first_of(",\r\n") == std::string::npos &&
+          seen.insert(toLower(name)).second)
+        ordered.push_back(name);
+  std::string value;
+  for (const auto &name : ordered)
+    value += (value.empty() ? "" : ", ") + name;
+  return edit_registered_ini(
+      selected, game_id, ini->ini_file(), knowledge, platform, is_windows_exe, apply,
+      compat_data, [&](std::string &bytes) {
+        const auto result = edit_ini_value(bytes, archives->list_section(),
+                                           archives->list_key(), value,
+                                           [](std::string_view) { return true; });
+        return ArchiveInvalidationResult{result.supported, result.error};
+      });
 }
 
 LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
@@ -1653,6 +1653,22 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
                              deploy_cfg.deploy_target().string());
   }
 
+  // Profile-specific game INIs: the game reads the profile's copies, the real
+  // My Games files stay as they are.
+  if (use_overlay && req.platform && !dir.empty()) {
+    const profile::ProfileManager selected(dir);
+    if (selected.local_settings()) {
+      const auto mygames = launch_mygames_dir(req.game_id, req.knowledge, req.platform,
+                                              req.is_windows_exe, params.compat_data);
+      std::string ini_error;
+      if (!profile::profile_ini_mounts(dir, mygames, params.bind_mounts, ini_error)) {
+        params.launch_blocked      = true;
+        params.launch_block_reason = ini_error + params.rollback_local_saves();
+        return params;
+      }
+    }
+  }
+
   // Apply before local saves so that its read/modify/write sees the new flag.
   if (!params.launch_blocked && registered_ini) {
     const profile::ProfileManager selected(dir);
@@ -1666,6 +1682,13 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
     }
     if (!result.supported && selected.automatic_archive_invalidation())
       Logger::instance().warn("Archive invalidation unavailable for " + req.game_id);
+    const auto list = apply_archive_list(selected, req.game_id, req.knowledge, req.platform,
+                                         req.is_windows_exe, true, params.compat_data);
+    if (!list.error.empty()) {
+      params.launch_blocked = true;
+      params.launch_block_reason = list.error;
+      return params;
+    }
   }
 
   if (!params.launch_blocked && !saves.ini_path.empty()) {
@@ -1683,22 +1706,6 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
     // Even an unchanged INI needs a fresh bind in this launch namespace.
     const auto mount = local_saves_mount(saves);
     params.bind_mounts.push_back({mount.first, mount.second});
-  }
-
-  // Profile-specific game INIs: the game reads the profile's copies, the real
-  // My Games files stay as they are.
-  if (use_overlay && req.platform && !dir.empty()) {
-    const profile::ProfileManager selected(dir);
-    if (selected.local_settings()) {
-      const auto mygames = launch_mygames_dir(req.game_id, req.knowledge, req.platform,
-                                              req.is_windows_exe, params.compat_data);
-      std::string ini_error;
-      if (!profile::profile_ini_mounts(dir, mygames, params.bind_mounts, ini_error)) {
-        params.launch_blocked      = true;
-        params.launch_block_reason = ini_error + params.rollback_local_saves();
-        return params;
-      }
-    }
   }
 
   if (params.launch_blocked || !req.plugin_settings || target.empty())

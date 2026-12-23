@@ -184,6 +184,16 @@ struct ArchiveInvalidationResult {
     const GameKnowledge &knowledge, const Platform *platform, bool is_windows_exe,
     bool apply, const std::optional<std::filesystem::path> &compat_data = {});
 
+// Write the profile's ordered archive list (the game's vanilla archives, then
+// archives.txt) into the INI setting the game registered for it. A no-op unless
+// the game registered a list key and the profile has archives to list, so an
+// unconfigured game or an empty list never touches the INI. Only launch passes
+// apply=true.
+[[nodiscard]] ArchiveInvalidationResult apply_archive_list(
+    const profile::ProfileManager &selected, const std::string &game_id,
+    const GameKnowledge &knowledge, const Platform *platform, bool is_windows_exe,
+    bool apply, const std::optional<std::filesystem::path> &compat_data = {});
+
 // Snapshot of everything prepare_launch_params needs, captured on the calling
 // thread so a worker can run the deploy off the main thread (P8.4). Held by
 // value; GameKnowledge is a read-only key/value store copied cheaply.
