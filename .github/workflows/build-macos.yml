@@ -1,10 +1,12 @@
 name: macOS Binary
 
+# Manual only, or called from another workflow. Produces an unsigned,
+# un-notarized DMG (Apple Developer credentials are not set up yet).
 on:
   workflow_dispatch:
     inputs:
       enable:
-        description: "Run this (currently disabled) build"
+        description: "Run this build (macOS is not release-ready yet)"
         type: boolean
         default: false
   workflow_call:
@@ -12,52 +14,59 @@ on:
       enable:
         type: boolean
         default: false
+      core_sha:
+        type: string
+        required: false
+
+permissions:
+  contents: read
 
 jobs:
   build:
-    # Disabled by default: enable by running this workflow manually with
-    # `enable` ticked (or by passing enable: true from a calling workflow).
     if: ${{ inputs.enable }}
     runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.core_sha || github.sha }}
           fetch-depth: 1
-
-      - name: Checkout submodules at latest main
-        run: git submodule update --init --recursive --remote
+          submodules: recursive
 
       - name: Install dependencies
         run: |
           brew update
-          brew install qt@6 cmake pkg-config libzip yaml-cpp curl nlohmann-json \
-            libarchive sqlite python@3.12 qtkeychain
+          brew install qt@6 cmake pkg-config yaml-cpp curl nlohmann-json libarchive \
+            sqlite tomlplusplus zlib lz4 openssl@3 python@3.12 qtkeychain
 
       - name: Configure
         run: |
           cmake -B build -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_PREFIX_PATH="$(brew --prefix qt@6);$(brew --prefix)" \
-            -DGMM_WITH_LOOT=OFF
+            -DCMAKE_PREFIX_PATH="$(brew --prefix qt@6);$(brew --prefix);$(brew --prefix openssl@3)" \
+            -DGMM_WITH_LOOT=OFF \
+            -DGMM_UPDATE_PUBLIC_KEY="${{ vars.UPDATE_PUBLIC_KEY }}"
 
       - name: Build
-        run: cmake --build build -j"$(sysctl -n hw.ncpu)" --target gamemodmanager
+        run: cmake --build build -j"$(sysctl -n hw.ncpu)"
 
-      - name: Collect artifacts
+      - name: Assemble app bundle
         run: |
           mkdir -p artifact
           cp -R build/gamemodmanager* artifact/
-          mkdir -p artifact/plugins
-          cp build/plugins/*.dylib artifact/plugins/ 2>/dev/null || true
-          schema_dir=artifact/schemas
-          if [ -d artifact/gamemodmanager.app ]; then
-            "$(brew --prefix qt@6)/bin/macdeployqt" artifact/gamemodmanager.app
-            schema_dir=artifact/gamemodmanager.app/Contents/MacOS/schemas
-          fi
-          mkdir -p "$schema_dir"
-          cp schemas/{manifest,mod,executable,patch,ini,tree}.schema.json "$schema_dir/"
-          tar -C artifact -czf GameModManager-macos-arm64.tar.gz .
+          app=artifact/gamemodmanager.app
+          test -d "$app" || { echo "no .app bundle was produced"; ls artifact; exit 1; }
+          mkdir -p "$app/Contents/PlugIns/gmm"
+          cp build/plugins/*.dylib "$app/Contents/PlugIns/gmm/" 2>/dev/null || true
+          mkdir -p "$app/Contents/MacOS/schemas"
+          cp schemas/*.schema.json "$app/Contents/MacOS/schemas/"
+          for d in resources themes; do [ -d "$d" ] && cp -R "$d" "$app/Contents/Resources/$d"; done
+          "$(brew --prefix qt@6)/bin/macdeployqt" "$app"
+
+      - name: Create DMG
+        run: |
+          hdiutil create -volname "GameModManager" -srcfolder artifact/gamemodmanager.app \
+            -ov -format UDZO GameModManager-macos-arm64.dmg
 
       - uses: actions/upload-artifact@v4
         with:
           name: macos-build
-          path: GameModManager-macos-arm64.tar.gz
+          path: GameModManager-macos-arm64.dmg
