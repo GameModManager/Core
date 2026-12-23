@@ -61,6 +61,7 @@ instance/mod_state.cpp
     mod/model/profile.cpp
     profile/profile.cpp
     profile/profile_creation.cpp
+    profile/profile_ini_mounts.cpp
     profile/profile_switching.cpp
     profile/delayed_file_writer.cpp
     profile/safe_write_file.cpp

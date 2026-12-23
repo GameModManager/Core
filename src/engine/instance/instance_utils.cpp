@@ -4,6 +4,7 @@
 #include "engine/instance/toml_utils.h"
 #include "engine/log/logger.h"
 #include "engine/modpack/gmmpack/uuid.h"
+#include "engine/profile/profile_ini_mounts.h"
 #include "engine/profile/safe_write_file.h"
 #include "engine/util/fs_utils.h"
 #include "engine/deploy/core.h"
@@ -1682,6 +1683,22 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
     // Even an unchanged INI needs a fresh bind in this launch namespace.
     const auto mount = local_saves_mount(saves);
     params.bind_mounts.push_back({mount.first, mount.second});
+  }
+
+  // Profile-specific game INIs: the game reads the profile's copies, the real
+  // My Games files stay as they are.
+  if (use_overlay && req.platform && !dir.empty()) {
+    const profile::ProfileManager selected(dir);
+    if (selected.local_settings()) {
+      const auto mygames = launch_mygames_dir(req.game_id, req.knowledge, req.platform,
+                                              req.is_windows_exe, params.compat_data);
+      std::string ini_error;
+      if (!profile::profile_ini_mounts(dir, mygames, params.bind_mounts, ini_error)) {
+        params.launch_blocked      = true;
+        params.launch_block_reason = ini_error + params.rollback_local_saves();
+        return params;
+      }
+    }
   }
 
   if (params.launch_blocked || !req.plugin_settings || target.empty())
