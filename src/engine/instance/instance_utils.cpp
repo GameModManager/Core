@@ -6,6 +6,7 @@
 #include "engine/modpack/gmmpack/uuid.h"
 #include <functional>
 #include <set>
+#include <sstream>
 
 #include "engine/instance/ini_edit.h"
 #include "engine/profile/profile_ini_mounts.h"
@@ -1131,9 +1132,13 @@ bool safe_ini_subpath(const std::string &name) {
 }
 
 ArchiveInvalidationResult edit_archive_flag(std::string &bytes, bool active) {
-  const auto result = edit_ini_value(bytes, "Archive", "bInvalidateOlderFiles",
-                                     active ? "1" : "0",
-                                     [](std::string_view v) { return v == "0" || v == "1"; });
+  const auto result = edit_ini_value(
+      bytes, "Archive", "bInvalidateOlderFiles",
+      [&](std::string_view v) -> std::optional<std::string> {
+        if (v != "0" && v != "1")
+          return std::nullopt;
+        return std::string(active ? "1" : "0");
+      });
   return {result.supported, result.error};
 }
 }  // namespace
@@ -1287,22 +1292,30 @@ ArchiveInvalidationResult apply_archive_list(
   const auto listed = selected.read_archives();
   if (listed.empty())
     return {};
-  std::vector<std::string> ordered;
-  std::set<std::string> seen;
-  for (const auto *source : {&archives->vanilla_archives(), &listed})
-    for (const auto &name : *source)
-      if (!name.empty() && name.find_first_of(",\r\n") == std::string::npos &&
-          seen.insert(toLower(name)).second)
-        ordered.push_back(name);
-  std::string value;
-  for (const auto &name : ordered)
-    value += (value.empty() ? "" : ", ") + name;
   return edit_registered_ini(
       selected, game_id, ini->ini_file(), knowledge, platform, is_windows_exe, apply,
       compat_data, [&](std::string &bytes) {
-        const auto result = edit_ini_value(bytes, archives->list_section(),
-                                           archives->list_key(), value,
-                                           [](std::string_view) { return true; });
+        // Keep what the game's INI already lists (the vanilla archives) and add
+        // the profile's archives after it, once each, in profile order.
+        const auto result = edit_ini_value(
+            bytes, archives->list_section(), archives->list_key(),
+            [&](std::string_view current) -> std::optional<std::string> {
+              std::string value(current);
+              std::set<std::string> seen;
+              std::stringstream existing{std::string(current)};
+              for (std::string item; std::getline(existing, item, ',');) {
+                const auto first = item.find_first_not_of(" \t");
+                if (first != std::string::npos)
+                  seen.insert(toLower(item.substr(first, item.find_last_not_of(" \t") - first + 1)));
+              }
+              for (const auto &name : listed) {
+                if (name.empty() || name.find_first_of(",\r\n") != std::string::npos ||
+                    !seen.insert(toLower(name)).second)
+                  continue;
+                value += (value.empty() ? "" : ", ") + name;
+              }
+              return value;
+            });
         return ArchiveInvalidationResult{result.supported, result.error};
       });
 }

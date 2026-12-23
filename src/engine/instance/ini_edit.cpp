@@ -18,8 +18,7 @@ std::string lower(std::string s) {
 // the section; a missing section is unsupported (no-op). `valid` vets the
 // existing value before it is replaced.
 IniEditResult edit_ini_value(std::string &bytes, std::string_view section,
-                                         std::string_view key, std::string_view value,
-                                         bool (*valid)(std::string_view)) {
+                             std::string_view key, const IniValueFn &next) {
   using View = std::string_view;
   constexpr auto none = View::npos;
   if (bytes.find('\0') != none)
@@ -33,6 +32,7 @@ IniEditResult edit_ini_value(std::string &bytes, std::string_view section,
   const auto wanted_key     = lower(std::string(key));
   bool inside = false;
   size_t insert = none, value_begin = none, value_end = none;
+  std::optional<std::string> wanted_value;
   std::string newline;
   for (size_t pos = bytes.starts_with("\xef\xbb\xbf") ? 3 : 0; pos < bytes.size();) {
     auto end = bytes.find_first_of("\r\n", pos);
@@ -65,7 +65,8 @@ IniEditResult edit_ini_value(std::string &bytes, std::string_view section,
     if (eq == none || value_begin != none)
       return {false, "Invalid or duplicate " + std::string(key) + " in game INI."};
     const auto old_value = trim(line.substr(eq + 1));
-    if (!valid(old_value))
+    wanted_value = next(old_value);
+    if (!wanted_value)
       return {false, "Unrecognized " + std::string(key) + " value in game INI."};
     const auto after_eq = static_cast<size_t>(line.data() - bytes.data()) + eq + 1;
     value_begin = after_eq + (line.substr(eq + 1).find_first_not_of(" \t") == none
@@ -76,9 +77,12 @@ IniEditResult edit_ini_value(std::string &bytes, std::string_view section,
   if (insert == none)
     return {};
   if (value_begin != none)
-    bytes.replace(value_begin, value_end - value_begin, value);
+    bytes.replace(value_begin, value_end - value_begin, *wanted_value);
   else {
-    const std::string setting = std::string(key) + "=" + std::string(value);
+    const auto fresh = next({});
+    if (!fresh)
+      return {false, "Unrecognized " + std::string(key) + " value in game INI."};
+    const std::string setting = std::string(key) + "=" + *fresh;
     if (newline.empty())
       bytes.append(bytes.find("\r\n") == none ? "\n" : "\r\n").append(setting);
     else

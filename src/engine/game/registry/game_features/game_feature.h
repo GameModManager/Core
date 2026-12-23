@@ -181,9 +181,10 @@ struct ModContentId {
 // invalidation wiring that consume this land in P2.6.
 class DataArchivesFeature : public GameFeature {
 public:
-  // `list_section`/`list_key` name the game INI setting the engine reads its
-  // archive list from (e.g. [Archive] sResourceArchiveList2). Empty key = the
-  // game takes no injected list, and the Archives tab order is informational.
+  // `list_section`/`list_key` name the game INI setting the engine reads extra
+  // archives from (e.g. [Archive] sResourceArchiveList2). Launch appends the
+  // profile's archives to it and keeps whatever it already lists. Empty key =
+  // the game takes no injected list.
   explicit DataArchivesFeature(std::vector<std::string> vanilla_archives,
                                std::string list_section = {}, std::string list_key = {})
       : vanilla_archives_(std::move(vanilla_archives)),
