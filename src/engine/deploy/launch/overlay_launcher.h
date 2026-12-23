@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 
+#include "engine/deploy/launch/bind_mount.h"
+
 namespace engine {
 
 // Linux-specific: launches a process inside an OverlayFS mount so every file
@@ -29,18 +31,17 @@ public:
   // This enables mod deployment without touching game_dir - deploy symlinks
   // into a staging dir and pass it as an extra lowerdir.
   //
-  // bind_mount_source/bind_mount_target, when non-empty, add one additional
-  // real directory bind mount inside the same mount namespace (e.g. the
-  // per-profile local-saves dir mounted over the game-facing My Games
-  // __MO_Saves folder), so the game sees one dir but writes hit another.
-  // Both paths must exist on the host; failure aborts the overlay child.
+  // bind_mounts add real bind mounts inside the same mount namespace (e.g. the
+  // per-profile local-saves dir over the game-facing My Games __MO_Saves
+  // folder, or a profile's Plugins.txt over the prefix's), so the game sees
+  // one path but reads and writes another. Sources and targets must exist on
+  // the host; failure aborts the overlay child.
   static int64_t launch(const std::filesystem::path &executable,
                         const std::filesystem::path &game_dir,
                         const std::filesystem::path &upper_dir,
                         const std::vector<std::string> &args                      = {},
                         const std::vector<std::filesystem::path> &extra_lowerdirs = {},
-                        const std::filesystem::path &bind_mount_source            = {},
-                        const std::filesystem::path &bind_mount_target            = {},
+                        const std::vector<BindMount> &bind_mounts                 = {},
                         const std::filesystem::path &cwd                          = {});
 
   static int64_t launch(const std::filesystem::path &executable,
@@ -48,8 +49,7 @@ public:
                         const std::filesystem::path &upper_dir,
                         const std::vector<std::string> &args,
                         const std::vector<std::filesystem::path> &extra_lowerdirs,
-                        const std::filesystem::path &bind_mount_source,
-                        const std::filesystem::path &bind_mount_target,
+                        const std::vector<BindMount> &bind_mounts,
                         const std::filesystem::path &cwd,
                         const std::filesystem::path &cache_dir);
 

@@ -1060,8 +1060,8 @@ struct OverlayLaunchArgs {
   const char *mount_point;
   const char *orig_dir;
   const char *overlay_data;
-  const char *bind_mount_source;
-  const char *bind_mount_target;
+  // NULL-terminated source,target,... pairs, bind-mounted in order.
+  const char *const *bind_mounts;
   const char *cwd;
   const char *uid_map;
   size_t uid_map_len;

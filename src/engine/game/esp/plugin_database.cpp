@@ -1550,12 +1550,13 @@ bool LaunchOrder::commit(std::string &error) const try {
     return fail("Cannot write " + (profile_dir / "loadorder.txt").string() +
                 ". Check write permissions and free space, then retry.");
   }
-  if (!db.write_game_plugins_txt(target))
-    return fail("Cannot write " + target.string() +
+  const auto &plugins_out = bind_source.empty() ? target : bind_source;
+  if (!db.write_game_plugins_txt(plugins_out))
+    return fail("Cannot write " + plugins_out.string() +
                 ". Check the path, write permissions and free space, then retry.");
   Logger::instance().debug("Plugin::Database: wrote " +
                            std::to_string(db.plugins().size()) + " plugins to " +
-                           target.string());
+                           plugins_out.string());
   return true;
 } catch (const std::filesystem::filesystem_error &ex) {
   error = "Cannot synchronize Plugins.txt. Check file access and retry. " +

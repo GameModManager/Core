@@ -23,10 +23,9 @@ int64_t OverlayFsLauncher::launch(
     const std::filesystem::path &executable, const std::filesystem::path &game_dir,
     const std::filesystem::path &upper_dir, const std::vector<std::string> &args,
     const std::vector<std::filesystem::path> &extra_lowerdirs,
-    const std::filesystem::path &bind_mount_source,
-    const std::filesystem::path &bind_mount_target, const std::filesystem::path &cwd) {
+    const std::vector<BindMount> &bind_mounts, const std::filesystem::path &cwd) {
   return launch(executable, game_dir, upper_dir, args, extra_lowerdirs,
-                bind_mount_source, bind_mount_target, cwd, {});
+                bind_mounts, cwd, {});
 }
 
 }  // namespace engine
@@ -293,8 +292,7 @@ int64_t OverlayFsLauncher::launch(
     const std::filesystem::path &executable, const std::filesystem::path &game_dir,
     const std::filesystem::path &upper_dir, const std::vector<std::string> &args,
     const std::vector<std::filesystem::path> &extra_lowerdirs,
-    const std::filesystem::path &bind_mount_source,
-    const std::filesystem::path &bind_mount_target, const std::filesystem::path &cwd,
+    const std::vector<BindMount> &bind_mounts, const std::filesystem::path &cwd,
     const std::filesystem::path &cache_dir) {
   Logger::instance().debug(
       "OverlayFsLauncher::launch() executable=" + executable.string() +
@@ -448,8 +446,24 @@ int64_t OverlayFsLauncher::launch(
   const std::string game_dir_str    = game_dir.string();
   const std::string mount_point_str = mount_point.string();
   const std::string orig_dir_str    = orig_dir.string();
-  const std::string bind_src_str    = bind_mount_source.string();
-  const std::string bind_tgt_str    = bind_mount_target.string();
+  // Flat NULL-terminated source,target,... list for the allocation-free child.
+  // File targets must exist to be bind-mounted over, so reserve them here in
+  // the parent, never in the child.
+  std::vector<std::string> bind_storage;
+  for (const auto &bind : bind_mounts) {
+    std::error_code bind_ec;
+    if (std::filesystem::is_regular_file(bind.source, bind_ec) &&
+        !std::filesystem::exists(bind.target, bind_ec)) {
+      std::filesystem::create_directories(bind.target.parent_path(), bind_ec);
+      std::ofstream(bind.target, std::ios::app).close();
+    }
+    bind_storage.push_back(bind.source.string());
+    bind_storage.push_back(bind.target.string());
+  }
+  std::vector<const char *> bind_argv;
+  for (const auto &s : bind_storage)
+    bind_argv.push_back(s.c_str());
+  bind_argv.push_back(nullptr);
   const std::string cwd_str         = cwd.empty() ? game_dir_str : cwd.string();
   const bool is_wrapper             = !args.empty() && args.front() == executable_str;
 
@@ -486,8 +500,7 @@ int64_t OverlayFsLauncher::launch(
                        mount_point_str.c_str(),
                        orig_dir_str.c_str(),
                        overlay_data_str.c_str(),
-                       bind_src_str.c_str(),
-                       bind_tgt_str.c_str(),
+                       bind_argv.data(),
                        cwd_str.c_str(),
                        uid_map_str.c_str(),
                        uid_map_str.size(),
@@ -514,7 +527,7 @@ int64_t OverlayFsLauncher::launch(
       reason = "stderr redirection failed";
       break;
     case 18:
-      reason = "bind mount for local saves failed";
+      reason = "bind mount for profile files or local saves failed";
       break;
     case 6:
       reason = "open(/proc/self/uid_map) failed";
@@ -596,8 +609,7 @@ int64_t OverlayFsLauncher::launch(
     const std::filesystem::path & /*upper_dir*/,
     const std::vector<std::string> & /*args*/,
     const std::vector<std::filesystem::path> & /*extra_lowerdirs*/,
-    const std::filesystem::path & /*bind_mount_source*/,
-    const std::filesystem::path & /*bind_mount_target*/,
+    const std::vector<BindMount> & /*bind_mounts*/,
     const std::filesystem::path & /*cwd*/,
     const std::filesystem::path & /*cache_dir*/) {
   return -1;  // OverlayFS is Linux-only

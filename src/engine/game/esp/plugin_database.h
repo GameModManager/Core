@@ -282,6 +282,10 @@ namespace PluginDb {
   struct LaunchOrder {
     Database db;
     std::filesystem::path target, profiles_dir;
+    // When non-empty, commit() writes the game's Plugins.txt here instead of
+    // `target`; the launch bind-mounts this file over `target` so the game's
+    // real AppData is never modified (what MO2's VFS does).
+    std::filesystem::path bind_source;
     std::string profile, game_id;
     bool first_run = false;
 

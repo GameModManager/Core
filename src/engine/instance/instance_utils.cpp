@@ -1681,8 +1681,7 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
     }
     // Even an unchanged INI needs a fresh bind in this launch namespace.
     const auto mount = local_saves_mount(saves);
-    params.bind_mount_source = mount.first;
-    params.bind_mount_target = mount.second;
+    params.bind_mounts.push_back({mount.first, mount.second});
   }
 
   if (params.launch_blocked || !req.plugin_settings || target.empty())
@@ -1700,6 +1699,13 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
     params.launch_blocked = true;
     params.launch_block_reason += params.rollback_local_saves();
   } else {
+    // Overlay launches serve the profile's Plugins.txt through a bind mount
+    // so the real prefix file is untouched.
+    if (use_overlay) {
+      order->bind_source = inst.path_for(InstanceKind::Profiles) / order->profile /
+                           ".gmm_game_plugins.txt";
+      params.bind_mounts.push_back({order->bind_source, target});
+    }
     params.plugin_order = std::move(order);
   }
   return params;

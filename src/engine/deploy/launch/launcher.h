@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "engine/deploy/launch/bind_mount.h"
 #include "engine/deploy/launch/elevation.h"
 
 namespace engine {
@@ -79,13 +80,11 @@ struct LaunchParams {
   // script). Empty = automatic (Steam per-game override, then latest).
   std::string proton_runner;
 
-  // Optional extra bind mount inside the launch mount namespace (e.g. the
-  // per-profile local-saves dir over the game-facing My Games __MO_Saves
-  // folder). When both are non-empty, the OverlayFsLauncher mounts source
-  // over target before exec so the game writes to dummy path land in the
-  // profile dir. Empty = no extra bind.
-  std::filesystem::path bind_mount_source;
-  std::filesystem::path bind_mount_target;
+  // Extra bind mounts inside the launch mount namespace, installed in order
+  // before exec: the per-profile local-saves dir over the game-facing saves
+  // folder, and the profile's own Plugins.txt / game INIs over the real
+  // files in the prefix. The host's real targets are never modified.
+  std::vector<BindMount> bind_mounts;
 
   // Per-executable environment overrides, each "KEY=VALUE". Applied to the
   // launched process (inherited by the overlay child / Proton / the game).

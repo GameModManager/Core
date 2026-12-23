@@ -3470,18 +3470,18 @@ int64_t spawn_overlay(OverlayLaunchArgs ca, const std::filesystem::path &log_pat
 
         // Never start the game against the shared saves when a profile
         // requested its own directory. Report setup failure before exec.
-        if (ca->bind_mount_source[0] || ca->bind_mount_target[0]) {
-          if (!ca->bind_mount_source[0] || !ca->bind_mount_target[0]) {
-            write_str("Overlay: incomplete local save mount\n");
+        for (const char *const *bind = ca->bind_mounts; bind && bind[0]; bind += 2) {
+          if (!bind[1] || !bind[1][0] || !bind[0][0]) {
+            write_str("Overlay: incomplete bind mount\n");
             fail(18);
           }
-          if (access(ca->bind_mount_source, R_OK | W_OK | X_OK) != 0 ||
-              mount(ca->bind_mount_source, ca->bind_mount_target, "", MS_BIND,
-                    nullptr) != 0) {
-            write_err("Overlay: bind mount (local saves) failed, errno=", errno);
+          if (access(bind[0], R_OK | W_OK) != 0 ||
+              mount(bind[0], bind[1], "", MS_BIND, nullptr) != 0) {
+            write_err("Overlay: bind mount (profile files / local saves) failed, errno=",
+                      errno);
             fail(18);
           }
-          write_str("Overlay: bind mount (local saves) installed\n");
+          write_str("Overlay: bind mount installed\n");
         }
 
         setsid();

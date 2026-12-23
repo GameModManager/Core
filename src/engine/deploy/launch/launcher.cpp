@@ -186,6 +186,13 @@ static LaunchResult launch_failure(const std::string &why) {
 namespace {
 using Json = nlohmann::json;
 
+Json bind_mounts_json(const std::vector<BindMount> &binds) {
+  Json out = Json::array();
+  for (const auto &bind : binds)
+    out.push_back({{"source", bind.source}, {"target", bind.target}});
+  return out;
+}
+
 std::vector<uint8_t> encode_launch(const LaunchParams &p, const CgroupHandle &group) {
   Json saved = Json::object();
   for (const auto &[name, value] : process_environment_overrides())
@@ -197,7 +204,7 @@ std::vector<uint8_t> encode_launch(const LaunchParams &p, const CgroupHandle &gr
       {"capture", p.output_capture_dir}, {"cache", p.cache_dir}, {"layers", p.extra_lowerdirs},
       {"overlay", p.use_overlay}, {"runner", p.proton_runner},
       {"compat_data", p.compat_data ? Json(*p.compat_data) : Json(nullptr)},
-      {"source", p.bind_mount_source}, {"target", p.bind_mount_target},
+      {"binds", bind_mounts_json(p.bind_mounts)},
       {"environment", p.environment}, {"args", p.args}, {"cwd", p.cwd},
       {"elevation", elevation_to_string(p.elevation)}, {"saved", saved}, {"group", group.path}});
 }
@@ -217,8 +224,8 @@ LaunchParams decode_launch(const Json &j, const Platform &platform) {
   j.at("runner").get_to(p.proton_runner);
   if (j.contains("compat_data") && !j.at("compat_data").is_null())
     p.compat_data = j.at("compat_data").get<fs::path>();
-  j.at("source").get_to(p.bind_mount_source);
-  j.at("target").get_to(p.bind_mount_target);
+  for (const auto &bind : j.at("binds"))
+    p.bind_mounts.push_back({bind.at("source").get<fs::path>(), bind.at("target").get<fs::path>()});
   j.at("environment").get_to(p.environment);
   j.at("args").get_to(p.args);
   j.at("cwd").get_to(p.cwd);
@@ -438,8 +445,7 @@ static LaunchResult do_launch(const LaunchParams &params) {
   log_graphical_environment("DBUS_SESSION_BUS_ADDRESS");
   log_graphical_environment("SDL_VIDEODRIVER");
 
-  const bool requires_save_mount =
-      !params.bind_mount_source.empty() || !params.bind_mount_target.empty();
+  const bool requires_bind_mounts = !params.bind_mounts.empty();
 
 #ifdef GMM_PLATFORM_LINUX
   // Priority 1: OverlayFS - kernel VFS level, works for any binary format.
@@ -477,7 +483,7 @@ static LaunchResult do_launch(const LaunchParams &params) {
           ovl_args.push_back(a);
         pid = OverlayFsLauncher::launch(
             proton, params.game_dir, capture_dir, ovl_args, params.extra_lowerdirs,
-            params.bind_mount_source, params.bind_mount_target, work_dir, params.cache_dir);
+            params.bind_mounts, work_dir, params.cache_dir);
       } else if (!params.proton_runner.empty()) {
         return launch_failure("The selected Proton runner could not be found: " +
                               params.proton_runner);
@@ -489,8 +495,7 @@ static LaunchResult do_launch(const LaunchParams &params) {
     } else {
       pid = OverlayFsLauncher::launch(
           exec_path, params.game_dir, capture_dir, params.args, params.extra_lowerdirs,
-          params.bind_mount_source, params.bind_mount_target, work_dir,
-          params.cache_dir);
+          params.bind_mounts, work_dir, params.cache_dir);
     }
 
     if (pid > 0) {
@@ -501,8 +506,8 @@ static LaunchResult do_launch(const LaunchParams &params) {
 
     if (requires_merged_view)
       return launch_failure("OverlayFS could not start the game with the staged mods.");
-    if (requires_save_mount)
-      return launch_failure("OverlayFS could not start the game with local saves.");
+    if (requires_bind_mounts)
+      return launch_failure("OverlayFS could not start the game with the requested bind mounts.");
     Logger::instance().error("OverlayFS launcher returned failure, falling back");
   } else if (params.use_overlay) {
     if (requires_merged_view)
@@ -513,7 +518,7 @@ static LaunchResult do_launch(const LaunchParams &params) {
   // Priority 2: LD_PRELOAD - intercepts libc calls (native binaries only).
   // Overlay games only: it redirects writes into capture_dir, and direct-mode
   // games must write straight to game_dir.
-  if (pid <= 0 && !params.is_windows_exe && params.use_overlay && !requires_save_mount) {
+  if (pid <= 0 && !params.is_windows_exe && params.use_overlay && !requires_bind_mounts) {
     if (PreloadInterceptor::is_supported()) {
       Logger::instance().debug("PreloadInterceptor: trying LD_PRELOAD launch");
       pid = PreloadInterceptor::launch(exec_path, params.game_dir, capture_dir,
@@ -533,8 +538,8 @@ static LaunchResult do_launch(const LaunchParams &params) {
   (void)pid;
 #endif
 
-  if (requires_save_mount)
-    return launch_failure("Cannot launch without the requested local saves mount.");
+  if (requires_bind_mounts)
+    return launch_failure("Cannot launch without the requested profile file and local saves mounts.");
 
   // Fallback: standard runtime launch without write redirection
   {
