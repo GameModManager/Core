@@ -48,6 +48,43 @@ using gid_t = int;
 
 namespace engine {
 
+namespace {
+
+// Walk `dir` removing whiteouts and clearing markers. The dir is unmounted and
+// ours; symlinks are inspected with lstat and never followed or descended.
+std::size_t strip_dir(const std::filesystem::path &dir) {
+  std::size_t removed = 0;
+  for (const char *marker : {"user.overlay.opaque", "user.overlay.redirect"})
+    if (lremovexattr(dir.c_str(), marker) == 0)
+      ++removed;
+  std::error_code ec;
+  for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end;
+       it.increment(ec)) {
+    struct stat st{};
+    if (lstat(it->path().c_str(), &st) != 0)
+      continue;
+    if (S_ISCHR(st.st_mode) && st.st_rdev == 0) {
+      if (unlink(it->path().c_str()) == 0)
+        ++removed;
+    } else if (S_ISDIR(st.st_mode)) {
+      removed += strip_dir(it->path());
+    }
+  }
+  return removed;
+}
+
+}  // namespace
+
+std::size_t OverlayFsLauncher::strip_markers(const std::filesystem::path &upper_dir) {
+  if (upper_dir.empty())
+    return 0;
+  const auto removed = strip_dir(upper_dir);
+  if (removed)
+    Logger::instance().info("Overlay: removed " + std::to_string(removed) +
+                            " whiteout/opaque marker(s) from " + upper_dir.string());
+  return removed;
+}
+
 static void log_overlay_stderr_tail(const std::filesystem::path &path) {
   constexpr std::streamoff max_bytes = 16 * 1024;
   constexpr size_t max_lines = 32;
@@ -598,6 +635,10 @@ bool OverlayFsLauncher::has_exited(int64_t pid) {
 #else  // _WIN32 -- stub implementations (OverlayFS is Linux-only)
 
 namespace engine {
+
+std::size_t OverlayFsLauncher::strip_markers(const std::filesystem::path & /*upper_dir*/) {
+  return 0;
+}
 
 bool OverlayFsLauncher::is_supported(const std::filesystem::path & /*upper_dir*/) {
   return false;  // OverlayFS is Linux-only

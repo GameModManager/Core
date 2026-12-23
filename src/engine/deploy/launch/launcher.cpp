@@ -457,6 +457,9 @@ static LaunchResult do_launch(const LaunchParams &params) {
   // on disk. Legacy capture-only launches have no layers and can fall back.
   const bool requires_merged_view = params.use_overlay && !params.extra_lowerdirs.empty();
   if (params.use_overlay && OverlayFsLauncher::is_supported(params.overwrite_dir)) {
+    // A crashed or killed earlier session can leave whiteouts that hide mod
+    // files; the previous one's capture cleans up after a normal exit.
+    OverlayFsLauncher::strip_markers(capture_dir);
     if (params.elevation != Elevation::None) {
       // The overlay child is cloned with CLONE_NEWUSER, so it already runs in
       // an unprivileged user namespace mapped to uid 0 inside that namespace.

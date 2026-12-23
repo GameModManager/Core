@@ -1,5 +1,6 @@
 #include "ui/controllers/launch_controller.h"
 #include "engine/deploy/launch/executable_kind.h"
+#include "engine/deploy/launch/overlay_launcher.h"
 #include "engine/deploy/launch/elevation.h"
 #include "engine/util/fs_utils.h"
 #include "platform/platform.h"
@@ -1537,6 +1538,10 @@ void LaunchController::finish_capture(CaptureSession session) {
                             "Check the capture folder at %1.").arg(location));
     return;
   }
+
+  // Whiteouts and opaque markers are overlayfs bookkeeping, not output: they
+  // must not be moved into a mod and must not outlive the launch.
+  engine::OverlayFsLauncher::strip_markers(capture_dir);
 
   engine::Logger::instance().debug("Overlay launched: writes already in " +
                                    capture_dir.string());

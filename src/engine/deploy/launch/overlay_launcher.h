@@ -20,6 +20,14 @@ public:
   // containing upper_dir supports user xattrs (required by overlay).
   static bool is_supported(const std::filesystem::path &upper_dir = {});
 
+  // Remove overlayfs bookkeeping from an upper dir that is NOT mounted: the
+  // whiteouts (0:0 character devices) a deleted lower file leaves, and the
+  // opaque and redirect markers a recreated or renamed folder gets. Left in
+  // Overwrite they hide the mods' files in every later launch and show up as
+  // device nodes in the Overwrite folder. Real files stay. Returns how many
+  // entries were removed; never follows symlinks.
+  static std::size_t strip_markers(const std::filesystem::path &upper_dir);
+
   // Launch executable (and optional args) inside an overlay where game_dir is
   // lower (r/o) and upper_dir captures all writes.  Returns child PID or -1 on
   // failure.  After the process exits, upper_dir will contain every file the
