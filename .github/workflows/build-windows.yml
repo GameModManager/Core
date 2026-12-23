@@ -1,10 +1,12 @@
 name: Windows Binary
 
+# Manual only, or called from another workflow. First pass: portable zip, no
+# installer yet. Disabled until `enable` is ticked, like the other platforms.
 on:
   workflow_dispatch:
     inputs:
       enable:
-        description: "Run this (currently disabled) build"
+        description: "Run this build (Windows is not release-ready yet)"
         type: boolean
         default: false
   workflow_call:
@@ -12,80 +14,96 @@ on:
       enable:
         type: boolean
         default: false
+      core_sha:
+        type: string
+        required: false
+
+permissions:
+  contents: read
 
 jobs:
   build:
-    # Disabled by default: enable by running this workflow manually with
-    # `enable` ticked (or by passing enable: true from a calling workflow).
     if: ${{ inputs.enable }}
-    runs-on: windows-latest
+    runs-on: windows-2022
+    env:
+      VCPKG_DEFAULT_TRIPLET: x64-windows-release
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.core_sha || github.sha }}
           fetch-depth: 1
+          submodules: recursive
 
-      - name: Checkout submodules at latest main
-        run: git submodule update --init --recursive --remote
-
-      - name: Install Qt (prebuilt, no source build)
+      - name: Install Qt
         uses: jurplel/install-qt-action@v4
         with:
-          version: '6.7.*'
-          arch: 'win64_msvc2019_64'
+          version: '6.8.*'
+          host: windows
+          arch: win64_msvc2022_64
+          modules: 'qtmultimedia'
           cache: true
 
-      - name: Install Python (embeddable, prebuilt)
-        run: |
-          Invoke-WebRequest -Uri "https://www.python.org/ftp/python/3.11.9/python-3.11.9-embed-amd64.zip" -OutFile python-embed.zip
-          Expand-Archive python-embed.zip -DestinationPath deps/python
-
-      - name: Install SQLite (prebuilt)
-        run: |
-          Invoke-WebRequest -Uri "https://sqlite.org/2026/sqlite-dll-win-x64-3530400.zip" -OutFile sqlite.zip
-          Expand-Archive sqlite.zip -DestinationPath deps/sqlite
-
-      - name: Export GitHub Actions cache environment variables
-        uses: actions/github-script@v7
+      - uses: actions/setup-python@v5
         with:
-          script: |
-            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
-            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+          python-version: '3.12'
 
-      - name: Install remaining dependencies (vcpkg, cached)
-        env:
-          VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
+      # Prebuilt ports only. Qt itself comes from install-qt-action above, so
+      # nothing here may pull in a vcpkg Qt (that would build Qt from source).
+      - name: Install libraries (vcpkg)
         run: |
-          vcpkg install libzip yaml-cpp curl --triplet x64-windows-release
-          echo "VCPKG_ROOT=$(Split-Path (Get-Command vcpkg).Source)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          vcpkg install --triplet x64-windows-release `
+            libarchive sqlite3 yaml-cpp curl nlohmann-json tomlplusplus zlib lz4 7zip openssl
+
+      - name: Build QtKeychain against the installed Qt
+        run: |
+          git clone --depth 1 --branch 0.14.3 https://github.com/frankosterfeld/qtkeychain.git qtkeychain-src
+          cmake -S qtkeychain-src -B qtkeychain-build -G "Visual Studio 17 2022" -A x64 `
+            -DBUILD_WITH_QT6=ON -DBUILD_TRANSLATIONS=OFF -DBUILD_TEST_APPLICATION=OFF `
+            -DCMAKE_PREFIX_PATH="$env:QT_ROOT_DIR" -DCMAKE_INSTALL_PREFIX="$env:GITHUB_WORKSPACE/qtkeychain-install"
+          cmake --build qtkeychain-build --config Release
+          cmake --install qtkeychain-build --config Release
 
       - name: Configure
-        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-release -DCMAKE_PREFIX_PATH="$env:QT_ROOT_DIR"
+        run: |
+          $vcpkg = "$env:VCPKG_INSTALLATION_ROOT"
+          cmake -B build -G "Visual Studio 17 2022" -A x64 `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_TOOLCHAIN_FILE="$vcpkg/scripts/buildsystems/vcpkg.cmake" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows-release `
+            -DCMAKE_PREFIX_PATH="$env:QT_ROOT_DIR;$env:GITHUB_WORKSPACE/qtkeychain-install" `
+            -DGMM_WITH_LOOT=OFF `
+            -DGMM_UPDATE_PUBLIC_KEY="${{ vars.UPDATE_PUBLIC_KEY }}"
 
       - name: Build
-        run: cmake --build build --config Release --target gamemodmanager SkyrimSpecialEdition Fallout4 TheBindingOfIsaacRebirth
+        run: cmake --build build --config Release --parallel
 
-      - name: Collect artifacts
+      # Portable layout: exe and its DLLs side by side, plugins/ beside them.
+      - name: Assemble portable layout
+        shell: pwsh
         run: |
-          New-Item -ItemType Directory -Path artifact/plugins, artifact/schemas -Force
-          $bin = 'build'
-          $plugins = 'build/plugins'
-          if (Test-Path build/Release/gamemodmanager.exe) {
-            $bin = 'build/Release'
-            $plugins = 'build/plugins/Release'
-          }
-          Copy-Item "$bin/gamemodmanager.exe" artifact/ -ErrorAction Stop
-          foreach ($plugin in 'SkyrimSpecialEdition', 'Fallout4', 'TheBindingOfIsaacRebirth') {
-            Copy-Item "$plugins/$plugin.dll" artifact/plugins/ -ErrorAction Stop
-          }
-          foreach ($schema in 'manifest', 'mod', 'executable', 'patch', 'ini', 'tree') {
-            Copy-Item "schemas/$schema.schema.json" artifact/schemas/ -ErrorAction Stop
-          }
-          Get-ChildItem "$bin/*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination artifact/
-          Copy-Item deps/sqlite/sqlite3.dll artifact/
-          Copy-Item deps/python/*.* artifact/ -Recurse
-          windeployqt artifact/gamemodmanager.exe
+          $out = "artifact"
+          New-Item -ItemType Directory -Force "$out/plugins", "$out/share/gamemodmanager" | Out-Null
+          $exe = Get-ChildItem build -Recurse -Filter gamemodmanager.exe | Select-Object -First 1
+          if (-not $exe) { throw "gamemodmanager.exe was not built" }
+          Copy-Item $exe.FullName $out
+          Get-ChildItem build -Recurse -Include *.dll -File |
+            Where-Object { $_.FullName -notmatch '\\(CMakeFiles|_deps|tests)\\' } |
+            ForEach-Object {
+              if ($_.Name -match '^(SkyrimSpecialEdition|Fallout4)') { Copy-Item $_.FullName "$out/plugins" }
+              else { Copy-Item $_.FullName $out -Force }
+            }
+          Copy-Item "$env:VCPKG_INSTALLATION_ROOT/installed/x64-windows-release/bin/*.dll" $out -Force
+          Copy-Item "qtkeychain-install/bin/*.dll" $out -Force -ErrorAction SilentlyContinue
+          foreach ($d in "resources", "themes") { if (Test-Path $d) { Copy-Item $d "$out/$d" -Recurse } }
+          if (Test-Path schemas) { Copy-Item schemas "$out/share/gamemodmanager/schemas" -Recurse }
+          & "$env:QT_ROOT_DIR/bin/windeployqt.exe" --release --no-translations --no-system-d3d-compiler "$out/gamemodmanager.exe"
+          Get-ChildItem $out | Select-Object -First 40 | ForEach-Object { $_.Name }
+
+      - name: Package
+        shell: pwsh
+        run: Compress-Archive -Path artifact/* -DestinationPath GameModManager-windows-x86_64.zip
 
       - uses: actions/upload-artifact@v4
         with:
           name: windows-build
-          path: artifact/
+          path: GameModManager-windows-x86_64.zip
