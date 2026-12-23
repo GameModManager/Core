@@ -116,7 +116,7 @@ instead. See the USVFS note at the top of this file.
 | Plugin file-mapper mappings | ✅ `IPluginFileMapper::mappings` | ✅ `cb_v2_register_file_mapper` - `plugin_loader.cpp:1202` | ✅ · |
 | VFS auto-mapping (BSA-aware) | ✅ `DirectoryEntry::addFromBSA` | ⏳ BSA mapping arrives with the port - Workspace-vuam | ⏳ · [win] |
 | Archive load order injection | ✅ `enabledArchives` priority | ✅ vanilla + archives.txt written to the game INI key a game registers (`archive_list_key`); games must opt in - `instance_utils.cpp` `apply_archive_list`, GameModManager/Core#485 | ⚠️ · |
-| Forced library loading | ✅ `usvfs::setForcedLibraries` | ⚠️ profile copy only, no runtime load - `profile_creation.cpp:199` | ⚠️ · |
+| Forced library loading | ✅ `usvfs::setForcedLibraries` | ❌ no storage, UI or launch code exists (a search of `src` finds none), GameModManager/Core#486 | ❌ · |
 | OverlayFS (Linux) | ❌ | 🚀 `OverlayFsLauncher` - `overlay_launcher.h:14` | 🚀 · |
 | LD_PRELOAD intercept (Linux) | ❌ | 🚀 `PreloadInterceptor` - `preload_interceptor.h:23` | 🚀 · |
 | Case-insensitive path resolution | ❌ | 🚀 `resolve_regular_file_ci` - `fs_utils.h:80` | 🚀 · |
@@ -231,7 +231,7 @@ port - their cited GMM symbol names were invented, the features are not.
 | Executables blacklist | ✅ `Settings::isExecutableBlacklisted` `settings.cpp:305` | ✅ read on every launch-list build and applied by `is_blacklisted_executable()`, which drops a named binary before the existence check so it never reaches the list - `launch_controller.cpp:388`, `fs_utils.cpp:339` | ✅ ✔ |
 | Skip file suffixes | ✅ `Settings::skipFileSuffixes` | ✅ `apply_workarounds()` hands the list to the engine, `is_hidden_file()` matches it case-insensitively against a lowercased name, and the scanner, deploy, conflict scan and data tab all call that predicate - `settings.cpp:631`, `fs_utils.cpp:358` | ✅ ✔ |
 | Skip directories | ✅ `Settings::skipDirectories` | ✅ the same bridge: `is_skipped_directory()` is read by the scanner, deploy and the conflict scan, so a listed directory's subtree never enters the listing - `settings.cpp:631`, `fs_utils.cpp:384` | ✅ ✔ |
-| Force load libraries | ✅ `ExecutableForcedLoadSetting` | ⚠️ profile key copied, zero readers - `profile_creation.cpp:205` | ⚠️ ✔ |
+| Force load libraries | ✅ `ExecutableForcedLoadSetting` | ❌ no storage, UI or launch code exists (a search of `src` finds none), GameModManager/Core#486 | ❌ · |
 | USVFS log level | ✅ `Settings::logLevel` | ✅ Logger + console panel - `app/core.cpp:170`, `console_panel.cpp:53` | ✅ ✔ |
 | USVFS spawn delay | ✅ `Settings::spawnDelay` | 🚫 Windows-shaped, no Linux subject | 🚫 ✔ |
 | Geometry persistence | ✅ `GeometrySettings` (window, splitter, toolbar) | ✅ 4 dialogs restore - `list_dialog.cpp:43`, `mod_info_dialog.cpp:333` | ✅ ✔ |
@@ -630,7 +630,7 @@ port - their cited GMM symbol names were invented, the features are not.
 | Profile transfer saves | ✅ `TransferSavesDialog` | ❌ | ❌ · |
 | Profile rename | ✅ `Profile::rename` | ✅ `rename_profile()` - `profile_creation.cpp:213` | ✅ · |
 | Profile copy | ✅ `Profile::createPtrFrom` | ✅ `copy_profile()` - `profile_creation.cpp:154` | ✅ · |
-| Profile forced libraries | ✅ `Profile::determineForcedLibraries` | ⚠️ profile copy only, no runtime load - `profile_creation.cpp:199` | ⚠️ · |
+| Profile forced libraries | ✅ `Profile::determineForcedLibraries` | ❌ no storage, UI or launch code exists (a search of `src` finds none), GameModManager/Core#486 | ❌ · |
 | Profile switch result + callbacks | ❌ | 🚀 `ProfileSwitchResult` + `Callbacks` - `profile_switching.h:22` | 🚀 · |
 | Profile switch EventBus emission | ❌ | 🚀 `kProfileChanged` - `event_bus.h:41` | 🚀 · |
 | Profile bar (combo + folder shortcuts) | ❌ | 🚀 `ProfileBar` (12 FolderKind, export/import) - `profile_bar.h:28` | 🚀 · |
