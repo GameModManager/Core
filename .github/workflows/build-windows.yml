@@ -49,7 +49,10 @@ jobs:
 
       # Prebuilt ports only. Qt itself comes from install-qt-action above, so
       # nothing here may pull in a vcpkg Qt (that would build Qt from source).
+      # Run from outside the checkout: the repo's vcpkg.json would put vcpkg in
+      # manifest mode, which refuses package names and wants a vcpkg Qt.
       - name: Install libraries (vcpkg)
+        working-directory: ${{ runner.temp }}
         run: |
           vcpkg install --triplet x64-windows-release `
             libarchive sqlite3 yaml-cpp curl nlohmann-json tomlplusplus zlib lz4 7zip openssl
