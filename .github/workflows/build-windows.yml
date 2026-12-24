@@ -51,8 +51,8 @@ jobs:
       # nothing here may pull in a vcpkg Qt (that would build Qt from source).
       # The library build takes ~25 minutes; the installed tree is reusable.
       # Bump the v-number when the package list below changes.
-      - name: Cache vcpkg libraries
-        uses: actions/cache@v4
+      - name: Restore vcpkg libraries
+        uses: actions/cache/restore@v4
         with:
           path: C:/vcpkg/installed
           key: vcpkg-x64-windows-release-v1
@@ -64,6 +64,14 @@ jobs:
         run: |
           vcpkg install --triplet x64-windows-release `
             libarchive sqlite3 yaml-cpp curl nlohmann-json tomlplusplus zlib lz4 7zip openssl pkgconf
+
+      # Save even when a later step fails: actions/cache alone saves only on success.
+      - name: Save vcpkg libraries
+        if: ${{ always() }}
+        uses: actions/cache/save@v4
+        with:
+          path: C:/vcpkg/installed
+          key: vcpkg-x64-windows-release-v1
 
       - name: Build QtKeychain against the installed Qt
         run: |
