@@ -6,6 +6,8 @@ rebuild.
 
 > [!WARNING]
 > This project is under active development and may break between releases.
+> Linux is the primary platform. See [Project status](#project-status) for what
+> is and is not proven.
 
 ![Main UI Preview](./assets/GMM2.png)
 
@@ -14,17 +16,25 @@ rebuild.
 ## Overview
 
 GameModManager is a mod manager built around a stable C ABI and a Qt-free
-engine core. It runs on Linux and Windows, with macOS planned. The UI follows
-the familiar MO2-style layout, while the engine keeps platform-specific logic
-behind a clean abstraction layer.
+engine core. Linux is the primary target; Windows and macOS builds are in
+progress. The UI follows the familiar MO2-style layout, while the engine keeps
+platform-specific logic behind a clean abstraction layer. On Linux the goal is
+that deploying and launching behaves exactly like Mod Organizer 2 on Windows,
+with the manager itself invisible to the game.
 
 ### Notable Features
 
 - **Plugin-driven game support** - each game is a separate shared library
   loaded via a stable C ABI (`dlopen`/`LoadLibrary`). No core rebuild to add a
   game.
-- **Cross-platform deploy strategies** - OverlayFS (Linux default), symlink,
-  hardlink, and FUSE VFS, with Windows USVFS and NTFS junction planned.
+- **Deploy strategies** - OverlayFS (Linux default; mods are never copied into
+  the game folder), symlink and direct deploy. Windows USVFS is planned
+  ([#487](https://github.com/GameModManager/Core/issues/487)).
+- **Per-profile game files** - plugin order, game INIs and (optionally) saves
+  are presented to the game per profile on OverlayFS launches, without editing
+  the real prefix files.
+- **Proton launching** - games and tools run in the game's Proton prefix, with
+  everything the game or a tool writes captured in Overwrite.
 - **MO2-style mod list** - virtual mod list with drag-and-drop reordering, a
   fixed game-native band, separators, and conflict status icons.
 - **Conflict detection** - priority-ordered file overwrites with resolution
@@ -39,6 +49,9 @@ behind a clean abstraction layer.
 - **Themeable UI** - QSS token templates (Dark and Nord bundled).
 - **Python scripting** - embedded via pybind11.
 - **Multi-instance** - portable and global instances.
+- **Signed self-update** - update assets are verified against an Ed25519 key
+  before anything is installed; the app offers Download and Restart, Skip This
+  Version or Cancel.
 
 ---
 
@@ -48,8 +61,10 @@ behind a clean abstraction layer.
 |------|--------|--------|
 | The Binding of Isaac: Rebirth | Supported | `TheBindingOfIsaacRebirth.so` / `.dll` |
 | Skyrim Special Edition | Supported | `SkyrimSpecialEdition.so` / `.dll` |
+| Fallout 4 | In progress | `Fallout4.so` / `.dll` |
 
-Tool plugins (non-game): `ImageDiff`, `IsaacModSorter`.
+Other plugins (installers, file formats, tools) live in the
+[Plugins](https://github.com/GameModManager/Plugins) repository.
 
 Adding a new game requires only a new plugin file.
 
@@ -63,14 +78,17 @@ Adding a new game requires only a new plugin file.
 |---------|---------|---------|
 | Qt 6 | >= 6.7 | UI framework |
 | Qt6Keychain | >= 0.14 | OS keyring backend |
-| libzip | - | Archive extraction |
+| libarchive | - | Archive extraction (7-Zip is vendored and built from source) |
 | sqlite3 | - | Mod cache |
 | yaml-cpp | - | Config / masterlist parsing |
 | libcurl | - | HTTP downloads |
 | nlohmann/json | - | JSON parsing |
+| toml++ | - | TOML parsing |
+| zlib, lz4 | - | Compression |
+| OpenSSL | - | Update signature verification |
 | pybind11 | 2.13.6 (fetched) | Python embedding |
 | Python 3 | >= 3.10 | Plugin scripting |
-| libfuse3 | (optional) | VFS/OverlayFS deploy |
+| Rust (cargo) | (optional) | Builds the LOOT sorter (`GMM_WITH_LOOT`) |
 
 ### Linux (Ubuntu/Debian)
 
@@ -79,15 +97,15 @@ Adding a new game requires only a new plugin file.
 sudo apt-get update
 sudo apt-get install -y \
     qt6-base-dev cmake g++ \
-    libzip-dev libsqlite3-dev libyaml-cpp-dev \
-    libcurl4-openssl-dev nlohmann-json3-dev \
-    libfuse3-dev libpython3-dev \
+    libarchive-dev libsqlite3-dev libyaml-cpp-dev \
+    libcurl4-openssl-dev nlohmann-json3-dev libtomlplusplus-dev \
+    zlib1g-dev liblz4-dev libssl-dev libpython3-dev \
     qtkeychain-qt6-dev \
     icoutils
 
 # Clone with submodules
-git clone --recurse-submodules https://github.com/PetricaT/GameModManager.git
-cd GameModManager/Core
+git clone --recurse-submodules https://github.com/GameModManager/Core.git
+cd Core
 
 # Configure (Release recommended - Debug bloats the binary ~12x)
 cmake -B build -DCMAKE_BUILD_TYPE=Release
@@ -101,16 +119,24 @@ cmake --build build -j$(nproc)
 
 ### Windows
 
+> [!NOTE]
+> The Windows build is being brought up in CI and does not yet have a virtual
+> filesystem (USVFS is planned). The exact working setup is
+> `.github/workflows/build-windows.yml`; known pitfalls are in
+> [`docs/ai/windows-ci.md`](docs/ai/windows-ci.md).
+
 ```bash
-# Install dependencies via vcpkg
-vcpkg install qt6-base qtkeychain libzip sqlite3 yaml-cpp libcurl nlohmann-json pybind11 python3 --triplet x64-windows
+# Install the libraries with vcpkg in classic mode, from outside this checkout
+# (the repo's vcpkg.json would switch vcpkg to manifest mode). Qt comes from the
+# Qt installer, not from vcpkg.
+vcpkg install libarchive sqlite3 yaml-cpp curl nlohmann-json tomlplusplus zlib lz4 7zip openssl pkgconf --triplet x64-windows-release
 
 # Clone with submodules
-git clone --recurse-submodules https://github.com/PetricaT/GameModManager.git
-cd GameModManager/Core
+git clone --recurse-submodules https://github.com/GameModManager/Core.git
+cd Core
 
-# Configure
-cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake"
+# Configure (see the workflow for the pkgconf and QtKeychain paths)
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DVCPKG_MANIFEST_MODE=OFF -DVCPKG_TARGET_TRIPLET=x64-windows-release -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake"
 
 # Build
 cmake --build build --config Release
@@ -119,16 +145,17 @@ cmake --build build --config Release
 ### macOS
 
 > [!NOTE]
-> macOS support is planned. The build should work, but platform-specific paths
-> and native launch are not yet implemented.
+> macOS support is in progress. A CI build exists
+> (`.github/workflows/build-macos.yml`) but has not produced a working app yet,
+> and native launch is not implemented.
 
 ```bash
 # Install dependencies via Homebrew
-brew install qt@6 qtkeychain libzip sqlite3 yaml-cpp curl nlohmann-json python@3
+brew install qt@6 qtkeychain libarchive sqlite yaml-cpp curl nlohmann-json tomlplusplus lz4 openssl@3 python@3.12
 
 # Clone with submodules
-git clone --recurse-submodules https://github.com/PetricaT/GameModManager.git
-cd GameModManager/Core
+git clone --recurse-submodules https://github.com/GameModManager/Core.git
+cd Core
 
 # Configure
 cmake -B build -DCMAKE_BUILD_TYPE=Release \
@@ -137,6 +164,22 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release \
 # Build
 cmake --build build -j$(sysctl -n hw.ncpu)
 ```
+
+---
+
+## Project status
+
+- **Linux** is the primary platform. Installing, deploying and launching are
+  implemented but have only been verified in pieces; treat it as a pre-release.
+- **Windows** has no virtual filesystem yet and the CI build is being fixed.
+- **macOS** builds in CI are not yet working.
+- Open problems are tracked as
+  [GitHub issues](https://github.com/GameModManager/Core/issues). MO2 parity gaps
+  are listed in [`docs/featuremap.md`](docs/featuremap.md); other documentation is
+  indexed in [`docs/README.md`](docs/README.md).
+- Packaging (AppImage, Qt Installer Framework, portable builds) lives in the
+  [Packaging](https://github.com/GameModManager/Packaging) repository and is
+  built by the workflows in `.github/workflows/`. Flatpak is on hold.
 
 ---
 
