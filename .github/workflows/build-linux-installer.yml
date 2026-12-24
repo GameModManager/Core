@@ -1,0 +1,95 @@
+name: Linux Installer
+
+# Qt Installer Framework installer (offline + online) around the Linux build.
+# Manual only, or called from another workflow. Reuses the portable layout the
+# Linux Binary workflow produced instead of rebuilding it.
+on:
+  workflow_dispatch:
+    inputs:
+      build_run_id:
+        description: "Run id of a finished 'Linux Binary' run to package (empty = build one now)"
+        type: string
+        required: false
+      packaging_ref:
+        description: "Packaging branch or commit to use (empty = the commit pinned by Core)"
+        type: string
+        required: false
+  workflow_call:
+    inputs:
+      core_sha:
+        type: string
+        required: false
+      version:
+        type: string
+        required: false
+      packaging_ref:
+        type: string
+        required: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  linux-build:
+    if: ${{ !inputs.build_run_id }}
+    uses: ./.github/workflows/build-linux.yml
+    with:
+      core_sha: ${{ inputs.core_sha }}
+
+  installer:
+    needs: [linux-build]
+    # Run when the build job ran, or was skipped because a run id was given.
+    if: ${{ always() && (needs.linux-build.result == 'success' || needs.linux-build.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.core_sha || github.sha }}
+          fetch-depth: 1
+          submodules: recursive
+
+      - name: Use a specific Packaging revision
+        if: ${{ inputs.packaging_ref }}
+        run: |
+          git -C packaging fetch --depth 1 origin "${{ inputs.packaging_ref }}"
+          git -C packaging checkout FETCH_HEAD
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-build
+          run-id: ${{ inputs.build_run_id || github.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Unpack the portable layout
+        run: |
+          mkdir layout
+          tar -C layout -xzf GameModManager-linux-x86_64.tar.gz
+          test -x layout/gamemodmanager.sh
+
+      - name: Install Qt Installer Framework
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.*'
+          host: linux
+          arch: linux_gcc_64
+          tools: 'tools_ifw'
+          cache: true
+
+      - name: Build installers
+        run: |
+          version="${{ inputs.version }}"
+          [ -n "$version" ] || version="0.0.0-$(git rev-parse --short HEAD)"
+          ifw="$(find "$QT_ROOT_DIR/../../Tools" -name binarycreator -type f | head -1)"
+          repogen="$(dirname "$ifw")/repogen"
+          bash packaging/linux/installer/assemble_installer.sh \
+            --layout "$PWD/layout" --version "$version" --online \
+            --output-dir "$PWD/installer-out" \
+            --binarycreator "$ifw" --repogen "$repogen"
+          ls -la installer-out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-installer
+          path: |
+            installer-out/*.run
