@@ -5,6 +5,11 @@ Status: analysis, no code changed. Sources: `external/abi/include/gmm_abi_v2.h`,
 MO2 `modorganizer-uibase` (headers) and `modorganizer-plugin_python`
 (pybind11 bindings), and `wowvain-dev/mo2-separator-overhaul`.
 
+**Naming rule (decided):** the new layer uses MO2's interface and method names
+exactly (`IOrganizer`, `IModList`, `IPluginTool`, `allMods`, `onModInstalled`, ...).
+See [`plugin-host-services.md`](plugin-host-services.md). The snake_case names
+in the v2 column below are the frozen legacy surface.
+
 ## 1. The structural difference
 
 **v2 is registration-only.** A plugin receives a `GmmRegistrationCtxV2`, hands
