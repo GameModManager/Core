@@ -52,14 +52,28 @@ jobs:
             libpulse-dev libasound2-dev libglib2.0-dev \
             libzip-dev libsqlite3-dev libyaml-cpp-dev libcurl4-openssl-dev \
             nlohmann-json3-dev libfuse3-dev libpython3-dev libarchive-dev \
-            libtomlplusplus-dev zlib1g-dev liblz4-dev icoutils
+            libtomlplusplus-dev zlib1g-dev liblz4-dev icoutils ccache
+
+      - name: Restore compiler cache
+        # 7-Zip and our own objects are recompiled on every clean runner; ccache
+        # turns unchanged ones into cache hits. Key is unique per run so the
+        # post-job save always stores the newest cache; restore-keys picks the latest.
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-linux-${{ github.run_id }}
+          restore-keys: ccache-linux-
 
       - name: Configure
         # vars.UPDATE_PUBLIC_KEY: Ed25519 public key (hex) the app verifies updates
         # against. Unset = no key shipped = auto-install stays disabled.
-        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR" -DGMM_UPDATE_PUBLIC_KEY="${{ vars.UPDATE_PUBLIC_KEY }}"
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR" -DGMM_UPDATE_PUBLIC_KEY="${{ vars.UPDATE_PUBLIC_KEY }}"
 
       - name: Build
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+          CCACHE_MAXSIZE: 500M
+          CCACHE_COMPRESS: '1'
         run: cmake --build build -j$(nproc) -- -k   # app + plugins + intercept libs
 
       # Layout, bundling and launcher live in the Packaging repo (packaging/).

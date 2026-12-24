@@ -36,16 +36,31 @@ jobs:
         run: |
           brew update
           brew install qt@6 cmake pkg-config yaml-cpp curl nlohmann-json libarchive \
-            sqlite tomlplusplus zlib lz4 openssl@3 python@3.12 qtkeychain
+            sqlite tomlplusplus zlib lz4 openssl@3 python@3.12 qtkeychain ccache
+
+      - name: Restore compiler cache
+        # 7-Zip and our own objects are recompiled on every clean runner; ccache
+        # turns unchanged ones into cache hits. Key is unique per run so the
+        # post-job save always stores the newest cache; restore-keys picks the latest.
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-macos-${{ github.run_id }}
+          restore-keys: ccache-macos-
 
       - name: Configure
         run: |
           cmake -B build -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_PREFIX_PATH="$(brew --prefix qt@6);$(brew --prefix);$(brew --prefix openssl@3)" \
             -DGMM_WITH_LOOT=OFF \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DGMM_UPDATE_PUBLIC_KEY="${{ vars.UPDATE_PUBLIC_KEY }}"
 
       - name: Build
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+          CCACHE_MAXSIZE: 500M
+          CCACHE_COMPRESS: '1'
         run: |
           set -o pipefail
           if ! cmake --build build -j"$(sysctl -n hw.ncpu)" 2>&1 | tee build.log; then
