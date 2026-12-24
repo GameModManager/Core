@@ -55,7 +55,7 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: |
           vcpkg install --triplet x64-windows-release `
-            libarchive sqlite3 yaml-cpp curl nlohmann-json tomlplusplus zlib lz4 7zip openssl
+            libarchive sqlite3 yaml-cpp curl nlohmann-json tomlplusplus zlib lz4 7zip openssl pkgconf
 
       - name: Build QtKeychain against the installed Qt
         run: |
@@ -77,11 +77,17 @@ jobs:
             exit 1
           }
           $vcpkg = "$env:VCPKG_INSTALLATION_ROOT"
+          # external/plugins finds zlib, lz4 and yaml-cpp through pkg-config.
+          $inst = "$vcpkg/installed/x64-windows-release"
+          $env:PKG_CONFIG_PATH = "$inst/lib/pkgconfig"
+          $pkgconf = (Get-ChildItem "$inst/tools/pkgconf" -Filter pkgconf.exe -Recurse | Select-Object -First 1).FullName
+          if (-not $pkgconf) { throw "pkgconf.exe missing from the vcpkg install" }
           cmake -B build -G "Visual Studio 17 2022" -A x64 `
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_TOOLCHAIN_FILE="$vcpkg/scripts/buildsystems/vcpkg.cmake" `
             -DVCPKG_TARGET_TRIPLET=x64-windows-release `
             -DVCPKG_MANIFEST_MODE=OFF `
+            -DPKG_CONFIG_EXECUTABLE="$pkgconf" `
             -DCMAKE_PREFIX_PATH="$env:QT_ROOT_DIR;$env:GITHUB_WORKSPACE/qtkeychain-install" `
             -DGMM_WITH_LOOT=OFF `
             -DGMM_UPDATE_PUBLIC_KEY="${{ vars.UPDATE_PUBLIC_KEY }}" *>&1 | Tee-Object -FilePath configure.log
