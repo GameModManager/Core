@@ -46,7 +46,14 @@ jobs:
             -DGMM_UPDATE_PUBLIC_KEY="${{ vars.UPDATE_PUBLIC_KEY }}"
 
       - name: Build
-        run: cmake --build build -j"$(sysctl -n hw.ncpu)"
+        run: |
+          set -o pipefail
+          if ! cmake --build build -j"$(sysctl -n hw.ncpu)" 2>&1 | tee build.log; then
+            # Job logs are not readable from the review tooling; annotations are.
+            msg="$(grep -E 'error:|Error [0-9]|fatal' build.log | tail -25 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
+            echo "::error title=build failed::$msg"
+            exit 1
+          fi
 
       - name: Assemble app bundle
         run: |
