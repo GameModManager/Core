@@ -68,6 +68,14 @@ jobs:
 
       - name: Configure
         run: |
+          function Fail-WithLog($log, $title, $pattern) {
+            # Job logs are not readable from the review tooling; annotations are.
+            $lines = Get-Content $log
+            $pick = if ($pattern) { $lines | Select-String -Pattern $pattern | Select-Object -Last 25 | ForEach-Object { $_.Line } } else { $lines | Select-Object -Last 40 }
+            $text = (($pick -join "`n") -replace '%','%25' -replace "`r",'' -replace "`n",'%0A')
+            Write-Host "::error title=$title::$text"
+            exit 1
+          }
           $vcpkg = "$env:VCPKG_INSTALLATION_ROOT"
           cmake -B build -G "Visual Studio 17 2022" -A x64 `
             -DCMAKE_BUILD_TYPE=Release `
@@ -75,10 +83,17 @@ jobs:
             -DVCPKG_TARGET_TRIPLET=x64-windows-release `
             -DCMAKE_PREFIX_PATH="$env:QT_ROOT_DIR;$env:GITHUB_WORKSPACE/qtkeychain-install" `
             -DGMM_WITH_LOOT=OFF `
-            -DGMM_UPDATE_PUBLIC_KEY="${{ vars.UPDATE_PUBLIC_KEY }}"
+            -DGMM_UPDATE_PUBLIC_KEY="${{ vars.UPDATE_PUBLIC_KEY }}" *>&1 | Tee-Object -FilePath configure.log
+          if ($LASTEXITCODE -ne 0) { Fail-WithLog configure.log "configure failed" "Error|error|Could not|not found|Missing" }
 
       - name: Build
-        run: cmake --build build --config Release --parallel
+        run: |
+          cmake --build build --config Release --parallel *>&1 | Tee-Object -FilePath build.log
+          if ($LASTEXITCODE -ne 0) {
+            $text = ((Get-Content build.log | Select-String -Pattern "error " | Select-Object -Last 25 | ForEach-Object { $_.Line }) -join "`n") -replace '%','%25' -replace "`r",'' -replace "`n",'%0A'
+            Write-Host "::error title=build failed::$text"
+            exit 1
+          }
 
       # Portable layout: exe and its DLLs side by side, plugins/ beside them.
       - name: Assemble portable layout
