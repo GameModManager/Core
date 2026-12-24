@@ -21,3 +21,5 @@ maintainer can also paste the job log.
   a Windows run, not after.
 - Never add Qt to the vcpkg install (it builds Qt from source for hours).
 - Change one thing per failure and record it here in the same commit.
+| 4 | Annotation showed only `CMake Error in src/engine/CMakeLists.txt:` with no detail | The error filter kept only the first line of each message | `Fail-WithLog` now keeps 6 lines of context after each match |
+| 5 | Every run spent ~25 min building vcpkg libraries | No cache | `actions/cache` on `C:/vcpkg/installed` (bump the key when packages change) |

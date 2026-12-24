@@ -49,6 +49,14 @@ jobs:
 
       # Prebuilt ports only. Qt itself comes from install-qt-action above, so
       # nothing here may pull in a vcpkg Qt (that would build Qt from source).
+      # The library build takes ~25 minutes; the installed tree is reusable.
+      # Bump the v-number when the package list below changes.
+      - name: Cache vcpkg libraries
+        uses: actions/cache@v4
+        with:
+          path: C:/vcpkg/installed
+          key: vcpkg-x64-windows-release-v1
+
       # Run from outside the checkout: the repo's vcpkg.json would put vcpkg in
       # manifest mode, which refuses package names and wants a vcpkg Qt.
       - name: Install libraries (vcpkg)
@@ -71,7 +79,7 @@ jobs:
           function Fail-WithLog($log, $title, $pattern) {
             # Job logs are not readable from the review tooling; annotations are.
             $lines = Get-Content $log
-            $pick = if ($pattern) { $lines | Select-String -Pattern $pattern | Select-Object -Last 25 | ForEach-Object { $_.Line } } else { $lines | Select-Object -Last 40 }
+            $pick = if ($pattern) { $lines | Select-String -Pattern $pattern -Context 0,6 | Select-Object -Last 6 | ForEach-Object { @($_.Line) + $_.Context.PostContext } } else { $lines | Select-Object -Last 40 }
             $text = (($pick -join "`n") -replace '%','%25' -replace "`r",'' -replace "`n",'%0A')
             Write-Host "::error title=$title::$text"
             exit 1
