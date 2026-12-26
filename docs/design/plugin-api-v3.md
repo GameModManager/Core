@@ -197,7 +197,7 @@ section 2.
 
 | Spike | Passes when |
 |---|---|
-| S1 | upstream `uibase` builds on Linux; the list of source changes is written down |
+| S1 | **passed**: upstream `uibase` builds on Linux ([changes](spikes/s1-uibase-linux/README.md)) |
 | S2 | an unmodified MO2 C++ tool plugin compiles against it and opens its window in a test host |
 | S3 | an unmodified Python game plugin from `basic_games` loads |
 | S4 | separator-overhaul starts; every missing name, role or call is listed |
