@@ -1,6 +1,6 @@
 # Plugin API v3
 
-**Status: prototype for discussion. Nothing is built.** This replaces every
+**Status: direction agreed 2026-12-26, spikes in progress.** This replaces every
 earlier v3 document and prototype.
 
 ## 1. What v3 must have
@@ -22,8 +22,15 @@ earlier v3 document and prototype.
 
 MO2's plugin API is one library, `uibase`. Plugins link it; MO2 implements it.
 
-**Proposal: v3 *is* `uibase`, ported to Linux and implemented by GMM, plus a
-small set of `IPlugin*` interfaces for what only GMM has.**
+**Decided: v3 *is* `uibase`, ported to Linux and implemented by GMM, plus a
+small set of `IPlugin*` interfaces for what only GMM has.** We fork it and
+evolve it ourselves. Upstream is slow (about 10 commits in the year to
+2026-12-26, several of them automated), so merging its changes is cheap.
+
+The fork is **`gmmbase`** (the C++ library, and the Python module that
+replaces `mobase`). So that MO2 plugins still work, these keep their upstream
+names: `namespace MOBase`, the `<uibase/...>` include paths, and
+`import mobase` as an alias of `gmmbase`.
 
 | | Adopt `uibase` | Write our own look-alike |
 |---|---|---|
@@ -57,7 +64,7 @@ v3 as adopted here is a **C++ ABI with Qt types**, as in MO2.
         \                        /
          \                  Python proxy plugin (IPluginProxy)
           \                    /
-           libuibase   <- the API: interfaces, value types, helpers
+           libgmmbase  <- the API: interfaces, value types, helpers
                 |
         GMM adapter (app layer, Qt)   implements IOrganizer, IModList, ...
                 |
@@ -164,12 +171,24 @@ Beyond MO2, proposed: batched mod-list changes (one refresh), a
 
 ## 7. Licence
 
-`uibase` is LGPL-3.0: dynamic linking from MIT-licensed GMM is the case that
-licence is written for, with obligations to ship its source and licence text.
-Upstream's **Python loader (`plugin_python`) is GPL-3.0**, which is a
-different matter. Options: ship it as a separate GPL plugin, license GMM as
-GPL-3, or write our own bindings. You approved the earlier name reuse; reusing
-this code is a new question, and I am not a lawyer.
+**Decided: GMM is relicensed GPL-3.0-or-later, and plugins for GMM must be
+open source.**
+
+* `gmmbase` is distributed as GPL-3.0-or-later (`uibase` is LGPL-3.0, which
+  allows this) with **no linking exception**. On the usual (FSF) reading, a
+  plugin that links or imports it is a derived work, so anyone distributing
+  one must do so under a GPL-compatible licence, with source.
+* The licence cannot force a private, undistributed plugin to be published,
+  and "source for whoever receives it" is not the same as a public
+  repository. So the official plugin index also lists only plugins with a
+  public source repository.
+* MO2 plugins under MIT, LGPL or GPL-3 are compatible.
+* Upstream's Python loader (`plugin_python`, GPL-3.0) can then be used as is.
+* Releases already published under MIT stay MIT. Existing code keeps its MIT
+  notice.
+* The change lands together with the first `uibase` code.
+
+This is not legal advice.
 
 ## 8. Prove it before building it
 
@@ -195,10 +214,11 @@ section 2.
 7. `IPluginGame` and game features; move one real game over as the test.
 8. GMM additions; fix the ignored paths.
 
-## 10. Decisions needed
+## 10. Decisions
 
-1. Adopt `uibase` (recommended), or design our own interfaces?
-2. If adopting: track upstream and keep our patches small (recommended), or
-   fork and evolve freely?
-3. Python: GPL loader as a separate plugin, relicense, or own bindings?
-4. Is R10 a release requirement or a stretch goal?
+| Question | Decision (2026-12-26) |
+|---|---|
+| `uibase` or own interfaces | adopt, as `gmmbase` |
+| Track upstream or fork | fork and evolve; section 5 rules still apply |
+| Python loader licence | relicense GMM to GPL-3 |
+| R10, separator-overhaul | stretch goal, and the litmus test for MO2 interop |
