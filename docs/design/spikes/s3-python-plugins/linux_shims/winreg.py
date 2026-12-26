@@ -32,12 +32,17 @@ def _unescape(text):
             return chr(int(m[1][1:], 16))
         return _ESCAPES.get(m[1], m[1])
 
-    return re.sub(r"\\(x[0-9a-fA-F]{1,4}|.)", one, text)
+    text = re.sub(r"\\(x[0-9a-fA-F]{1,4}|.)", one, text)
+    # Wine escapes UTF-16 units: join surrogate pairs
+    return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
 
 
 def _decode(data):
     if m := re.match(r"^(?:str\((\d)\):)?" + _STRING + "$", data):
-        return _unescape(m[2]), int(m[1] or REG_SZ)
+        value, kind = _unescape(m[2]), int(m[1] or REG_SZ)
+        if kind == REG_MULTI_SZ:
+            value = [v for v in value.split("\0") if v]
+        return value, kind
     if data.startswith("dword:"):
         return int(data[6:], 16), REG_DWORD
     if m := re.match(r"^hex(?:\(([0-9a-f]+)\))?:(.*)$", data):
@@ -103,6 +108,15 @@ def OpenKey(key, sub_key, reserved=0, access=KEY_READ):
     parts = [key.path] if isinstance(key, _Key) else []
     path = "\\".join(p for p in parts + [(sub_key or "").strip("\\")] if p)
     keys = _keys(hive)
+    # the 32-bit view of HKLM\Software is stored under Wow6432Node
+    head, _, rest = path.partition("\\")
+    if (
+        access & KEY_WOW64_32KEY
+        and hive == HKEY_LOCAL_MACHINE
+        and head.lower() == "software"
+        and not rest.lower().startswith("wow6432node")
+    ):
+        path = "\\".join(p for p in (head, "Wow6432Node", rest) if p)
     low = path.lower()
     if low and low not in keys and not any(k.startswith(low + "\\") for k in keys):
         raise FileNotFoundError(path)

@@ -12,7 +12,7 @@ replacements. They derive from `uibase` (LGPL-3.0-or-later).
 ## Tests
 
 `tests/port_test.cpp` covers the replacements that touch the user's files
-(18 tests, built by `fresh.sh`; run `port_test` in the work folder). They
+(21 tests, built by `fresh.sh`; run `port_test` in the work folder). They
 caught a move or copy onto itself deleting the file, `removeDir` following
 symlinked folders, and the INI writer re-encoding non-UTF-8 text.
 
@@ -37,8 +37,8 @@ symlinked folders, and the INI writer re-encoding non-UTF-8 text.
   `waitForApplication` expose it, so GMM must keep that meaning.
 * **`getFileVersion` / `getProductVersion` return empty.** Game plugins read
   the game's version from the PE file; this needs a PE resource reader.
-* **Windows known folders** return empty or throw. The real ones are inside the
-  game's Proton prefix.
+* **Windows known folders** resolve inside the prefix set with
+  `MOBase::gmm::setWinePrefix`, and are empty without one.
 * **Three public headers do not compile alone:** `memoizedlock.h`,
   `moassert.h`, `widgetutility.h` (`./headers.sh`).
 * **Toolchain floor:** `ifiletree.h` uses `std::generator`, so GMM and every

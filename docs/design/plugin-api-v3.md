@@ -187,6 +187,23 @@ grows.**
 * A plugin using a `<uibase/gmm/...>` interface must guard it with
   `#if __has_include(...)` to build for MO2.
 
+## Windows locations on Linux
+
+GMM sets one value, the current game's Proton prefix
+(`MOBase::gmm::setWinePrefix`, `mobase.gmm` in Python). Everything
+Windows-specific resolves through it:
+
+| Plugin asks for | Gets |
+|---|---|
+| a known folder (`getKnownFolder`, `FOLDERID_Documents`, ...) | the folder under `drive_c`, matched whatever its case |
+| `QStandardPaths` documents, home, app data (Python) | the same |
+| `%VAR%`, `os.getenv("LOCALAPPDATA")` (Python) | the same; the process environment is not changed |
+| `winreg` (Python) | the prefix's `system.reg` / `user.reg`, read only; drive paths become host paths |
+
+A native game has no prefix and behaves as Linux normally does. **Not covered:**
+a C++ plugin calling `QStandardPaths` itself gets the Linux folder; it has to use
+`getKnownFolder`. GMM does not call `setWinePrefix` yet.
+
 ## 6. v2 and the old v3
 
 * **v2** keeps loading unchanged and is frozen, so the ANM2 preview and the

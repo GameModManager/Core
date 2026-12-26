@@ -22,6 +22,14 @@ _SYSTEM_REG = r"""WINE REGISTRY Version 2
 @="default"
 
 [Software\\Wow6432Node\\Vendor\\Other] 1700000000
+
+[Software\\GMMTest] 1798327548
+#time=1dd95907089ae2a
+"Installed Path"="C:\\Games\\T\xebst \"q\" \x03a9ab\\"
+"Multi"=str(7):"a\0b\0"
+"Expand"=str(2):"%ProgramFiles%\\x"
+"Emoji"="\xd83d\xde00!"
+"\xdcn\xef"="\x00e91"
 """
 
 
@@ -84,6 +92,24 @@ class PrefixRouting(unittest.TestCase):
             self.assertEqual(winreg.EnumKey(key, 1), "Other")
         with self.assertRaises(FileNotFoundError):
             winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"Software\Nope")
+
+    def test_registry_as_wine_writes_it(self):
+        hklm = winreg.HKEY_LOCAL_MACHINE
+        with winreg.OpenKey(hklm, r"Software\GMMTest") as key:
+            q = lambda name: winreg.QueryValueEx(key, name)[0]
+            self.assertEqual(
+                q("Installed Path"), self.prefix + '/drive_c/Games/T\u00ebst "q" \u03a9ab/'
+            )
+            self.assertEqual(q("Multi"), ["a", "b"])
+            self.assertEqual(q("Emoji"), "\U0001f600!")
+            self.assertEqual(q("\u00dcn\u00ef"), "\u00e91")
+
+    def test_32bit_view(self):
+        access = winreg.KEY_READ | winreg.KEY_WOW64_32KEY
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE, r"Software\Vendor\Game", 0, access
+        ) as key:
+            self.assertEqual(winreg.QueryValueEx(key, "Version")[0], 42)
 
     def test_no_prefix_is_native(self):
         mobase.gmm.setWinePrefix("")

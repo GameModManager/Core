@@ -15,18 +15,26 @@ of `basic_games`, run `load.py` or `host <empty folder>`.
 
 * `plugin_python` bindings: two spots (`path.native()` is not a wide string;
   the Windows known-folder table).
-* `linux_shims/winreg.py`: `basic_games` imports `winreg` when the package
-  loads, so without it every game fails. The stand-in reports every key as
-  missing. It is not a registry emulation.
+* `linux_shims/`: `gmm_winpaths.py` routes `QStandardPaths`, `%VAR%` and Windows
+  environment lookups into the prefix; `winreg.py` reads the prefix's registry
+  files. `basic_games` imports `winreg` as it loads, so it must exist.
+* `mobase.gmm` exposes the prefix setting.
 
 The C++ runner and proxy (`src/runner`, `src/proxy`) were **not** ported; the
 host embeds Python itself.
 
+## Tests
+
+`./test.sh <S3 work dir> <basic_games>`: 9 tests. With a prefix set, none of the
+76 games looks for documents or saves in the Linux home folder (without the
+routing, 65 paths do). The registry reader is tested on lines written by
+Wine 9.0, and the folder table was checked by hand against a fresh Wine prefix.
+Not yet checked against a Proton prefix from a real game.
+
 ## Gaps before this is usable
 
-* **Game documents resolve to the Linux home folder.** `basic_games` expands
-  `%DOCUMENTS%` with `QStandardPaths`; the game's real one is inside its Proton
-  prefix. Saves and INIs would be looked for in the wrong place.
-* **Store detection finds nothing** (registry based). GMM has its own.
+* **GMM does not set the prefix yet**; this runs only in the test host.
+* **Store detection** runs when `basic_games` loads, before any prefix, so it
+  finds nothing. GMM has its own.
 * GMM must ship a Python that matches its PyQt6, plus the packages plugins
   declare (`psutil`, `vdf`, `lzokay`, `pyyaml`).
