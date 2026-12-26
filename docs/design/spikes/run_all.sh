@@ -24,6 +24,11 @@ plugin_python modorganizer-plugin_python baf09209f51566a39c6247ed93999ae54a6046d
 basic_games modorganizer-basic_games f1207d6398fbb4adda281f2bd5c563105391baaf
 preview_base modorganizer-preview_base a8b2c5137d6b011275ea6f113a930b3481331cde
 PINS
+if [ ! -d "$work/src/separator" ]; then
+  git init -q "$work/src/separator"
+  git -C "$work/src/separator" fetch -q --depth 1 https://github.com/wowvain-dev/mo2-separator-overhaul 7fddb80328abfdbe7ebe743110b6242a84c88e3a
+  git -C "$work/src/separator" checkout -q FETCH_HEAD
+fi
 
 step "S1: uibase"
 WORK="$work/s1" UIBASE="$work/src/uibase" "$here/s1-uibase-linux/fresh.sh" 10
@@ -36,3 +41,7 @@ WORK="$work/s2" "$here/s2-mo2-tool-plugin/run.sh" "$work/s1" "$work/src/preview_
 step "S3: Python plugins"
 WORK="$work/s3" "$here/s3-python-plugins/build.sh" "$work/s1" "$work/src/plugin_python"
 "$here/s3-python-plugins/test.sh" "$work/s3" "$work/src/basic_games"
+
+step "S4: separator overhaul"
+QT_QPA_PLATFORM=offscreen PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$work/s3/b" \
+  "$PYTHON" "$here/s4-separator-overhaul/harness.py" "$work/src/separator" "$work/s4.png"
