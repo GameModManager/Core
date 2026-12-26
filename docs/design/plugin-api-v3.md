@@ -221,7 +221,7 @@ section 2.
 | Spike | Passes when |
 |---|---|
 | S1 | **passed**: upstream `uibase` builds on Linux ([changes](spikes/s1-uibase-linux/README.md)) |
-| S2 | an unmodified MO2 C++ tool plugin compiles against it and opens its window in a test host |
+| S2 | **passed, one caveat**: MO2's preview plugin runs unmodified; its INI editor needs one Win32 call replaced ([result](spikes/s2-mo2-tool-plugin/README.md)) |
 | S3 | an unmodified Python game plugin from `basic_games` loads |
 | S4 | separator-overhaul starts; every missing name, role or call is listed |
 

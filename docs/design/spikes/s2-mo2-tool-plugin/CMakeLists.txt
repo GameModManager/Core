@@ -1,0 +1,22 @@
+cmake_minimum_required(VERSION 3.22)
+project(s2 CXX)
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_AUTOMOC ON)
+set(CMAKE_AUTORCC ON)
+find_package(Qt6 REQUIRED COMPONENTS Widgets Network QuickWidgets)
+# from S1: the ported sources and the built library
+set(UIBASE_INCLUDE "" CACHE PATH "ported uibase include dir")
+set(UIBASE_LIB "" CACHE FILEPATH "libuibase.so")
+set(PLUGIN_SRC "" CACHE PATH "src/ of the MO2 plugin under test")
+add_library(uibase SHARED IMPORTED)
+set_target_properties(uibase PROPERTIES IMPORTED_LOCATION ${UIBASE_LIB}
+  INTERFACE_INCLUDE_DIRECTORIES ${UIBASE_INCLUDE})
+file(GLOB SOURCES ${PLUGIN_SRC}/*.cpp ${PLUGIN_SRC}/*.h ${PLUGIN_SRC}/*.qrc ${PLUGIN_SRC}/*.ui)
+set(CMAKE_AUTOUIC ON)
+add_library(plugin MODULE ${SOURCES})
+target_link_libraries(plugin PRIVATE uibase Qt6::Widgets Qt6::Network Qt6::QuickWidgets)
+add_executable(host host.cpp ${CMAKE_BINARY_DIR}/stubs.h ${UIBASE_INCLUDE}/uibase/imoinfo.h)
+target_include_directories(host PRIVATE ${CMAKE_BINARY_DIR})
+target_link_libraries(host PRIVATE uibase Qt6::Widgets Qt6::Network Qt6::QuickWidgets)
+add_custom_command(OUTPUT stubs.h DEPENDS ${CMAKE_SOURCE_DIR}/gen_stubs.py
+  COMMAND python3 -I ${CMAKE_SOURCE_DIR}/gen_stubs.py ${UIBASE_INCLUDE}/uibase ${CMAKE_BINARY_DIR}/stubs.h)
