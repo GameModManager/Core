@@ -46,7 +46,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            cmake g++ pkg-config libgl1-mesa-dev libxkbcommon-dev libxkbcommon-x11-0 \
+            cmake g++-14 pkg-config libgl1-mesa-dev libxkbcommon-dev libxkbcommon-x11-0 \
             libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
             libxcb-render-util0 libxcb-xinerama0 libxcb-shape0 libxcb-xkb1 \
             libpulse-dev libasound2-dev libglib2.0-dev \
@@ -67,7 +67,8 @@ jobs:
       - name: Configure
         # vars.UPDATE_PUBLIC_KEY: Ed25519 public key (hex) the app verifies updates
         # against. Unset = no key shipped = auto-install stays disabled.
-        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR" -DGMM_UPDATE_PUBLIC_KEY="${{ vars.UPDATE_PUBLIC_KEY }}"
+        # C++23 (std::generator in the plugin API) needs GCC 14; the runner defaults to 13.
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR" -DGMM_UPDATE_PUBLIC_KEY="${{ vars.UPDATE_PUBLIC_KEY }}"
 
       - name: Build
         env:

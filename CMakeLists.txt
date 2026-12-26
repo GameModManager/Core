@@ -28,7 +28,7 @@ if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/external/abi/include/gmm_abi_v1.h")
         "Run: git submodule update --init --recursive")
 endif()
 
-set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_AUTOMOC ON)

@@ -31,14 +31,14 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            qt6-base-dev qt6-tools-dev qt6-tools-dev-tools cmake g++ \
+            qt6-base-dev qt6-tools-dev qt6-tools-dev-tools cmake g++-14 \
             libzip-dev libsqlite3-dev libyaml-cpp-dev libcurl4-openssl-dev \
             nlohmann-json3-dev libfuse2t64 libpython3-dev libxkbcommon-dev \
             libarchive-dev qtkeychain-qt6-dev icoutils
 
       - name: Configure and build
         run: |
-          cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 -DCMAKE_INSTALL_PREFIX=/usr
           cmake --build build -j"$(nproc)" --target gamemodmanager SkyrimSpecialEdition Fallout4 TheBindingOfIsaacRebirth FomodInstaller ANM2 IsaacModSorter EventBusViewer
 
       - name: Assemble AppDir

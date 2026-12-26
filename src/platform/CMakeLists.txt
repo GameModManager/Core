@@ -15,7 +15,7 @@ add_library(gmm_platform STATIC
 target_include_directories(gmm_platform PUBLIC ${PROJECT_SOURCE_DIR}/src)
 
 if(APPLE)
-    set_target_properties(gmm_platform PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES)
+    set_target_properties(gmm_platform PROPERTIES OBJCXX_STANDARD 23 OBJCXX_STANDARD_REQUIRED YES)
     target_link_libraries(gmm_platform PRIVATE "-framework Foundation" "-framework CoreServices")
 endif()
 
