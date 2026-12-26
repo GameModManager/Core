@@ -63,7 +63,9 @@ existing field changes meaning.
 
 ## The official repository
 
-Authors do not upload binaries. They open a pull request adding one small file:
+Users never compile anything. As with Dalamud's official list
+([DalamudPluginsD17](https://github.com/pwilkowski/DalamudPluginsD17/blob/main/README.md)),
+authors do not upload binaries: they open a pull request adding one small file:
 
 ```json
 { "id": "io.github.example.separator-tools",
@@ -90,6 +92,17 @@ Third-party repositories publish their own `repo.json` however they like.
 * If two repositories use one `id`, the official one wins and a third-party one
   cannot replace an installed plugin from another repository.
 
+## Plugins that cannot run here
+
+A plugin that needs Windows stays listed. On Linux and macOS it is **disabled
+with the reason** ("Windows only: no Linux build"), and on Windows it works.
+
+* A repository entry with no `files` for this platform is shown that way and
+  cannot be installed. A Python plugin that needs Windows lists
+  `windows-x86_64` instead of `any`.
+* A plugin copied into the plugin folder by hand that cannot load is listed as
+  disabled with the loader's reason, never dropped silently.
+
 ## Trust
 
 A plugin runs with the user's full permissions. A checksum proves the download
@@ -103,7 +116,13 @@ Today's plugins in the `Plugins` repo compile against Core's engine sources
 organisation cannot be built that way. Repositories open to others depend on v3
 and a standalone SDK package.
 
+## Decisions
+
+| Question | Decision (2026-12-26) |
+|---|---|
+| Who builds | as Dalamud: CI builds official plugins from source; third-party repositories host their own builds; users never compile |
+| Windows-only plugins | listed, disabled with a reason elsewhere |
+
 ## Open questions
 
-1. Official builds from source (recommended), or accept author-built binaries?
-2. Should a later `kind` cover data-only items, such as game definitions?
+1. Should a later `kind` cover data-only items, such as game definitions?

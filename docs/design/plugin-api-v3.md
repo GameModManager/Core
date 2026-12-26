@@ -182,7 +182,8 @@ grows.**
 ### What "both ways" does not cover
 
 * A plugin calling Win32 will not build on Linux, and one calling POSIX will
-  not build for MO2.
+  not build for MO2. Such a plugin is listed as **disabled with the reason** on
+  the platforms it cannot run on, and works on the others.
 * A plugin using a `<uibase/gmm/...>` interface must guard it with
   `#if __has_include(...)` to build for MO2.
 
