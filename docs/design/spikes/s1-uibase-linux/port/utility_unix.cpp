@@ -219,7 +219,7 @@ QIcon iconForExecutable(const QString& path)
 {
   return QFileIconProvider().icon(QFileInfo(path));
 }
-// TODO(gmmbase): read the PE version resource; game plugins need it.
+// TODO(gmm): read the PE version resource; game plugins need it.
 QString getFileVersion(const QString&) { return {}; }
 QString getProductVersion(const QString&) { return {}; }
 std::wstring formatSystemMessage(DWORD id)

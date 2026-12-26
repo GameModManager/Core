@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(gmmbase_spike CXX)
+project(uibase_spike CXX)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTOUIC ON)

@@ -35,8 +35,7 @@ replacements. They derive from `uibase` (LGPL-3.0-or-later).
 * **Three public headers do not compile alone:** `memoizedlock.h`,
   `moassert.h`, `widgetutility.h` (`./headers.sh`).
 * **Toolchain floor:** `ifiletree.h` uses `std::generator`, so GMM and every
-  C++ plugin need C++23 and GCC 14 or newer. GMM builds with C++20 today, and
-  its CI runner (`ubuntu-24.04`) defaults to GCC 13.
+  C++ plugin need C++23 and GCC 14 or newer (decided: Core moves to C++23).
 
 `apply.py` also drops `NonPathWildcardConversion` for the Qt 6.4 test machine;
 set `SPIKE_QT64=0` on Qt 6.6+.

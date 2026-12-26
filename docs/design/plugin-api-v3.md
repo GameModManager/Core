@@ -8,14 +8,14 @@ earlier v3 document and prototype.
 | # | Requirement |
 |---|---|
 | R1 | Everything MO2 offers plugin authors, and more |
-| R2 | MO2's names: `IPlugin*`, `IOrganizer`, `IModList`, ... |
+| R2 | MO2's names: `IPlugin*`, `IOrganizer`, `IModList`, ... Plugins move both ways by recompiling |
 | R3 | As clean and easy to write as MO2, and able to grow without ever getting messy |
 | R4 | Everything v2 can do, including custom preview per file extension |
 | R5 | Enough to add support for a game, or extend GMM |
 | R6 | MO2 Python plugins run |
 | R7 | Plugins open their own Qt windows and modify the main window |
 | R8 | A plugin built on an older Qt keeps working when GMM moves on |
-| R9 | Linux first; Windows and macOS follow |
+| R9 | Linux is what we design and test for first; GMM is Linux-first software |
 | R10 | Stretch: [mo2-separator-overhaul](https://github.com/wowvain-dev/mo2-separator-overhaul) runs |
 
 ## 2. The central choice: adopt MO2's library, don't imitate it
@@ -27,10 +27,12 @@ small set of `IPlugin*` interfaces for what only GMM has.** We fork it and
 evolve it ourselves. Upstream is slow (about 10 commits in the year to
 2026-12-26, several of them automated), so merging its changes is cheap.
 
-The fork is **`gmmbase`** (the C++ library, and the Python module that
-replaces `mobase`). So that MO2 plugins still work, these keep their upstream
-names: `namespace MOBase`, the `<uibase/...>` include paths, and
-`import mobase` as an alias of `gmmbase`.
+The names stay as upstream has them: `uibase`, `namespace MOBase`,
+`<uibase/...>`, and `mobase` in Python. `uibase` is more than UI code: it is
+MO2's whole shared library (the interfaces, value types and helpers).
+
+**The goal is two-way:** a plugin written for GMM builds for MO2, and the
+reverse, with nothing more than a recompile (`.so` on Linux, `.dll` for MO2).
 
 | | Adopt `uibase` | Write our own look-alike |
 |---|---|---|
@@ -53,8 +55,8 @@ v3 as adopted here is a **C++ ABI with Qt types**, as in MO2.
 * R7 already forces plugins that touch the UI to share GMM's Qt and a
   compatible compiler. A C boundary only spares the plugins that have no UI,
   at the price of writing every method three times.
-* Cost: plugins must be built with a compatible toolchain (GCC or Clang with
-  libstdc++ on Linux, MSVC on Windows, Apple Clang on macOS), and we must
+* Cost: plugins must be built with a C++23 toolchain that is compatible (GCC 14
+  or newer, or Clang with its libstdc++, on Linux; MSVC on Windows, Apple Clang on macOS), and we must
   follow binary-compatibility discipline (section 5).
 
 ## 3. Shape
@@ -64,7 +66,7 @@ v3 as adopted here is a **C++ ABI with Qt types**, as in MO2.
         \                        /
          \                  Python proxy plugin (IPluginProxy)
           \                    /
-           libgmmbase  <- the API: interfaces, value types, helpers
+             libuibase   <- the API: interfaces, value types, helpers
                 |
         GMM adapter (app layer, Qt)   implements IOrganizer, IModList, ...
                 |
@@ -125,7 +127,7 @@ Virtual methods per interface, counted from upstream headers.
 
 Only what v2 can do that MO2 cannot express:
 
-| Interface | From v2 | App today |
+| Interface (in `<uibase/gmm/...>`) | From v2 | App today |
 |---|---|---|
 | `IPluginSortProvider` | `register_sort_provider` | works |
 | `IPluginDeployStrategy` | `register_deploy_strategy` | **ignored** |
@@ -152,16 +154,37 @@ Beyond MO2, proposed: batched mod-list changes (one refresh), a
   chain, so matching those names and roles is possible, and they then become
   a compatibility promise.
 
-## 5. Rules that keep it clean
+## 5. Rules that keep it stable
+
+**Names and source code follow MO2. Binary layout on Linux is ours, and only
+grows.**
 
 1. Every extension point is an `IPlugin*` interface. No registration calls.
-2. A published plugin-implemented interface **never changes**. New abilities
-   go in a new interface (`IPluginPreview2 : IPluginPreview`) that GMM probes
-   with `qobject_cast`.
-3. Host-implemented interfaces only gain methods at the end.
-4. Qt floor **6.7** (GMM's current minimum). Same Qt major only; no Qt private
-   headers. Plugins that use Qt rebuild for Qt 7.
-5. A method ships only when GMM calls or implements it and a test proves it.
+2. **No upstream declaration is renamed, removed or re-signed.** A port change
+   may only alter behaviour behind `#ifdef`, never a name or a signature.
+3. **GMM additions live in their own headers, `<uibase/gmm/...>`.** Nothing is
+   added to an upstream interface: GMM-only host features are a separate
+   interface obtained from `IOrganizer` with a cast.
+4. When upstream adds a virtual method in the middle of an interface, we move
+   it to the **end** on merge. Source compatibility does not care about order;
+   already-built plugins do.
+5. A published plugin-implemented interface never changes. New abilities go in
+   a new interface (`IPluginPreview2`) that GMM probes with `qobject_cast`.
+6. Each native plugin is stamped with the API version it was built against (by
+   the build helper, not by the author). GMM refuses one newer than itself and
+   never calls a slot an older one does not have.
+7. Qt floor **6.7**. Same Qt major only; no Qt private headers. Plugins that
+   use Qt rebuild for Qt 7.
+8. A method ships only when GMM calls or implements it and a test proves it.
+9. CI builds the sample plugins against both our `uibase` and MO2's, and loads
+   a plugin built against the previous release. Either failing blocks a release.
+
+### What "both ways" does not cover
+
+* A plugin calling Win32 will not build on Linux, and one calling POSIX will
+  not build for MO2.
+* A plugin using a `<uibase/gmm/...>` interface must guard it with
+  `#if __has_include(...)` to build for MO2.
 
 ## 6. v2 and the old v3
 
@@ -174,7 +197,7 @@ Beyond MO2, proposed: batched mod-list changes (one refresh), a
 **Decided: GMM is relicensed GPL-3.0-or-later, and plugins for GMM must be
 open source.**
 
-* `gmmbase` is distributed as GPL-3.0-or-later (`uibase` is LGPL-3.0, which
+* Our `uibase` is distributed as GPL-3.0-or-later (`uibase` is LGPL-3.0, which
   allows this) with **no linking exception**. On the usual (FSF) reading, a
   plugin that links or imports it is a derived work, so anyone distributing
   one must do so under a GPL-compatible licence, with source.
@@ -218,7 +241,10 @@ section 2.
 
 | Question | Decision (2026-12-26) |
 |---|---|
-| `uibase` or own interfaces | adopt, as `gmmbase` |
-| Track upstream or fork | fork and evolve; section 5 rules still apply |
+| `uibase` or own interfaces | adopt, names unchanged |
+| Track upstream or fork | fork and evolve, within section 5 |
+| C++ standard | C++23 |
 | Python loader licence | relicense GMM to GPL-3 |
 | R10, separator-overhaul | stretch goal, and the litmus test for MO2 interop |
+
+Related: [plugin repositories](plugin-repository.md), how users find and install plugins.

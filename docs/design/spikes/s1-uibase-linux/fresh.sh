@@ -3,7 +3,7 @@
 # Copies pristine upstream (tested at edc09d3), applies the port, builds.
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
-work=${WORK:-/var/tmp/gmmbase-s1}
+work=${WORK:-/var/tmp/uibase-s1}
 rm -rf "$work" && mkdir -p "$work"
 cp -r "${UIBASE:?set UIBASE to an upstream uibase checkout}" "$work/uibase"
 cp "$here"/{CMakeLists.txt,build.sh,headers.sh} "$work/"
