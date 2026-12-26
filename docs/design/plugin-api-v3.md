@@ -1,6 +1,6 @@
 # Plugin API v3
 
-**Status: direction agreed 2026-12-26, spikes in progress.** This replaces every
+**Status (2026-12-27): all four spikes pass; nothing is in the app yet.** This replaces every
 earlier v3 document and prototype.
 
 ## 1. What v3 must have
