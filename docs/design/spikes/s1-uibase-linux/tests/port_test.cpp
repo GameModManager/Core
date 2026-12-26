@@ -1,6 +1,7 @@
 // Tests for the Linux replacements of Win32 calls that touch the user's files.
 #include <QTemporaryDir>
 #include <QTest>
+#include <uibase/gmm/wineprefix.h>
 #include <uibase/registry.h>
 #include <uibase/utility.h>
 
@@ -100,6 +101,34 @@ private slots:
     QVERIFY(removeDir(path("d")));
     QCOMPARE(read("outside/keep"), "3");
     QVERIFY(!QFileInfo::exists(path("d")));
+  }
+
+  // ----- Windows locations route into the game's prefix -----
+  void noPrefixMeansNoWindowsFolders()
+  {
+    gmm::setWinePrefix({});
+    QVERIFY(getOptionalKnownFolder(FOLDERID_Documents).isEmpty());
+    QVERIFY_THROWS_EXCEPTION(std::runtime_error,
+                             getKnownFolder(FOLDERID_Documents));
+  }
+  void knownFoldersResolveInsidePrefix()
+  {
+    QDir().mkpath(path("compat/pfx/drive_c/users/steamuser/documents"));
+    gmm::setWinePrefix(path("compat"));  // Steam's compatdata/<id>
+    const QString user = path("compat/pfx/drive_c/users/steamuser");
+    QCOMPARE(getKnownFolder(FOLDERID_Documents).path(), user + "/documents");
+    QCOMPARE(getKnownFolder(FOLDERID_LocalAppData).path(), user + "/AppData/Local");
+    QCOMPARE(getKnownFolder(FOLDERID_ProgramData).path(),
+             path("compat/pfx/drive_c/ProgramData"));
+    gmm::setWinePrefix({});
+  }
+  void otherUserNameIsUsedWithoutSteamuser()
+  {
+    QDir().mkpath(path("w/drive_c/users/Public"));
+    QDir().mkpath(path("w/drive_c/users/john"));
+    gmm::setWinePrefix(path("w"));
+    QCOMPARE(gmm::windowsFolder("Profile"), path("w/drive_c/users/john"));
+    gmm::setWinePrefix({});
   }
 
   // ----- INI writing: must only change the one key -----

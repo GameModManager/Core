@@ -49,7 +49,27 @@ using LPDWORD   = DWORD*;
 struct SYSTEMTIME {
   WORD wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSecond, wMilliseconds;
 };
-struct KNOWNFOLDERID { std::uint8_t bytes[16]; };
+// Identity only: the value is an index into GMM's table, not the Windows GUID.
+struct KNOWNFOLDERID { std::uint32_t id; };
+inline constexpr KNOWNFOLDERID FOLDERID_Profile{1};
+inline constexpr KNOWNFOLDERID FOLDERID_Documents{2};
+inline constexpr KNOWNFOLDERID FOLDERID_Desktop{3};
+inline constexpr KNOWNFOLDERID FOLDERID_Downloads{4};
+inline constexpr KNOWNFOLDERID FOLDERID_Music{5};
+inline constexpr KNOWNFOLDERID FOLDERID_Pictures{6};
+inline constexpr KNOWNFOLDERID FOLDERID_Videos{7};
+inline constexpr KNOWNFOLDERID FOLDERID_SavedGames{8};
+inline constexpr KNOWNFOLDERID FOLDERID_RoamingAppData{9};
+inline constexpr KNOWNFOLDERID FOLDERID_LocalAppData{10};
+inline constexpr KNOWNFOLDERID FOLDERID_LocalAppDataLow{11};
+inline constexpr KNOWNFOLDERID FOLDERID_StartMenu{12};
+inline constexpr KNOWNFOLDERID FOLDERID_ProgramData{13};
+inline constexpr KNOWNFOLDERID FOLDERID_ProgramFiles{14};
+inline constexpr KNOWNFOLDERID FOLDERID_ProgramFilesX86{15};
+inline constexpr KNOWNFOLDERID FOLDERID_Public{16};
+inline constexpr KNOWNFOLDERID FOLDERID_PublicDocuments{17};
+inline constexpr KNOWNFOLDERID FOLDERID_Windows{18};
+inline constexpr KNOWNFOLDERID FOLDERID_Fonts{19};
 inline const HANDLE INVALID_HANDLE_VALUE = reinterpret_cast<HANDLE>(-1);
 // process "handles" are pids here: nothing to close
 inline BOOL CloseHandle(HANDLE) { return 1; }
@@ -154,3 +174,9 @@ p.write_text(s)
 
 # symlinks are ordinary on Linux: remove the link, never what it points to
 edit(w, '      if (info.isDir()) {\n        if (!removeDir(', '      if (info.isDir() && !info.isSymLink()) {\n        if (!removeDir(')
+
+# GMM additions ship in their own header directory
+import shutil, pathlib as _p
+(U / 'include/uibase/gmm').mkdir(exist_ok=True)
+for h in (_p.Path(__file__).parent / 'gmm').glob('*.h'):
+    shutil.copy(h, U / 'include/uibase/gmm' / h.name)

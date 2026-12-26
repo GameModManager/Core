@@ -2,6 +2,7 @@
 // A process "HANDLE" here carries the child pid.
 #include "utility.h"
 #include "log.h"
+#include <uibase/gmm/wineprefix.h>
 #include <QDesktopServices>
 #include <QFileIconProvider>
 #include <QProcess>
@@ -247,12 +248,21 @@ QString ToString(const SYSTEMTIME& t)
                    QTime(t.wHour, t.wMinute, t.wSecond, t.wMilliseconds))
       .toString(Qt::ISODate);
 }
-// Windows known folders have no Linux meaning; they live in the game's Proton prefix.
-QString getOptionalKnownFolder(KNOWNFOLDERID) { return {}; }
-QDir getKnownFolder(KNOWNFOLDERID, const QString& what)
+// Windows known folders live in the current game's prefix (gmm/wineprefix.h).
+QString getOptionalKnownFolder(KNOWNFOLDERID id)
 {
-  throw std::runtime_error(
-      ("Windows known folder unavailable: " + what).toStdString());
+  static const char* const names[] = {"Profile", "Documents", "Desktop", "Downloads", "Music", "Pictures", "Videos", "SavedGames", "RoamingAppData", "LocalAppData", "LocalAppDataLow", "StartMenu", "ProgramData", "ProgramFiles", "ProgramFilesX86", "Public", "PublicDocuments", "Windows", "Fonts"};
+  return id.id >= 1 && id.id <= std::size(names)
+             ? gmm::windowsFolder(names[id.id - 1])
+             : QString();
+}
+QDir getKnownFolder(KNOWNFOLDERID id, const QString& what)
+{
+  const QString path = getOptionalKnownFolder(id);
+  if (path.isEmpty())
+    throw std::runtime_error(
+        ("Windows known folder unavailable: " + what).toStdString());
+  return QDir(path);
 }
 QString getDesktopDirectory()
 {
