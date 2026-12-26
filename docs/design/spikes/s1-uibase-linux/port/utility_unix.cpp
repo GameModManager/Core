@@ -8,11 +8,20 @@
 #include <QStandardPaths>
 #include <cerrno>
 #include <cstring>
+#include <filesystem>
 
 namespace MOBase
 {
 namespace
 {
+  namespace fs = std::filesystem;
+  fs::path fsPath(const QString& p) { return fs::path(QFile::encodeName(p).toStdString()); }
+  bool present(const QString& p)
+  {
+    const QFileInfo info(p);
+    return info.exists() || info.isSymLink();
+  }
+
   bool removePath(const QString& path, bool recycle)
   {
     if (recycle)
@@ -23,6 +32,7 @@ namespace
     return QFile::remove(path);
   }
 
+  // copies through a temporary so a failure never leaves `to` damaged
   bool copyPath(const QString& from, const QString& to, bool overwrite)
   {
     const QFileInfo info(from);
@@ -36,10 +46,32 @@ namespace
           return false;
       return true;
     }
-    if (QFileInfo::exists(to) && (!overwrite || !QFile::remove(to)))
+    if (present(to) && !overwrite)
       return false;
     QDir().mkpath(QFileInfo(to).absolutePath());
-    return QFile::copy(from, to);
+    const QString temp = to + ".gmm-part";
+    std::error_code ec;
+    fs::remove(fsPath(temp), ec);
+    if (info.isSymLink())
+      fs::copy_symlink(fsPath(from), fsPath(temp), ec);  // the link, not its target
+    else
+      fs::copy_file(fsPath(from), fsPath(temp), ec);
+    if (!ec)
+      fs::rename(fsPath(temp), fsPath(to), ec);
+    if (ec) {
+      std::error_code ignored;
+      fs::remove(fsPath(temp), ignored);
+    }
+    return !ec;
+  }
+
+  // where `path` really is, resolving links in the part that exists
+  QString realPath(const QString& path)
+  {
+    std::error_code ec;
+    const auto real = fs::weakly_canonical(fsPath(path), ec);
+    return ec ? QDir::cleanPath(QFileInfo(path).absoluteFilePath())
+              : QFile::decodeName(real.c_str());
   }
 
   // one destination per source, or a single destination directory
@@ -52,9 +84,24 @@ namespace
       if (from.size() != to.size() || (from.size() == 1 && QFileInfo(target).isDir() &&
                                        !QFileInfo(from[i]).isDir()))
         target += "/" + QFileInfo(from[i]).fileName();
-      if (move && !QFileInfo::exists(target)) {
+      if (!present(from[i]))
+        return false;
+
+      const QString source = realPath(from[i]), dest = realPath(target);
+      if (source == dest) {
+        if (move)
+          continue;  // already there
+        return false;
+      }
+      if (QFileInfo(from[i]).isDir() && !QFileInfo(from[i]).isSymLink() &&
+          dest.startsWith(source + "/"))
+        return false;  // into itself
+
+      if (move && !present(target)) {
         QDir().mkpath(QFileInfo(target).absolutePath());
-        if (QFile::rename(from[i], target))
+        std::error_code ec;
+        fs::rename(fsPath(from[i]), fsPath(target), ec);
+        if (!ec)
           continue;
       }
       if (!copyPath(from[i], target, yesToAll) || (move && !removePath(from[i], false)))

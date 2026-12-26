@@ -9,6 +9,13 @@ distro spdlog 1.12. It has not been run yet, and Clang is untested.
 `port/apply.py` edits the upstream sources; `port/*.cpp` are Linux
 replacements. They derive from `uibase` (LGPL-3.0-or-later).
 
+## Tests
+
+`tests/port_test.cpp` covers the replacements that touch the user's files
+(18 tests, built by `fresh.sh`; run `port_test` in the work folder). They
+caught a move or copy onto itself deleting the file, `removeDir` following
+symlinked folders, and the INI writer re-encoding non-UTF-8 text.
+
 ## What had to change
 
 | Change | Why |

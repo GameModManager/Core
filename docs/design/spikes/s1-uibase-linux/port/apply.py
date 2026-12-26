@@ -151,3 +151,6 @@ s = s.replace('      const auto e = ::GetLastError();\n      log::warn("failed t
 s = s.replace('sprintf_s(', 'snprintf(buffer, sizeof(buffer), ').replace('snprintf(buffer, sizeof(buffer), buffer, ', 'snprintf(buffer, sizeof(buffer), ')
 s = s.replace('    DebugBreak();', '    Q_ASSERT(false);')
 p.write_text(s)
+
+# symlinks are ordinary on Linux: remove the link, never what it points to
+edit(w, '      if (info.isDir()) {\n        if (!removeDir(', '      if (info.isDir() && !info.isSymLink()) {\n        if (!removeDir(')

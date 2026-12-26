@@ -6,6 +6,6 @@ here=$(cd "$(dirname "$0")" && pwd)
 work=${WORK:-/var/tmp/uibase-s1}
 rm -rf "$work" && mkdir -p "$work"
 cp -r "${UIBASE:?set UIBASE to an upstream uibase checkout}" "$work/uibase"
-cp "$here"/{CMakeLists.txt,build.sh,headers.sh} "$work/"
+cp -r "$here"/{CMakeLists.txt,build.sh,headers.sh,tests} "$work/"
 (cd "$work/uibase" && python3 -I "$here/port/apply.py" && cp "$here"/port/*.cpp src/)
 "$work/build.sh" "$@"

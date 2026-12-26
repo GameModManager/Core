@@ -22,3 +22,11 @@ target_compile_options(uibase PRIVATE -iquote${U}/include/uibase -iquote${U}/inc
 target_compile_definitions(uibase PRIVATE UIBASE_EXPORT SPDLOG_USE_STD_FORMAT)
 target_link_libraries(uibase PUBLIC Qt6::Widgets Qt6::Network Qt6::QuickWidgets PRIVATE spdlog::spdlog_header_only Qt6::Qml Qt6::Quick)
 target_link_options(uibase PRIVATE -Wl,--no-undefined)
+
+# tests for the Linux replacements
+enable_testing()
+find_package(Qt6 REQUIRED COMPONENTS Test)
+add_executable(port_test tests/port_test.cpp)
+target_link_libraries(port_test PRIVATE uibase Qt6::Test Qt6::Widgets)
+add_test(NAME port_test COMMAND port_test)
+set_tests_properties(port_test PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offscreen)
