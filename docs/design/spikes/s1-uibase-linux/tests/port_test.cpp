@@ -1,4 +1,5 @@
 // Tests for the Linux replacements of Win32 calls that touch the user's files.
+#include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QTest>
 #include <uibase/gmm/wineprefix.h>
@@ -104,12 +105,17 @@ private slots:
   }
 
   // ----- Windows locations route into the game's prefix -----
-  void noPrefixMeansNoWindowsFolders()
+  void nativeGameGetsLinuxFolders()
   {
     gmm::setWinePrefix({});
-    QVERIFY(getOptionalKnownFolder(FOLDERID_Documents).isEmpty());
+    QCOMPARE(getKnownFolder(FOLDERID_Documents).path(),
+             QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation));
+    QCOMPARE(getKnownFolder(FOLDERID_LocalAppData).path(),
+             QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation));
+    // no such thing on Linux
+    QVERIFY(getOptionalKnownFolder(FOLDERID_ProgramFiles).isEmpty());
     QVERIFY_THROWS_EXCEPTION(std::runtime_error,
-                             getKnownFolder(FOLDERID_Documents));
+                             getKnownFolder(FOLDERID_ProgramFiles));
   }
   void knownFoldersResolveInsidePrefix()
   {

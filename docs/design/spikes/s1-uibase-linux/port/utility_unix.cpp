@@ -248,13 +248,39 @@ QString ToString(const SYSTEMTIME& t)
                    QTime(t.wHour, t.wMinute, t.wSecond, t.wMilliseconds))
       .toString(Qt::ISODate);
 }
-// Windows known folders live in the current game's prefix (gmm/wineprefix.h).
+namespace
+{
+  // A native Linux game has no prefix: use the host's equivalent folder.
+  // Folders that only exist on Windows stay empty.
+  QString nativeFolder(const QString& name)
+  {
+    static const std::pair<const char*, QStandardPaths::StandardLocation> table[] = {
+        {"Profile", QStandardPaths::HomeLocation},
+        {"Documents", QStandardPaths::DocumentsLocation},
+        {"Desktop", QStandardPaths::DesktopLocation},
+        {"Downloads", QStandardPaths::DownloadLocation},
+        {"Music", QStandardPaths::MusicLocation},
+        {"Pictures", QStandardPaths::PicturesLocation},
+        {"Videos", QStandardPaths::MoviesLocation},
+        {"LocalAppData", QStandardPaths::GenericDataLocation},  // ~/.local/share
+        {"RoamingAppData", QStandardPaths::GenericConfigLocation},  // ~/.config
+    };
+    for (const auto& [key, location] : table)
+      if (name == key)
+        return QStandardPaths::writableLocation(location);
+    return {};
+  }
+}  // namespace
+
+// Windows known folders: in the game's prefix (gmm/wineprefix.h) when it has
+// one, else the Linux equivalent.
 QString getOptionalKnownFolder(KNOWNFOLDERID id)
 {
   static const char* const names[] = {"Profile", "Documents", "Desktop", "Downloads", "Music", "Pictures", "Videos", "SavedGames", "RoamingAppData", "LocalAppData", "LocalAppDataLow", "StartMenu", "ProgramData", "ProgramFiles", "ProgramFilesX86", "Public", "PublicDocuments", "Windows", "Fonts"};
-  return id.id >= 1 && id.id <= std::size(names)
-             ? gmm::windowsFolder(names[id.id - 1])
-             : QString();
+  if (id.id < 1 || id.id > std::size(names))
+    return {};
+  const QString name = names[id.id - 1];
+  return gmm::winePrefix().isEmpty() ? nativeFolder(name) : gmm::windowsFolder(name);
 }
 QDir getKnownFolder(KNOWNFOLDERID id, const QString& what)
 {

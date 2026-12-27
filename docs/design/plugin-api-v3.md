@@ -17,6 +17,7 @@ earlier v3 document and prototype.
 | R8 | A plugin built on an older Qt keeps working when GMM moves on |
 | R9 | Linux is what we design and test for first; GMM is Linux-first software |
 | R10 | Stretch: [mo2-separator-overhaul](https://github.com/wowvain-dev/mo2-separator-overhaul) runs |
+| R11 | native Linux games are supported as fully as Proton games |
 
 ## 2. The central choice: adopt MO2's library, don't imitate it
 
@@ -187,6 +188,23 @@ grows.**
 * A plugin using a `<uibase/gmm/...>` interface must guard it with
   `#if __has_include(...)` to build for MO2.
 
+## Native Linux games
+
+GMM mods **native games and Proton games**, and v3 has to treat both as normal.
+
+| | Proton game | Native game |
+|---|---|---|
+| prefix | set | empty |
+| known folders, `QStandardPaths` | inside the prefix | the Linux folders |
+| `%VAR%`, `winreg` | from the prefix | nothing: they do not exist |
+
+The gap: `IPluginGame` comes from MO2 and describes a Windows game (`.exe`
+binary, Documents folder, INI files). MO2 game plugins therefore describe the
+Proton version only. A native build of a game needs a GMM addition
+(`<uibase/gmm/...>`) for its executable and data folders, matching what GMM's
+game definitions already hold (`exe_linux`). **Not designed yet**, and it has to
+be before `IPluginGame` is implemented (build step 7).
+
 ## Windows locations on Linux
 
 GMM sets one value, the current game's Proton prefix
@@ -200,7 +218,7 @@ Windows-specific resolves through it:
 | `%VAR%`, `os.getenv("LOCALAPPDATA")` (Python) | the same; the process environment is not changed |
 | `winreg` (Python) | the prefix's `system.reg` / `user.reg`, read only; drive paths become host paths |
 
-A native game has no prefix and behaves as Linux normally does. **Not covered:**
+A native game has no prefix (see above). **Not covered:**
 a C++ plugin calling `QStandardPaths` itself gets the Linux folder; it has to use
 `getKnownFolder`. GMM does not call `setWinePrefix` yet.
 
