@@ -7,6 +7,9 @@ add_subdirectory(runtime)
 add_subdirectory(engine)
 add_subdirectory(ui)
 add_subdirectory(cli)
+if(GMM_PLUGIN_API_V3_ENABLED)
+    add_subdirectory(plugin_v3)
+endif()
 
 # ---------------------------------------------------------------------------
 # App entry point - thin main() + wiring only
@@ -127,6 +130,10 @@ target_link_libraries(gamemodmanager PRIVATE
     PkgConfig::NLOHMANN_JSON PkgConfig::TOMLPLUSPLUS PkgConfig::ZLIB PkgConfig::LZ4
     pybind11::embed Python3::Python
 )
+if(GMM_PLUGIN_API_V3_ENABLED)
+    target_link_libraries(gamemodmanager PRIVATE gmm_plugin_v3)
+    target_compile_definitions(gamemodmanager PRIVATE GMM_PLUGIN_API_V3)
+endif()
 if(KF6SyntaxHighlighting_FOUND)
     target_link_libraries(gamemodmanager PRIVATE KF6::SyntaxHighlighting)
 endif()

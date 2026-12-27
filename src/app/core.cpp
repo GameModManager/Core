@@ -1,4 +1,7 @@
 #include "app/core.h"
+#ifdef GMM_PLUGIN_API_V3
+#include "plugin_v3/host.h"
+#endif
 
 #include <QCommandLineParser>
 #include <QCryptographicHash>
@@ -591,6 +594,9 @@ Application::Application(int &argc, char **argv)
       app_dir + "/plugins",
       app_dir + "/../plugins",
   };
+#ifdef GMM_PLUGIN_API_V3
+  plugin_loader_->set_foreign_loader(plugin_v3::load);
+#endif
   plugin_loader_->set_load_guard([this](const std::string &path, const auto &load) {
     return guarded_load(*plugin_loader_, path, load);
   });

@@ -1,5 +1,6 @@
 #include "ui/main_window/main_window.h"
 #include "ui/main_window/source_update_worker.h"
+#include "engine/plugin_host/plugin_loader.h"
 
 #include <QApplication>
 #include <QCloseEvent>
@@ -476,6 +477,17 @@ void MainWindow::set_game_info(const std::string &game_id,
   // config, app-state restore) lives in SettingsController::set_game_info.
   settings_->set_game_info(game_id, game_display_name, profile_name, game_dir,
                            instance_root);
+  if (plugin_loader_) {
+    std::filesystem::path prefix;
+    if (platform_ && knowledge_ && game_uses_windows_exe()) {
+      const auto appid = QString::fromStdString(
+                             knowledge_->get(game_id, "steam_appid", ""))
+                             .toUInt();
+      if (appid != 0)
+        prefix = platform_->resolve_proton_prefix(appid);
+    }
+    plugin_loader_->activate_game(game_id, game_dir, prefix);
+  }
   // Only accept links after instance reconciliation and pipeline setup.
   if (!nxm_ipc_)
     downloads_->setup_nxm_ipc();

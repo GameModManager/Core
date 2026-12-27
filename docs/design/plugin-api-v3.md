@@ -1,6 +1,9 @@
 # Plugin API v3
 
-**Status (2026-12-27): all four spikes pass; nothing is in the app yet.** This replaces every
+**Status (2026-12-27): first slice is in the app behind `-DGMM_PLUGIN_API_V3=ON`
+(Linux).** Game plugins load and feed the engine; Fallout 4 is the test bed
+(`tests/plugin_v3_fallout4_test.cpp`). The SDK is `uibase/` in the ABI repo.
+See *What works today*. This replaces every
 earlier v3 document and prototype.
 
 ## 1. What v3 must have
@@ -188,22 +191,39 @@ grows.**
 * A plugin using a `<uibase/gmm/...>` interface must guard it with
   `#if __has_include(...)` to build for MO2.
 
-## Native Linux games
+## Game builds and platforms
 
-GMM mods **native games and Proton games**, and v3 has to treat both as normal.
+A game plugin states which builds of the game it supports with
+`MOBase::gmm::IGameBuilds`: platform (`Windows`, `Linux`, `MacOS`), store variant
+(as in `gameVariants()`), game versions, and optionally the executable. This is
+the platform of the **game build**, not of the computer:
 
-| | Proton game | Native game |
-|---|---|---|
-| prefix | set | empty |
-| known folders, `QStandardPaths` | inside the prefix | the Linux folders |
-| `%VAR%`, `winreg` | from the prefix | nothing: they do not exist |
+* Nothing declared means one Windows build. On Windows it runs natively; on
+  Linux it runs under Proton. MO2 plugins therefore need no change.
+* A plugin with no build that can run here is refused with the reason.
 
-The gap: `IPluginGame` comes from MO2 and describes a Windows game (`.exe`
-binary, Documents folder, INI files). MO2 game plugins therefore describe the
-Proton version only. A native build of a game needs a GMM addition
-(`<uibase/gmm/...>`) for its executable and data folders, matching what GMM's
-game definitions already hold (`exe_linux`). **Not designed yet**, and it has to
-be before `IPluginGame` is implemented (build step 7).
+Declared variants and versions are recorded but not yet checked against the
+installed game (that needs the PE version reader).
+
+`IPluginGame` itself describes a Windows game (`.exe`, Documents, INI files).
+A native build gets its executable from its `GameBuild`; its data and save
+folders are **not designed yet**.
+
+## What works today
+
+| | |
+|---|---|
+| Loading | Qt plugins found in `plugins/`, API stamp checked, disabled list and load guard as for v2 |
+| `IPluginGame` | identity, executables, data folder, primary plugins, variants, plugins.txt, LOOT |
+| GMM additions | `IGameBuilds`, `IGameLayout` (tabs and facts), `ISaveReader` / `ISaveDetails` |
+| `IPluginDiagnose` | shown with the other diagnostics |
+| `IOrganizer` | only `managedGame()`; every other call warns and returns nothing |
+| Prefix | set when an instance is opened |
+
+Not yet: game features (`gameFeatures()` returns null, so MO2 game plugins that
+register features in `init()` cannot load), `listSaves` for the Saves tab goes
+through `ISaveReader`, `gameVersion()` is empty, and load order mode and sort
+tool are read once at load, before a game is open.
 
 ## Windows locations on Linux
 
@@ -220,7 +240,7 @@ Windows-specific resolves through it:
 
 A native game has no prefix (see above). **Not covered:**
 a C++ plugin calling `QStandardPaths` itself gets the Linux folder; it has to use
-`getKnownFolder`. GMM does not call `setWinePrefix` yet.
+`getKnownFolder`.
 
 ## 6. v2 and the old v3
 
@@ -271,6 +291,7 @@ section 2.
 5. Python.
 6. Installers and file trees.
 7. `IPluginGame` and game features; move one real game over as the test.
+   (`IPluginGame` done early with Fallout 4; game features still to do.)
 8. GMM additions; fix the ignored paths.
 
 ## 10. Decisions

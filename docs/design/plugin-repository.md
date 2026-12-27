@@ -109,6 +109,13 @@ A plugin runs with the user's full permissions. A checksum proves the download
 matches the repository file, not that the code is safe. Adding a third-party
 repository shows that warning once, plainly.
 
+## GMM's store page
+
+A page in GMM lists the plugins of every added repository and installs, updates
+and removes them. The official repository is added by default:
+`https://github.com/GameModManager/Plugins/releases/download/repository/repo.json`.
+**Not built yet.**
+
 ## Needed first
 
 Today's plugins in the `Plugins` repo compile against Core's engine sources

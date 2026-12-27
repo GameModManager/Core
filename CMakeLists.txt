@@ -289,11 +289,12 @@ if(GMM_BUILD_TESTS)
 endif()
 
 # Build game plugins as shared libraries (loaded via dlopen at runtime)
-# Plugin API v3 (MO2's uibase, ported). Off until the app can load v3 plugins;
-# Linux only for now.
-option(GMM_PLUGIN_API_V3 "Build the v3 plugin library (uibase)" OFF)
+# Plugin API v3 (MO2's uibase, ported, in the ABI repo). Off until it covers
+# what v2 does; Linux only for now.
+option(GMM_PLUGIN_API_V3 "Load v3 (uibase) plugins" OFF)
 if(GMM_PLUGIN_API_V3 AND UNIX AND NOT APPLE)
-    add_subdirectory(external/uibase)
+    add_subdirectory(external/abi/uibase)
+    set(GMM_PLUGIN_API_V3_ENABLED ON)
 endif()
 
 add_subdirectory(external/plugins)

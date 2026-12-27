@@ -1788,6 +1788,15 @@ bool PluginLoader::load_plugin(const std::string &path) {
 }
 
 bool PluginLoader::load_native(const std::string &path) {
+  if (foreign_loader_) {
+    if (const auto result = foreign_loader_(*this, path)) {
+      report({result->loaded ? Outcome::Loaded : Outcome::Failed, path, result->detail});
+      if (!result->loaded)
+        Logger::instance().warn("Plugin not loaded: " + path + " - " + result->detail);
+      return result->loaded;
+    }
+  }
+
   void *handle = engine::load_shared_library(path);
   if (!handle) {
     const std::string reason = engine::dlerror_message();

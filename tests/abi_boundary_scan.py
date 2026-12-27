@@ -25,7 +25,7 @@ SDK_INCLUDE_PATTERNS = [
     re.compile(r"sdk/include"),
     re.compile(r"gmm/plugin\.h"),
     re.compile(r"gmm/world\.h"),
-    re.compile(r"gmm/game\.h"),
+    re.compile(r"(?<!uibase/)gmm/game\.h"),  # not uibase's own gmm/
     re.compile(r"gmm/capability\.h"),
     re.compile(r"gmm/cap/"),
     re.compile(r"gmm/detail/thunk\.h"),

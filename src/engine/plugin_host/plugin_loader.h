@@ -11,6 +11,8 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -164,6 +166,15 @@ struct PluginInfo {
     bool game_support = false;
   };
   std::vector<GameRecord> games;
+
+  // Game builds a v3 plugin declares it supports. Empty = not declared.
+  struct Build {
+    std::string platform;               // "windows", "linux", "macos"
+    std::string variant;                // empty = any
+    std::vector<std::string> versions;  // empty = any
+    std::string executable;             // empty = the game's usual one
+  };
+  std::vector<Build> builds;
 
   // Point the flat identity fields at one record: the games[0] mirror
   // after registration, and the per-record row inside game_plugins().
@@ -323,6 +334,30 @@ public:
     return true;
   }
 
+  // Loader for plugin formats the engine does not know (the v3 Qt plugins).
+  // Returns nullopt when the file is not that format.
+  struct ForeignResult {
+    bool loaded;
+    std::string detail;  // reason when not loaded
+  };
+  using ForeignLoader =
+      std::function<std::optional<ForeignResult>(PluginLoader &, const std::string &)>;
+  void set_foreign_loader(ForeignLoader loader) {
+    foreign_loader_ = std::move(loader);
+  }
+
+  // Called when an instance is opened. prefix is the Proton/Wine folder, empty
+  // for a native game.
+  using GameActivation =
+      std::function<void(const std::string &game_id, const std::filesystem::path &dir,
+                         const std::filesystem::path &prefix)>;
+  void set_game_activation(GameActivation fn) { game_activation_ = std::move(fn); }
+  void activate_game(const std::string &game_id, const std::filesystem::path &dir,
+                     const std::filesystem::path &prefix) const {
+    if (game_activation_)
+      game_activation_(game_id, dir, prefix);
+  }
+
   bool load_plugin(const std::string &path);
   bool load_directory(const std::string &dir_path);
 
@@ -473,6 +508,8 @@ public:
 
 private:
   LoadGuard load_guard_;
+  ForeignLoader foreign_loader_;
+  GameActivation game_activation_;
   std::vector<DiscoveryResult> discovery_;
   bool load_native(const std::string &path);
   void *dlopen_handle(const std::string &path);
