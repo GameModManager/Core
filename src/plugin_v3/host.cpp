@@ -18,6 +18,18 @@
 #include <uibase/gmm/wineprefix.h>
 #include <uibase/iplugindiagnose.h>
 #include <uibase/iplugingame.h>
+#include <uibase/filemapping.h>
+#include <uibase/pluginrequirements.h>
+#include <uibase/guessedvalue.h>
+#include <uibase/ifiletree.h>
+#include <uibase/iplugintool.h>
+#include <uibase/ipluginproxy.h>
+#include <uibase/ipluginpreview.h>
+#include <uibase/ipluginmodpage.h>
+#include <uibase/iplugininstallersimple.h>
+#include <uibase/iplugininstallercustom.h>
+#include <uibase/ipluginfilemapper.h>
+#include <uibase/iplugin.h>
 
 #include <cstdio>
 #include <filesystem>
@@ -26,21 +38,12 @@
 
 #include "engine/plugin_host/diagnose_registry.h"
 #include "gmm_abi_v2.h"
-#include "organizer_stubs.h"
 
 namespace plugin_v3 {
 namespace {
 
 using engine::PluginLoader;
 using Result = PluginLoader::ForeignResult;
-
-// The IOrganizer plugins receive. What is not overridden warns and returns
-// nothing; see the generated organizer_stubs.h.
-class Organizer : public UnimplementedIOrganizer {
-public:
-  MOBase::IPluginGame const *managedGame() const override { return game_; }
-  MOBase::IPluginGame const *game_ = nullptr;
-};
 
 std::string str(const QString &s) {
   return s.toStdString();
@@ -245,9 +248,6 @@ void register_game(PluginLoader &loader, engine::PluginInfo &info, QObject *obje
   if (game.sortMechanism() == Game::SortMechanism::LOOT)
     sink.tool_register("loot", "advisory", nullptr, nullptr, true);
 
-  if (auto *checks = qobject_cast<MOBase::IPluginDiagnose *>(object))
-    engine::DiagnoseRegistry::instance().register_leased(id, &diagnose, checks, info.path);
-
   if (const auto *reader = qobject_cast<MOBase::gmm::ISaveReader *>(object)) {
     sink.save_parser_register(
         id,
@@ -260,7 +260,9 @@ void register_game(PluginLoader &loader, engine::PluginInfo &info, QObject *obje
 
 }  // namespace
 
-std::optional<Result> load(PluginLoader &loader, const std::string &path) {
+Host::Host(Backend &backend) : organizer(backend), installation(backend) {}
+
+std::optional<Result> Host::load(PluginLoader &loader, const std::string &path) {
   const QString file = QString::fromStdString(path);
   auto qt            = std::make_unique<QPluginLoader>(file);
   // Reads the embedded metadata without running any plugin code.
@@ -278,10 +280,17 @@ std::optional<Result> load(PluginLoader &loader, const std::string &path) {
   QObject *object = qt->instance();
   if (!object)
     return Result{false, str(qt->errorString())};
+  loaders_.push_back(std::move(qt));  // never unloaded: plugins hand out objects
+  return add(loader, object, path);
+}
+
+Result Host::add(PluginLoader &loader, QObject *object, const std::string &path) {
   auto *plugin = qobject_cast<MOBase::IPlugin *>(object);
-  auto *game   = qobject_cast<MOBase::IPluginGame *>(object);
-  if (!plugin || !game)
-    return Result{false, "Only game plugins can be loaded so far"};
+  if (!plugin)
+    return {false, "Not a plugin: it does not implement IPlugin"};
+  if (organizer.loaded.contains(plugin->name()))
+    return {false, "A plugin called " + str(plugin->name()) + " is already loaded"};
+  auto *game = qobject_cast<MOBase::IPluginGame *>(object);
 
   engine::PluginInfo info;
   info.path              = path;
@@ -290,43 +299,171 @@ std::optional<Result> load(PluginLoader &loader, const std::string &path) {
   info.abi_version       = GMM_UIBASE_API;
   info.loaded            = true;
 
-  QList<MOBase::gmm::GameBuild> builds;
-  if (const auto *declared = qobject_cast<MOBase::gmm::IGameBuilds *>(object))
-    builds = declared->gameBuilds();
-  bool runnable = builds.isEmpty();  // undeclared = a Windows build
-  for (const auto &b : builds) {
-    info.builds.push_back({platform_name(b.platform), str(b.variant),
-                           strings(b.versions), str(b.executable)});
-    runnable = runnable || runs_here(b.platform);
+  if (game) {
+    QList<MOBase::gmm::GameBuild> builds;
+    if (const auto *declared = qobject_cast<MOBase::gmm::IGameBuilds *>(object))
+      builds = declared->gameBuilds();
+    bool runnable = builds.isEmpty();  // undeclared = a Windows build
+    for (const auto &b : builds) {
+      info.builds.push_back({platform_name(b.platform), str(b.variant),
+                             strings(b.versions), str(b.executable)});
+      runnable = runnable || runs_here(b.platform);
+    }
+    if (!runnable)
+      return {false, "Only supports builds of the game for another platform"};
   }
-  if (!runnable)
-    return Result{false, "Only supports builds of the game for another platform"};
 
-  // Plugins keep this pointer and objects for the whole run; never unloaded.
-  static std::vector<std::unique_ptr<QPluginLoader>> loaders;
-  static std::vector<std::unique_ptr<Organizer>> organizers;
-  auto organizer = std::make_unique<Organizer>();
-  if (!plugin->init(organizer.get()))
-    return Result{false, "The plugin's init() failed"};
-  organizer->game_ = game;
+  if (!plugin->init(&organizer))
+    return {false, "The plugin's init() failed"};
+  organizer.loaded.emplace(plugin->name(), plugin);
+  objects_.push_back(object);
+  setUp(object);
 
-  register_game(loader, info, object, *game);
-  static std::map<std::string, MOBase::IPluginGame *> games;
-  games.emplace(info.game_id, game);
-  loader.set_game_activation([](const std::string &id,
-                                const std::filesystem::path &dir,
-                                const std::filesystem::path &prefix) {
-    const auto found = games.find(id);
-    MOBase::gmm::setWinePrefix(found == games.end()
-                                   ? QString()
-                                   : QString::fromStdString(prefix.string()));
-    if (found != games.end())
-      found->second->setGamePath(QString::fromStdString(dir.string()));
-  });
-  loader.add_loaded_plugin(std::move(info));
-  organizers.push_back(std::move(organizer));
-  loaders.push_back(std::move(qt));
-  return Result{true, "Loaded plugin API " + std::to_string(GMM_UIBASE_API)};
+  if (game) {
+    register_game(loader, info, object, *game);
+    organizer.games.emplace(game->gameName(), game);
+    gamesById_.emplace(info.game_id, game);
+    loader.add_loaded_plugin(std::move(info));
+  }
+  if (auto *checks = qobject_cast<MOBase::IPluginDiagnose *>(object)) {
+    // a game plugin's problems show for its game, anything else's always
+    engine::DiagnoseRegistry::instance().register_leased(
+        game ? str(game->gameShortName()) : std::string(), &diagnose, checks, path);
+  }
+  loader.set_game_activation(
+      [this](const std::string &id, const std::filesystem::path &dir,
+             const std::filesystem::path &prefix) { activateGame(id, dir, prefix); });
+
+  if (auto *proxy = qobject_cast<MOBase::IPluginProxy *>(object)) {
+    const QDir folder = QFileInfo(QString::fromStdString(path)).dir();
+    for (const auto &identifier : proxy->pluginList(folder)) {
+      for (QObject *child : proxy->load(identifier)) {
+        const auto result = add(loader, child, str(identifier));
+        if (!result.loaded)
+          engine::Logger::instance().warn("Plugin not loaded: " + str(identifier) +
+                                          " - " + result.detail);
+      }
+    }
+  }
+  return {true, "Loaded plugin API " + std::to_string(GMM_UIBASE_API)};
+}
+
+void Host::setUp(QObject *object) {
+  if (auto *installer = qobject_cast<MOBase::IPluginInstaller *>(object))
+    installer->setInstallationManager(&installation);
+  if (!window_)
+    return;
+  if (auto *tool = qobject_cast<MOBase::IPluginTool *>(object))
+    tool->setParentWidget(window_);
+  if (auto *installer = qobject_cast<MOBase::IPluginInstaller *>(object))
+    installer->setParentWidget(window_);
+  if (auto *page = qobject_cast<MOBase::IPluginModPage *>(object))
+    page->setParentWidget(window_);
+  if (auto *proxy = qobject_cast<MOBase::IPluginProxy *>(object))
+    proxy->setParentWidget(window_);
+}
+
+void Host::userInterfaceInitialized(QMainWindow *window) {
+  window_ = window;
+  for (QObject *object : objects_)
+    setUp(object);
+  organizer.userInterfaceInitialized(window);
+}
+
+void Host::activateGame(const std::string &id, const std::filesystem::path &dir,
+                        const std::filesystem::path &prefix) {
+  const auto found = gamesById_.find(id);
+  if (found == gamesById_.end()) {
+    MOBase::gmm::setWinePrefix(QString());
+    organizer.currentGameName.clear();
+    return;
+  }
+  MOBase::gmm::setWinePrefix(QString::fromStdString(prefix.string()));
+  found->second->setGamePath(QString::fromStdString(dir.string()));
+  organizer.currentGameName = found->second->gameName();
+}
+
+QStringList Host::problems(MOBase::IPlugin &plugin) {
+  QStringList out;
+  for (const auto &requirement : plugin.requirements())
+    if (const auto problem = requirement->check(&organizer))
+      out << problem->shortDescription();
+  return out;
+}
+
+bool Host::active(MOBase::IPlugin &plugin) {
+  return organizer.enabled(plugin) && problems(plugin).isEmpty();
+}
+
+template <class T> QList<T *> Host::activeOfKind() {
+  QList<T *> out;
+  for (QObject *object : objects_)
+    if (auto *wanted = qobject_cast<T *>(object))
+      if (active(*qobject_cast<MOBase::IPlugin *>(object)))
+        out << wanted;
+  return out;
+}
+
+QList<MOBase::IPluginTool *> Host::tools() {
+  return activeOfKind<MOBase::IPluginTool>();
+}
+
+QList<MOBase::IPluginModPage *> Host::modPages() {
+  return activeOfKind<MOBase::IPluginModPage>();
+}
+
+QList<MOBase::IPluginPreview *> Host::previewers(const QString &fileName) {
+  const QString ext = QFileInfo(fileName).suffix().toLower();
+  QList<MOBase::IPluginPreview *> out;
+  for (auto *preview : activeOfKind<MOBase::IPluginPreview>())
+    for (const auto &supported : preview->supportedExtensions())
+      if (supported.compare(ext, Qt::CaseInsensitive) == 0) {
+        out << preview;
+        break;
+      }
+  return out;
+}
+
+MappingType Host::fileMappings() {
+  MappingType out;
+  for (auto *mapper : activeOfKind<MOBase::IPluginFileMapper>()) {
+    const auto mappings = mapper->mappings();
+    out.insert(out.end(), mappings.begin(), mappings.end());
+  }
+  return out;
+}
+
+MOBase::IPluginInstaller::EInstallResult
+Host::install(MOBase::GuessedValue<QString> &name,
+              std::shared_ptr<MOBase::IFileTree> &tree, const QString &archive,
+              const QString &game, QString &version, int &nexusId,
+              bool reinstallation) {
+  using Installer = MOBase::IPluginInstaller;
+  auto installers = activeOfKind<Installer>();
+  std::stable_sort(installers.begin(), installers.end(),
+                   [](Installer *a, Installer *b) {
+                     return a->priority() > b->priority();
+                   });
+  MOBase::IModInterface *current = organizer.mods.mod(name);
+  for (auto *installer : installers)
+    installer->onInstallationStart(archive, reinstallation, current);
+
+  auto result = Installer::RESULT_NOTATTEMPTED;
+  for (auto *installer : installers) {
+    if (auto *simple = dynamic_cast<MOBase::IPluginInstallerSimple *>(installer)) {
+      if (tree && simple->isArchiveSupported(tree))
+        result = simple->install(name, tree, version, nexusId);
+    } else if (auto *custom =
+                   dynamic_cast<MOBase::IPluginInstallerCustom *>(installer)) {
+      if (custom->isArchiveSupported(archive))
+        result = custom->install(name, game, archive, version, nexusId);
+    }
+    if (result != Installer::RESULT_NOTATTEMPTED)
+      break;
+  }
+  for (auto *installer : installers)
+    installer->onInstallationEnd(result, organizer.mods.mod(name));
+  return result;
 }
 
 }  // namespace plugin_v3

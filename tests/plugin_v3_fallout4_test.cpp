@@ -8,6 +8,7 @@
 #include "engine/plugin_host/plugin_loader.h"
 #include "engine/plugin_host/save_parser_registry.h"
 #include "plugin_v3/host.h"
+#include "plugin_v3_fake_backend.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -71,7 +72,10 @@ std::string read(const fs::path &path) {
 
 TEST_CASE("Fallout 4 v3 plugin matches v2 and MO2", "[plugin_v3]") {
   engine::PluginLoader loader;
-  loader.set_foreign_loader(plugin_v3::load);
+  FakeBackend backend;
+  plugin_v3::Host host(backend);
+  loader.set_foreign_loader(
+      [&](engine::PluginLoader &l, const std::string &p) { return host.load(l, p); });
   REQUIRE(loader.load_plugin(GMM_FALLOUT4_V3));
 
   const auto games = loader.game_plugins();

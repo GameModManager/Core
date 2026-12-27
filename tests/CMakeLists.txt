@@ -921,6 +921,12 @@ if(UNIX AND NOT APPLE)
             -P ${CMAKE_CURRENT_SOURCE_DIR}/sevenzip_packaging_test.cmake)
 endif()
 
+if(GMM_PLUGIN_API_V3_ENABLED)
+    gmm_catch2_test(plugin_v3_api_test plugin_v3_api_test.cpp
+        LIBS gmm_plugin_v3 Catch2::Catch2WithMain)
+    set_target_properties(plugin_v3_api_test PROPERTIES AUTOMOC ON)
+endif()
+
 if(GMM_PLUGIN_API_V3_ENABLED AND TARGET Fallout4)
     gmm_catch2_test(plugin_v3_fallout4_test plugin_v3_fallout4_test.cpp
         LIBS gmm_plugin_v3 Catch2::Catch2WithMain
