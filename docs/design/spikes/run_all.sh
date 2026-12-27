@@ -19,7 +19,6 @@ step() { echo; echo "== $*"; }
 
 step "upstream sources"
 while read -r name repo commit; do fetch "$name" "$repo" "$commit"; done <<'PINS'
-uibase modorganizer-uibase edc09d390348244c2e00d189058140bae5d92934
 plugin_python modorganizer-plugin_python baf09209f51566a39c6247ed93999ae54a6046df
 basic_games modorganizer-basic_games f1207d6398fbb4adda281f2bd5c563105391baaf
 preview_base modorganizer-preview_base a8b2c5137d6b011275ea6f113a930b3481331cde
@@ -30,9 +29,16 @@ if [ ! -d "$work/src/separator" ]; then
   git -C "$work/src/separator" checkout -q FETCH_HEAD
 fi
 
-step "S1: uibase"
-WORK="$work/s1" UIBASE="$work/src/uibase" "$here/s1-uibase-linux/fresh.sh" 10
-QT_QPA_PLATFORM=offscreen "$work/s1/b/port_test" | tail -2
+step "S1: uibase (now external/uibase)"
+printf 'cmake_minimum_required(VERSION 3.22)\nproject(u CXX)\nset(GMM_BUILD_TESTS ON)\nenable_testing()\nadd_subdirectory(%s u)\n' \
+  "$here/../../../external/uibase" >"$work/CMakeLists.txt"
+cmake -S "$work" -B "$work/u" -G Ninja -DCMAKE_CXX_COMPILER=g++-14 >"$work/uibase-cmake.log"
+cmake --build "$work/u" >"$work/uibase-build.log" || { grep error "$work/uibase-build.log" | head; exit 1; }
+QT_QPA_PLATFORM=offscreen "$work/u/u/uibase_port_test" | tail -2
+# S2 and S3 take the include dir and library from here
+mkdir -p "$work/s1/uibase" "$work/s1/b"
+ln -sfn "$(realpath "$here/../../../external/uibase/include")" "$work/s1/uibase/include"
+ln -sfn "$work/u/u/libuibase.so" "$work/s1/b/libuibase.so"
 
 step "S2: MO2 preview plugin"
 echo "preview test" >"$work/sample.txt"

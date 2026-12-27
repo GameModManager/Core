@@ -4,17 +4,8 @@
 `--no-undefined` from upstream `edc09d3`, on Ubuntu 24.04, GCC 14, Qt 6.4.2,
 distro spdlog 1.12. It has not been run yet, and Clang is untested.
 
-    UIBASE=~/src/uibase ./fresh.sh
-
-`port/apply.py` edits the upstream sources; `port/*.cpp` are Linux
-replacements. They derive from `uibase` (LGPL-3.0-or-later).
-
-## Tests
-
-`tests/port_test.cpp` covers the replacements that touch the user's files
-(21 tests, built by `fresh.sh`; run `port_test` in the work folder). They
-caught a move or copy onto itself deleting the file, `removeDir` following
-symlinked folders, and the INI writer re-encoding non-UTF-8 text.
+The ported sources are now [`external/uibase`](../../../../external/uibase), with
+their tests; this page records what the port took.
 
 ## What had to change
 
@@ -40,9 +31,7 @@ symlinked folders, and the INI writer re-encoding non-UTF-8 text.
 * **Windows known folders** resolve inside the prefix set with
   `MOBase::gmm::setWinePrefix`, and are empty without one.
 * **Three public headers do not compile alone:** `memoizedlock.h`,
-  `moassert.h`, `widgetutility.h` (`./headers.sh`).
+  `moassert.h`, `widgetutility.h`.
 * **Toolchain floor:** `ifiletree.h` uses `std::generator`, so GMM and every
   C++ plugin need C++23 and GCC 14 or newer (decided: Core moves to C++23).
 
-`apply.py` also drops `NonPathWildcardConversion` for the Qt 6.4 test machine;
-set `SPIKE_QT64=0` on Qt 6.6+.

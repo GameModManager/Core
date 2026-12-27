@@ -237,3 +237,10 @@ NIFSkope's work and is used under its BSD license.
 To every mod author, every tool creator, every wiki contributor, and every
 player who has ever installed a mod - thank you. This project exists because of
 you.
+
+## License
+
+GMM is licensed under [GPL-3.0-or-later](LICENSE). Plugins that link or import
+GMM's plugin library must be distributed under a GPL-compatible licence, with
+their source. Code and releases published before this change remain available
+under the [MIT license](LICENSE.MIT).
