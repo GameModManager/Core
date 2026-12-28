@@ -661,6 +661,9 @@ void LaunchController::start_launch(
     return;
   }
 
+  if (w_->launch_guard_ && !w_->launch_guard_(full_path, start_in, arguments))
+    return;
+
   session_ = {};
   session_.instance_root = w_->current_instance_root_;
   session_.game_dir = w_->current_game_dir_;

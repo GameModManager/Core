@@ -1276,6 +1276,20 @@ QString DownloadsController::nexus_auth_error(const engine::Uri::NxmLink &link,
   return {};
 }
 
+std::string DownloadsController::start_url(const QString &url) {
+  const std::string raw = url.toStdString();
+  const auto nxm        = engine::Uri::Router::parse(raw);
+  if (nxm.valid() && !nxm.is_collection) {
+    handle_nxm_download(nxm);
+    return std::to_string(nxm.mod_id) + "-" + std::to_string(nxm.file_id);
+  }
+  const auto modl = engine::Uri::Router::parse_modl(raw);
+  if (!modl.valid())
+    return {};
+  handle_modl_download(modl);
+  return raw;
+}
+
 void DownloadsController::handle_nxm_download(const engine::Uri::NxmLink &request) {
   const auto link = request;
   if (stopping_ || restart_pending())

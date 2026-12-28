@@ -345,6 +345,8 @@ private:
   GamePathBanner *game_path_banner_    = nullptr;
   QPointer<QWidget> close_after_modal_;
   bool install_pending_ = false;
+  // Asked before a program starts (binary, working dir, arguments); false vetoes.
+  std::function<bool(const QString &, const QString &, const QString &)> launch_guard_;
   PipelineThread *pipeline_thread_     = nullptr;
   engine::GameKnowledge *knowledge_    = nullptr;
   engine::PluginLoader *plugin_loader_ = nullptr;
@@ -687,6 +689,7 @@ private:
   friend class ModStore;
   friend class ModContextMenu;
   friend class BackupActions;
+  friend class PluginV3Backend;
 
   // UI Locker for disabling/enabling the interface during operations
   friend class Locker;

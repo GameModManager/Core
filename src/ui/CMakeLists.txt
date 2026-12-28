@@ -198,7 +198,14 @@ endif()
 # alongside the C++ UI sources.
 list(APPEND UI_SOURCES ../../third_party/libcbb/libcbb.c)
 
+if(GMM_PLUGIN_API_V3_ENABLED)
+    list(APPEND UI_SOURCES controllers/plugin_v3_backend.cpp)
+endif()
+
 add_library(gmm_ui STATIC ${UI_SOURCES})
+if(GMM_PLUGIN_API_V3_ENABLED)
+    target_link_libraries(gmm_ui PUBLIC gmm_plugin_v3)
+endif()
 
 target_include_directories(gmm_ui PUBLIC
     ${PROJECT_SOURCE_DIR}/src

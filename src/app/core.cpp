@@ -1,5 +1,6 @@
 #include "app/core.h"
 #ifdef GMM_PLUGIN_API_V3
+#include "ui/controllers/plugin_v3_backend.h"
 #include "plugin_v3/host.h"
 #endif
 
@@ -595,7 +596,12 @@ Application::Application(int &argc, char **argv)
       app_dir + "/../plugins",
   };
 #ifdef GMM_PLUGIN_API_V3
-  // v3 host: installed once the app backend exists
+  v3_backend_ = std::make_unique<ui::PluginV3Backend>();
+  v3_host_    = std::make_unique<plugin_v3::Host>(*v3_backend_);
+  plugin_loader_->set_foreign_loader(
+      [this](engine::PluginLoader &loader, const std::string &path) {
+        return v3_host_->load(loader, path);
+      });
 #endif
   plugin_loader_->set_load_guard([this](const std::string &path, const auto &load) {
     return guarded_load(*plugin_loader_, path, load);
@@ -649,6 +655,16 @@ Application::Application(int &argc, char **argv)
     }).detach();
   }
 }
+
+#ifdef GMM_PLUGIN_API_V3
+void Application::attach_plugins(ui::MainWindow &window) {
+  v3_backend_->attach(&window, v3_host_.get());
+}
+
+void Application::plugins_ui_ready(ui::MainWindow &window) {
+  v3_host_->userInterfaceInitialized(&window);
+}
+#endif
 
 Application::~Application() {
   // run() has destroyed the windows and joined their workers. Drop loader
@@ -1155,6 +1171,7 @@ int Application::run() {
           main_window->set_style_manager(style_manager_.get());
           main_window->set_platform(platform_.get());
           main_window->set_native_style_name(native_style_name_);
+          attach_plugins(*main_window);
 
           // Forward focus requests from other instances to this window.
           // restore_window() also unhides, so relaunching GMM while it sits in
@@ -1169,6 +1186,7 @@ int Application::run() {
                                      detected.install_path, new_inst.info().root);
           main_window->show();
           main_window->apply_initial_geometry();
+          plugins_ui_ready(*main_window);
           stack.hide();
 
           app_.attach(*main_window);
@@ -1206,6 +1224,7 @@ int Application::run() {
   window.set_style_manager(style_manager_.get());
   window.set_platform(platform_.get());
   window.set_native_style_name(native_style_name_);
+  attach_plugins(window);
 
   // Forward focus requests from other instances to this window. restore_window()
   // also unhides, so relaunching GMM while it sits in the tray brings the
@@ -1228,6 +1247,7 @@ int Application::run() {
       if (window.current_game_id().empty())
         return 0;
       window.show();
+      plugins_ui_ready(window);
       window.apply_initial_geometry();
       return app_.exec();
     }
@@ -1314,6 +1334,7 @@ int Application::run() {
   }
 
   window.show();
+  plugins_ui_ready(window);
   window.apply_initial_geometry();
 
   // Scheduled app-update check (a no-op unless the setting is on and one is

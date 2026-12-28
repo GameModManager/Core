@@ -770,6 +770,23 @@ void ModActions::create_empty_mod() {
   if (!ok)
     return;
 
+  QString error;
+  if (create_mod(name, &error).isEmpty()) {
+    QMessageBox::warning(w_, QObject::tr("Create Empty Mod"), error);
+    return;
+  }
+  if (load_mods_from_game_cb_)
+    load_mods_from_game_cb_();
+}
+
+QString ModActions::create_mod(const QString &name, QString *error) {
+  const auto fail = [error](const QString &message) {
+    *error = message;
+    return QString();
+  };
+  if (!w_->knowledge_ || w_->current_game_id_.empty())
+    return fail(QObject::tr("No game is selected."));
+
   const QString trimmed = name.trimmed();
   QString folder = trimmed;
   folder.replace(QRegularExpression(R"([/\\:*?"<>|])"), "_");
@@ -778,10 +795,8 @@ void ModActions::create_empty_mod() {
       QRegularExpression::CaseInsensitiveOption);
   if (folder.isEmpty() || folder.endsWith('.') || reserved.match(folder).hasMatch() ||
       folder.contains(QRegularExpression(R"([\x00-\x1f\x7f])"))) {
-    QMessageBox::warning(w_, QObject::tr("Create Empty Mod"),
-                         QObject::tr("Enter a non-reserved folder name without control "
+    return fail(QObject::tr("Enter a non-reserved folder name without control "
                                      "characters or a trailing dot."));
-    return;
   }
 
   for (const auto &m : w_->mod_model_->mods()) {
@@ -789,9 +804,7 @@ void ModActions::create_empty_mod() {
         (m.name.compare(trimmed, Qt::CaseInsensitive) == 0 ||
          m.id.compare(trimmed, Qt::CaseInsensitive) == 0 ||
          m.id.compare(folder, Qt::CaseInsensitive) == 0)) {
-      QMessageBox::warning(w_, QObject::tr("Create Empty Mod"),
-                           QObject::tr("A mod with this name already exists."));
-      return;
+      return fail(QObject::tr("A mod with this name already exists."));
     }
   }
 
@@ -799,29 +812,23 @@ void ModActions::create_empty_mod() {
   std::error_code ec;
   std::filesystem::create_directories(mods_dir, ec);
   if (ec) {
-    QMessageBox::warning(w_, QObject::tr("Create Empty Mod"),
-                         QObject::tr("Failed to create mods directory."));
-    return;
+    return fail(QObject::tr("Failed to create mods directory."));
   }
 
   const auto encoded = QFile(folder).filesystemFileName();
   const auto limit = engine::filename_limit(mods_dir);
   if (limit > 0 && encoded.native().size() > limit) {
-    QMessageBox::warning(w_, QObject::tr("Create Empty Mod"),
-                         QObject::tr("The folder name is too long for this drive. "
+    return fail(QObject::tr("The folder name is too long for this drive. "
                                      "Choose a shorter name."));
-    return;
   }
 
   const auto mod_dir = mods_dir / encoded;
   if (!std::filesystem::create_directory(mod_dir, ec)) {
-    QMessageBox::warning(
-        w_, QObject::tr("Create Empty Mod"),
+    return fail(
         ec ? QObject::tr("Cannot create folder %1 (%2).")
                  .arg(folder, QString::fromStdString(ec.message()))
            : QObject::tr("A folder named %1 already exists in the mods directory.")
                  .arg(folder));
-    return;
   }
 
   // Write the game's metadata file into the mod folder so ModScanner picks
@@ -843,13 +850,12 @@ void ModActions::create_empty_mod() {
     if (!removed)
       message += QObject::tr("\nInspect the remaining folder before retrying: %1")
                      .arg(QString::fromStdString(mod_dir.string()));
-    QMessageBox::warning(w_, QObject::tr("Create Empty Mod"), message);
-    return;
+    return fail(message);
   }
 
   engine::Logger::instance().debug("Empty mod created: " + folder.toStdString());
-  if (load_mods_from_game_cb_)
-    load_mods_from_game_cb_();
+  w_->mod_model_->add_mod(folder, trimmed, QStringLiteral("1.0"));
+  return folder;
 }
 
 void ModActions::create_separator_at_row(int row) {

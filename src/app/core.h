@@ -23,6 +23,10 @@ class MultiProcess;
 
 namespace ui {
 class MainWindow;
+class PluginV3Backend;
+}
+namespace plugin_v3 {
+class Host;
 }
 
 namespace Core {
@@ -49,6 +53,16 @@ private:
   cli::CommandLine command_line_;
 
   std::unique_ptr<engine::Platform> platform_;
+#ifdef GMM_PLUGIN_API_V3
+  // Declared before the loader: its plugins call into both until it is gone.
+  std::unique_ptr<ui::PluginV3Backend> v3_backend_;
+  std::unique_ptr<plugin_v3::Host> v3_host_;
+  void attach_plugins(ui::MainWindow &window);
+  void plugins_ui_ready(ui::MainWindow &window);
+#else
+  void attach_plugins(ui::MainWindow &) {}
+  void plugins_ui_ready(ui::MainWindow &) {}
+#endif
   std::unique_ptr<engine::PluginLoader> plugin_loader_;
   std::unique_ptr<engine::ThemeManager> theme_manager_;
   std::unique_ptr<engine::StyleManager> style_manager_;

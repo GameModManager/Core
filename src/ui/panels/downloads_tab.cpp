@@ -2275,6 +2275,11 @@ void configure_remove_download_dialog(TaskDialog &dlg, const QString &file_name)
       .add_button({QObject::tr("No"), "", QMessageBox::No});
 }
 
+std::filesystem::path DownloadsTab::file_path(const std::string &id) const {
+  const auto it = downloads_.find(id);
+  return it == downloads_.end() ? std::filesystem::path{} : it->second.file_path;
+}
+
 void DownloadsTab::remove_entry(const std::string &id) {
   auto it = downloads_.find(id);
   if (it == downloads_.end())

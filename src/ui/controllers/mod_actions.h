@@ -122,6 +122,8 @@ public:
   QString create_separator_named(const QString &name, const QString &color);
   void create_separator();
   void create_empty_mod();
+  // Creates and lists an empty mod; its id, or empty with *error set.
+  QString create_mod(const QString &name, QString *error);
 
   // Rename.
   void rename_mod_inline(int row);

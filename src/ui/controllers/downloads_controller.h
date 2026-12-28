@@ -132,6 +132,8 @@ public slots:
                                const std::string &status);
   void hide_install_progress();
   void handle_nxm_download(const engine::Uri::NxmLink &link);
+  // Starts an nxm:// or modl:// download; the Downloads row key, or empty.
+  std::string start_url(const QString &url);
   void handle_modl_download(const engine::Uri::ModlLink &link);
   void start_loverslab_download(const std::string &url);
 

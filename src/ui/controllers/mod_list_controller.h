@@ -260,6 +260,7 @@ public slots:
   void switch_profile(const QString &profile);
 
 private:
+  friend class PluginV3Backend;
   struct MetadataBatch;
   void restore_order(ModList &model, const MetadataBatch *batch);
   void populate_profile_states(ModList &model);

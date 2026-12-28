@@ -442,6 +442,7 @@ public:
   // directly. Trashing nothing is not an option - that is what stranded the
   // bytes of every paused download.
   void remove_entry(const std::string &id);
+  [[nodiscard]] std::filesystem::path file_path(const std::string &id) const;
 
   // Directory the instance downloads archives land in (for "Show in Folder"
   // when an entry has no file yet).
