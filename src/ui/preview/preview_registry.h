@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <filesystem>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -50,6 +51,16 @@ public:
   // normalized internally (lowercased, leading dot ensured). plugin_path is the
   // owning plugin's load path, used to drop the entry when the plugin unloads
   // so the stored function pointer never dangles after dlclose.
+  // Previews made by v3 plugins: whether one claims the file, and its widget.
+  struct WidgetSource {
+    std::function<bool(const std::string &)> claims;
+    std::function<void *(const std::string &)> create;  // a new QWidget
+  };
+  void set_widget_source(WidgetSource source) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    source_ = std::move(source);
+  }
+
   void register_preview(const std::string &extension, GmmPreviewFn fn,
                         void *preview_data, void *user_data,
                         const std::string &plugin_path) {
@@ -88,6 +99,8 @@ public:
           "[Registry] has_preview: ext empty, returning false");
       return false;
     }
+    if (const auto source = widget_source(); source.claims && source.claims(file_path))
+      return true;
     std::lock_guard<std::mutex> lock(mutex_);
     bool found =
         std::any_of(entries_.begin(), entries_.end(), [&](const RegistryEntry &e) {
@@ -114,6 +127,9 @@ public:
           "[Registry] create_preview: ext empty, returning nullptr");
       return nullptr;
     }
+    // Called without the lock: the plugin may ask the registry something.
+    if (const auto source = widget_source(); source.claims && source.claims(file_path))
+      return source.create(file_path);
     std::lock_guard<std::mutex> lock(mutex_);
     for (size_t i = 0; i < entries_.size(); ++i) {
       const auto &e = entries_[i];
@@ -149,7 +165,13 @@ private:
     return ext;
   }
 
+  WidgetSource widget_source() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return source_;
+  }
+
   mutable std::mutex mutex_;
+  WidgetSource source_;
   std::vector<RegistryEntry> entries_;
 };
 

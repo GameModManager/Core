@@ -52,6 +52,10 @@ public:
   explicit AppMenuBar(MainWindow *parent);
 
   void set_recent_instances(const std::vector<std::string> &instances);
+  // Adds a submenu below the per-game tools, which game switches leave alone.
+  void add_plugin_menu(QMenu *menu);
+  [[nodiscard]] QMenu *tools_menu() const { return tools_menu_; }
+
   void update_tools_for_game(const std::string &game_id,
                              const std::vector<engine::ExternalTool> &tools);
   void set_sort_available(bool available);

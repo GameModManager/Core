@@ -313,6 +313,12 @@ build_tool_menu_entries(const std::vector<engine::ExternalTool> &tools) {
   return entries;
 }
 
+void AppMenuBar::add_plugin_menu(QMenu *menu) {
+  const auto actions = tools_menu_->actions();
+  const auto next    = actions.indexOf(tools_separator_) + 1;
+  tools_menu_->insertMenu(next < actions.size() ? actions[next] : nullptr, menu);
+}
+
 void AppMenuBar::update_tools_for_game(const std::string &game_id,
                                        const std::vector<engine::ExternalTool> &tools) {
   current_game_id_ = game_id;

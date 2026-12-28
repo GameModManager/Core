@@ -74,6 +74,7 @@ private:
     bool active  = false;
   };
 
+  void addPluginUi();  // Tools and Mod Pages menus, file previews
   int downloadId(const std::string &key);
   void scheduleSync();
   void sync();  // diff against the last snapshot and raise what changed

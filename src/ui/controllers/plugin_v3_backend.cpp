@@ -1,6 +1,9 @@
 #include "plugin_v3_backend.h"
 
 #include <QApplication>
+#include <QDesktopServices>
+#include <QMenu>
+#include <QScreen>
 #include <QDir>
 #include <QEventLoop>
 #include <QFileInfo>
@@ -23,8 +26,13 @@
 #include "engine/uri/router.h"
 #include "ui/main_window/main_window.h"
 #include "ui/panels/downloads_tab.h"
+#include "ui/preview/preview_registry.h"
+#include "ui/widgets/menu_bar.h"
 #include "ui/widgets/mod_list_model.h"
 #include "ui/widgets/right_panel.h"
+#include <uibase/ipluginmodpage.h>
+#include <uibase/ipluginpreview.h>
+#include <uibase/iplugintool.h>
 #include "ui/workers/pipeline_worker.h"
 
 namespace ui {
@@ -80,6 +88,8 @@ PluginV3Backend::PluginV3Backend() {
 }
 
 PluginV3Backend::~PluginV3Backend() {
+  if (host_)
+    preview::Registry::instance().set_widget_source({});
   for (const auto token : subscriptions_)
     engine::EventBus::instance().unsubscribe(token);
 }
@@ -141,7 +151,54 @@ void PluginV3Backend::attach(MainWindow *window, Host *host) {
     return host_->organizer.aboutToRun(binary, QDir(cwd), args);
   };
 
+  addPluginUi();
   scheduleSync();
+}
+
+void PluginV3Backend::addPluginUi() {
+  auto *menu = new QMenu(tr("Plugin Tools"), w_);
+  w_->menu_bar_->add_plugin_menu(menu);
+  menu->menuAction()->setVisible(false);
+  // Rebuilt on every opening: plugins come, go and are switched off.
+  connect(w_->menu_bar_->tools_menu(), &QMenu::aboutToShow, menu, [this, menu]() {
+    menu->clear();
+    QHash<QString, QMenu *> groups;
+    const auto add = [&](const QString &name, const QIcon &icon, const QString &tip,
+                         auto run) {
+      // MO2's "Group/Name" makes a submenu.
+      auto parts = name.split(u'/', Qt::SkipEmptyParts);
+      auto *into = menu;
+      if (parts.size() > 1) {
+        const QString group = parts.takeFirst();
+        if (!groups.contains(group))
+          groups.insert(group, menu->addMenu(group));
+        into = groups.value(group);
+      }
+      auto *action = into->addAction(icon, parts.join(u'/'), this, run);
+      action->setStatusTip(tip);
+      action->setToolTip(tip);
+    };
+    for (auto *tool : host_->tools())
+      add(tool->displayName(), tool->icon(), tool->tooltip(), [this, tool]() {
+        tool->setParentWidget(w_);
+        tool->display();
+      });
+    for (auto *page : host_->modPages())
+      add(tr("Mod Pages") + u'/' + page->displayName(), page->icon(), {},
+          [page]() { QDesktopServices::openUrl(page->pageURL()); });
+    menu->menuAction()->setVisible(!menu->isEmpty());
+  });
+
+  preview::Registry::instance().set_widget_source(
+      {[this](const std::string &path) {
+         return w_ && !host_->previewers(qs(path)).isEmpty();
+       },
+       [this](const std::string &path) -> void * {
+         const auto plugins = host_->previewers(qs(path));
+         if (!w_ || plugins.isEmpty())
+           return nullptr;
+         return plugins.first()->genFilePreview(qs(path), w_->screen()->size());
+       }});
 }
 
 // -- instance
