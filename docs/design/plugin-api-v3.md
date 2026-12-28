@@ -211,19 +211,36 @@ folders are **not designed yet**.
 
 ## What works today
 
+Built with `-DGMM_PLUGIN_API_V3=ON` (Linux only, off by default).
+
+**In the app**
+
 | | |
 |---|---|
-| Loading | Qt plugins found in `plugins/`, API stamp checked, disabled list and load guard as for v2 |
+| Loading | Qt plugins in `plugins/`, API stamp checked, disabled list and load guard as for v2 |
 | `IPluginGame` | identity, executables, data folder, primary plugins, variants, plugins.txt, LOOT |
-| GMM additions | `IGameBuilds`, `IGameLayout` (tabs and facts), `ISaveReader` / `ISaveDetails` |
+| GMM additions | `IGameBuilds`, `IGameLayout`, `ISaveReader` / `ISaveDetails` |
+| `IOrganizer`, `IModList`, `IPluginList`, `IProfile` | read and change the live mod list, plugins and profiles |
+| Events | mods, plugins, profiles, downloads, refresh, before and after a launch, UI ready |
+| Downloads and programs | `nxm://` and `modl://` links; start a program and wait for it |
+| `IPluginTool`, `IPluginModPage` | Tools > Plugin Tools |
+| `IPluginPreview` | file previews, ahead of v2 ones |
 | `IPluginDiagnose` | shown with the other diagnostics |
-| `IOrganizer` | only `managedGame()`; every other call warns and returns nothing |
-| Prefix | set when an instance is opened |
 
-Not yet: game features (`gameFeatures()` returns null, so MO2 game plugins that
-register features in `init()` cannot load), `listSaves` for the Saves tab goes
-through `ISaveReader`, `gameVersion()` is empty, and load order mode and sort
-tool are read once at load, before a game is open.
+**Host only, not connected to the app yet** (tested against a fake app):
+`IPluginInstaller` (the install pipeline does not ask plugins),
+`IPluginFileMapper` (deploy ignores the mappings), game features registered by
+plugins (GMM reads none of them), plugin settings and enable switches (no UI),
+unmet requirements (not shown).
+
+**Missing:** Python plugins, Nexus requests through `IModRepositoryBridge`,
+the widget names mod-list plugins look for, `listDownloads`-style access to
+archives during an install, plugin-provided Saves tab listing outside
+`ISaveReader`, and load order mode and sort tool are read once at load.
+
+`startDownload` takes only `nxm://` and `modl://` links. Mod list events are
+raised when the change is applied, or on the next event loop turn for changes
+made in the UI.
 
 ## Windows locations on Linux
 
