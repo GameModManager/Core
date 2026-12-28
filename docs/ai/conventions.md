@@ -29,6 +29,26 @@ in UI or engine code.
 - Release signing: see "Updates" in
   [`architecture-notes.md`](architecture-notes.md).
 
+## Working lessons
+
+- "Works" means seen working in the real app. Fake-backed tests passed while the
+  app could not load `libuibase.so` and raised false "mod installed" events.
+  Run it headless with a throwaway plugin, with `HOME` and `XDG_DATA_HOME`
+  pointed at a temporary instance.
+- First-run Nexus prompts are modal and come before the window is shown: a
+  headless run must close them or it hangs until the timeout.
+- Before writing includes or calling app internals, look at how a neighbouring
+  file does it (includes are `"ui/..."` and `"engine/..."`). Mod scans are
+  asynchronous: a created mod is not listed by the time the call returns unless
+  it is added to the model.
+- A status or parity report is checked against the plan's own lists
+  (`docs/design/plugin-api-v3.md` section 4), including what has no code at all.
+  Listing only what was built hid six missing interfaces.
+- Container builds: `scripts/dev/build-container.sh`. The full `ctest` has
+  about 15 failures there that are not ours; compare with a stash run before
+  blaming a change, and rerun new ones without `-j`.
+- Keep command output small, and say what you are doing during long work.
+
 ## Code principles
 
 - Unify, simplify, deduplicate: one thing handles one thing and does it well.

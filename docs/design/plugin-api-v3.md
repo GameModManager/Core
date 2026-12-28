@@ -233,7 +233,9 @@ Built with `-DGMM_PLUGIN_API_V3=ON` (Linux only, off by default).
 plugins (GMM reads none of them), plugin settings and enable switches (no UI),
 unmet requirements (not shown).
 
-**Missing:** Python plugins, Nexus requests through `IModRepositoryBridge`,
+**Missing:** most of section 4.3 has no v3 interface yet (sort provider, deploy
+strategy, mod info tab, settings tab, categories, animation parser), nor do v2's
+save overlay and order encoding. Also Python plugins, Nexus requests through `IModRepositoryBridge`,
 the widget names mod-list plugins look for, `listDownloads`-style access to
 archives during an install, plugin-provided Saves tab listing outside
 `ISaveReader`, and load order mode and sort tool are read once at load.
