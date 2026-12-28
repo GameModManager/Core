@@ -294,6 +294,9 @@ endif()
 option(GMM_PLUGIN_API_V3 "Load v3 (uibase) plugins" OFF)
 if(GMM_PLUGIN_API_V3 AND UNIX AND NOT APPLE)
     add_subdirectory(external/abi/uibase)
+    # Next to the other libraries the executable's RUNPATH ($ORIGIN/lib) finds.
+    set_target_properties(uibase PROPERTIES
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
     set(GMM_PLUGIN_API_V3_ENABLED ON)
 endif()
 
