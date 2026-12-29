@@ -15,6 +15,7 @@
 //      ledger state.
 #include "engine/deploy/deploy_ledger.h"
 #include "engine/deploy/deploy_utils.h"
+#include "engine/deploy/external_mappings.h"
 #include "engine/deploy/strategy_direct.h"
 #include "platform/platform.h"
 
@@ -498,5 +499,40 @@ TEST_CASE("extra mappings win over mods and leave when dropped", "[engine]") {
   check(deploy(), "redeploys");
   check(read_file(base / "game" / "Data" / "same.txt") == "mod", "mod is back");
   check(!fs::exists(base / "game" / "Data" / "extra" / "deep.txt"), "removed");
+  fs::remove_all(base);
+}
+
+TEST_CASE("outside mappings last one run and give back what was there", "[engine]") {
+  namespace em = engine::external_mappings;
+  const auto base = fs::temp_directory_path() / "gmm_external_mappings";
+  fs::remove_all(base);
+  const auto prefix = base / "prefix";
+  const auto docs   = prefix / "Documents" / "My Games";
+  const auto ledger = base / "ledger";
+  write_file(docs / "Game.ini", "original");
+  write_file(docs / "Saves" / "old.sav", "old");
+  write_file(base / "profile" / "game.ini", "profile");
+  write_file(base / "profile" / "new.ini", "added");
+
+  const std::vector<em::Mapping> mappings = {
+      {base / "profile" / "game.ini", docs / "game.ini"},  // other case
+      {base / "profile" / "new.ini", docs / "new.ini"},
+      {base / "profile" / "saves", docs / "Saves", true, true},
+      {base / "profile" / "game.ini", base / "outside.ini"}};
+  check(em::apply(mappings, prefix, ledger).size() == 1, "one refused");
+  check(!fs::exists(base / "outside.ini"), "nothing outside the prefix");
+  check(read_file(docs / "Game.ini") == "profile", "mapped over the original");
+  write_file(docs / "Saves" / "run.sav", "run");
+  // A game that saves by replacing the file leaves a real one behind.
+  fs::remove(docs / "new.ini");
+  write_file(docs / "new.ini", "edited");
+
+  check(em::restore(ledger), "restores");
+  check(read_file(docs / "Game.ini") == "original", "original back");
+  check(read_file(docs / "Saves" / "old.sav") == "old", "saves back");
+  check(!fs::exists(docs / "new.ini"), "link gone");
+  check(read_file(base / "profile" / "new.ini") == "edited", "edit kept");
+  check(read_file(base / "profile" / "saves" / "run.sav") == "run", "save kept");
+  check(!fs::exists(ledger), "ledger done");
   fs::remove_all(base);
 }

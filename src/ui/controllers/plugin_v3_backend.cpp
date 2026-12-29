@@ -2,6 +2,7 @@
 
 #include "plugin_v3_dialog.h"
 #include "plugin_v3/filetree.h"
+#include <uibase/gmm/wineprefix.h>
 #include <uibase/guessedvalue.h>
 #include <uibase/iplugininstaller.h>
 
@@ -25,6 +26,7 @@
 #include "ui/controllers/mod_store.h"
 #include "engine/log/logger.h"
 #include "engine/deploy/deploy_utils.h"
+#include "engine/deploy/external_mappings.h"
 #include "engine/events/event_bus.h"
 #include "engine/instance/instance_utils.h"
 #include "engine/mod/meta/mod_meta.h"
@@ -147,6 +149,7 @@ void PluginV3Backend::attach(MainWindow *window, Host *host) {
   });
   on(engine::events::kGameFinished, [this](const std::string &p) {
     exitCode_ = eventField(p, "exit_code").toUInt();
+    restoreExternalMappings();
     host_->organizer.finishedRun(lastLaunched_, *exitCode_);
   });
 
@@ -154,7 +157,10 @@ void PluginV3Backend::attach(MainWindow *window, Host *host) {
                                  const QString &args) {
     lastLaunched_ = binary;
     exitCode_.reset();
-    return host_->organizer.aboutToRun(binary, QDir(cwd), args);
+    if (!host_->organizer.aboutToRun(binary, QDir(cwd), args))
+      return false;
+    applyExternalMappings();
+    return true;
   };
 
   window->plugin_installers_ = [this](const fs::path &root, const fs::path &archive,
@@ -167,11 +173,9 @@ void PluginV3Backend::attach(MainWindow *window, Host *host) {
     std::vector<engine::ExtraMapping> out;
     for (const auto &m : host_->fileMappings()) {
       const QString relative = game.relativeFilePath(m.destination);
-      if (relative.startsWith(QLatin1String("..")) || QDir::isAbsolutePath(relative)) {
-        engine::Logger::instance().warn("Plugin mapping outside the game folder skipped: " +
-                                        m.destination.toStdString());
+      // Outside the game folder: linked for the run instead (applyExternal).
+      if (relative.startsWith(QLatin1String("..")) || QDir::isAbsolutePath(relative))
         continue;
-      }
       out.push_back({m.source.toStdString(), relative.toStdString(), m.isDirectory});
     }
     engine::set_extra_mappings(std::move(out));
@@ -781,6 +785,40 @@ engine::InstallerOutcome PluginV3Backend::runInstallers(const fs::path &root,
   return out;
 }
 
+// -- mappings outside the game folder
+
+fs::path PluginV3Backend::externalLedger() const {
+  return w_->current_instance_root_ / ".gmm_external_mappings";
+}
+
+void PluginV3Backend::applyExternalMappings() {
+  if (!w_ || w_->current_instance_root_.empty())
+    return;
+  const QDir game(qs(w_->current_game_dir_));
+  std::vector<engine::external_mappings::Mapping> out;
+  for (const auto &m : host_->fileMappings()) {
+    const QString relative = game.relativeFilePath(m.destination);
+    if (!relative.startsWith(QLatin1String("..")) && !QDir::isAbsolutePath(relative))
+      continue;
+    out.push_back({m.source.toStdString(), m.destination.toStdString(), m.isDirectory,
+                   m.createTarget});
+  }
+  // Documents and AppData live in the prefix; native games use the home folder.
+  QString root = MOBase::gmm::winePrefix();
+  if (root.isEmpty())
+    root = QDir::homePath();
+  for (const auto &problem : engine::external_mappings::apply(out, root.toStdString(),
+                                                              externalLedger()))
+    engine::Logger::instance().warn("Plugin mapping not applied: " + problem);
+}
+
+void PluginV3Backend::restoreExternalMappings() {
+  if (w_ && !w_->current_instance_root_.empty() &&
+      !engine::external_mappings::restore(externalLedger()))
+    engine::Logger::instance().error("Some files mapped by plugins could not be restored; "
+                                     "see " + externalLedger().string());
+}
+
 // -- change events
 
 void PluginV3Backend::scheduleSync() {
@@ -820,6 +858,8 @@ void PluginV3Backend::sync() {
   if (instance != lastInstance_ || w_->mod_scan_generation_ != lastGeneration_) {
     lastInstance_   = instance;
     lastGeneration_ = w_->mod_scan_generation_;
+    if (w_->running_process_pid_ <= 0 && !w_->launch_prep_pending_)
+      restoreExternalMappings();  // left behind if GMM was closed mid-run
     lastMods_     = now;
     lastPlugins_  = pluginStates();
     lastProfiles_ = profileNames;

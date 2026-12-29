@@ -74,6 +74,7 @@ instance/mod_state.cpp
     deploy/strategy_overlayfs_deploy.cpp
     deploy/deploy_ledger.cpp
     deploy/deploy_utils.cpp
+    deploy/external_mappings.cpp
     deploy/root_override.cpp
     pipeline/pipeline.cpp
     pipeline/fetch_stage.cpp

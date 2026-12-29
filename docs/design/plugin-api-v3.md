@@ -228,7 +228,7 @@ Built with `-DGMM_PLUGIN_API_V3=ON` (Linux only, off by default).
 | Settings, enabling, requirements | Tools > Plugin Tools > Manage Plugins |
 | `IPluginDiagnose` | shown with the other diagnostics |
 | `IPluginInstaller` | offered each extracted archive before GMM's layout detection and FOMOD |
-| `IPluginFileMapper` | mapped files deploy over mods, inside the game folder |
+| `IPluginFileMapper` | mapped files deploy over mods; outside the game folder they are linked for one run |
 
 **Host only, not connected to the app yet** (tested against a fake app):
 game features registered by
@@ -238,8 +238,10 @@ An installer cannot start another install from inside `install()`, gets no
 "reinstalling" flag, and `createFile()` content counts only if the entry is not
 moved afterwards.
 
-Mappings whose destination is outside the game folder (documents, app data) are
-skipped with a warning.
+Mappings outside the game folder (Documents, AppData) are linked into the Proton
+prefix, or the home folder for native games, when the game starts and undone when
+it exits. What was there is set aside and put back; a file the game replaced is
+copied back to the plugin's source.
 
 **Missing:** most of section 4.3 has no v3 interface yet (sort provider, deploy
 strategy, mod info tab, settings tab, categories, animation parser), nor do v2's

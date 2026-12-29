@@ -79,6 +79,9 @@ private:
                                          const std::filesystem::path &archive,
                                          const std::string &name);
   QString installRoot_;  // the extracted archive while installers run
+  std::filesystem::path externalLedger() const;
+  void applyExternalMappings();
+  void restoreExternalMappings();
   void addPluginUi();  // Tools and Mod Pages menus, file previews
   int downloadId(const std::string &key);
   void scheduleSync();
