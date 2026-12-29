@@ -226,13 +226,14 @@ Built with `-DGMM_PLUGIN_API_V3=ON` (Linux only, off by default).
 | `IPluginTool`, `IPluginModPage` | Tools > Plugin Tools |
 | `IPluginPreview` | file previews, ahead of v2 ones |
 | Settings, enabling, requirements | Tools > Plugin Tools > Manage Plugins |
+| `ModDataChecker` | decides where an archive's data starts when no installer takes it |
 | `IPluginDiagnose` | shown with the other diagnostics |
 | `IPluginInstaller` | offered each extracted archive before GMM's layout detection and FOMOD |
 | `IPluginFileMapper` | mapped files deploy over mods; outside the game folder they are linked for one run |
 
 **Host only, not connected to the app yet** (tested against a fake app):
 game features registered by
-plugins (GMM reads none of them).
+plugins, other than `ModDataChecker` during installs.
 
 An installer cannot start another install from inside `install()`, gets no
 "reinstalling" flag, and `createFile()` content counts only if the entry is not

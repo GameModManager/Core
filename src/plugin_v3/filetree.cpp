@@ -77,6 +77,30 @@ private:
 
 }  // namespace
 
+std::shared_ptr<IFileTree> findDataRoot(std::shared_ptr<IFileTree> tree,
+                                        const MOBase::ModDataChecker &checker) {
+  using Check = MOBase::ModDataChecker::CheckReturn;
+  bool moved  = false;
+  while (tree) {
+    if (tree->exists("fomod/ModuleConfig.xml"))
+      return nullptr;
+    switch (checker.dataLooksValid(tree)) {
+    case Check::VALID:
+      return moved ? tree : nullptr;
+    case Check::FIXABLE:
+      return checker.fix(tree);
+    case Check::INVALID:
+      break;
+    }
+    // Look inside a lone wrapper folder.
+    if (tree->size() != 1 || !tree->at(0)->isDir())
+      return nullptr;
+    tree  = tree->at(0)->astree();
+    moved = true;
+  }
+  return nullptr;
+}
+
 bool writeTree(const IFileTree &tree, const QString &destination,
                const QMap<QString, QString> &created) {
   if (!QDir().mkpath(destination))

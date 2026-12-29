@@ -311,4 +311,29 @@ TEST_CASE("A rearranged archive tree is written as the plugin left it", "[plugin
   REQUIRE_FALSE(QFile::exists(out + "/readme.txt"));
 }
 
+TEST_CASE("A data checker finds the mod inside wrapper folders", "[plugin_v3]") {
+  struct Checker : MOBase::ModDataChecker {
+    CheckReturn
+    dataLooksValid(std::shared_ptr<const MOBase::IFileTree> tree) const override {
+      return tree->exists("textures") ? CheckReturn::VALID : CheckReturn::INVALID;
+    }
+  } checker;
+  QTemporaryDir dir;
+  QDir(dir.path()).mkpath("wrapped/a/b/textures");
+  QDir(dir.path()).mkpath("plain/textures");
+  QDir(dir.path()).mkpath("fomod/a/fomod");
+  QDir(dir.path()).mkpath("fomod/a/textures");
+  QFile config(dir.filePath("fomod/a/fomod/ModuleConfig.xml"));
+  REQUIRE(config.open(QIODevice::WriteOnly));
+  const auto find = [&](const char *name) {
+    return plugin_v3::findDataRoot(plugin_v3::makeDiskTree({dir.filePath(name)}),
+                                   checker);
+  };
+  const auto found = find("wrapped");
+  REQUIRE(found);
+  REQUIRE(found->name() == "b");
+  REQUIRE_FALSE(find("plain"));
+  REQUIRE_FALSE(find("fomod"));
+}
+
 #include "plugin_v3_api_test.moc"

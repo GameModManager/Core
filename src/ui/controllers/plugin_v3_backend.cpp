@@ -2,6 +2,8 @@
 
 #include "plugin_v3_dialog.h"
 #include "plugin_v3/filetree.h"
+#include <uibase/game_features/igamefeatures.h>
+#include <uibase/game_features/moddatachecker.h>
 #include <uibase/gmm/wineprefix.h>
 #include <uibase/guessedvalue.h>
 #include <uibase/iplugininstaller.h>
@@ -740,7 +742,11 @@ engine::InstallerOutcome PluginV3Backend::runInstallers(const fs::path &root,
   using Result    = engine::InstallerOutcome::Result;
   using Installer = MOBase::IPluginInstaller;
   engine::InstallerOutcome out;
-  if (!w_ || !host_->hasInstallers())
+  if (!w_)
+    return out;
+  const auto checker =
+      host_->organizer.gameFeatures()->gameFeature<MOBase::ModDataChecker>();
+  if (!host_->hasInstallers() && !checker)
     return out;
 
   installRoot_ = QDir::cleanPath(qs(root));
@@ -749,8 +755,15 @@ engine::InstallerOutcome PluginV3Backend::runInstallers(const fs::path &root,
   QString version;
   int nexusId = -1;
   host_->installation.forgetCreatedFiles();
-  const auto result = host_->install(chosen, tree, qs(archive), qs(w_->current_game_name_),
-                                     version, nexusId, false);
+  auto result = host_->install(chosen, tree, qs(archive), qs(w_->current_game_name_),
+                               version, nexusId, false);
+  // No installer wanted it: the game's data checker may know where the data is.
+  if (result == Installer::RESULT_NOTATTEMPTED && checker) {
+    if (auto data = findDataRoot(makeDiskTree({installRoot_}), *checker)) {
+      tree   = data;
+      result = Installer::RESULT_SUCCESS;
+    }
+  }
   switch (result) {
   case Installer::RESULT_NOTATTEMPTED:
   case Installer::RESULT_MANUALREQUESTED:
