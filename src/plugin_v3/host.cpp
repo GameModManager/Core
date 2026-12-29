@@ -363,6 +363,14 @@ void Host::setUp(QObject *object) {
     proxy->setParentWidget(window_);
 }
 
+QList<MOBase::IPlugin *> Host::plugins() {
+  QList<MOBase::IPlugin *> out;
+  for (QObject *object : objects_)
+    if (auto *plugin = qobject_cast<MOBase::IPlugin *>(object))
+      out << plugin;
+  return out;
+}
+
 void Host::userInterfaceInitialized(QMainWindow *window) {
   window_ = window;
   for (QObject *object : objects_)

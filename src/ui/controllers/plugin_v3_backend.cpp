@@ -1,5 +1,6 @@
 #include "plugin_v3_backend.h"
 
+#include "plugin_v3_dialog.h"
 #include "plugin_v3/filetree.h"
 #include <uibase/guessedvalue.h>
 #include <uibase/iplugininstaller.h>
@@ -211,6 +212,11 @@ void PluginV3Backend::addPluginUi() {
     for (auto *page : host_->modPages())
       add(tr("Mod Pages") + u'/' + page->displayName(), page->icon(), {},
           [page]() { QDesktopServices::openUrl(page->pageURL()); });
+    if (!host_->plugins().isEmpty()) {
+      menu->addSeparator();
+      menu->addAction(tr("Manage Plugins..."), this,
+                      [this]() { PluginV3Dialog(*host_, w_).exec(); });
+    }
     menu->menuAction()->setVisible(!menu->isEmpty());
   });
 

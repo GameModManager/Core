@@ -225,14 +225,14 @@ Built with `-DGMM_PLUGIN_API_V3=ON` (Linux only, off by default).
 | Downloads and programs | `nxm://` and `modl://` links; start a program and wait for it |
 | `IPluginTool`, `IPluginModPage` | Tools > Plugin Tools |
 | `IPluginPreview` | file previews, ahead of v2 ones |
+| Settings, enabling, requirements | Tools > Plugin Tools > Manage Plugins |
 | `IPluginDiagnose` | shown with the other diagnostics |
 | `IPluginInstaller` | offered each extracted archive before GMM's layout detection and FOMOD |
 | `IPluginFileMapper` | mapped files deploy over mods, inside the game folder |
 
 **Host only, not connected to the app yet** (tested against a fake app):
 game features registered by
-plugins (GMM reads none of them), plugin settings and enable switches (no UI),
-unmet requirements (not shown).
+plugins (GMM reads none of them).
 
 An installer cannot start another install from inside `install()`, gets no
 "reinstalling" flag, and `createFile()` content counts only if the entry is not

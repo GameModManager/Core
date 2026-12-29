@@ -199,7 +199,8 @@ endif()
 list(APPEND UI_SOURCES ../../third_party/libcbb/libcbb.c)
 
 if(GMM_PLUGIN_API_V3_ENABLED)
-    list(APPEND UI_SOURCES controllers/plugin_v3_backend.cpp)
+    list(APPEND UI_SOURCES controllers/plugin_v3_backend.cpp
+                          controllers/plugin_v3_dialog.cpp)
 endif()
 
 add_library(gmm_ui STATIC ${UI_SOURCES})

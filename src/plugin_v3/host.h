@@ -41,6 +41,7 @@ public:
 
   bool hasInstallers() { return !activeOfKind<MOBase::IPluginInstaller>().isEmpty(); }
   // Only active plugins.
+  QList<MOBase::IPlugin *> plugins();  // every loaded one, on or off
   QList<MOBase::IPluginTool *> tools();
   QList<MOBase::IPluginModPage *> modPages();
   QList<MOBase::IPluginPreview *> previewers(const QString &fileName);
