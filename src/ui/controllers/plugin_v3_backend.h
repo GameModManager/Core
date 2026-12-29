@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "plugin_v3/backend.h"
+#include "engine/pipeline/pipeline.h"
 #include "plugin_v3/host.h"
 
 namespace ui {
@@ -74,6 +75,10 @@ private:
     bool active  = false;
   };
 
+  engine::InstallerOutcome runInstallers(const std::filesystem::path &root,
+                                         const std::filesystem::path &archive,
+                                         const std::string &name);
+  QString installRoot_;  // the extracted archive while installers run
   void addPluginUi();  // Tools and Mod Pages menus, file previews
   int downloadId(const std::string &key);
   void scheduleSync();

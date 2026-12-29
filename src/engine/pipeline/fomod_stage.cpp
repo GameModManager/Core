@@ -417,6 +417,8 @@ namespace {
 }  // namespace
 
 bool FomodStage::execute(Mod &mod, PipelineContext &ctx) {
+  if (ctx.installer_handled)
+    return true;
   const bool owned = bool(ctx.scratch_matches);
   std::filesystem::path stagingRoot;
   if (owned) {

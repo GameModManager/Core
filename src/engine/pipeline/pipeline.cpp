@@ -73,6 +73,7 @@ PipelineResult Pipeline::run(Mod &mod) {
   } cleanup{ctx_};
 
   ctx_.fomod_detected = false;
+  ctx_.installer_handled = false;
   ctx_.fomod_choices_json.clear();
   ctx_.installed_mod_folder.clear();
   ctx_.replaced_archive.clear();

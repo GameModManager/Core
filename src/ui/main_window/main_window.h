@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "engine/instance/instance.h"
+#include "engine/pipeline/pipeline.h"
 #include "engine/deploy/interface.h"
 #include "engine/deploy/launch/proton_tools.h"
 #include "engine/game/esp/plugin_database.h"
@@ -345,6 +346,11 @@ private:
   GamePathBanner *game_path_banner_    = nullptr;
   QPointer<QWidget> close_after_modal_;
   bool install_pending_ = false;
+  // Plugin installers, asked on the UI thread about each extracted archive.
+  std::function<engine::InstallerOutcome(const std::filesystem::path &,
+                                         const std::filesystem::path &,
+                                         const std::string &)>
+      plugin_installers_;
   // Asked before a program starts (binary, working dir, arguments); false vetoes.
   std::function<bool(const QString &, const QString &, const QString &)> launch_guard_;
   PipelineThread *pipeline_thread_     = nullptr;

@@ -159,6 +159,37 @@ bool ExtractStage::execute(Mod &mod, PipelineContext &ctx) {
                            std::to_string(extracted.size()) + " files to " +
                            path_to_utf8(staging_dir));
 
+  if (ctx.installer_cb) {
+    using Result = InstallerOutcome::Result;
+    const auto outcome = ctx.installer_cb(
+        staging_dir, archive_path,
+        mod.name.empty() ? path_to_utf8(archive_path.stem()) : mod.name);
+    if (outcome.result == Result::Canceled || outcome.result == Result::Failed) {
+      ctx.canceled = outcome.result == Result::Canceled;
+      if (!ctx.canceled)
+        ctx.error_message = "A plugin installer could not install this archive";
+      ctx.cleanup_extraction_scratch();
+      return false;
+    }
+    if (outcome.result == Result::Installed) {
+      // The installer decided layout and name: no peeling, FOMOD or dialogs.
+      ctx.installer_handled = true;
+      ctx.fomod_detected    = true;
+      if (!outcome.name.empty())
+        mod.name = outcome.name;
+      if (mod.name.empty())
+        mod.name = path_to_utf8(archive_path.stem());
+      mod.id = mod.name;
+      if (!outcome.version.empty())
+        mod.version = outcome.version;
+      ModFile installed_entry;
+      installed_entry.relative_path = staging_dir.string();
+      mod.files.push_back(installed_entry);
+      mod.state = ModState::Extracted;
+      return true;
+    }
+  }
+
   // MO2's order (installerquick.cpp:93-141, then installermanual.cpp:103-121):
   // the silent peel and the silent repair run first and the layout dialog is
   // the LAST resort, asked only when neither produced a data directory. This is

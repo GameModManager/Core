@@ -39,6 +39,7 @@ public:
   // Enabled and requirements met.
   bool active(MOBase::IPlugin &plugin);
 
+  bool hasInstallers() { return !activeOfKind<MOBase::IPluginInstaller>().isEmpty(); }
   // Only active plugins.
   QList<MOBase::IPluginTool *> tools();
   QList<MOBase::IPluginModPage *> modPages();

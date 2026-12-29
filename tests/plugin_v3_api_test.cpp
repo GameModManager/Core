@@ -1,10 +1,12 @@
 // The MO2 interfaces a v3 plugin sees, over a fake backend.
 #include <catch2/catch_test_macros.hpp>
 
+#include "plugin_v3/filetree.h"
 #include "plugin_v3/host.h"
 #include "plugin_v3_fake_backend.h"
 
 #include <QFile>
+#include <QTemporaryDir>
 
 #include <uibase/guessedvalue.h>
 #include <uibase/ifiletree.h>
@@ -274,6 +276,39 @@ TEST_CASE("Installers go by priority", "[plugin_v3]") {
   CHECK(f.host.install(name, tree, "a.zip", "Fallout 4", version, id, false) ==
         IPluginInstaller::RESULT_SUCCESS);
   CHECK(static_cast<QString>(name) == "High");
+}
+
+TEST_CASE("A rearranged archive tree is written as the plugin left it", "[plugin_v3]") {
+  QTemporaryDir dir;
+  const QString in = dir.filePath("in"), out = dir.filePath("out");
+  const auto put = [](const QString &path, const QByteArray &data) {
+    QDir().mkpath(QFileInfo(path).path());
+    QFile file(path);
+    REQUIRE(file.open(QIODevice::WriteOnly));
+    file.write(data);
+  };
+  put(in + "/wrap/textures/a.dds", "a");
+  put(in + "/readme.txt", "r");
+
+  auto tree         = plugin_v3::makeDiskTree({in});
+  auto textures     = tree->find("wrap/textures");
+  auto readme       = tree->find("readme.txt");
+  REQUIRE(textures);
+  REQUIRE(readme);
+  REQUIRE(tree->copy(readme, "docs/copy.txt"));
+  REQUIRE(tree->move(textures, "textures", MOBase::IFileTree::InsertPolicy::REPLACE));
+  REQUIRE(readme->detach());
+  tree->addFile("made.ini");
+
+  // A file the installer added has no content until createFile() gives it one.
+  REQUIRE_FALSE(plugin_v3::writeTree(*tree, out, {}));
+  QDir(out).removeRecursively();
+  put(dir.filePath("made"), "m");
+  REQUIRE(plugin_v3::writeTree(*tree, out, {{"made.ini", dir.filePath("made")}}));
+  REQUIRE(QFile::exists(out + "/textures/a.dds"));
+  REQUIRE(QFile::exists(out + "/docs/copy.txt"));
+  REQUIRE(QFile::exists(out + "/made.ini"));
+  REQUIRE_FALSE(QFile::exists(out + "/readme.txt"));
 }
 
 #include "plugin_v3_api_test.moc"

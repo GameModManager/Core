@@ -1,5 +1,9 @@
 #include "plugin_v3_backend.h"
 
+#include "plugin_v3/filetree.h"
+#include <uibase/guessedvalue.h>
+#include <uibase/iplugininstaller.h>
+
 #include <QApplication>
 #include <QDesktopServices>
 #include <QMenu>
@@ -149,6 +153,11 @@ void PluginV3Backend::attach(MainWindow *window, Host *host) {
     lastLaunched_ = binary;
     exitCode_.reset();
     return host_->organizer.aboutToRun(binary, QDir(cwd), args);
+  };
+
+  window->plugin_installers_ = [this](const fs::path &root, const fs::path &archive,
+                                      const std::string &name) {
+    return runInstallers(root, archive, name);
   };
 
   addPluginUi();
@@ -468,7 +477,9 @@ bool PluginV3Backend::setModField(const QString &id, ModField field,
 
 QString PluginV3Backend::installMod(const QString &archive,
                                     const QString &nameSuggestion) {
-  if (!w_ || w_->current_instance_root_.empty() || w_->install_pending_)
+  // Not from inside an installer: the pipeline is waiting for that one.
+  if (!w_ || w_->current_instance_root_.empty() || w_->install_pending_ ||
+      !installRoot_.isEmpty())
     return {};
   auto *worker = w_->pipeline_worker();
   const QFileInfo file(archive);
@@ -688,8 +699,64 @@ QStringList PluginV3Backend::archiveExtensions() const {
   return {"zip", "7z", "rar"};
 }
 
-QString PluginV3Backend::extractFromArchive(const QString &) {
-  return {};  // only during a plugin installer, not wired into installs yet
+QString PluginV3Backend::extractFromArchive(const QString &pathInArchive) {
+  // The pipeline already extracted everything; hand out that file.
+  if (installRoot_.isEmpty())
+    return {};
+  const QString path = QDir::cleanPath(installRoot_ + u'/' + pathInArchive);
+  return path.startsWith(installRoot_ + u'/') && QFileInfo::exists(path) ? path
+                                                                         : QString();
+}
+
+engine::InstallerOutcome PluginV3Backend::runInstallers(const fs::path &root,
+                                                        const fs::path &archive,
+                                                        const std::string &name) {
+  using Result    = engine::InstallerOutcome::Result;
+  using Installer = MOBase::IPluginInstaller;
+  engine::InstallerOutcome out;
+  if (!w_ || !host_->hasInstallers())
+    return out;
+
+  installRoot_ = QDir::cleanPath(qs(root));
+  auto tree    = makeDiskTree({installRoot_});
+  MOBase::GuessedValue<QString> chosen(qs(name));
+  QString version;
+  int nexusId = -1;
+  host_->installation.forgetCreatedFiles();
+  const auto result = host_->install(chosen, tree, qs(archive), qs(w_->current_game_name_),
+                                     version, nexusId, false);
+  switch (result) {
+  case Installer::RESULT_NOTATTEMPTED:
+  case Installer::RESULT_MANUALREQUESTED:
+    break;
+  case Installer::RESULT_CANCELED:
+    out.result = Result::Canceled;
+    break;
+  case Installer::RESULT_SUCCESS:
+  case Installer::RESULT_SUCCESSCANCEL: {
+    // Write the rearranged tree beside the extracted one, then swap contents.
+    const QString staged = installRoot_ + QStringLiteral(".installed");
+    QDir(staged).removeRecursively();
+    out.result = Result::Failed;
+    if (tree && writeTree(*tree, staged, host_->installation.createdFiles())) {
+      std::error_code ec;
+      for (const auto &entry : fs::directory_iterator(root, ec))
+        fs::remove_all(entry.path(), ec);
+      for (const auto &entry : fs::directory_iterator(staged.toStdString(), ec))
+        fs::rename(entry.path(), root / entry.path().filename(), ec);
+      if (!ec)
+        out.result = Result::Installed;
+    }
+    QDir(staged).removeRecursively();
+    out.name    = QString(chosen).toStdString();
+    out.version = version.toStdString();
+    break;
+  }
+  default:
+    out.result = Result::Failed;
+  }
+  installRoot_.clear();
+  return out;
 }
 
 // -- change events

@@ -70,6 +70,14 @@ enum class PipelineResult {
   Canceled,
 };
 
+// What a plugin installer did with an extracted archive.
+struct InstallerOutcome {
+  enum class Result { NotAttempted, Installed, Canceled, Failed };
+  Result result = Result::NotAttempted;
+  std::string name;     // the mod name it chose, if any
+  std::string version;  // empty = unknown
+};
+
 struct PipelineContext {
   Instance *instance                 = nullptr;
   ConflictIndex *conflict_index      = nullptr;
@@ -161,6 +169,14 @@ struct PipelineContext {
                                const std::string &data_prefix,
                                const std::string &archive_name)>
       layout_query_cb;
+
+  // Offers the extracted content to plugin installers before GMM looks at it.
+  // Installed means they rearranged it in place. Must be thread-safe.
+  std::function<InstallerOutcome(const std::filesystem::path &content_root,
+                                 const std::filesystem::path &archive,
+                                 const std::string &suggested_name)>
+      installer_cb;
+  bool installer_handled = false;
 
   // True once FomodStage recognizes the archive as a FOMOD (a fomod/
   // ModuleConfig.xml exists), even when the wizard was skipped via "Manual".

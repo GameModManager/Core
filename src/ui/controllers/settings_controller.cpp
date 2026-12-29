@@ -668,6 +668,16 @@ void SettingsController::apply_game_info(const std::string &game_id,
     // ask_layout marshals the modal onto the main thread like ask_overwrite and
     // returns cancel when the user backs out, which aborts the install with
     // nothing installed.
+    ctx.installer_cb = [this](const std::filesystem::path &content_root,
+                              const std::filesystem::path &archive,
+                              const std::string &name) {
+      return w_->downloads_->run_install_prompt([&] {
+        return w_->plugin_installers_
+                   ? w_->plugin_installers_(content_root, archive, name)
+                   : engine::InstallerOutcome{};
+      });
+    };
+
     auto layout_checker = ctx.data_checker;
     ctx.layout_query_cb = [this,
                            layout_checker](const std::filesystem::path &content_root,

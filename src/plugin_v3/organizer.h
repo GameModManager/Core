@@ -127,6 +127,7 @@ public:
                  int modID) override;
   // files made by createFile(), by path in the archive
   const QMap<QString, QString> &createdFiles() const { return created_; }
+  void forgetCreatedFiles() { created_.clear(); }
 
 private:
   Backend &backend_;
