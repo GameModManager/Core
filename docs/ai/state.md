@@ -5,7 +5,7 @@ Last updated: 2026-12-28.
 ## Plugin API v3 (branch `plugin-api-v3` in Core, ABI, Plugins)
 The maintainer wants the whole API finished before anything else (store page
 included). Status: "What works today" in `../design/plugin-api-v3.md`.
-Order: installers and file mappers into the app; game features, plugin settings
+Installers and file mappers are done. Next: game features, plugin settings
 and enable UI, requirement warnings; v2-only interfaces (section 4.3); Nexus
 bridge; separator-overhaul widget names; Python.
 

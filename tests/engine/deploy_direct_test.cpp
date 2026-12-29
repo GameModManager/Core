@@ -14,6 +14,7 @@
 //   6. Queries: is_deployed / list_deployed / current_ledger reflect the
 //      ledger state.
 #include "engine/deploy/deploy_ledger.h"
+#include "engine/deploy/deploy_utils.h"
 #include "engine/deploy/strategy_direct.h"
 #include "platform/platform.h"
 
@@ -467,5 +468,35 @@ TEST_CASE("direct strategy include-mod-id layout", "[engine]") {
   }
   check(saw_a && saw_c, "mod_id derived from the deployed path");
 
+  fs::remove_all(base);
+}
+
+TEST_CASE("extra mappings win over mods and leave when dropped", "[engine]") {
+  const auto base = fs::temp_directory_path() / "gmm_extra_mappings";
+  fs::remove_all(base);
+  write_file(base / "mods" / "A" / "same.txt", "mod");
+  write_file(base / "mapped" / "same.txt", "mapped");
+  write_file(base / "mapped" / "dir" / "deep.txt", "deep");
+  auto strategy     = make_strategy(base);
+  const auto deploy = [&] {
+    return engine::deploy_all_enabled_mods_direct(
+        base / "mods", base / "game", "Data", false, ".gmmdisabled", true,
+        base / ".gmm_deploy_ledger",
+        base / "game" / engine::kOriginalFilesDirName);
+  };
+
+  engine::set_extra_mappings(
+      {{base / "mapped" / "same.txt", "Data/same.txt", false},
+       {base / "mapped" / "dir", "Data/extra", true},
+       {base / "mapped" / "same.txt", "../escape.txt", false}});
+  check(deploy(), "deploys");
+  check(read_file(base / "game" / "Data" / "same.txt") == "mapped", "mapping wins");
+  check(read_file(base / "game" / "Data" / "extra" / "deep.txt") == "deep", "directory");
+  check(!fs::exists(base / "escape.txt"), "stays inside the game");
+
+  engine::set_extra_mappings({});
+  check(deploy(), "redeploys");
+  check(read_file(base / "game" / "Data" / "same.txt") == "mod", "mod is back");
+  check(!fs::exists(base / "game" / "Data" / "extra" / "deep.txt"), "removed");
   fs::remove_all(base);
 }

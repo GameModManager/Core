@@ -227,15 +227,19 @@ Built with `-DGMM_PLUGIN_API_V3=ON` (Linux only, off by default).
 | `IPluginPreview` | file previews, ahead of v2 ones |
 | `IPluginDiagnose` | shown with the other diagnostics |
 | `IPluginInstaller` | offered each extracted archive before GMM's layout detection and FOMOD |
+| `IPluginFileMapper` | mapped files deploy over mods, inside the game folder |
 
 **Host only, not connected to the app yet** (tested against a fake app):
-`IPluginFileMapper` (deploy ignores the mappings), game features registered by
+game features registered by
 plugins (GMM reads none of them), plugin settings and enable switches (no UI),
 unmet requirements (not shown).
 
 An installer cannot start another install from inside `install()`, gets no
 "reinstalling" flag, and `createFile()` content counts only if the entry is not
 moved afterwards.
+
+Mappings whose destination is outside the game folder (documents, app data) are
+skipped with a warning.
 
 **Missing:** most of section 4.3 has no v3 interface yet (sort provider, deploy
 strategy, mod info tab, settings tab, categories, animation parser), nor do v2's

@@ -23,6 +23,7 @@
 #include "ui/controllers/mod_list_controller.h"
 #include "ui/controllers/mod_store.h"
 #include "engine/log/logger.h"
+#include "engine/deploy/deploy_utils.h"
 #include "engine/events/event_bus.h"
 #include "engine/instance/instance_utils.h"
 #include "engine/mod/meta/mod_meta.h"
@@ -158,6 +159,21 @@ void PluginV3Backend::attach(MainWindow *window, Host *host) {
   window->plugin_installers_ = [this](const fs::path &root, const fs::path &archive,
                                       const std::string &name) {
     return runInstallers(root, archive, name);
+  };
+
+  window->refresh_plugin_mappings_ = [this]() {
+    const QDir game(qs(w_->current_game_dir_));
+    std::vector<engine::ExtraMapping> out;
+    for (const auto &m : host_->fileMappings()) {
+      const QString relative = game.relativeFilePath(m.destination);
+      if (relative.startsWith(QLatin1String("..")) || QDir::isAbsolutePath(relative)) {
+        engine::Logger::instance().warn("Plugin mapping outside the game folder skipped: " +
+                                        m.destination.toStdString());
+        continue;
+      }
+      out.push_back({m.source.toStdString(), relative.toStdString(), m.isDirectory});
+    }
+    engine::set_extra_mappings(std::move(out));
   };
 
   addPluginUi();

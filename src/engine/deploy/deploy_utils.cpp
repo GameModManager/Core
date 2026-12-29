@@ -239,6 +239,8 @@ namespace {
   }
 
   // Failures of the last deploy; see deploy_utils.h.
+  std::mutex g_extra_mutex;
+  std::vector<ExtraMapping> g_extra_mappings;
   std::mutex g_failures_mutex;
   std::vector<DeployFailure> g_failures;
 
@@ -946,6 +948,49 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
     }
   }
 
+  // Extra mappings replace whatever a mod put at the same path.
+  std::vector<ExtraMapping> extra;
+  {
+    std::lock_guard<std::mutex> lock(g_extra_mutex);
+    extra = g_extra_mappings;
+  }
+  if (!extra.empty()) {
+    std::map<std::string, path> taken;  // normalized -> winning target
+    const auto key = [&](const path &target) {
+      return case_sensitive ? target.string() : resolver.normalize(target.string());
+    };
+    for (const auto &[target, source] : winners)
+      taken.emplace(key(target), target);
+    const auto add = [&](const path &rel, const path &source) {
+      if (rel.empty() || rel.is_absolute() || *rel.begin() == "..")
+        return;  // never outside the deploy root
+      const path target =
+          case_sensitive
+              ? deploy_root / rel
+              : resolver.resolve_dir(rel.parent_path().string()) / rel.filename();
+      const auto [it, inserted] = taken.emplace(key(target), target);
+      if (!inserted) {
+        winners.erase(it->second);
+        it->second = target;
+      }
+      winners[target] = source;
+    };
+    for (const auto &mapping : extra) {
+      std::error_code ec;
+      const auto rel = mapping.target.lexically_normal();
+      if (!mapping.directory) {
+        if (std::filesystem::is_regular_file(mapping.source, ec))
+          add(rel, mapping.source);
+        continue;
+      }
+      for (std::filesystem::recursive_directory_iterator it(mapping.source, ec), end;
+           !ec && it != end; it.increment(ec))
+        if (it->is_regular_file(ec))
+          add((rel / it->path().lexically_relative(mapping.source)).lexically_normal(),
+              it->path());
+    }
+  }
+
   // Removal is a restricted redeploy. Keep unrelated entries verbatim,
   // even when the current on-disk enabled set differs from the last launch.
   if (!excluding.empty()) {
@@ -1279,6 +1324,11 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
                            " files staged, " + std::to_string(work.size()) +
                            " touched (" + std::to_string(work_failed) + " failed)");
   return work_failed == 0;
+}
+
+void set_extra_mappings(std::vector<ExtraMapping> mappings) {
+  std::lock_guard<std::mutex> lock(g_extra_mutex);
+  g_extra_mappings = std::move(mappings);
 }
 
 std::vector<DeployFailure> last_deploy_failures() {

@@ -157,6 +157,15 @@ resolve_registry_file(const std::filesystem::path &mods_dir, const std::string &
 // One item a deploy could not place or remove, with the reason. A deploy that
 // returns false leaves its failures here so the caller can show WHICH files
 // failed instead of a bare "one or more mods failed".
+// A file or directory deployed besides the mods, over any mod's copy of it.
+struct ExtraMapping {
+  std::filesystem::path source;
+  std::filesystem::path target;  // relative to the deploy root (the game folder)
+  bool directory = false;
+};
+// Replaces the list every later deploy applies. Thread-safe.
+void set_extra_mappings(std::vector<ExtraMapping> mappings);
+
 struct DeployFailure {
   std::filesystem::path target;
   std::filesystem::path source;

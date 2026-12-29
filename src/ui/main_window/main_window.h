@@ -346,6 +346,8 @@ private:
   GamePathBanner *game_path_banner_    = nullptr;
   QPointer<QWidget> close_after_modal_;
   bool install_pending_ = false;
+  // Hands plugins' file mappings to the deploy that is about to run.
+  std::function<void()> refresh_plugin_mappings_;
   // Plugin installers, asked on the UI thread about each extracted archive.
   std::function<engine::InstallerOutcome(const std::filesystem::path &,
                                          const std::filesystem::path &,

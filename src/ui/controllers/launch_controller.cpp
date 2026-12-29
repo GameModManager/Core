@@ -938,6 +938,8 @@ void LaunchController::preparation_failed(const QString &message) {
 }
 
 void LaunchController::flush_deferred_disable_queue() {
+  if (w_->refresh_plugin_mappings_)
+    w_->refresh_plugin_mappings_();
   if (!w_->launch_prep_pending_ && !launching_ && w_->running_process_pid_ <= 0)
     (void)apply_deferred_queue();
 }
