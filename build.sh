@@ -21,6 +21,8 @@
 #                                   plugins now build inside build/plugins/.
 #   ./build.sh --debug              CMAKE_BUILD_TYPE=Debug
 #   ./build.sh --no-loot            -DGMM_WITH_LOOT=OFF (no cargo/rust needed)
+#   ./build.sh --plugin-api-v3      build with plugin API v3 (Linux, needs spdlog
+#                                   and the Qt Declarative dev packages)
 #   ./build.sh --update-submodules  git submodule update --init --recursive
 #                                   --remote — pulls the submodules to latest
 #                                   main exactly like CI (default is the
@@ -43,6 +45,7 @@ BUILD_TYPE="Release"
 RUN_TESTS=0
 CLEAN_FIRST=0
 GMM_WITH_LOOT="ON"
+PLUGIN_API_V3="OFF"
 SUBMODULE_REMOTE=0
 SKIP_CHECK=0
 
@@ -52,6 +55,7 @@ for arg in "$@"; do
         --debug)             BUILD_TYPE="Debug" ;;
         --tests)             RUN_TESTS=1 ;;
         --no-loot)           GMM_WITH_LOOT="OFF" ;;
+        --plugin-api-v3)     PLUGIN_API_V3="ON" ;;
         --update-submodules) SUBMODULE_REMOTE=1 ;;
         --skip-check)        SKIP_CHECK=1 ;;
         --help|-h)           grep '^# ' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
@@ -129,7 +133,7 @@ if command -v ccache >/dev/null 2>&1; then
 fi
 cmake -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
     -DGMM_BUILD_TESTS=$([ "$RUN_TESTS" = "1" ] && echo ON || echo OFF) \
-    -DGMM_WITH_LOOT="$GMM_WITH_LOOT" $CC_LAUNCHER
+    -DGMM_WITH_LOOT="$GMM_WITH_LOOT" -DGMM_PLUGIN_API_V3="$PLUGIN_API_V3" $CC_LAUNCHER
 
 echo "==> Building ($(nproc) parallel jobs)..."
 cmake --build "$BUILD_DIR" --parallel "$(nproc)"
