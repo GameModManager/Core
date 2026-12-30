@@ -10,6 +10,8 @@
 #include "plugin_v3/filetree.h"
 #include <QPointer>
 #include <QThread>
+#include <uibase/game_features/bsainvalidation.h>
+#include <uibase/iprofile.h>
 #include <uibase/game_features/igamefeatures.h>
 #include <uibase/game_features/moddatachecker.h>
 #include <uibase/gmm/wineprefix.h>
@@ -169,6 +171,12 @@ void PluginV3Backend::attach(MainWindow *window, Host *host) {
     exitCode_.reset();
     if (!host_->organizer.aboutToRun(binary, QDir(cwd), args))
       return false;
+    // MO2's prepareRun: the game's plugin readies the profile's INI for
+    // archive invalidation.
+    if (const auto invalidation =
+            host_->organizer.gameFeatures()->gameFeature<MOBase::BSAInvalidation>())
+      if (const auto profile = host_->organizer.profile())
+        invalidation->prepareProfile(profile.get());
     applyExternalMappings();
     return true;
   };

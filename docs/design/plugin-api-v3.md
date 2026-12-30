@@ -236,9 +236,10 @@ Built with `-DGMM_PLUGIN_API_V3=ON` (Linux only, off by default).
 | `IAnimationParser`, `IModSorter`, `ICategorySource` | GMM additions: animation previews, mod sorting, categories |
 | `LocalSavegames`, `UnmanagedMods` | per-profile saves and DLC rows, as for v2 |
 
-**Registered but not acted on:** `ModDataContent`, `DataArchives`,
-`BSAInvalidation`, `ScriptExtender`, `SaveGameInfo` and `GamePlugins` can be
+**Registered but not acted on:** `ModDataContent` (no content column yet),
+`DataArchives`, `ScriptExtender`, `SaveGameInfo` and `GamePlugins` can be
 registered and read by plugins; GMM itself does nothing with them.
+`BSAInvalidation::prepareProfile()` runs before each launch.
 
 v2's runtime deploy strategies and order encodings have no v3 form: GMM accepts
 them from v2 plugins and never uses them.
