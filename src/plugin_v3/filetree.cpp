@@ -102,7 +102,7 @@ std::shared_ptr<IFileTree> findDataRoot(std::shared_ptr<IFileTree> tree,
 }
 
 bool writeTree(const IFileTree &tree, const QString &destination,
-               const QMap<QString, QString> &created) {
+               const QHash<const FileTreeEntry *, QString> &created) {
   if (!QDir().mkpath(destination))
     return false;
   for (const auto &entry : tree) {
@@ -117,7 +117,7 @@ bool writeTree(const IFileTree &tree, const QString &destination,
         return false;
       continue;
     }
-    QString source = created.value(entry->path("/"));
+    QString source = created.value(entry.get());
     if (source.isEmpty())
       if (const auto *file = dynamic_cast<const DiskFile *>(entry.get()))
         source = file->source();

@@ -794,6 +794,9 @@ engine::InstallerOutcome PluginV3Backend::runInstallers(const fs::path &root,
   engine::InstallerOutcome out;
   if (!w_)
     return out;
+  const bool reinstall = !w_->reinstall_archive_.isEmpty() &&
+                         fs::path(w_->reinstall_archive_.toStdString()) == archive;
+  w_->reinstall_archive_.clear();
   const auto checker =
       host_->organizer.gameFeatures()->gameFeature<MOBase::ModDataChecker>();
   if (!host_->hasInstallers() && !checker)
@@ -806,7 +809,7 @@ engine::InstallerOutcome PluginV3Backend::runInstallers(const fs::path &root,
   int nexusId = -1;
   host_->installation.forgetCreatedFiles();
   auto result = host_->install(chosen, tree, qs(archive), qs(w_->current_game_name_),
-                               version, nexusId, false);
+                               version, nexusId, reinstall);
   // No installer wanted it: the game's data checker may know where the data is.
   if (result == Installer::RESULT_NOTATTEMPTED && checker) {
     if (auto data = findDataRoot(makeDiskTree({installRoot_}), *checker)) {

@@ -243,9 +243,7 @@ registered and read by plugins; GMM itself does nothing with them.
 v2's runtime deploy strategies and order encodings have no v3 form: GMM accepts
 them from v2 plugins and never uses them.
 
-An installer cannot start another install from inside `install()`, gets no
-"reinstalling" flag, and `createFile()` content counts only if the entry is not
-moved afterwards.
+An installer cannot start another install from inside `install()`.
 
 Mappings outside the game folder (Documents, AppData) are linked into the Proton
 prefix, or the home folder for native games, when the game starts and undone when

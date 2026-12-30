@@ -125,13 +125,19 @@ public:
   MOBase::IPluginInstaller::EInstallResult
   installArchive(MOBase::GuessedValue<QString> &name, const QString &archive,
                  int modID) override;
-  // files made by createFile(), by path in the archive
-  const QMap<QString, QString> &createdFiles() const { return created_; }
-  void forgetCreatedFiles() { created_.clear(); }
+  // Files made by createFile(), by entry, so they follow one that is moved.
+  const QHash<const MOBase::FileTreeEntry *, QString> &createdFiles() const {
+    return created_;
+  }
+  void forgetCreatedFiles() {
+    created_.clear();
+    entries_.clear();
+  }
 
 private:
   Backend &backend_;
-  QMap<QString, QString> created_;
+  QHash<const MOBase::FileTreeEntry *, QString> created_;
+  std::vector<std::shared_ptr<const MOBase::FileTreeEntry>> entries_;  // keys alive
   std::unique_ptr<QTemporaryDir> temp_;
 };
 

@@ -36,7 +36,8 @@ QString Installation::createFile(std::shared_ptr<const FileTreeEntry> entry) {
   QFile file(path);
   if (!file.open(QIODevice::WriteOnly))
     return {};
-  created_.insert(entry->path("/"), path);
+  created_.insert(entry.get(), path);
+  entries_.push_back(entry);
   return path;
 }
 

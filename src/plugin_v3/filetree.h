@@ -1,7 +1,7 @@
 // IFileTree over folders on disk.
 #pragma once
 
-#include <QMap>
+#include <QHash>
 #include <QStringList>
 
 #include <uibase/game_features/moddatachecker.h>
@@ -26,6 +26,6 @@ findDataRoot(std::shared_ptr<MOBase::IFileTree> tree,
 // maps tree paths to files an installer wrote with createFile(). False when an
 // entry has no content or a copy fails.
 bool writeTree(const MOBase::IFileTree &tree, const QString &destination,
-               const QMap<QString, QString> &created);
+               const QHash<const MOBase::FileTreeEntry *, QString> &created);
 
 }  // namespace plugin_v3

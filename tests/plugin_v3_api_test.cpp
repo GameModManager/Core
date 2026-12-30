@@ -343,13 +343,13 @@ TEST_CASE("A rearranged archive tree is written as the plugin left it", "[plugin
   REQUIRE(tree->copy(readme, "docs/copy.txt"));
   REQUIRE(tree->move(textures, "textures", MOBase::IFileTree::InsertPolicy::REPLACE));
   REQUIRE(readme->detach());
-  tree->addFile("made.ini");
+  auto made = tree->addFile("made.ini");
 
   // A file the installer added has no content until createFile() gives it one.
   REQUIRE_FALSE(plugin_v3::writeTree(*tree, out, {}));
   QDir(out).removeRecursively();
   put(dir.filePath("made"), "m");
-  REQUIRE(plugin_v3::writeTree(*tree, out, {{"made.ini", dir.filePath("made")}}));
+  REQUIRE(plugin_v3::writeTree(*tree, out, {{made.get(), dir.filePath("made")}}));
   REQUIRE(QFile::exists(out + "/textures/a.dds"));
   REQUIRE(QFile::exists(out + "/docs/copy.txt"));
   REQUIRE(QFile::exists(out + "/made.ini"));
@@ -426,6 +426,21 @@ TEST_CASE("Nexus replies become bridge signals", "[plugin_v3]") {
   CHECK(names == QStringList{"a.7z"});
   plugin_v3::deliverRepositoryReply(bridge, call, 403, R"({"message":"no"})");
   CHECK(failed == 403);
+}
+
+TEST_CASE("Created file content follows an entry that is moved", "[plugin_v3]") {
+  Fixture f;
+  QTemporaryDir source, out;
+  auto tree  = plugin_v3::makeDiskTree({source.path()});
+  auto entry = tree->addFile("a.ini");
+  QFile made(f.host.installation.createFile(entry));
+  REQUIRE(made.open(QIODevice::WriteOnly));
+  made.write("x=1");
+  made.close();
+  REQUIRE(tree->addDirectory("sub")->insert(entry) != tree->end());
+  const QString to = out.filePath("mod");
+  REQUIRE(plugin_v3::writeTree(*tree, to, f.host.installation.createdFiles()));
+  CHECK(QFileInfo(to + "/sub/a.ini").size() == 3);
 }
 
 #include "plugin_v3_api_test.moc"

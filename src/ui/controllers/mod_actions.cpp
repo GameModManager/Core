@@ -461,7 +461,8 @@ void ModActions::reinstall_mod(const QString &mod_id) {
   // install_canceled, the same contract the Downloads tab uses. OutputRequired
   // because the install's output is what completes it - MO2 overrides the
   // lock_gui setting for exactly this case.
-  w_->install_pending_ = true;
+  w_->install_pending_   = true;
+  w_->reinstall_archive_ = QString::fromStdString(archive.string());
   w_->lock_ui(LockReason::OutputRequired);
   QMetaObject::invokeMethod(
       worker,

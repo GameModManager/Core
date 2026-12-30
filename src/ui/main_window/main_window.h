@@ -349,6 +349,7 @@ private:
   // Hands plugins' file mappings to the deploy that is about to run.
   std::function<void()> refresh_plugin_mappings_;
   // Plugin installers, asked on the UI thread about each extracted archive.
+  QString reinstall_archive_;  // set while Reinstall runs, for plugin installers
   std::function<engine::InstallerOutcome(const std::filesystem::path &,
                                          const std::filesystem::path &,
                                          const std::string &)>
