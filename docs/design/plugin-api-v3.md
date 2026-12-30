@@ -223,6 +223,7 @@ Built with `-DGMM_PLUGIN_API_V3=ON` (Linux only, off by default).
 | `IOrganizer`, `IModList`, `IPluginList`, `IProfile` | read and change the live mod list, plugins and profiles |
 | Events | mods, plugins, profiles, downloads, refresh, before and after a launch, UI ready |
 | Downloads and programs | `nxm://` and `modl://` links; start a program and wait for it |
+| `IModRepositoryBridge` | Nexus description, files, file info, download links, endorsing; needs the API key |
 | `IPluginTool`, `IPluginModPage` | Tools > Plugin Tools |
 | `IPluginPreview` | file previews, ahead of v2 ones |
 | Settings, enabling, requirements | Tools > Plugin Tools > Manage Plugins |

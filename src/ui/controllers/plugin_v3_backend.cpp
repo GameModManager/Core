@@ -1,9 +1,15 @@
 #include "plugin_v3/extensions.h"
+#include "plugin_v3/repository.h"
+#include "engine/source/nexus/account.h"
+#include "engine/source/nexus/auth.h"
+#include "engine/source/nexus/http.h"
 #include "ui/preview/animation_extensions.h"
 #include "plugin_v3_backend.h"
 
 #include "plugin_v3_dialog.h"
 #include "plugin_v3/filetree.h"
+#include <QPointer>
+#include <QThread>
 #include <uibase/game_features/igamefeatures.h>
 #include <uibase/game_features/moddatachecker.h>
 #include <uibase/gmm/wineprefix.h>
@@ -719,13 +725,52 @@ void PluginV3Backend::refresh(bool) {
     w_->mod_list_->load_mods_from_game();
 }
 
-// -- not provided yet
+// -- Nexus
 
-void PluginV3Backend::repositoryRequest(MOBase::IModRepositoryBridge &,
-                                        const QString &request, const QString &, int, int,
-                                        const QVariant &, const QVariant &) {
-  engine::Logger::instance().warn("Nexus request not supported yet: " +
-                                  request.toStdString());
+void PluginV3Backend::repositoryRequest(MOBase::IModRepositoryBridge &bridge,
+                                        const QString &request, const QString &game,
+                                        int mod, int file, const QVariant &user,
+                                        const QVariant &extra) {
+  const plugin_v3::RepositoryCall call{request, game, mod, file, user,
+                                       extra.toString()};
+  const std::string url =
+      plugin_v3::repositoryUrl(call, host_->nexusDomain(game)).toStdString();
+  const std::string body = plugin_v3::repositoryBody(call).toStdString();
+  const std::string key  = engine::Source::Nexus::Auth::instance().get_api_key();
+  QPointer<MOBase::IModRepositoryBridge> target(&bridge);
+
+  auto *worker = QThread::create([target, call, url, body, key] {
+    namespace Nexus = engine::Source::Nexus;
+    std::string response, responseHeaders;
+    long status = 0;
+    QString error;
+    if (key.empty()) {
+      error = QStringLiteral("No Nexus API key is set");
+    } else {
+      curl_slist *headers = curl_slist_append(nullptr, ("apikey: " + key).c_str());
+      headers             = curl_slist_append(headers, "Accept: application/json");
+      if (!body.empty())
+        headers = curl_slist_append(headers, "Content-Type: application/json");
+      if (!Nexus::Http::nexus_http_request(url, body, response, status, headers,
+                                           &responseHeaders))
+        error = QStringLiteral("Could not reach Nexus Mods");
+      curl_slist_free_all(headers);
+      if (responseHeaders.size() > 20)
+        Nexus::Account::parse_rate_limits(responseHeaders);
+    }
+    // Back on the UI thread, where the bridge lives.
+    QMetaObject::invokeMethod(
+        qApp,
+        [target, call, status, error,
+         reply = QByteArray::fromStdString(response)] {
+          if (target)
+            plugin_v3::deliverRepositoryReply(*target, call,
+                                              static_cast<int>(status), reply, error);
+        },
+        Qt::QueuedConnection);
+  });
+  QObject::connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+  worker->start();
 }
 
 QStringList PluginV3Backend::archiveExtensions() const {

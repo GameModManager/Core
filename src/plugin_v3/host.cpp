@@ -379,6 +379,15 @@ std::vector<std::pair<std::string, QString>> Host::games() const {
   return out;
 }
 
+QString Host::nexusDomain(const QString &game) const {
+  for (const auto &[id, plugin] : gamesById_)
+    for (const auto &name : {plugin->gameShortName(), plugin->gameName()})
+      if (name.compare(game, Qt::CaseInsensitive) == 0 &&
+          !plugin->gameNexusName().isEmpty())
+        return plugin->gameNexusName();
+  return game.toLower();
+}
+
 void Host::userInterfaceInitialized(QMainWindow *window) {
   window_ = window;
   for (QObject *object : objects_)

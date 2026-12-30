@@ -8,6 +8,10 @@
 #include "engine/game/registry/game_features/game_feature.h"
 #include "engine/game/registry/game_features/game_feature_registry.h"
 #include "plugin_v3/extensions.h"
+#include "plugin_v3/organizer.h"
+#include "plugin_v3/repository.h"
+#include <uibase/imodrepositorybridge.h>
+#include <uibase/modrepositoryfileinfo.h>
 #include "plugin_v3/filetree.h"
 #include "plugin_v3/host.h"
 #include "plugin_v3_fake_backend.h"
@@ -396,6 +400,32 @@ TEST_CASE("Animation parsers reach the engine", "[plugin_v3]") {
   CHECK(layer.rgba_pixels ==
         std::vector<uint8_t>{255, 0, 0, 255, 255, 0, 0, 255});
   CHECK_FALSE(feature->parse("/x/a.other", "/x"));
+}
+
+TEST_CASE("Nexus replies become bridge signals", "[plugin_v3]") {
+  Fixture f;
+  plugin_v3::Bridge bridge(f.backend);
+  plugin_v3::RepositoryCall call{"files", "Fallout4", 7, 0, 5, {}};
+  CHECK(plugin_v3::repositoryUrl(call, "fallout4") ==
+        "https://api.nexusmods.com/v1/games/fallout4/mods/7/files.json");
+  CHECK(plugin_v3::repositoryBody(call).isEmpty());
+
+  QStringList names;
+  int failed = 0;
+  QObject::connect(&bridge, &IModRepositoryBridge::filesAvailable,
+                   [&](const QString &, int, const QVariant &,
+                       const QList<ModRepositoryFileInfo *> &files) {
+                     for (auto *file : files)
+                       names << file->fileName;
+                   });
+  QObject::connect(&bridge, &IModRepositoryBridge::requestFailed,
+                   [&](const QString &, int, int, const QVariant &, int code,
+                       const QString &) { failed = code; });
+  plugin_v3::deliverRepositoryReply(
+      bridge, call, 200, R"({"files":[{"file_id":3,"file_name":"a.7z"}]})");
+  CHECK(names == QStringList{"a.7z"});
+  plugin_v3::deliverRepositoryReply(bridge, call, 403, R"({"message":"no"})");
+  CHECK(failed == 403);
 }
 
 #include "plugin_v3_api_test.moc"

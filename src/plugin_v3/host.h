@@ -50,6 +50,9 @@ public:
   // Engine game id and MO2 short name of each loaded game plugin.
   std::vector<std::pair<std::string, QString>> games() const;
 
+  // The Nexus slug for a game named any way a plugin might name it.
+  QString nexusDomain(const QString &game) const;
+
   bool hasInstallers() { return !activeOfKind<MOBase::IPluginInstaller>().isEmpty(); }
   // Only active plugins.
   QList<MOBase::IPlugin *> plugins();  // every loaded one, on or off
