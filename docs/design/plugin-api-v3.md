@@ -117,6 +117,7 @@ Virtual methods per interface, counted from upstream headers.
 |---|---|---|
 | `IPlugin` | 10 | v2 equivalent |
 | `IPluginTool` | 6 | v2 equivalent |
+| Main window | MO2's widget names (`modList`, `groupCombo`, `modFilterEdit`) and mod index, priority and scroll mark roles |
 | `IPluginPreview` | 4 | v2 equivalent, works |
 | `IPluginDiagnose` | 5 | v2 equivalent |
 | `IPluginInstaller`, `Simple`, `Custom` | 6, 1, 3 | partial (stage claims) |
@@ -225,6 +226,7 @@ Built with `-DGMM_PLUGIN_API_V3=ON` (Linux only, off by default).
 | Downloads and programs | `nxm://` and `modl://` links; start a program and wait for it |
 | `IModRepositoryBridge` | Nexus description, files, file info, download links, endorsing; needs the API key |
 | `IPluginTool`, `IPluginModPage` | Tools > Plugin Tools |
+| Main window | MO2's widget names (`modList`, `groupCombo`, `modFilterEdit`) and mod index, priority and scroll mark roles |
 | `IPluginPreview` | file previews, ahead of v2 ones |
 | Settings, enabling, requirements | Tools > Plugin Tools > Manage Plugins |
 | `ModDataChecker` | decides where an archive's data starts when no installer takes it |

@@ -261,9 +261,14 @@ public:
   // Column names hidden for a newly created instance.
   [[nodiscard]] static QStringList default_hidden_column_names();
 
+  // MO2's role numbers, which plugins read through the view: the mod's row in
+  // this model and its priority. The scroll mark below is MO2's number too.
+  static constexpr int kIndexRole    = Qt::UserRole + 1;
+  static constexpr int kPriorityRole = Qt::UserRole + 4;
+
   // Custom role for the separator-marking scrollbar; separator rows return
   // their background QColor, everything else returns an invalid variant.
-  static constexpr int kScrollMarkRole = Qt::UserRole + 1;
+  static constexpr int kScrollMarkRole = Qt::UserRole + 5;
 
   // Individual flag icons for the Flags column (conflict status, hidden-files,
   // FOMOD saved badge), as QList<QIcon>. The FlagsDelegate paints each at
@@ -295,12 +300,12 @@ public:
   // parent_id and no subsequent row shares the same parent_id. False for
   // top-level rows, pseudo-rows (Overwrite/MERGED/game-native), and
   // separators.
-  static constexpr int kIsLastChildRole = Qt::UserRole + 4;
+  static constexpr int kIsLastChildRole = Qt::UserRole + 7;
 
   // Whether this row is a separator (for tree connector painting).
   // Separators are structural parents; connectors are not drawn on their
   // own rows.
-  static constexpr int kIsSeparatorRole = Qt::UserRole + 5;
+  static constexpr int kIsSeparatorRole = Qt::UserRole + 8;
 
   explicit ModList(QObject *parent = nullptr);
 

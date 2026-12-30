@@ -175,6 +175,11 @@ QVariant ModList::data(const QModelIndex &index, int role) const {
 
   const auto &mod = mods_[index.row()];
 
+  if (role == kIndexRole)
+    return index.row();
+  if (role == kPriorityRole)
+    return mod.priority;
+
   // --- Scroll mark color for the separator-marking scrollbar ---
   if (role == kScrollMarkRole) {
     if (mod.is_separator) {

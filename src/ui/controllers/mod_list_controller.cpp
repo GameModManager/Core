@@ -398,6 +398,7 @@ void ModListController::setup_mod_list(QVBoxLayout *left_layout) {
            !w->knowledge_->get(w->current_game_id_, "mods_subpath", "").empty();
   });
   w_->mod_view_  = new ModView(w_);
+  w_->mod_view_->setObjectName(QStringLiteral("modList"));  // MO2's name
   w_->mod_view_->set_mod_list(w_->mod_model_);
   w_->sort_proxy_ = new ModListSortProxy(w_->mod_model_, w_);
   w_->mod_view_->setModel(w_->sort_proxy_);

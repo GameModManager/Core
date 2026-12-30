@@ -37,10 +37,12 @@ ModFilterBar::ModFilterBar(QWidget *parent) : QWidget(parent) {
   filter_edit_->setPlaceholderText(tr("Filter"));
   layout->addWidget(filter_edit_, 1);
 
+  filter_edit_->setObjectName(QStringLiteral("modFilterEdit"));  // MO2's name
   connect(filter_edit_, &QLineEdit::textChanged, this, &ModFilterBar::filter_changed);
 
   // Groups dropdown
   group_combo_ = new QComboBox(this);
+  group_combo_->setObjectName(QStringLiteral("groupCombo"));  // MO2's name
   group_combo_->addItem(tr("All"));
   group_combo_->addItem(tr("Enabled"));
   group_combo_->addItem(tr("Disabled"));
