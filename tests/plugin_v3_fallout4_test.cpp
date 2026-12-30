@@ -2,6 +2,12 @@
 // v2 plugin did, and follow MO2's plugin on the edge cases.
 #include <catch2/catch_test_macros.hpp>
 
+#include <uibase/game_features/igamefeatures.h>
+#include <uibase/game_features/localsavegames.h>
+#include <uibase/game_features/unmanagedmods.h>
+
+#include "engine/game/registry/game_features/game_feature.h"
+#include "engine/game/registry/game_features/game_feature_registry.h"
 #include "engine/game/saves/save_game.h"
 #include "engine/plugin_host/diagnose_registry.h"
 #include "engine/plugin_host/order_encoding_registry.h"
@@ -153,4 +159,41 @@ TEST_CASE("Fallout 4 v3 plugin matches v2 and MO2", "[plugin_v3]") {
   write(my_games / "Fallout4Custom.ini", "[General]\nsTestFile1=\n");
   CHECK(engine::DiagnoseRegistry::instance().collect_diagnostics("Fallout4").empty());
   fs::remove_all(dir);
+}
+
+TEST_CASE("Game features of a v3 game plugin reach the engine", "[plugin_v3]") {
+  class Dlc : public MOBase::UnmanagedMods {
+  public:
+    QStringList mods(bool) const override { return {"DLCOne"}; }
+    QString displayName(const QString &name) const override { return name; }
+    QFileInfo referenceFile(const QString &) const override { return {}; }
+    QStringList secondaryFiles(const QString &) const override { return {}; }
+  };
+  class Saves : public MOBase::LocalSavegames {
+  public:
+    MappingType mappings(const QDir &) const override { return {}; }
+    bool prepareProfile(MOBase::IProfile *) override { return false; }
+  };
+  engine::PluginLoader loader;
+  FakeBackend backend;
+  plugin_v3::Host host(backend);
+  loader.set_foreign_loader(
+      [&](engine::PluginLoader &l, const std::string &p) { return host.load(l, p); });
+  REQUIRE(loader.load_plugin(GMM_FALLOUT4_V3));
+  auto *features = host.organizer.gameFeatures();
+  REQUIRE(features->registerFeature(std::make_shared<Dlc>(), 0, false));
+  REQUIRE(features->registerFeature(std::make_shared<Saves>(), 0, false));
+  const auto games = host.games();
+  REQUIRE(games.size() == 1);
+  const std::string id = games[0].first;
+
+  host.activateGame(id, "/tmp/fo4", "/tmp/fo4-prefix");
+
+  auto &registry = engine::Game::Features::Registry::instance();
+  const auto saves = registry.resolve_feature<engine::LocalSavegamesFeature>(id);
+  REQUIRE(saves);
+  CHECK(saves->ini_file() == "fallout4custom.ini");
+  const auto unmanaged = registry.resolve_feature<engine::UnmanagedModsFeature>(id);
+  REQUIRE(unmanaged);
+  CHECK(unmanaged->mods() == std::vector<std::string>{"DLCOne"});
 }

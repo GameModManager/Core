@@ -8,6 +8,9 @@
 #include <uibase/gmm/sorting.h>
 #include <uibase/iplugin.h>
 #include <uibase/iplugingame.h>
+#include <uibase/game_features/igamefeatures.h>
+#include <uibase/game_features/localsavegames.h>
+#include <uibase/game_features/unmanagedmods.h>
 
 #include "engine/game/registry/game_features/game_feature.h"
 #include "engine/game/registry/game_features/game_feature_registry.h"
@@ -105,7 +108,42 @@ namespace {
     std::string name_;
   };
 
+  // Where MO2's Bethesda plugins put sLocalSavePath: the *custom.ini if the game
+  // has one, else its first INI.
+  std::string savesIni(const MOBase::IPluginGame &game) {
+    const QStringList inis = game.iniFiles();
+    for (const auto &ini : inis)
+      if (ini.contains(u"custom", Qt::CaseInsensitive))
+        return ini.toStdString();
+    return inis.isEmpty() ? std::string() : inis.first().toStdString();
+  }
+
 }  // namespace
+
+void registerGameFeatures(Host &host, MOBase::IPluginGame &game,
+                          const std::string &id) {
+  namespace features = engine::Game::Features;
+  auto &registry     = features::Registry::instance();
+  auto *mine         = host.organizer.gameFeatures();
+  registry.clear_owner(mine);
+
+  const std::string ini = savesIni(game);
+  if (mine->gameFeature<MOBase::LocalSavegames>() && !ini.empty())
+    registry.register_feature(
+        id, engine::LocalSavegamesFeature::type_key(), 5,
+        std::make_shared<engine::LocalSavegamesFeature>("Saves", ini), "plugin-v3",
+        mine);
+
+  if (const auto unmanaged = mine->gameFeature<MOBase::UnmanagedMods>()) {
+    std::vector<std::string> mods;
+    for (const auto &mod : unmanaged->mods(false))
+      mods.push_back(mod.toStdString());
+    registry.register_feature(
+        id, engine::UnmanagedModsFeature::type_key(), 5,
+        std::make_shared<engine::UnmanagedModsFeature>(std::move(mods)), "plugin-v3",
+        mine);
+  }
+}
 
 QStringList registerExtensions(Host &host) {
   namespace features = engine::Game::Features;

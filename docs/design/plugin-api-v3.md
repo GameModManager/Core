@@ -231,10 +231,11 @@ Built with `-DGMM_PLUGIN_API_V3=ON` (Linux only, off by default).
 | `IPluginInstaller` | offered each extracted archive before GMM's layout detection and FOMOD |
 | `IPluginFileMapper` | mapped files deploy over mods; outside the game folder they are linked for one run |
 | `IAnimationParser`, `IModSorter`, `ICategorySource` | GMM additions: animation previews, mod sorting, categories |
+| `LocalSavegames`, `UnmanagedMods` | per-profile saves and DLC rows, as for v2 |
 
-**Host only, not connected to the app yet** (tested against a fake app):
-game features registered by
-plugins, other than `ModDataChecker` during installs.
+**Registered but not acted on:** `ModDataContent`, `DataArchives`,
+`BSAInvalidation`, `ScriptExtender`, `SaveGameInfo` and `GamePlugins` can be
+registered and read by plugins; GMM itself does nothing with them.
 
 v2's runtime deploy strategies and order encodings have no v3 form: GMM accepts
 them from v2 plugins and never uses them.

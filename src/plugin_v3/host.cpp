@@ -1,3 +1,4 @@
+#include "plugin_v3/extensions.h"
 #include "plugin_v3/host.h"
 
 #include "engine/game/registry/game_registration_sink.h"
@@ -396,6 +397,7 @@ void Host::activateGame(const std::string &id, const std::filesystem::path &dir,
   MOBase::gmm::setWinePrefix(QString::fromStdString(prefix.string()));
   found->second->setGamePath(QString::fromStdString(dir.string()));
   organizer.currentGameName = found->second->gameName();
+  registerGameFeatures(*this, *found->second, id);
 }
 
 QStringList Host::problems(MOBase::IPlugin &plugin) {
