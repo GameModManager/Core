@@ -1,5 +1,7 @@
 #include "ui/preview/preview_widget.h"
 
+#include "ui/preview/animation_extensions.h"
+
 #include <QApplication>
 #include <QContextMenuEvent>
 #include <QFile>
@@ -200,7 +202,7 @@ void PreviewWidget::set_border_color(const QString &color) {
 bool PreviewWidget::show_preview(const QString &file_path, const QPoint &global_pos,
                                  bool debounce) {
   QString lower = file_path.toLower();
-  if (!lower.endsWith(".png") && !lower.endsWith(".anm2"))
+  if (!lower.endsWith(".png") && !preview::is_animation_file(lower))
     return false;
   if (!QFile::exists(file_path))
     return false;
@@ -223,7 +225,7 @@ bool PreviewWidget::show_preview(const QString &file_path, const QPoint &global_
   // Load directly
   if (lower.endsWith(".png")) {
     return try_load_png(file_path);
-  } else if (lower.endsWith(".anm2")) {
+  } else if (preview::is_animation_file(lower)) {
     return try_load_anm2(file_path);
   }
   return false;
@@ -233,7 +235,7 @@ void PreviewWidget::on_debounce_fire() {
   if (!pending_path_.isEmpty()) {
     if (pending_path_.toLower().endsWith(".png")) {
       try_load_png(pending_path_);
-    } else if (pending_path_.toLower().endsWith(".anm2")) {
+    } else if (preview::is_animation_file(pending_path_)) {
       try_load_anm2(pending_path_);
     }
   }

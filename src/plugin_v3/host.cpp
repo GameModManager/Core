@@ -371,6 +371,13 @@ QList<MOBase::IPlugin *> Host::plugins() {
   return out;
 }
 
+std::vector<std::pair<std::string, QString>> Host::games() const {
+  std::vector<std::pair<std::string, QString>> out;
+  for (const auto &[id, game] : gamesById_)
+    out.emplace_back(id, game->gameShortName());
+  return out;
+}
+
 void Host::userInterfaceInitialized(QMainWindow *window) {
   window_ = window;
   for (QObject *object : objects_)

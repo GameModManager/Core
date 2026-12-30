@@ -1,4 +1,5 @@
 #include "ui/preview/preview_window.h"
+#include "ui/preview/animation_extensions.h"
 #include "engine/log/logger.h"
 #include "engine/plugin_host/python_loader.h"
 #include "ui/preview/preview_registry.h"
@@ -203,10 +204,6 @@ namespace {
     return exts;
   }
 
-  const QStringList &animation_extensions() {
-    static const QStringList exts = {"anm2"};
-    return exts;
-  }
 
   const QStringList &text_extensions() {
     static const QStringList exts = {"txt",  "ini", "cfg",  "log",
@@ -218,7 +215,7 @@ namespace {
 
 bool PreviewWindow::supports(const QString &file_path) {
   return has_extension(file_path, image_extensions()) ||
-         has_extension(file_path, animation_extensions()) ||
+         has_extension(file_path, preview::animation_extensions()) ||
          has_extension(file_path, text_extensions()) ||
          ui::preview::Registry::instance().has_preview(file_path.toStdString());
 }
@@ -482,7 +479,7 @@ void PreviewWindow::reload() {
   // (speed slider, play/pause, scrubber) drives the visible image_label_
   // animation. Plugin previews for ANM2 show their own internal widget which
   // is not connected to the host controls.
-  if (!has_extension(path, animation_extensions()) && load_plugin_preview(path)) {
+  if (!has_extension(path, preview::animation_extensions()) && load_plugin_preview(path)) {
     engine::Logger::instance().debug(
         "[PreviewWindow] reload: load_plugin_preview SUCCEEDED");
     return;
@@ -536,7 +533,7 @@ bool PreviewWindow::load_image(const QString &path) {
 }
 
 bool PreviewWindow::parse_anm2_data(const QString &path) {
-  if (!has_extension(path, animation_extensions()))
+  if (!has_extension(path, preview::animation_extensions()))
     return false;
 
   auto feature = ::engine::Game::Features::Registry::instance()

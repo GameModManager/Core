@@ -39,6 +39,17 @@ public:
   // Enabled and requirements met.
   bool active(MOBase::IPlugin &plugin);
 
+  // Every loaded plugin with interface T, on or off, with its object.
+  template <class T> QList<std::pair<QObject *, T *>> interfaces() const {
+    QList<std::pair<QObject *, T *>> out;
+    for (QObject *object : objects_)
+      if (auto *found = qobject_cast<T *>(object))
+        out.push_back({object, found});
+    return out;
+  }
+  // Engine game id and MO2 short name of each loaded game plugin.
+  std::vector<std::pair<std::string, QString>> games() const;
+
   bool hasInstallers() { return !activeOfKind<MOBase::IPluginInstaller>().isEmpty(); }
   // Only active plugins.
   QList<MOBase::IPlugin *> plugins();  // every loaded one, on or off

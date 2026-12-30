@@ -230,10 +230,14 @@ Built with `-DGMM_PLUGIN_API_V3=ON` (Linux only, off by default).
 | `IPluginDiagnose` | shown with the other diagnostics |
 | `IPluginInstaller` | offered each extracted archive before GMM's layout detection and FOMOD |
 | `IPluginFileMapper` | mapped files deploy over mods; outside the game folder they are linked for one run |
+| `IAnimationParser`, `IModSorter`, `ICategorySource` | GMM additions: animation previews, mod sorting, categories |
 
 **Host only, not connected to the app yet** (tested against a fake app):
 game features registered by
 plugins, other than `ModDataChecker` during installs.
+
+v2's runtime deploy strategies and order encodings have no v3 form: GMM accepts
+them from v2 plugins and never uses them.
 
 An installer cannot start another install from inside `install()`, gets no
 "reinstalling" flag, and `createFile()` content counts only if the entry is not

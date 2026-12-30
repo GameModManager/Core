@@ -1,6 +1,13 @@
 // The MO2 interfaces a v3 plugin sees, over a fake backend.
 #include <catch2/catch_test_macros.hpp>
 
+#include <uibase/gmm/animation.h>
+#include <uibase/gmm/categories.h>
+#include <uibase/gmm/sorting.h>
+
+#include "engine/game/registry/game_features/game_feature.h"
+#include "engine/game/registry/game_features/game_feature_registry.h"
+#include "plugin_v3/extensions.h"
 #include "plugin_v3/filetree.h"
 #include "plugin_v3/host.h"
 #include "plugin_v3_fake_backend.h"
@@ -68,6 +75,40 @@ public:
 private:
   QString name_;
   unsigned priority_;
+};
+
+class Extender : public QObject,
+                 public MOBase::IPlugin,
+                 public MOBase::gmm::IAnimationParser,
+                 public MOBase::gmm::IModSorter,
+                 public MOBase::gmm::ICategorySource {
+  Q_OBJECT
+  Q_INTERFACES(MOBase::IPlugin MOBase::gmm::IAnimationParser
+                   MOBase::gmm::IModSorter MOBase::gmm::ICategorySource)
+public:
+  bool init(IOrganizer *) override { return true; }
+  QString name() const override { return "Extender"; }
+  QString author() const override { return "t"; }
+  QString description() const override { return "d"; }
+  VersionInfo version() const override { return VersionInfo(1, 0, 0); }
+  QList<PluginSetting> settings() const override { return {}; }
+  QStringList animationExtensions() const override { return {"Flip"}; }
+  MOBase::gmm::Animation parseAnimation(const QString &,
+                                        const QString &) const override {
+    QImage image(2, 1, QImage::Format_ARGB32);
+    image.fill(Qt::red);
+    MOBase::gmm::AnimationFrame frame{{{QPointF(1, 2), image}}, 40};
+    return {25, {{"idle", {frame}, 8, 9}}};
+  }
+  QString sorterName() const override { return "Reverse"; }
+  bool sortsGame(const QString &) const override { return true; }
+  MOBase::gmm::SortResult
+  sortMods(const QList<MOBase::gmm::SortableMod> &) const override {
+    return {};
+  }
+  QList<MOBase::gmm::Category> categories(const QString &) const override {
+    return {};
+  }
 };
 
 struct Fixture {
@@ -334,6 +375,27 @@ TEST_CASE("A data checker finds the mod inside wrapper folders", "[plugin_v3]") 
   REQUIRE(found->name() == "b");
   REQUIRE_FALSE(find("plain"));
   REQUIRE_FALSE(find("fomod"));
+}
+
+TEST_CASE("Animation parsers reach the engine", "[plugin_v3]") {
+  Fixture f;
+  Extender extender;
+  REQUIRE(f.host.add(f.loader, &extender, "extender.so").loaded);
+
+  CHECK(plugin_v3::registerExtensions(f.host) == QStringList{"flip"});
+  auto feature = engine::Game::Features::Registry::instance()
+                     .resolve_feature<engine::AnimationParserFeature>("");
+  REQUIRE(feature);
+  const auto data = feature->parse("/x/a.flip", "/x");
+  REQUIRE(data);
+  CHECK(data->fps == 25);
+  CHECK(data->canvas_height == 9);
+  REQUIRE(data->frames.size() == 1);
+  const auto &layer = data->frames[0].layers.at(0);
+  CHECK(layer.width == 2);
+  CHECK(layer.rgba_pixels ==
+        std::vector<uint8_t>{255, 0, 0, 255, 255, 0, 0, 255});
+  CHECK_FALSE(feature->parse("/x/a.other", "/x"));
 }
 
 #include "plugin_v3_api_test.moc"

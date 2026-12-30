@@ -1,3 +1,5 @@
+#include "plugin_v3/extensions.h"
+#include "ui/preview/animation_extensions.h"
 #include "plugin_v3_backend.h"
 
 #include "plugin_v3_dialog.h"
@@ -184,6 +186,9 @@ void PluginV3Backend::attach(MainWindow *window, Host *host) {
   };
 
   addPluginUi();
+  for (const auto &extension : plugin_v3::registerExtensions(*host_))
+    if (!preview::animation_extensions().contains(extension))
+      preview::animation_extensions() << extension;
   scheduleSync();
 }
 
