@@ -81,6 +81,11 @@ namespace engine::network {
 
 [[nodiscard]] bool valid_download_url(const std::string &url);
 
+// True for loopback, link-local, unspecified, multicast or private IP
+// literals. Used on both URL hosts and the resolved connection address of
+// every download request (including redirects).
+[[nodiscard]] bool is_blocked_download_ip(const std::string &ip);
+
 // NET_CALLER expands to a short "<symbol> @ <file>:<line>" string identifying
 // where the request originated. The Debug panel's Network tab shows this
 // verbatim, so callers always have a hop from "request failed" -> "the mod

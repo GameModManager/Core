@@ -37,6 +37,113 @@
 
 namespace engine::network {
 
+namespace {
+
+  bool blocked_ipv4(const std::string &ip) {
+    unsigned o[4]{};
+    size_t pos = 0;
+    for (int i = 0; i < 4; ++i) {
+      if (pos >= ip.size() || !std::isdigit(static_cast<unsigned char>(ip[pos])))
+        return false;
+      unsigned value = 0;
+      while (pos < ip.size() && std::isdigit(static_cast<unsigned char>(ip[pos]))) {
+        value = value * 10 + static_cast<unsigned>(ip[pos] - '0');
+        if (value > 255)
+          return false;
+        ++pos;
+      }
+      o[i] = value;
+      if (i < 3) {
+        if (pos >= ip.size() || ip[pos] != '.')
+          return false;
+        ++pos;
+      }
+    }
+    if (pos != ip.size())
+      return false;
+    const auto a = o[0], b = o[1], c = o[2];
+    return a == 0 || a == 10 || a == 127 || (a == 169 && b == 254) ||
+           (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168) ||
+           (a == 100 && b >= 64 && b <= 127) || (a == 192 && b == 0 && c == 0) ||
+           (a == 198 && (b == 18 || b == 19)) || a >= 224;
+  }
+
+  bool blocked_ipv6(std::string s) {
+    if (const auto zone = s.find('%'); zone != std::string::npos)
+      s.resize(zone);
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+      return static_cast<char>(std::tolower(c));
+    });
+    if (s == "::" || s == "::1")
+      return true;
+    // fe80::/10 link-local, fc00::/7 unique local, ff00::/8 multicast.
+    for (const char *prefix : {"fe8", "fe9", "fea", "feb", "fc", "fd", "ff"})
+      if (s.rfind(prefix, 0) == 0)
+        return true;
+    // Canonical or dotted IPv4-mapped / IPv4-compatible addresses.
+    for (const char *prefix : {"::ffff:", "::"}) {
+      const std::string_view p(prefix);
+      if (s.rfind(p.data(), 0) != 0)
+        continue;
+      const auto tail = s.substr(p.size());
+      if (tail.find(':') == std::string::npos && tail.find('.') != std::string::npos)
+        return blocked_ipv4(tail);  // "::127.0.0.1"
+      if (p.size() == 7) {  // "::ffff:7f00:1"
+        unsigned groups[2]{};
+        size_t pos = 0;
+        bool ok = true;
+        for (int i = 0; i < 2 && ok; ++i) {
+          int digits = 0;
+          while (pos < tail.size() && digits < 4 &&
+                 std::isxdigit(static_cast<unsigned char>(tail[pos]))) {
+            const char c = tail[pos++];
+            groups[i] = (groups[i] << 4) |
+                        static_cast<unsigned>(c <= '9' ? c - '0'
+                                                       : (c | 32) - 'a' + 10);
+            ++digits;
+          }
+          if (digits == 0) {
+            ok = false;
+            break;
+          }
+          if (i == 0) {
+            if (pos >= tail.size() || tail[pos] != ':')
+              ok = false;
+            else
+              ++pos;
+          }
+        }
+        if (ok && pos == tail.size()) {
+          const std::string v4 = std::to_string(groups[0] >> 8) + "." +
+                                 std::to_string(groups[0] & 0xff) + "." +
+                                 std::to_string(groups[1] >> 8) + "." +
+                                 std::to_string(groups[1] & 0xff);
+          return blocked_ipv4(v4);
+        }
+      }
+    }
+    return false;
+  }
+
+  int reject_private_ip(void *, char *conn_primary_ip, char *, int, int) {
+    if (conn_primary_ip && is_blocked_download_ip(conn_primary_ip)) {
+      Logger::instance().error(
+          "[Network::Manager] blocked download to a local or private address");
+      return CURL_PREREQFUNC_ABORT;
+    }
+    return CURL_PREREQFUNC_OK;
+  }
+
+}  // namespace
+
+bool is_blocked_download_ip(const std::string &ip) {
+  if (ip.empty())
+    return false;
+  if (ip.find(':') != std::string::npos)
+    return blocked_ipv6(ip);
+  return blocked_ipv4(ip);
+}
+
 bool valid_download_url(const std::string &url) {
   if (url.size() <= 8 || url[8] == '/' || url.find('\0') != std::string::npos ||
       url.find_first_of("\\\r\n\t") != std::string::npos)
@@ -49,11 +156,22 @@ bool valid_download_url(const std::string &url) {
     return false;
   char *scheme = nullptr;
   char *host = nullptr;
-  const bool valid =
+  bool valid =
       curl_url_set(parsed, CURLUPART_URL, encoded.c_str(), CURLU_DISALLOW_USER) == CURLUE_OK &&
       curl_url_get(parsed, CURLUPART_SCHEME, &scheme, 0) == CURLUE_OK &&
       curl_strequal(scheme, "https") && url.compare(5, 3, "://") == 0 &&
       curl_url_get(parsed, CURLUPART_HOST, &host, 0) == CURLUE_OK && *host;
+  if (valid) {
+    std::string h(host);
+    if (h.size() >= 2 && h.front() == '[' && h.back() == ']')
+      h = h.substr(1, h.size() - 2);
+    std::transform(h.begin(), h.end(), h.begin(), [](unsigned char c) {
+      return static_cast<char>(std::tolower(c));
+    });
+    if (h == "localhost" || h.ends_with(".localhost") ||
+        is_blocked_download_ip(h))
+      valid = false;
+  }
   curl_free(host);
   curl_free(scheme);
   curl_url_cleanup(parsed);
@@ -991,6 +1109,13 @@ CURL *Manager::prepare_download(DownloadRequest &req, DownloadResult &out_res,
     out_err = "download requires HTTPS";
     return nullptr;
   }
+  // Enforce the address guard on the resolved connection of every request,
+  // including each Location hop: a public hostname redirecting to 127.0.0.1
+  // or a private interface cannot slip past URL-only validation.
+#if LIBCURL_VERSION_NUM >= 0x077000
+  if (https_only)
+    curl_easy_setopt(curl, CURLOPT_PREREQFUNCTION, reject_private_ip);
+#endif
 
   curl_easy_setopt(curl, CURLOPT_URL, req.url.c_str());
   if (req.follow_redirect && !req.resume_from && can_follow(req.headers))

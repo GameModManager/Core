@@ -184,7 +184,7 @@ ProtonRuntime::proton_environment_defaults(
     library_paths = owning_root.string();
   }
 
-  return {
+  std::vector<std::pair<std::string, std::string>> defaults = {
       {"STEAM_COMPAT_DATA_PATH", compat_data.string()},
       {"STEAM_COMPAT_CLIENT_INSTALL_PATH", owning_root.string()},
       {"STEAM_COMPAT_INSTALL_PATH", game_dir.string()},
@@ -194,6 +194,11 @@ ProtonRuntime::proton_environment_defaults(
       {"SteamGameId", std::to_string(steam_appid)},
       {"SteamOverlayGameId", std::to_string(steam_appid)},
   };
+  // Xalia is Proton's gamepad helper for launcher windows. Outside Steam it
+  // crashes with "No displays available", so it is off unless asked for.
+  if (!std::getenv("PROTON_USE_XALIA"))
+    defaults.emplace_back("PROTON_USE_XALIA", "0");
+  return defaults;
 }
 
 bool ProtonRuntime::is_available() const {
