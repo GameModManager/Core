@@ -14,13 +14,16 @@
 #include "engine/deploy/deploy_utils.h"
 #include "engine/game/detect/game_detector.h"
 #include "engine/game/registry/game_knowledge.h"
+#include "engine/log/logger.h"
 
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <random>
 #include <sstream>
+#include <vector>
 #include <catch2/catch_test_macros.hpp>
 
 namespace fs = std::filesystem;
@@ -472,6 +475,48 @@ TEST_CASE("create_instance_for_game custom display name", "[engine]") {
   require(dots.info().game_id.empty(), "dot-only name refused");
 
   fs::remove_all(instances_root);
+}
+
+TEST_CASE("create_instance_for_game reports failure reason", "[engine]") {
+  using engine::Instance;
+
+  const fs::path instances_root = "/tmp/gmm_instance_path/fail_reason";
+  std::error_code ec;
+  fs::remove_all(instances_root, ec);
+  fs::create_directories(instances_root / "Leftover", ec);
+
+  engine::DetectedGame game;
+  game.game_id = "testgame";
+  game.name    = "Test Game";
+
+  auto errors = std::make_shared<std::vector<std::string>>();
+  engine::Logger::instance().add_callback(
+      [errors](engine::LogLevel level, const std::string &,
+               const std::string &msg) {
+        if (level == engine::LogLevel::Error)
+          errors->push_back(msg);
+      });
+
+  // A folder without instance.toml is refused, with the reason surfaced.
+  std::string error = "sentinel";
+  Instance blocked = engine::create_instance_for_game(game, instances_root, "Leftover",
+                                                     {}, &error);
+  require(blocked.info().root.empty(), "existing folder without toml is refused");
+  require(error.find("Leftover") != std::string::npos,
+          "error names the conflicting folder");
+  INFO(error);
+  require(error.find("already exists") != std::string::npos,
+          "error explains the folder collision");
+  require(!errors->empty() && errors->back() == error,
+          "failure logged at ERROR level");
+
+  // Success clears a previous reason.
+  error = "sentinel";
+  Instance ok = engine::create_instance_for_game(game, instances_root, "Fresh", {}, &error);
+  require(!ok.info().root.empty(), "fresh name succeeds");
+  require(error.empty(), "error cleared on success");
+
+  fs::remove_all(instances_root, ec);
 }
 
 // Workspace-wk8: instance creation must not require a game path. A

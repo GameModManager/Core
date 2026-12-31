@@ -389,14 +389,19 @@ void InstanceCreationWizard::on_next() {
     }
     options_.parent_dir    = instances_dir;
     options_.instance_root = instances_dir;
+    std::string error;
     auto inst = engine::create_instance_for_game(dg, instances_dir, name.toStdString(),
-                                                 options_);
+                                                 options_, &error);
     if (inst.info().game_id.empty() && chosen_game_.game_id.empty() &&
         chosen_game_.display_name != "Generic Instance") {
       // generic instance has empty game_id; check root
     }
     if (inst.info().root.empty()) {
-      QMessageBox::warning(this, tr("Error"), tr("Failed to create instance."));
+      QMessageBox::warning(this, tr("Error"),
+                           error.empty()
+                               ? tr("Failed to create instance.")
+                               : tr("Failed to create instance: %1")
+                                     .arg(QString::fromStdString(error)));
       return;
     }
     // Create default profile with seed

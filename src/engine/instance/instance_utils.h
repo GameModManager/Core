@@ -152,10 +152,12 @@ struct InstanceCreationOptions {
 
 // Options-aware overload: applies game_variant and per-folder overrides to
 // the instance before write_toml. Returns an Instance with empty game_id on
-// failure (duplicate name, empty name, directory/toml write failure).
+// failure (duplicate name, empty name, directory/toml write failure), logs an
+// ERROR, and writes the reason to `error` when non-null (cleared on success).
 [[nodiscard]] Instance create_instance_for_game(
     const DetectedGame &game, const std::filesystem::path &instances_root,
-    const std::string &display_name, const InstanceCreationOptions &options);
+    const std::string &display_name, const InstanceCreationOptions &options,
+    std::string *error = nullptr);
 
 // Legacy form: no custom name - folder derived from the game name via
 // Instance::to_instance_name (internal spaces preserved), numbered on collision.

@@ -1800,11 +1800,15 @@ bool SettingsController::create_new_instance() {
     return false;
   if (!instance_available(/*allow_pause=*/false))
     return false;
-  auto inst = engine::create_instance_for_game(dg, instances_dir, inst_name);
+  std::string error;
+  auto inst = engine::create_instance_for_game(dg, instances_dir, inst_name, {}, &error);
   if (inst.info().game_id.empty()) {
     QMessageBox::warning(w_, tr("Error"),
                          tr("Failed to create instance for %1")
-                             .arg(QString::fromStdString(chosen.display_name)));
+                                 .arg(QString::fromStdString(chosen.display_name)) +
+                             (error.empty() ? QString()
+                                            : QStringLiteral(": ") +
+                                                  QString::fromStdString(error)));
     return false;
   }
 

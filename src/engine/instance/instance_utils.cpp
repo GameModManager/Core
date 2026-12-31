@@ -507,7 +507,16 @@ namespace {
                                     const fs::path &instances_root,
                                     const std::string &display_name,
                                     const InstanceCreationOptions &options,
-                                    bool auto_number) {
+                                    bool auto_number, std::string *error) {
+    if (error)
+      error->clear();
+    auto fail = [error](const std::string &reason) {
+      Logger::instance().error(reason);
+      if (error)
+        *error = reason;
+      return Instance::portable({});
+    };
+
     fs::path effective_root = instances_root;
     if (!options.instance_root.empty())
       effective_root = options.instance_root;
@@ -518,7 +527,7 @@ namespace {
     const auto base    = instance_folder_name(trimmed);
     if (effective_root.empty() || base.empty() || base.size() > kMaxFolderBytes ||
         trimmed.find('\0') != std::string::npos)
-      return Instance::portable({});
+      return fail("Cannot create instance: invalid instance name '" + trimmed + "'");
 
     std::string sanitized = base;
     Instance inst = Instance::installed(sanitized, effective_root);
@@ -543,32 +552,38 @@ namespace {
       inst.set_path_override(InstanceKind::Overwrite, options.overwrite_dir);
 
     // Validate overrides before reserving any part of the destination.
-    if (!inst.resolved_paths() || (!auto_number && !resolve_instance_path(base).empty()))
-      return Instance::portable({});
+    if (!inst.resolved_paths())
+      return fail("Cannot resolve instance paths for '" + sanitized +
+                  "' (check path overrides)");
+    if (!auto_number && !resolve_instance_path(base).empty())
+      return fail("An instance named '" + base + "' already exists");
 
     std::error_code ec;
     fs::create_directories(effective_root, ec);
     if (ec)
-      return Instance::portable({});
+      return fail("Cannot create instances directory '" + effective_root.string() +
+                  "': " + ec.message());
 
     // Only the creator of the leaf may initialize it. Never reuse or clean up
     // an existing directory, even when it has no instance.toml yet.
     for (size_t suffix = 2; !fs::create_directory(effective_root / sanitized, ec);
          ++suffix) {
-      if (!auto_number || (ec && ec != std::errc::file_exists))
-        return Instance::portable({});
+      if (!auto_number || (ec && ec != std::errc::file_exists)) {
+        const auto target = effective_root / sanitized;
+        if (!ec || ec == std::errc::file_exists)
+          return fail("Instance folder already exists at " + target.string());
+        return fail("Cannot create instance folder " + target.string() + ": " +
+                    ec.message());
+      }
       sanitized = numbered_folder(base, suffix);
       inst.info().root = effective_root / sanitized;
     }
 
-    if (!inst.create_directories()) {
-      Logger::instance().error("Failed to create instance directories for " + sanitized);
-      return Instance::portable({});
-    }
-    if (!inst.write_toml()) {
-      Logger::instance().error("Failed to write instance.toml for " + sanitized);
-      return Instance::portable({});
-    }
+    if (!inst.create_directories())
+      return fail("Cannot create instance directories under " +
+                  inst.info().root.string() + " (check path overrides)");
+    if (!inst.write_toml())
+      return fail("Failed to write instance.toml for " + inst.toml_path().string());
 
     register_instance_root(effective_root);
     Logger::instance().debug("Instance created: " + sanitized + " (game=" + game.game_id +
@@ -580,15 +595,17 @@ namespace {
 Instance create_instance_for_game(const DetectedGame &game,
                                   const fs::path &instances_root,
                                   const std::string &display_name,
-                                  const InstanceCreationOptions &options) {
-  return create_reserved_instance(game, instances_root, display_name, options, false);
+                                  const InstanceCreationOptions &options,
+                                  std::string *error) {
+  return create_reserved_instance(game, instances_root, display_name, options, false,
+                                  error);
 }
 
 Instance create_instance_for_game(const DetectedGame &game,
                                   const fs::path &instances_root) {
   const auto name =
       Instance::to_instance_name(game.name.empty() ? game.game_id : game.name);
-  return create_reserved_instance(game, instances_root, name, {}, true);
+  return create_reserved_instance(game, instances_root, name, {}, true, nullptr);
 }
 
 namespace {
