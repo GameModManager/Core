@@ -194,3 +194,24 @@ TEST_CASE("compatibilitytools.d resolves a per-game Steam runner", "[engine]") {
           steam_root / "compatibilitytools.d" / "Proton-CachyOS Latest" / "proton");
   fs::remove_all(root);
 }
+
+TEST_CASE("a runner that needs the Steam runtime gets its entry point",
+          "[engine]") {
+  make_layout(true, true);
+  const fs::path root =
+      fs::temp_directory_path() / ("gmm_proton_prefix_" + std::to_string(::getpid()));
+  const fs::path apps = root / "secondary" / "steamapps";
+  fs::create_directories(apps / "common" / "Runtime");
+  fs::create_directories(root / "slr");
+  fs::create_directories(root / "native");
+  std::ofstream(apps / "appmanifest_42.acf") << "\t\"installdir\"\t\t\"Runtime\"\n";
+  std::ofstream(apps / "common" / "Runtime" / "_v2-entry-point");
+  std::ofstream(root / "slr" / "toolmanifest.vdf")
+      << "  \"require_tool_appid\" \"42\"\n";
+  engine::LinuxPlatform platform;
+  CHECK(engine::ProtonRuntime::steam_runtime_entry(&platform, root / "slr" / "proton") ==
+        apps / "common" / "Runtime" / "_v2-entry-point");
+  CHECK(engine::ProtonRuntime::steam_runtime_entry(&platform,
+                                                   root / "native" / "proton")
+            .empty());
+}
