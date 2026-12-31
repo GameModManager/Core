@@ -517,18 +517,16 @@ static void test_override_via_c_abi() {
   check(reg.features_for("SkyrimSpecialEdition", "bsa_invalidation").size() == 1,
         "exactly one bsa_invalidation registration (the override)");
 
-  // Feature classes the restored Skyrim plugin does not register (its data
-  // lives in knowledge hooks now): nothing resolves them but the override's
-  // bsa_invalidation.
-  check(reg.resolve_feature<engine::DataArchivesFeature>("SkyrimSpecialEdition") ==
+  // Core finds the game's INI and archive list key through these two.
+  check(reg.resolve_feature<engine::DataArchivesFeature>("SkyrimSpecialEdition") !=
             nullptr,
-        "no data_archives baseline (Skyrim plugin ships hooks, not features)");
+        "data_archives registered by the Skyrim plugin");
   check(reg.resolve_feature<engine::SaveGameInfoFeature>("SkyrimSpecialEdition") ==
             nullptr,
         "no save_game_info baseline");
-  check(reg.resolve_feature<engine::LocalSavegamesFeature>("SkyrimSpecialEdition") ==
+  check(reg.resolve_feature<engine::LocalSavegamesFeature>("SkyrimSpecialEdition") !=
             nullptr,
-        "no local_savegames baseline");
+        "local_savegames registered by the Skyrim plugin");
   check(reg.resolve_feature<engine::ModDataContentFeature>("SkyrimSpecialEdition") ==
             nullptr,
         "no mod_data_content baseline");
