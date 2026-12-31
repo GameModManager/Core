@@ -930,6 +930,11 @@ if(GMM_PLUGIN_API_V3_ENABLED)
     gmm_catch2_test(plugin_v3_api_test plugin_v3_api_test.cpp
         LIBS gmm_plugin_v3 Catch2::Catch2WithMain)
     set_target_properties(plugin_v3_api_test PROPERTIES AUTOMOC ON)
+    gmm_catch2_test(plugin_v3_nested_install_test ui/plugin_v3_nested_install_test.cpp
+        UI
+        LIBS gmm_ui gmm_plugin_v3 Qt6::Test PkgConfig::LIBARCHIVE
+        PROPERTIES TIMEOUT 120)
+    set_target_properties(plugin_v3_nested_install_test PROPERTIES AUTOMOC ON)
 endif()
 
 if(GMM_PLUGIN_API_V3_ENABLED AND TARGET Fallout4)

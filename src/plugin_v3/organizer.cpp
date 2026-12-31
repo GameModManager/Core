@@ -31,7 +31,7 @@ QString Installation::createFile(std::shared_ptr<const FileTreeEntry> entry) {
     return {};
   if (!temp_)
     temp_ = std::make_unique<QTemporaryDir>();
-  const QString path = temp_->filePath(QString::number(created_.size()) + "_" +
+  const QString path = temp_->filePath(QString::number(createdCount_++) + "_" +
                                        entry->name());
   QFile file(path);
   if (!file.open(QIODevice::WriteOnly))

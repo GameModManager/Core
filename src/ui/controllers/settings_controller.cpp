@@ -753,89 +753,69 @@ void SettingsController::apply_game_info(const std::string &game_id,
     // the same stage name; stages with no implementation at all stay out
     // of the pipeline and render as "Not implemented" in the pipeline
     // window.  Installs are intentionally download-free: they unpack the
-    // already-downloaded archive and copy it into the mods folder, with a
-    // FOMOD-detection branch that aborts with a warning until FOMOD
-    // installers are supported.
-    auto claim_for =
-        [this](const std::string &stage_name) -> std::optional<engine::StageClaim> {
-      if (!w_->plugin_loader_)
-        return std::nullopt;
-      std::optional<engine::StageClaim> best;
-      for (const auto &c : w_->plugin_loader_->stage_registry().claims()) {
-        if (c.stage_name != stage_name)
-          continue;
-        // An empty game_id is a wildcard claim matching any game; at equal
-        // priority a game-specific claim wins over a wildcard.
-        const bool wildcard = c.game_id.empty();
-        if (!wildcard && c.game_id != w_->current_game_id_)
-          continue;
-        if (!best) {
-          best = c;
-        } else if (c.priority > best->priority ||
-                   (c.priority == best->priority && best->game_id.empty() &&
-                    !wildcard)) {
-          best = c;
+    // already-downloaded archive and copy it into the mods folder.
+    // Kept on the window so a plugin installer can start a second install
+    // while the worker's pipeline is busy waiting for it.
+    w_->make_install_pipeline_ = [this,
+                                  ctx](std::vector<engine::TraceStage> *flow_stages) {
+      auto claim_for =
+          [this](const std::string &stage_name) -> std::optional<engine::StageClaim> {
+        if (!w_->plugin_loader_)
+          return std::nullopt;
+        std::optional<engine::StageClaim> best;
+        for (const auto &c : w_->plugin_loader_->stage_registry().claims()) {
+          if (c.stage_name != stage_name)
+            continue;
+          // An empty game_id is a wildcard claim matching any game; at equal
+          // priority a game-specific claim wins over a wildcard.
+          const bool wildcard = c.game_id.empty();
+          if (!wildcard && c.game_id != w_->current_game_id_)
+            continue;
+          if (!best || c.priority > best->priority ||
+              (c.priority == best->priority && best->game_id.empty() && !wildcard))
+            best = c;
         }
+        return best;
+      };
+
+      auto pipeline = std::make_unique<engine::Pipeline>();
+      pipeline->set_context(ctx);
+      pipeline->set_flow_id("install");
+
+      for (const std::string stage_name : {"Extract", "Fomod", "Install"}) {
+        auto claim = claim_for(stage_name);
+        std::unique_ptr<engine::Stage> impl;
+        std::string origin = "core";
+
+        if (claim) {
+          impl = std::make_unique<engine::PluginClaimStage>(
+              stage_name, claim->plugin_id, claim->handler);
+          origin = claim->plugin_id;
+        } else if (stage_name == "Extract") {
+          impl = std::make_unique<engine::ExtractStage>();
+        } else if (stage_name == "Fomod") {
+          impl = std::make_unique<engine::FomodStage>();
+        } else {
+          impl = std::make_unique<engine::InstallStage>();
+        }
+
+        if (flow_stages) {
+          engine::TraceStage ts;
+          ts.name        = stage_name;
+          ts.origin      = origin;
+          ts.implemented = (impl != nullptr);
+          if (impl)
+            ts.description = impl->description();
+          flow_stages->push_back(std::move(ts));
+        }
+        if (impl)
+          pipeline->add_stage(std::move(impl));
       }
-      return best;
+      return pipeline;
     };
-
-    std::vector<
-        std::pair<const char *, std::function<std::unique_ptr<engine::Stage>()>>>
-        core_makers = {
-            {"Extract",
-             [] {
-               return std::make_unique<engine::ExtractStage>();
-             }},
-            {"Fomod",
-             [] {
-               return std::make_unique<engine::FomodStage>();
-             }},
-            {"Install",
-             [] {
-               return std::make_unique<engine::InstallStage>();
-             }},
-        };
-    static const char *kInstallStages[] = {
-        "Extract",
-        "Fomod",
-        "Install",
-    };
-
-    auto pipeline = std::make_unique<engine::Pipeline>();
-    pipeline->set_context(ctx);
-    pipeline->set_flow_id("install");
 
     std::vector<engine::TraceStage> flow_stages;
-    flow_stages.reserve(3);
-    for (const char *stage_name : kInstallStages) {
-      auto claim = claim_for(stage_name);
-      std::unique_ptr<engine::Stage> impl;
-      std::string origin = "core";
-
-      if (claim) {
-        impl = std::make_unique<engine::PluginClaimStage>(stage_name, claim->plugin_id,
-                                                          claim->handler);
-        origin = claim->plugin_id;
-      } else {
-        for (const auto &[name, maker] : core_makers) {
-          if (std::strcmp(name, stage_name) == 0) {
-            impl = maker();
-            break;
-          }
-        }
-      }
-
-      engine::TraceStage ts;
-      ts.name        = stage_name;
-      ts.origin      = origin;
-      ts.implemented = (impl != nullptr);
-      if (impl)
-        ts.description = impl->description();
-      flow_stages.push_back(std::move(ts));
-      if (impl)
-        pipeline->add_stage(std::move(impl));
-    }
+    auto pipeline = w_->make_install_pipeline_(&flow_stages);
     engine::TraceRecorder::instance().declare_flow("install", "Mod install pipeline",
                                                    std::move(flow_stages));
 

@@ -78,6 +78,8 @@ private:
   engine::InstallerOutcome runInstallers(const std::filesystem::path &root,
                                          const std::filesystem::path &archive,
                                          const std::string &name);
+  int nestedDepth_ = 0;
+  QString installNested(const QString &archive, const QString &nameSuggestion);
   QString installRoot_;  // the extracted archive while installers run
   std::filesystem::path externalLedger() const;
   void applyExternalMappings();

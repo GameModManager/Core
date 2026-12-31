@@ -20,6 +20,7 @@
 
 #include "engine/instance/instance.h"
 #include "engine/pipeline/pipeline.h"
+#include "engine/trace/trace_recorder.h"
 #include "engine/deploy/interface.h"
 #include "engine/deploy/launch/proton_tools.h"
 #include "engine/game/esp/plugin_database.h"
@@ -699,6 +700,11 @@ private:
   friend class ModContextMenu;
   friend class BackupActions;
   friend class PluginV3Backend;
+
+  // A fresh install pipeline for the loaded instance. The argument, when set,
+  // receives the stage list.
+  std::function<std::unique_ptr<engine::Pipeline>(std::vector<engine::TraceStage> *)>
+      make_install_pipeline_;
 
   // Set by the v3 backend when plugins are loaded; commits the launch's plugin
   // list through the game's GamePlugins feature, or the built-in writer.

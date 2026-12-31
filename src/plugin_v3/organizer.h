@@ -133,12 +133,25 @@ public:
     created_.clear();
     entries_.clear();
   }
+  // A nested install takes over and then gives back the outer installer's files.
+  struct CreatedFiles {
+    QHash<const MOBase::FileTreeEntry *, QString> paths;
+    std::vector<std::shared_ptr<const MOBase::FileTreeEntry>> entries;
+  };
+  CreatedFiles takeCreatedFiles() {
+    return {std::exchange(created_, {}), std::exchange(entries_, {})};
+  }
+  void restoreCreatedFiles(CreatedFiles files) {
+    created_ = std::move(files.paths);
+    entries_ = std::move(files.entries);
+  }
 
 private:
   Backend &backend_;
   QHash<const MOBase::FileTreeEntry *, QString> created_;
   std::vector<std::shared_ptr<const MOBase::FileTreeEntry>> entries_;  // keys alive
   std::unique_ptr<QTemporaryDir> temp_;
+  int createdCount_ = 0;  // never reused, so nested installs cannot collide
 };
 
 class Organizer : public MOBase::IOrganizer {

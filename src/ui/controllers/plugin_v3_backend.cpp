@@ -528,9 +528,13 @@ bool PluginV3Backend::setModField(const QString &id, ModField field,
 
 QString PluginV3Backend::installMod(const QString &archive,
                                     const QString &nameSuggestion) {
-  // Not from inside an installer: the pipeline is waiting for that one.
-  if (!w_ || w_->current_instance_root_.empty() || w_->install_pending_ ||
-      !installRoot_.isEmpty())
+  if (!w_ || w_->current_instance_root_.empty())
+    return {};
+  // From inside an installer the worker is waiting for us, so it cannot take
+  // this one.
+  if (!installRoot_.isEmpty())
+    return installNested(archive, nameSuggestion);
+  if (w_->install_pending_)
     return {};
   auto *worker = w_->pipeline_worker();
   const QFileInfo file(archive);
@@ -563,6 +567,66 @@ QString PluginV3Backend::installMod(const QString &archive,
   loop.exec();
   disconnect(done);
   disconnect(canceled);
+  cache_.reset();
+  return installed;
+}
+
+QString PluginV3Backend::installNested(const QString &archive,
+                                       const QString &nameSuggestion) {
+  constexpr int maxDepth = 4;  // an archive that installs itself stops here
+  const QFileInfo file(archive);
+  if (!file.isFile() || !w_->make_install_pipeline_)
+    return {};
+  if (nestedDepth_ >= maxDepth) {
+    engine::Logger::instance().warn("Plugin installs are nested too deeply: " +
+                                    archive.toStdString());
+    return {};
+  }
+
+  auto pipeline = w_->make_install_pipeline_(nullptr);
+  pipeline->set_flow_id("install_nested");
+
+  engine::Mod mod;
+  mod.id    = file.completeBaseName().toStdString();
+  mod.name  = nameSuggestion.isEmpty() ? mod.id : nameSuggestion.toStdString();
+  mod.state = engine::ModState::Downloaded;
+  mod.download_source_type = "local";
+  engine::ModFile zip;
+  zip.relative_path = file.absoluteFilePath().toStdString();
+  mod.files.push_back(zip);
+  mod.archive_filename = file.fileName().toStdString();
+
+  // The inner installer replaces these; the outer one is still using them.
+  const QString outerRoot = std::exchange(installRoot_, QString());
+  auto outerFiles         = host_->installation.takeCreatedFiles();
+  ++nestedDepth_;
+
+  // Its own thread, with the UI thread left free to answer the prompts.
+  auto result = engine::PipelineResult::Failed;
+  QEventLoop loop;
+  std::unique_ptr<QThread> thread(QThread::create([&] {
+    try {
+      result = pipeline->run(mod);
+    } catch (const std::exception &error) {
+      engine::Logger::instance().error(std::string("Nested install: ") + error.what());
+    }
+  }));
+  connect(thread.get(), &QThread::finished, &loop, &QEventLoop::quit);
+  thread->start();
+  loop.exec();
+  thread->wait();
+
+  --nestedDepth_;
+  installRoot_ = outerRoot;
+  host_->installation.restoreCreatedFiles(std::move(outerFiles));
+
+  if (result != engine::PipelineResult::Success)
+    return {};
+  const QString installed = qs(pipeline->ctx().installed_mod_folder);
+  // Listed before we return, so the installer can act on it.
+  w_->mod_list_->load_mods_from_game();
+  while (w_ && w_->loading_)
+    QCoreApplication::processEvents(QEventLoop::WaitForMoreEvents, 50);
   cache_.reset();
   return installed;
 }
