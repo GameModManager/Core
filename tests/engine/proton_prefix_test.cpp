@@ -123,18 +123,11 @@ TEST_CASE("launch env points STEAM_COMPAT_DATA_PATH at secondary compatdata",
   engine::LinuxPlatform platform;
   auto defaults = engine::ProtonRuntime::proton_environment_defaults(
       &platform, fs::path("/mnt/HDD/SteamLibrary/steamapps/common/Fallout 4"), 377160);
-  std::string data_path, xalia, libraries;
+  std::string data_path;
   for (const auto &kv : defaults) {
     if (kv.first == "STEAM_COMPAT_DATA_PATH")
       data_path = kv.second;
-    if (kv.first == "STEAM_COMPAT_LIBRARY_PATHS")
-      libraries = kv.second;
-    if (kv.first == "PROTON_USE_XALIA")
-      xalia = kv.second;
   }
-  if (!std::getenv("PROTON_USE_XALIA"))
-    CHECK(xalia == "0");
-  CHECK(libraries.find("secondary/steamapps") != std::string::npos);
   REQUIRE(data_path == (fs::temp_directory_path() /
                         ("gmm_proton_prefix_" + std::to_string(::getpid()))) /
                            "secondary" / "steamapps" / "compatdata" / "377160");
@@ -193,25 +186,4 @@ TEST_CASE("compatibilitytools.d resolves a per-game Steam runner", "[engine]") {
   REQUIRE(platform.find_proton_for_game(489830) ==
           steam_root / "compatibilitytools.d" / "Proton-CachyOS Latest" / "proton");
   fs::remove_all(root);
-}
-
-TEST_CASE("a runner that needs the Steam runtime gets its entry point",
-          "[engine]") {
-  make_layout(true, true);
-  const fs::path root =
-      fs::temp_directory_path() / ("gmm_proton_prefix_" + std::to_string(::getpid()));
-  const fs::path apps = root / "secondary" / "steamapps";
-  fs::create_directories(apps / "common" / "Runtime");
-  fs::create_directories(root / "slr");
-  fs::create_directories(root / "native");
-  std::ofstream(apps / "appmanifest_42.acf") << "\t\"installdir\"\t\t\"Runtime\"\n";
-  std::ofstream(apps / "common" / "Runtime" / "_v2-entry-point");
-  std::ofstream(root / "slr" / "toolmanifest.vdf")
-      << "  \"require_tool_appid\" \"42\"\n";
-  engine::LinuxPlatform platform;
-  CHECK(engine::ProtonRuntime::steam_runtime_entry(&platform, root / "slr" / "proton") ==
-        apps / "common" / "Runtime" / "_v2-entry-point");
-  CHECK(engine::ProtonRuntime::steam_runtime_entry(&platform,
-                                                   root / "native" / "proton")
-            .empty());
 }

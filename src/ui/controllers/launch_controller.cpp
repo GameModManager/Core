@@ -405,13 +405,7 @@ void log_launch(const engine::LaunchParams &p) {
   if (p.is_windows_exe) {
     const auto proton = engine::ProtonRuntime::find_proton_binary(
         p.platform, p.steam_appid, p.proton_runner);
-    const auto container =
-        engine::ProtonRuntime::steam_runtime_entry(p.platform, proton);
-    line += " | proton: " + (proton.empty() ? "not found" : proton.string()) +
-            " | runtime: " +
-            (container.empty() || p.use_overlay
-                 ? std::string("host")
-                 : container.parent_path().filename().string());
+    line += " | proton: " + (proton.empty() ? "not found" : proton.string());
   }
   engine::Logger::instance().debug(line);
   if (p.is_windows_exe && p.platform) {

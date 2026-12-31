@@ -82,13 +82,6 @@ public:
     return stderr_log_path_;
   }
 
-  // The Steam Linux Runtime entry point the runner's toolmanifest.vdf asks
-  // for. Empty when it asks for none (a "native" build) or the runtime is not
-  // installed. Proton built for the runtime fails on the host's libraries.
-  static std::filesystem::path
-  steam_runtime_entry(const Platform *platform,
-                      const std::filesystem::path &proton);
-
   // Find the Proton binary for a game (respects per-game and global Steam
   // compatibility mappings). Returns an empty path if none is found.
   // Explicit pins disable automatic selection even when missing.

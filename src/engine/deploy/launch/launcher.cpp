@@ -567,31 +567,12 @@ static LaunchResult do_launch(const LaunchParams &params) {
       auto proton = std::make_unique<ProtonRuntime>(params.platform);
       proton->set_runner_override(params.proton_runner);
       proton->set_compat_data(params.compat_data);
-      // The runtime container shows only what Steam knows about; deployed mods
-      // are links into the instance, which may be on another drive.
-      if (!std::getenv("STEAM_COMPAT_MOUNTS")) {
-        std::string mounts;
-        for (const auto &dir : {params.overwrite_dir.parent_path(),
-                                params.executable.parent_path()}) {
-          const std::string path = dir.string();
-          if (!path.empty() && path.find(':') == std::string::npos)
-            mounts += (mounts.empty() ? "" : ":") + path;
-        }
-        (void)set_process_env_var("STEAM_COMPAT_MOUNTS", mounts);
-      }
       if (params.platform) {
         const auto runner = ProtonRuntime::find_proton_binary(
             params.platform, params.steam_appid, params.proton_runner);
         if (!runner.empty()) {
           Logger::instance().debug("ProtonRuntime: asked for '" + params.proton_runner +
                                    "', using " + runner.string());
-          const auto container =
-              ProtonRuntime::steam_runtime_entry(params.platform, runner);
-          Logger::instance().debug(
-              container.empty()
-                  ? "ProtonRuntime: running on the host"
-                  : "ProtonRuntime: running in " +
-                        container.parent_path().filename().string());
         }
       }
       // Capture the child's stderr (Proton failures) into the instance cache
@@ -624,7 +605,7 @@ static LaunchResult do_launch(const LaunchParams &params) {
     for (const char *name :
          {"STEAM_COMPAT_DATA_PATH", "STEAM_COMPAT_CLIENT_INSTALL_PATH",
           "STEAM_COMPAT_INSTALL_PATH", "STEAM_COMPAT_LIBRARY_PATHS",
-          "STEAM_COMPAT_MOUNTS", "PROTON_USE_XALIA", "WINEDLLOVERRIDES"}) {
+          "PROTON_USE_XALIA", "WINEDLLOVERRIDES"}) {
       const char *value = std::getenv(name);
       Logger::instance().debug(std::string("Launch env: ") + name + "=" +
                                (value ? value : "<unset>"));

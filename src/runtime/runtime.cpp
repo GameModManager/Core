@@ -4,7 +4,6 @@
 
 #include <cstdlib>
 #include <filesystem>
-#include <fstream>
 #include <string>
 #include <vector>
 
@@ -128,17 +127,7 @@ bool ProtonRuntime::launch(const std::filesystem::path &executable,
   // No shell fallback: a missing or broken proton runner is a real failure the
   // caller must see as one, not something to paper over by re-running the
   // runner script through /bin/sh.
-  // Run inside the container the runner was built for.
-  std::filesystem::path program = proton;
-  const auto entry              = steam_runtime_entry(platform_, proton);
-  if (!entry.empty()) {
-    argv[0] = proton.string();
-    argv.insert(argv.begin(),
-                {entry.filename().string(), "--verb=waitforexitandrun", "--"});
-    program = entry;
-  }
-
-  last_pid_ = spawn_detached_process(program, argv, work_dir, /*shell_fallback=*/false,
+  last_pid_ = spawn_detached_process(proton, argv, work_dir, /*shell_fallback=*/false,
                                      stderr_log_path_);
   if (last_pid_ <= 0)
     return fail("Proton could not be started: " + proton.string());
@@ -159,49 +148,6 @@ ProtonRuntime::find_proton_binary(const Platform *platform, uint32_t steam_appid
   // App ID zero selects Steam's global compatibility mapping.
   auto proton = platform->find_proton_for_game(steam_appid);
   return proton.empty() ? platform->find_proton() : proton;
-}
-
-namespace {
-
-// The value of a `"key" "value"` line in a Valve KeyValues file.
-std::string vdf_value(const std::filesystem::path &file, const std::string &key) {
-  std::ifstream in(file);
-  std::string line;
-  while (std::getline(in, line)) {
-    const auto at = line.find('"' + key + '"');
-    if (at == std::string::npos)
-      continue;
-    const auto open  = line.find('"', at + key.size() + 2);
-    const auto close = line.find('"', open + 1);
-    if (open != std::string::npos && close != std::string::npos)
-      return line.substr(open + 1, close - open - 1);
-  }
-  return {};
-}
-
-}  // namespace
-
-std::filesystem::path
-ProtonRuntime::steam_runtime_entry(const Platform *platform,
-                                   const std::filesystem::path &proton) {
-  if (!platform || std::getenv("GMM_NO_STEAM_RUNTIME"))
-    return {};
-  const std::string app =
-      vdf_value(proton.parent_path() / "toolmanifest.vdf", "require_tool_appid");
-  if (app.empty())
-    return {};
-  for (const auto &library : platform->steam_library_paths()) {
-    const auto steamapps = library / "steamapps";
-    const std::string dir =
-        vdf_value(steamapps / ("appmanifest_" + app + ".acf"), "installdir");
-    if (dir.empty())
-      continue;
-    const auto entry = steamapps / "common" / dir / "_v2-entry-point";
-    std::error_code ec;
-    if (std::filesystem::is_regular_file(entry, ec))
-      return entry;
-  }
-  return {};
 }
 
 std::vector<std::pair<std::string, std::string>>
@@ -226,11 +172,7 @@ ProtonRuntime::proton_environment_defaults(
   // Build library paths - all Steam library folders
   auto libs = platform->steam_library_paths();
   std::string library_paths;
-  for (auto lib : libs) {
-    // Steam lists each library's steamapps folder; Proton checks for that name.
-    std::error_code ec;
-    if (std::filesystem::is_directory(lib / "steamapps", ec))
-      lib /= "steamapps";
+  for (const auto &lib : libs) {
     // Proton splits this variable on colons with no escaping mechanism.
     if (lib.string().find(':') != std::string::npos)
       continue;
@@ -242,7 +184,7 @@ ProtonRuntime::proton_environment_defaults(
     library_paths = owning_root.string();
   }
 
-  std::vector<std::pair<std::string, std::string>> defaults = {
+  return {
       {"STEAM_COMPAT_DATA_PATH", compat_data.string()},
       {"STEAM_COMPAT_CLIENT_INSTALL_PATH", owning_root.string()},
       {"STEAM_COMPAT_INSTALL_PATH", game_dir.string()},
@@ -252,11 +194,6 @@ ProtonRuntime::proton_environment_defaults(
       {"SteamGameId", std::to_string(steam_appid)},
       {"SteamOverlayGameId", std::to_string(steam_appid)},
   };
-  // Xalia is Proton's gamepad helper for launcher windows. Outside Steam it
-  // crashes with "No displays available", so it is off unless asked for.
-  if (!std::getenv("PROTON_USE_XALIA"))
-    defaults.emplace_back("PROTON_USE_XALIA", "0");
-  return defaults;
 }
 
 bool ProtonRuntime::is_available() const {
