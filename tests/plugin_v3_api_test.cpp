@@ -19,6 +19,10 @@
 #include <QFile>
 #include <QTemporaryDir>
 
+#include <filesystem>
+#include <memory>
+
+#include <uibase/game_features/gameplugins.h>
 #include <uibase/guessedvalue.h>
 #include <uibase/ifiletree.h>
 #include <uibase/iplugindiagnose.h>
@@ -441,6 +445,57 @@ TEST_CASE("Created file content follows an entry that is moved", "[plugin_v3]") 
   const QString to = out.filePath("mod");
   REQUIRE(plugin_v3::writeTree(*tree, to, f.host.installation.createdFiles()));
   CHECK(QFileInfo(to + "/sub/a.ini").size() == 3);
+}
+
+TEST_CASE("GamePlugins writes the profile list and deploys it", "[plugin_v3]") {
+  class CustomList : public MOBase::GamePlugins {
+  public:
+    int reads  = 0;
+    int writes = 0;
+    void readPluginLists(MOBase::IPluginList *) override { ++reads; }
+    void writePluginLists(const MOBase::IPluginList *) override {
+      ++writes;
+      QFile f(QDir(organizer->profilePath()).filePath("plugins.txt"));
+      REQUIRE(f.open(QIODevice::WriteOnly));
+      f.write("*Custom.esp\n");
+    }
+    QStringList getLoadOrder() override { return {"Custom.esp"}; }
+    bool lightPluginsAreSupported() override { return true; }
+    IOrganizer *organizer = nullptr;
+  };
+
+  Fixture f;
+  auto gp = std::make_shared<CustomList>();
+  gp->organizer = &f.o();
+  REQUIRE(f.o().gameFeatures()->registerFeature(gp, 0, false));
+
+  QTemporaryDir target;
+  engine::PluginDb::LaunchOrder order;
+  order.profiles_dir = std::filesystem::path(f.backend.at("profiles").toStdString());
+  order.profile      = "Default";
+  order.bind_source =
+      std::filesystem::path(target.filePath("virtual-plugins.txt").toStdString());
+  order.target =
+      std::filesystem::path(target.filePath("game-plugins.txt").toStdString());
+
+  std::string error;
+  REQUIRE(plugin_v3::commit_game_plugins(f.host, order, error));
+  CHECK(error.empty());
+  CHECK(gp->reads == 1);
+  CHECK(gp->writes == 1);
+  QFile deployed(target.filePath("virtual-plugins.txt"));
+  REQUIRE(deployed.open(QIODevice::ReadOnly));
+  CHECK(deployed.readAll() == "*Custom.esp\n");
+
+  // No GamePlugins registered: the built-in writer handles the list.
+  REQUIRE(f.o().gameFeatures()->unregisterFeature(gp));
+  REQUIRE(plugin_v3::commit_game_plugins(f.host, order, error));
+  CHECK(gp->writes == 1);
+  QFile builtin(target.filePath("virtual-plugins.txt"));
+  REQUIRE(builtin.open(QIODevice::ReadOnly));
+  const auto built_in = builtin.readAll();
+  CHECK(built_in.startsWith("# This file was automatically generated"));
+  CHECK_FALSE(built_in.contains("*Custom.esp"));
 }
 
 #include "plugin_v3_api_test.moc"

@@ -1,6 +1,7 @@
 // v3 plugins that extend GMM's own registries: animation formats, mod sorters
 // and categories.
 #include <algorithm>
+#include <filesystem>
 #include <memory>
 
 #include <uibase/gmm/animation.h>
@@ -8,10 +9,12 @@
 #include <uibase/gmm/sorting.h>
 #include <uibase/iplugin.h>
 #include <uibase/iplugingame.h>
+#include <uibase/game_features/gameplugins.h>
 #include <uibase/game_features/igamefeatures.h>
 #include <uibase/game_features/localsavegames.h>
 #include <uibase/game_features/unmanagedmods.h>
 
+#include "engine/log/logger.h"
 #include "engine/game/registry/game_features/game_feature.h"
 #include "engine/game/registry/game_features/game_feature_registry.h"
 #include "engine/plugin_host/category_factory.h"
@@ -209,6 +212,55 @@ QStringList registerExtensions(Host &host) {
     }
   }
   return extensions;
+}
+
+bool commit_game_plugins(Host &host, const engine::PluginDb::LaunchOrder &order,
+                         std::string &error) {
+  auto gamePlugins =
+      host.organizer.gameFeatures()->gameFeature<MOBase::GamePlugins>();
+  if (!gamePlugins)
+    return order.commit(error);
+
+  namespace fs = std::filesystem;
+  const auto fail = [&error](const std::string &reason) {
+    error = reason;
+    return false;
+  };
+  const fs::path profile_dir = order.profiles_dir / order.profile;
+  std::error_code ec;
+  fs::create_directories(profile_dir, ec);
+  if (ec)
+    return fail("Cannot create " + profile_dir.string() + ": " + ec.message());
+  if (order.first_run) {
+    if (!order.db.save_profile(order.profiles_dir, order.profile))
+      return fail("Cannot save the plugin profile in " + profile_dir.string() +
+                  ". Check write permissions and free space, then retry.");
+  } else if (!order.db.write_load_order_txt(profile_dir / "loadorder.txt")) {
+    return fail("Cannot write " + (profile_dir / "loadorder.txt").string() +
+                ". Check the path, write permissions and free space, then retry.");
+  }
+  const fs::path profile_txt = profile_dir / "plugins.txt";
+  if (!order.db.write_game_plugins_txt(profile_txt))
+    return fail("Cannot write " + profile_txt.string() +
+                ". Check the path, write permissions and free space, then retry.");
+
+  auto *list = host.organizer.pluginList();
+  gamePlugins->readPluginLists(list);
+  gamePlugins->writePluginLists(list);
+
+  const auto out = order.bind_source.empty() ? order.target : order.bind_source;
+  if (!out.empty()) {
+    fs::create_directories(out.parent_path(), ec);
+    if (ec)
+      return fail("Cannot create " + out.parent_path().string() + ": " +
+                  ec.message());
+    fs::copy_file(profile_txt, out, fs::copy_options::overwrite_existing, ec);
+    if (ec)
+      return fail("Cannot deploy " + profile_txt.string() + " to " + out.string() +
+                  ": " + ec.message());
+    engine::Logger::instance().debug("v3 GamePlugins: wrote " + out.string());
+  }
+  return true;
 }
 
 }  // namespace plugin_v3

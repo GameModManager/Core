@@ -700,6 +700,11 @@ private:
   friend class BackupActions;
   friend class PluginV3Backend;
 
+  // Set by the v3 backend when plugins are loaded; commits the launch's plugin
+  // list through the game's GamePlugins feature, or the built-in writer.
+  std::function<bool(const engine::PluginDb::LaunchOrder &, std::string &)>
+      commit_game_plugins_;
+
   // UI Locker for disabling/enabling the interface during operations
   friend class Locker;
   std::unique_ptr<ModListController> mod_list_;

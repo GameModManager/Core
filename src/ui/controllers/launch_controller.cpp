@@ -1079,10 +1079,13 @@ void LaunchController::on_launch_params_prepared(engine::LaunchParams lparams) {
   try {
     // Use the configured order when present. The legacy worker callback
     // must never overwrite that order with a second discovery result.
-    if (order)
-      synced = order->commit(plugin_error);
-    else if (writer && *writer)
+    if (order) {
+      synced = w_->commit_game_plugins_
+                   ? w_->commit_game_plugins_(*order, plugin_error)
+                   : order->commit(plugin_error);
+    } else if (writer && *writer) {
       synced = (*writer)();
+    }
   } catch (const std::exception &error) {
     preparation_failed(QString::fromUtf8(error.what()) +
                        QString::fromStdString(lparams.rollback_local_saves()));

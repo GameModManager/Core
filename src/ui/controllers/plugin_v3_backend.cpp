@@ -118,6 +118,10 @@ void PluginV3Backend::attach(MainWindow *window, Host *host) {
   w_    = window;
   host_ = host;
   cache_.reset();
+  window->commit_game_plugins_ = [this](const engine::PluginDb::LaunchOrder &order,
+                                        std::string &error) {
+    return host_ && plugin_v3::commit_game_plugins(*host_, order, error);
+  };
   connect(window, &QObject::destroyed, this, [this]() {
     w_ = nullptr;
     syncTimer_.stop();
