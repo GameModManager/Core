@@ -1370,6 +1370,8 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
   }
   if (toml_read) {
     params.proton_runner = inst.info().proton_runner;
+    Logger::instance().debug("prepare_launch_params: instance.toml proton_runner='" +
+                             params.proton_runner + "'");
 
     // Instance-wide environment applies to every executable. Per-executable
     // entries win on a per-key basis: add the instance entries that were not

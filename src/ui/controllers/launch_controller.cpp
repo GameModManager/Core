@@ -398,7 +398,10 @@ namespace {
 void log_launch(const engine::LaunchParams &p) {
   std::string line = "Launch: " + p.executable.string() +
                      " | deploy: " + (p.use_overlay ? "overlay" : "direct") +
-                     " | mounts: " + std::to_string(p.bind_mounts.size());
+                     " | mounts: " + std::to_string(p.bind_mounts.size()) +
+                     " | cwd: " + p.cwd.string() +
+                     " | instance Proton: " +
+                     (p.proton_runner.empty() ? "Automatic" : p.proton_runner);
   if (p.is_windows_exe) {
     const auto proton = engine::ProtonRuntime::find_proton_binary(
         p.platform, p.steam_appid, p.proton_runner);
@@ -410,7 +413,15 @@ void log_launch(const engine::LaunchParams &p) {
                  ? std::string("host")
                  : container.parent_path().filename().string());
   }
-  engine::Logger::instance().info(line);
+  engine::Logger::instance().debug(line);
+  if (p.is_windows_exe && p.platform) {
+    for (const auto &runner : p.platform->enumerate_proton_versions())
+      engine::Logger::instance().debug("Launch: found Proton '" + runner.name + "' at " +
+                                       runner.binary.string());
+  }
+  for (const auto &entry : p.environment)
+    engine::Logger::instance().debug("Launch: executable environment " +
+                                     entry.substr(0, entry.find('=')));
 }
 
 }  // namespace
@@ -2279,9 +2290,13 @@ void LaunchController::show_instance_options() {
   });
   if (dlg.exec() == QDialog::Accepted) {
     const auto runner = dlg.selected_runner();
+    engine::Logger::instance().debug("Instance Options: accepted with Proton '" + runner +
+                                     "' (empty means Automatic)");
     if (runner == p.current_runner || p.instance_root != w_->current_instance_root_)
       return;
     auto updated = engine::Instance::from_root(p.instance_root);
+    engine::Logger::instance().debug("Instance Options: saving Proton '" + runner +
+                                     "' (was '" + p.current_runner + "')");
     if (!updated.write_key("proton_runner", runner)) {
       ui::report_error(tr("Instance Options"), w_,
                        tr("Could not save or reload the Proton runner."));

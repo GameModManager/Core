@@ -583,10 +583,11 @@ static LaunchResult do_launch(const LaunchParams &params) {
         const auto runner = ProtonRuntime::find_proton_binary(
             params.platform, params.steam_appid, params.proton_runner);
         if (!runner.empty()) {
-          Logger::instance().info("ProtonRuntime: selected runner " + runner.string());
+          Logger::instance().debug("ProtonRuntime: asked for '" + params.proton_runner +
+                                   "', using " + runner.string());
           const auto container =
               ProtonRuntime::steam_runtime_entry(params.platform, runner);
-          Logger::instance().info(
+          Logger::instance().debug(
               container.empty()
                   ? "ProtonRuntime: running on the host"
                   : "ProtonRuntime: running in " +
@@ -618,6 +619,16 @@ static LaunchResult do_launch(const LaunchParams &params) {
                                 : runtime->last_error());
     }
     pid = runtime->last_pid();
+    Logger::instance().debug("Launch: started pid " + std::to_string(pid) + " in " +
+                             work_dir.string());
+    for (const char *name :
+         {"STEAM_COMPAT_DATA_PATH", "STEAM_COMPAT_CLIENT_INSTALL_PATH",
+          "STEAM_COMPAT_INSTALL_PATH", "STEAM_COMPAT_LIBRARY_PATHS",
+          "STEAM_COMPAT_MOUNTS", "PROTON_USE_XALIA", "WINEDLLOVERRIDES"}) {
+      const char *value = std::getenv(name);
+      Logger::instance().debug(std::string("Launch env: ") + name + "=" +
+                               (value ? value : "<unset>"));
+    }
   }
 
   return {pid, false};

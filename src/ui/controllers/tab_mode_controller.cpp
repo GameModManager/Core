@@ -1,3 +1,4 @@
+#include "engine/log/logger.h"
 #include "ui/controllers/tab_mode_controller.h"
 #include "ui/controllers/launch_controller.h"
 #include "ui/controllers/settings_controller.h"
@@ -246,6 +247,9 @@ bool TabModeController::save_instance_options() {
                      tr("The active instance changed. Reopen Instance Options."));
     return false;
   }
+  engine::Logger::instance().debug(
+      "Instance Options: saved with Proton '" + instance_options_->selected_runner() +
+      "', changed: " + (instance_options_->runner_changed() ? "yes" : "no"));
   if (instance_options_->runner_changed()) {
     auto write = engine::Instance::from_root(root);
     const auto runner = instance_options_->selected_runner();
