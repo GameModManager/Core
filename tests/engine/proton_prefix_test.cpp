@@ -123,15 +123,18 @@ TEST_CASE("launch env points STEAM_COMPAT_DATA_PATH at secondary compatdata",
   engine::LinuxPlatform platform;
   auto defaults = engine::ProtonRuntime::proton_environment_defaults(
       &platform, fs::path("/mnt/HDD/SteamLibrary/steamapps/common/Fallout 4"), 377160);
-  std::string data_path, xalia;
+  std::string data_path, xalia, libraries;
   for (const auto &kv : defaults) {
     if (kv.first == "STEAM_COMPAT_DATA_PATH")
       data_path = kv.second;
+    if (kv.first == "STEAM_COMPAT_LIBRARY_PATHS")
+      libraries = kv.second;
     if (kv.first == "PROTON_USE_XALIA")
       xalia = kv.second;
   }
   if (!std::getenv("PROTON_USE_XALIA"))
     CHECK(xalia == "0");
+  CHECK(libraries.find("secondary/steamapps") != std::string::npos);
   REQUIRE(data_path == (fs::temp_directory_path() /
                         ("gmm_proton_prefix_" + std::to_string(::getpid()))) /
                            "secondary" / "steamapps" / "compatdata" / "377160");

@@ -172,7 +172,11 @@ ProtonRuntime::proton_environment_defaults(
   // Build library paths - all Steam library folders
   auto libs = platform->steam_library_paths();
   std::string library_paths;
-  for (const auto &lib : libs) {
+  for (auto lib : libs) {
+    // Steam lists each library's steamapps folder; Proton checks for that name.
+    std::error_code ec;
+    if (std::filesystem::is_directory(lib / "steamapps", ec))
+      lib /= "steamapps";
     // Proton splits this variable on colons with no escaping mechanism.
     if (lib.string().find(':') != std::string::npos)
       continue;
