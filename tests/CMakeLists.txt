@@ -238,6 +238,10 @@ gmm_catch2_test(ini_edit_test engine/ini_edit_test.cpp)
 gmm_catch2_test(overlay_strip_markers_test engine/overlay_strip_markers_test.cpp)
 gmm_catch2_test(loverslab_url_test engine/loverslab_url_test.cpp)
 gmm_catch2_test(split_launch_arguments_test engine/split_launch_arguments_test.cpp)
+# Runs a real launch helper, so it has its own main().
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    gmm_catch2_test(launch_environment_test engine/launch_environment_test.cpp)
+endif()
 # The --list-games document: derived from plugin registration plus
 # managed_games.json, validated against a checked-in sample. TIMEOUT because a
 # case that opens the Workshop SQLite client would sit on a lock rather than

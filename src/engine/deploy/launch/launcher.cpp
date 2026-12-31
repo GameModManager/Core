@@ -230,10 +230,12 @@ LaunchParams decode_launch(const Json &j, const Platform &platform) {
   j.at("args").get_to(p.args);
   j.at("cwd").get_to(p.cwd);
   p.elevation = parse_elevation(j.at("elevation").get<std::string>());
+  // Replace what this process recorded at its own start-up: the helper inherits
+  // GMM's overrides, so it took them for the user's values.
   for (const auto &[name, value] : j.at("saved").items()) {
-    auto &original = process_environment_overrides()[name];
-    if (!value.is_null())
-      original = value.get<std::string>();
+    process_environment_overrides()[name] =
+        value.is_null() ? std::nullopt
+                        : std::optional<std::string>(value.get<std::string>());
   }
   return p;
 }
