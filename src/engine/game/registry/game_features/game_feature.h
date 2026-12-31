@@ -186,8 +186,10 @@ public:
   // profile's archives to it and keeps whatever it already lists. Empty key =
   // the game takes no injected list.
   explicit DataArchivesFeature(std::vector<std::string> vanilla_archives,
-                               std::string list_section = {}, std::string list_key = {})
-      : vanilla_archives_(std::move(vanilla_archives)),
+                               std::string list_section = {}, std::string list_key = {},
+                               std::string ini_file = {})
+      : ini_file_(std::move(ini_file)),
+        vanilla_archives_(std::move(vanilla_archives)),
         list_section_(std::move(list_section)),
         list_key_(std::move(list_key)) {}
 
@@ -197,8 +199,11 @@ public:
   const std::vector<std::string> &vanilla_archives() const { return vanilla_archives_; }
   const std::string &list_section() const { return list_section_; }
   const std::string &list_key() const { return list_key_; }
+  // The INI holding that key, when it is not the one local saves are set in.
+  const std::string &ini_file() const { return ini_file_; }
 
 private:
+  std::string ini_file_;
   std::vector<std::string> vanilla_archives_;
   std::string list_section_, list_key_;
 };

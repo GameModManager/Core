@@ -5,10 +5,12 @@
 #include <memory>
 
 #include <uibase/gmm/animation.h>
+#include <uibase/gmm/archives.h>
 #include <uibase/gmm/categories.h>
 #include <uibase/gmm/sorting.h>
 #include <uibase/iplugin.h>
 #include <uibase/iplugingame.h>
+#include <uibase/game_features/dataarchives.h>
 #include <uibase/game_features/gameplugins.h>
 #include <uibase/game_features/igamefeatures.h>
 #include <uibase/game_features/localsavegames.h>
@@ -136,6 +138,21 @@ void registerGameFeatures(Host &host, MOBase::IPluginGame &game,
         id, engine::LocalSavegamesFeature::type_key(), 5,
         std::make_shared<engine::LocalSavegamesFeature>("Saves", ini), "plugin-v3",
         mine);
+
+  const auto archives = mine->gameFeature<MOBase::DataArchives>();
+  if (const auto *list = dynamic_cast<const MOBase::gmm::IArchiveListKey *>(
+          archives.get())) {
+    std::vector<std::string> vanilla;
+    for (const auto &name : archives->vanillaArchives())
+      vanilla.push_back(name.toStdString());
+    registry.register_feature(
+        id, engine::DataArchivesFeature::type_key(), 5,
+        std::make_shared<engine::DataArchivesFeature>(
+            std::move(vanilla), list->archiveListSection().toStdString(),
+            list->archiveListKey().toStdString(),
+            list->archiveListIni().toStdString()),
+        "plugin-v3", mine);
+  }
 
   if (const auto unmanaged = mine->gameFeature<MOBase::UnmanagedMods>()) {
     std::vector<std::string> mods;

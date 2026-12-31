@@ -151,6 +151,17 @@ TEST_CASE("Fallout 4 v3 plugin matches v2 and MO2", "[plugin_v3]") {
   write(my_games / "Fallout4Custom.ini",
         "[General]\nsTestFile1=Debug.esp\n[Archive]\nsTestFile2=no.esp\n");
   loader.activate_game("Fallout4", dir / "game", prefix);
+
+  auto &features = engine::Game::Features::Registry::instance();
+  const auto local =
+      features.resolve_feature<engine::LocalSavegamesFeature>("Fallout4");
+  REQUIRE(local);
+  CHECK(local->ini_file() == "fallout4custom.ini");
+  const auto archives =
+      features.resolve_feature<engine::DataArchivesFeature>("Fallout4");
+  REQUIRE(archives);
+  CHECK(archives->list_key() == "sResourceArchiveList2");
+  CHECK(archives->ini_file() == "Fallout4.ini");
   const auto problems =
       engine::DiagnoseRegistry::instance().collect_diagnostics("Fallout4");
   REQUIRE(problems.size() == 1);

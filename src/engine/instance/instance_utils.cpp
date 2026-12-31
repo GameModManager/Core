@@ -1304,13 +1304,18 @@ ArchiveInvalidationResult apply_archive_list(
       registry.resolve(game_id, LocalSavegamesFeature::type_key()));
   const auto archives = std::dynamic_pointer_cast<const DataArchivesFeature>(
       registry.resolve(game_id, DataArchivesFeature::type_key()));
-  if (!ini || ini->ini_file().empty() || !archives || archives->list_key().empty())
+  if (!archives || archives->list_key().empty())
+    return {};
+  const std::string ini_file = !archives->ini_file().empty() ? archives->ini_file()
+                               : ini                         ? ini->ini_file()
+                                                             : std::string();
+  if (ini_file.empty())
     return {};
   const auto listed = selected.read_archives();
   if (listed.empty())
     return {};
   return edit_registered_ini(
-      selected, game_id, ini->ini_file(), knowledge, platform, is_windows_exe, apply,
+      selected, game_id, ini_file, knowledge, platform, is_windows_exe, apply,
       compat_data, [&](std::string &bytes) {
         // Keep what the game's INI already lists (the vanilla archives) and add
         // the profile's archives after it, once each, in profile order.
