@@ -64,6 +64,7 @@
 #include "engine/instance/instance_utils.h"
 #include "engine/instance/toml_utils.h"
 #include "engine/log/logger.h"
+#include "runtime/runtime.h"
 #include "engine/trace/trace_recorder.h"
 #include "engine/util/debug_env.h"
 #include "engine/deploy/interface.h"
@@ -390,6 +391,29 @@ bool LaunchController::save_executables() {
                             "instance.toml is valid and writable."));
   return saved;
 }
+
+namespace {
+
+// The launch itself runs in a child whose log lines never reach the log file.
+void log_launch(const engine::LaunchParams &p) {
+  std::string line = "Launch: " + p.executable.string() +
+                     " | deploy: " + (p.use_overlay ? "overlay" : "direct") +
+                     " | mounts: " + std::to_string(p.bind_mounts.size());
+  if (p.is_windows_exe) {
+    const auto proton = engine::ProtonRuntime::find_proton_binary(
+        p.platform, p.steam_appid, p.proton_runner);
+    const auto container =
+        engine::ProtonRuntime::steam_runtime_entry(p.platform, proton);
+    line += " | proton: " + (proton.empty() ? "not found" : proton.string()) +
+            " | runtime: " +
+            (container.empty() || p.use_overlay
+                 ? std::string("host")
+                 : container.parent_path().filename().string());
+  }
+  engine::Logger::instance().info(line);
+}
+
+}  // namespace
 
 void LaunchController::load_executables() {
   w_->saved_executables_.clear();
@@ -1149,6 +1173,7 @@ void LaunchController::on_launch_params_prepared(engine::LaunchParams lparams) {
     if (ec)
       engine::Logger::instance().warn("Could not create session log directory: " + ec.message());
   }
+  log_launch(lparams);
   if (!engine::uses_launch_supervisor) {
     auto result = [&] {
       engine::GameProcessCapture capture;
