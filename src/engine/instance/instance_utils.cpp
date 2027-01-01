@@ -1742,7 +1742,8 @@ LaunchParams prepare_launch_params(const LaunchPrepRequest &req,
     }
     // Even an unchanged INI needs a fresh bind in this launch namespace.
     const auto mount = local_saves_mount(saves);
-    params.bind_mounts.push_back({mount.first, mount.second});
+    if (!mount.first.empty() && !mount.second.empty())
+      params.bind_mounts.push_back({mount.first, mount.second});
   }
 
   if (params.launch_blocked || !req.plugin_settings || target.empty())
