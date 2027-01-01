@@ -943,3 +943,11 @@ if(GMM_PLUGIN_API_V3_ENABLED AND TARGET Fallout4)
         DEFINES "GMM_FALLOUT4_V3=\"$<TARGET_FILE:Fallout4>\"")
     add_dependencies(plugin_v3_fallout4_test Fallout4)
 endif()
+
+if(GMM_PLUGIN_API_V3_ENABLED AND TARGET plugin_python)
+    gmm_catch2_test(plugin_v3_python_test plugin_v3_python_test.cpp
+        LIBS gmm_plugin_v3 Catch2::Catch2WithMain
+        DEFINES "GMM_PLUGIN_PYTHON=\"$<TARGET_FILE:plugin_python>\""
+        PROPERTIES TIMEOUT 120)
+    add_dependencies(plugin_v3_python_test plugin_python)
+endif()

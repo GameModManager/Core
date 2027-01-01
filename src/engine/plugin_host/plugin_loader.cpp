@@ -44,6 +44,7 @@
 // QWidget*.
 #include "ui/preview/preview_registry.h"
 
+#include <fstream>
 #include <algorithm>
 #include <atomic>
 #include <limits>
@@ -1752,6 +1753,14 @@ static bool load_v3(void *handle, const std::string &path, PluginLoader &loader,
 }
 
 namespace {
+  bool is_mo2_python_plugin(const std::filesystem::path &path) {
+    std::ifstream file(path);
+    const std::string source(std::istreambuf_iterator<char>(file), {});
+    return source.find("def createPlugin") != std::string::npos;
+  }
+}  // namespace
+
+namespace {
   struct ApiSurface {
     uint32_t version;
     const char *entry_symbol;
@@ -1917,7 +1926,9 @@ bool PluginLoader::load_directory(const std::string &dir_path) {
 #endif
 
     // The Python loader checks for a registration entry before execution.
-    if (ext == ".py") {
+    // MO2's Python plugins belong to the proxy plugin, which comes with the
+    // foreign loader.
+    if (ext == ".py" && !(foreign_loader_ && is_mo2_python_plugin(path))) {
       if (is_disabled(path.filename().string())) {
         report({Outcome::Disabled, path.string(), "Disabled in settings"});
         Logger::instance().debug("Plugin disabled in settings, skipping: " +
