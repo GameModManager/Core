@@ -259,6 +259,8 @@ endif()
 # Python embedding via pybind11
 find_package(Python3 REQUIRED COMPONENTS Interpreter Development)
 include(FetchContent)
+# pybind11 must use the interpreter found above, not look for its own.
+set(PYBIND11_FINDPYTHON ON)
 FetchContent_Declare(
     pybind11
     GIT_REPOSITORY https://github.com/pybind/pybind11.git
@@ -297,6 +299,9 @@ if(GMM_PLUGIN_API_V3 AND UNIX AND NOT APPLE)
     # Next to the other libraries the executable's RUNPATH ($ORIGIN/lib) finds.
     set_target_properties(uibase PROPERTIES
         LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
+    # MO2's Python plugins: the proxy goes with the plugins, mobase beside it.
+    set(GMM_PLUGIN_PYTHON_OUTPUT "${CMAKE_BINARY_DIR}/plugins")
+    add_subdirectory(external/abi/plugin_python)
     set(GMM_PLUGIN_API_V3_ENABLED ON)
 endif()
 

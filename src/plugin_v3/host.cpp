@@ -25,6 +25,7 @@
 #include <uibase/ifiletree.h>
 #include <uibase/iplugintool.h>
 #include <uibase/ipluginproxy.h>
+#include <uibase/log.h>
 #include <uibase/ipluginpreview.h>
 #include <uibase/ipluginmodpage.h>
 #include <uibase/iplugininstallersimple.h>
@@ -259,9 +260,35 @@ void register_game(PluginLoader &loader, engine::PluginInfo &info, QObject *obje
   }
 }
 
+// Plugins log through uibase, which has no logger until the host makes one:
+// without this the first MOBase::log call crashes.
+void forward_plugin_log() {
+  static const bool done = [] {
+    MOBase::log::createDefault({"gmm", MOBase::log::Debug, "%v", false, {}});
+    MOBase::log::getDefault().setCallback([](MOBase::log::Entry entry) {
+      auto &logger = engine::Logger::instance();
+      const std::string text = "[plugin] " + entry.message;
+      switch (entry.level) {
+      case MOBase::log::Error:
+        logger.error(text);
+        break;
+      case MOBase::log::Warning:
+        logger.warn(text);
+        break;
+      default:  // plugins' info is detail to GMM
+        logger.debug(text);
+      }
+    });
+    return true;
+  }();
+  static_cast<void>(done);
+}
+
 }  // namespace
 
-Host::Host(Backend &backend) : organizer(backend), installation(backend) {}
+Host::Host(Backend &backend) : organizer(backend), installation(backend) {
+  forward_plugin_log();
+}
 
 std::optional<Result> Host::load(PluginLoader &loader, const std::string &path) {
   const QString file = QString::fromStdString(path);
