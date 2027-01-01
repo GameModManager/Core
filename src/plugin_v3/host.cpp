@@ -25,6 +25,7 @@
 #include <uibase/ifiletree.h>
 #include <uibase/iplugintool.h>
 #include <uibase/ipluginproxy.h>
+#include <uibase/log.h>
 #include <uibase/ipluginpreview.h>
 #include <uibase/ipluginmodpage.h>
 #include <uibase/iplugininstallersimple.h>
@@ -160,6 +161,17 @@ GmmDiagnosticProblem *diagnose(size_t *count, void *data, std::shared_ptr<void> 
 }
 
 // Feeds a game plugin into the registries the engine already reads.
+// A plugin's own code (a Python one especially) may throw. Whatever the answer
+// was for is then left out.
+template <class F>
+void ask_plugin(const std::string &game, F &&question) {
+  try {
+    question();
+  } catch (const std::exception &error) {
+    engine::Logger::instance().debug("Game plugin " + game + ": " + error.what());
+  }
+}
+
 void register_game(PluginLoader &loader, engine::PluginInfo &info, QObject *object,
                    MOBase::IPluginGame &game) {
   engine::RegistrationSink sink(loader, info);
@@ -203,19 +215,23 @@ void register_game(PluginLoader &loader, engine::PluginInfo &info, QObject *obje
   put("loot_game_id", game.lootGameName());
 
   QStringList executables;
-  for (const auto &exe : game.executables())
-    executables << exe.binary().fileName();
+  ask_plugin(id, [&] {
+    for (const auto &exe : game.executables())
+      executables << exe.binary().fileName();
+  });
   if (!game.binaryName().isEmpty() && !executables.contains(game.binaryName()))
     executables.prepend(game.binaryName());
   put("executables", executables.join(','));
 
   // dataDirectory() is only meaningful with a game path set
-  const QString placeholder = QDir::temp().filePath("gmm-no-game");
-  game.setGamePath(placeholder);
-  const auto data = QDir(placeholder).relativeFilePath(game.dataDirectory().absolutePath());
-  game.setGamePath(QString());
-  if (data != "." && !data.startsWith(".."))
-    put("mods_subpath", data);
+  ask_plugin(id, [&] {
+    const QString placeholder = QDir::temp().filePath("gmm-no-game");
+    game.setGamePath(placeholder);
+    const auto data = QDir(placeholder).relativeFilePath(game.dataDirectory().absolutePath());
+    game.setGamePath(QString());
+    if (data != "." && !data.startsWith(".."))
+      put("mods_subpath", data);
+  });
 
   if (const auto *layout = qobject_cast<MOBase::gmm::IGameLayout *>(object)) {
     const auto extra = layout->gameKnowledge();
@@ -259,9 +275,35 @@ void register_game(PluginLoader &loader, engine::PluginInfo &info, QObject *obje
   }
 }
 
+// Plugins log through uibase, which has no logger until the host makes one:
+// without this the first MOBase::log call crashes.
+void forward_plugin_log() {
+  static const bool done = [] {
+    MOBase::log::createDefault({"gmm", MOBase::log::Debug, "%v", false, {}});
+    MOBase::log::getDefault().setCallback([](MOBase::log::Entry entry) {
+      auto &logger = engine::Logger::instance();
+      const std::string text = "[plugin] " + entry.message;
+      switch (entry.level) {
+      case MOBase::log::Error:
+        logger.error(text);
+        break;
+      case MOBase::log::Warning:
+        logger.warn(text);
+        break;
+      default:  // plugins' info is detail to GMM
+        logger.debug(text);
+      }
+    });
+    return true;
+  }();
+  static_cast<void>(done);
+}
+
 }  // namespace
 
-Host::Host(Backend &backend) : organizer(backend), installation(backend) {}
+Host::Host(Backend &backend) : organizer(backend), installation(backend) {
+  forward_plugin_log();
+}
 
 std::optional<Result> Host::load(PluginLoader &loader, const std::string &path) {
   const QString file = QString::fromStdString(path);
@@ -339,7 +381,12 @@ Result Host::add(PluginLoader &loader, QObject *object, const std::string &path)
     const QDir folder = QFileInfo(QString::fromStdString(path)).dir();
     for (const auto &identifier : proxy->pluginList(folder)) {
       for (QObject *child : proxy->load(identifier)) {
-        const auto result = add(loader, child, str(identifier));
+        Result result{false, {}};
+        try {
+          result = add(loader, child, str(identifier));
+        } catch (const std::exception &error) {
+          result.detail = error.what();
+        }
         if (!result.loaded)
           engine::Logger::instance().warn("Plugin not loaded: " + str(identifier) +
                                           " - " + result.detail);

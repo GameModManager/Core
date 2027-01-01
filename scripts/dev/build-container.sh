@@ -10,9 +10,13 @@ sed -i 's/QTimeZone::UTC)/QTimeZone::utc())/g' src/ui/modinfo/source_panels/love
 sed -i 's/Qt6 6\.7/Qt6 6.4/' CMakeLists.txt
 rm -f ../b/CMakeCache.txt
 launcher=$(command -v ccache)
+# the interpreter the distribution's PyQt6 was built for
+python=$(for p in /usr/bin/python3.*[0-9] /usr/bin/python3; do
+  "$p" -c "import PyQt6.sip" 2>/dev/null && echo "$p" && break; done)
 cmake -S . -B ../b -G Ninja -DGMM_BUILD_TESTS=ON -DGMM_PLUGIN_API_V3=ON \
   -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 \
-  -DCMAKE_CXX_COMPILER_LAUNCHER="$launcher" >../cmake.log 2>&1 ||
+  -DCMAKE_CXX_COMPILER_LAUNCHER="$launcher" \
+  ${python:+-DPython3_EXECUTABLE="$python"} >../cmake.log 2>&1 ||
   { echo cmake failed; tail -15 ../cmake.log; exit 1; }
 cmake --build ../b -- -k 0 -j2 >../build.log 2>&1
 rc=$?
