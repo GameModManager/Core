@@ -69,6 +69,9 @@ namespace {
     profile.load_for_launch(ids);
     if (!profile.modlist_ready())
       return false;
+    if (engine::PluginDb::default_profile_trusts_disk(*cfg.knowledge, cfg.game_id,
+                                                      profile.name()))
+      return true;
     for (const auto &entry : profile.mods()) {
       const auto it = folders.find(entry.mod_id);
       if (entry.foreign || it == folders.end())

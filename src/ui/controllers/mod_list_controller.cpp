@@ -1091,6 +1091,50 @@ bool ModListController::reconcile_profile_for_launch() {
     pending.insert(QString::fromStdString(change.mod_id));
   // At launch, any edit still pending after the queue flush failed its
   // checks. Do not retry it through the ordinary profile write path.
+  const bool trust_disk = engine::PluginDb::default_profile_trusts_disk(
+      *w_->knowledge_, w_->current_game_id_, w_->active_profile_->name());
+  if (trust_disk) {
+    struct RowSnapshot {
+      QString id;
+      std::filesystem::path folder;
+      bool enabled = false;
+      bool has_toggle_error = false;
+      bool mirror_source_missing = false;
+    };
+    std::vector<RowSnapshot> rows;
+    rows.reserve(static_cast<size_t>(w_->mod_model_->mods().size()));
+    for (const auto &row : w_->mod_model_->mods()) {
+      if (row.is_game_native || row.is_separator || row.is_overwrite || row.is_merged ||
+          pending.contains(row.id))
+        continue;
+      const auto id = row.id.toStdString();
+      const auto it = desired.find(id);
+      if (it == desired.end() || it->second.foreign)
+        continue;
+      const auto folder = row.content_dir.isEmpty()
+                              ? mods_dir / id
+                              : std::filesystem::path(row.content_dir.toStdString());
+      rows.push_back({row.id, folder, row.enabled, !row.toggle_error.isEmpty(),
+                      row.mirror_source_missing});
+    }
+    QScopedValueRollback<bool> loading_guard(w_->loading_, true);
+    for (const auto &snap : rows) {
+      if (snap.mirror_source_missing && !snap.enabled)
+        continue;
+      const auto id = snap.id.toStdString();
+      const auto disk_enabled = engine::PluginDb::read_mod_sentinel_enabled(
+          *w_->knowledge_, w_->current_game_id_, snap.folder);
+      if (!disk_enabled)
+        continue;
+      w_->active_profile_->set_mod_enabled(id, *disk_enabled);
+      if (snap.enabled != *disk_enabled)
+        w_->mod_model_->set_mod_enabled(snap.id, *disk_enabled);
+      if (snap.has_toggle_error)
+        w_->mod_model_->set_toggle_error(snap.id, QString());
+    }
+    return pending.isEmpty();
+  }
+
   bool ok = pending.isEmpty();
   for (const auto &row : w_->mod_model_->mods()) {
     if (row.is_game_native || row.is_separator || row.is_overwrite || row.is_merged ||
@@ -2520,6 +2564,28 @@ void ModListController::populate_profile_states(ModList &model) {
       foreign_mods.push_back(m.id.toStdString());
   }
   w_->active_profile_->refresh_mod_status(known_mods, foreign_mods);
+
+  // In Default profile for games with a native disable marker (e.g. Isaac's
+  // disable.it), trust the on-disk marker state and sync the profile to match
+  // it instead of overwriting disk changes made outside GMM.
+  const bool trust_disk =
+      w_->knowledge_ && !w_->current_game_id_.empty() &&
+      engine::PluginDb::default_profile_trusts_disk(
+          *w_->knowledge_, w_->current_game_id_, w_->active_profile_->name());
+  if (trust_disk) {
+    QSet<QString> pending;
+    for (const auto &change : w_->pending_changes_)
+      pending.insert(change.mod_id);
+    for (const auto &change : w_->deferred_disable_queue_)
+      pending.insert(QString::fromStdString(change.mod_id));
+    for (const auto &m : model.mods()) {
+      if (m.is_separator || m.is_overwrite || m.is_merged || m.is_game_native ||
+          m.mirror_source_missing || pending.contains(m.id))
+        continue;
+      w_->active_profile_->set_mod_enabled(m.id.toStdString(), m.enabled);
+    }
+    return;
+  }
 
   // Apply the profile's enabled state (the per-profile source of truth) on
   // top of the scan result (which reflects the global on-disk disable.it

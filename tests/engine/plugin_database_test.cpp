@@ -1106,9 +1106,32 @@ void run_disabled_mod_fixture() {
     engine::GameKnowledge k;
     require(engine::disable_mechanism_for(k, "anygame") == ".gmmdisabled",
             "no declaration -> engine default sentinel");
+    require(!engine::PluginDb::default_profile_trusts_disk(k, "anygame", "Default"),
+            "non-native disable game does not trust disk in Default");
     k.set("anygame", "disable_mechanism", "disable.it");
     require(engine::disable_mechanism_for(k, "anygame") == "disable.it",
             "game-declared mechanism wins over default");
+    require(engine::PluginDb::default_profile_trusts_disk(k, "anygame", "Default"),
+            "native disable game trusts disk in Default profile");
+    require(!engine::PluginDb::default_profile_trusts_disk(k, "anygame", "Custom"),
+            "native disable game still applies custom profile");
+
+    // read_mod_sentinel_enabled works safely on symlinked mod folders too.
+    const auto real_mod = base / "RealMod";
+    const auto link_mod = base / "LinkedMod";
+    fs::create_directories(real_mod);
+    fs::remove(link_mod, ec);
+    fs::create_directory_symlink(real_mod, link_mod, ec);
+    require(engine::PluginDb::read_mod_sentinel_enabled(k, "anygame", link_mod) ==
+                std::optional<bool>(true),
+            "absent disable.it on symlinked mod reads as enabled");
+    { std::ofstream(real_mod / "disable.it") << ""; }
+    require(engine::PluginDb::read_mod_sentinel_enabled(k, "anygame", link_mod) ==
+                std::optional<bool>(false),
+            "present disable.it on symlinked mod reads as disabled");
+    require(!engine::PluginDb::reconcile_mod_sentinel(k, "anygame", link_mod, true)
+                 .empty(),
+            "reconcile_mod_sentinel still refuses to mutate symlinked mod");
   }
 
   // Old buggy path: empty mechanism -> the disabled mod's plugin still counts.

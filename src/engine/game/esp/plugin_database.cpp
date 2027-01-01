@@ -58,6 +58,31 @@ std::string reconcile_mod_sentinel(const GameKnowledge &knowledge,
   return {};
 }
 
+bool default_profile_trusts_disk(const GameKnowledge &knowledge,
+                                 const std::string &game_id,
+                                 const std::string &profile_name) {
+  return profile_name == Database::kDefaultProfile &&
+         game_native_disable_for(knowledge, game_id);
+}
+
+std::optional<bool> read_mod_sentinel_enabled(const GameKnowledge &knowledge,
+                                              const std::string &game_id,
+                                              const std::filesystem::path &folder) {
+  namespace fs = std::filesystem;
+  const fs::path marker = disable_mechanism_for(knowledge, game_id);
+  if (marker.empty() || marker.has_parent_path() || marker == "." || marker == "..")
+    return std::nullopt;
+  std::error_code ec;
+  if (!folder.is_absolute() || !fs::is_directory(folder, ec))
+    return std::nullopt;
+  const auto status = fs::symlink_status(folder / marker, ec);
+  if (status.type() == fs::file_type::not_found)
+    return true;
+  if (ec)
+    return std::nullopt;
+  return false;
+}
+
 namespace {
 
   std::string to_lower(std::string s) {

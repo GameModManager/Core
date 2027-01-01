@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -22,6 +23,18 @@ namespace PluginDb {
   [[nodiscard]] std::string reconcile_mod_sentinel(
       const GameKnowledge &knowledge, const std::string &game_id,
       const std::filesystem::path &folder, bool enabled);
+
+  // True when the active profile should mirror the game's on-disk disable
+  // marker (e.g. Isaac's disable.it) instead of overwriting it from modlist.txt.
+  [[nodiscard]] bool default_profile_trusts_disk(
+      const GameKnowledge &knowledge, const std::string &game_id,
+      const std::string &profile_name);
+
+  // Read a mod folder's enabled state directly from its disable marker without
+  // modifying disk (safe even if `folder` is a symlink). nullopt if unreadable.
+  [[nodiscard]] std::optional<bool> read_mod_sentinel_enabled(
+      const GameKnowledge &knowledge, const std::string &game_id,
+      const std::filesystem::path &folder);
 
   struct DiscoverySettings {
     std::string disable_mechanism;
