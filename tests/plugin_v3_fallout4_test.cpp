@@ -74,6 +74,18 @@ std::string read(const fs::path &path) {
   return {std::istreambuf_iterator<char>(in), {}};
 }
 
+std::string fake_pe_x64() {
+  std::string pe(0x60, '\0');
+  pe[0]    = 'M';
+  pe[1]    = 'Z';
+  pe[0x3C] = 0x40;  // e_lfanew
+  pe[0x40] = 'P';
+  pe[0x41] = 'E';
+  pe[0x44] = 0x64;  // IMAGE_FILE_MACHINE_AMD64 (0x8664)
+  pe[0x45] = static_cast<char>(0x86);
+  return pe;
+}
+
 }  // namespace
 
 TEST_CASE("Fallout 4 v3 plugin matches v2 and MO2", "[plugin_v3]") {
@@ -150,6 +162,7 @@ TEST_CASE("Fallout 4 v3 plugin matches v2 and MO2", "[plugin_v3]") {
       prefix / "pfx/drive_c/users/steamuser/Documents/My Games/Fallout4";
   write(my_games / "Fallout4Custom.ini",
         "[General]\nsTestFile1=Debug.esp\n[Archive]\nsTestFile2=no.esp\n");
+  write(dir / "game/f4se_loader.exe", fake_pe_x64());
   loader.activate_game("Fallout4", dir / "game", prefix);
 
   auto &features = engine::Game::Features::Registry::instance();
@@ -162,6 +175,19 @@ TEST_CASE("Fallout 4 v3 plugin matches v2 and MO2", "[plugin_v3]") {
   REQUIRE(archives);
   CHECK(archives->list_key() == "sResourceArchiveList2");
   CHECK(archives->ini_file() == "Fallout4.ini");
+  const auto extender =
+      features.resolve_feature<engine::ScriptExtenderFeature>("Fallout4");
+  REQUIRE(extender);
+  CHECK(extender->binary_name() == "f4se_loader.exe");
+  CHECK(extender->loader_name() == "f4se_loader.exe");
+  CHECK(extender->plugin_path() == "f4se/plugins");
+  CHECK(extender->savegame_extension() == "f4se");
+  const auto se_status = extender->status();
+  CHECK(se_status.installed);
+  CHECK(se_status.loader_path == (dir / "game/f4se_loader.exe").string());
+  CHECK(se_status.arch == 0x8664);
+  CHECK(engine::script_extender_launch_log(*extender) ==
+        "Launch: script extender f4se_loader.exe | version: unknown | arch: x64");
   const auto problems =
       engine::DiagnoseRegistry::instance().collect_diagnostics("Fallout4");
   REQUIRE(problems.size() == 1);

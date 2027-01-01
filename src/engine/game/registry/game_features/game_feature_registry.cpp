@@ -4,6 +4,7 @@
 #include "engine/util/fs_utils.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <sstream>
 #include <utility>
 
@@ -139,6 +140,84 @@ std::vector<std::string> unmanaged_mods_for(const std::string &game_id) {
     return feature->mods();
   }
   return {};
+}
+
+bool ScriptExtenderFeature::matches_loader(
+    const std::filesystem::path &executable) const {
+  if (executable.empty())
+    return false;
+  const auto st = status();
+  if (!st.loader_path.empty()) {
+    std::error_code ec;
+    const auto a = std::filesystem::weakly_canonical(executable, ec);
+    std::error_code ec2;
+    const auto b = std::filesystem::weakly_canonical(st.loader_path, ec2);
+    if (!ec && !ec2 && a == b)
+      return true;
+    if (toLower(executable.generic_string()) ==
+        toLower(std::filesystem::path(st.loader_path).generic_string()))
+      return true;
+  }
+  const std::string loader = effective_loader_name();
+  if (loader.empty())
+    return false;
+  return toLower(executable.filename().string()) ==
+         toLower(std::filesystem::path(loader).filename().string());
+}
+
+std::string script_extender_arch_name(std::uint16_t arch) {
+  switch (arch) {
+  case 0:
+    return "unknown";
+  case 0x014c:
+    return "x86";
+  case 0x8664:
+    return "x64";
+  case 0x01c4:
+    return "ARM";
+  case 0xaa64:
+    return "ARM64";
+  default: {
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "0x%04x", arch);
+    return buf;
+  }
+  }
+}
+
+std::string script_extender_launch_log(const ScriptExtenderFeature &extender) {
+  const auto st          = extender.status();
+  const std::string name = !st.loader_path.empty()
+                               ? std::filesystem::path(st.loader_path).filename().string()
+                               : extender.effective_loader_name();
+  const std::string label = name.empty() ? "script extender" : name;
+  if (!st.installed)
+    return "Launch: script extender " + label + " not installed";
+  const std::string version = st.version.empty() ? "unknown" : st.version;
+  return "Launch: script extender " + label + " | version: " + version +
+         " | arch: " + script_extender_arch_name(st.arch);
+}
+
+std::string
+script_extender_executable_candidate(const ScriptExtenderFeature &extender,
+                                     const std::filesystem::path &game_dir) {
+  namespace fs  = std::filesystem;
+  const auto st = extender.status();
+  if (!st.loader_path.empty()) {
+    const fs::path loader(st.loader_path);
+    std::error_code ec;
+    if (!game_dir.empty()) {
+      const fs::path rel = fs::relative(loader, game_dir, ec);
+      if (!ec && !rel.empty()) {
+        const std::string rel_str = rel.generic_string();
+        if (rel_str != "." && rel_str.rfind("..", 0) != 0)
+          return rel_str;
+      }
+    }
+    if (fs::exists(loader, ec))
+      return loader.string();
+  }
+  return extender.effective_loader_name();
 }
 
 // -- mod_data_content ------------------------------------------------

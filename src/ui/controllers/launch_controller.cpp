@@ -70,6 +70,7 @@
 #include "engine/deploy/interface.h"
 #include "engine/deploy/launch/proton_tools.h"
 #include "engine/game/esp/plugin_database.h"
+#include "engine/game/registry/game_features/game_feature_registry.h"
 #include "engine/game/registry/game_knowledge.h"
 #include "engine/mod/overwrite/overwrite_utils.h"
 #include "engine/plugin_host/plugin_loader.h"
@@ -463,13 +464,36 @@ void LaunchController::populate_executables() {
     // bundle may also live outside game_dir (Workspace-421): Steam can
     // install it into ~/Applications or /Applications, so those roots are
     // scanned as fallbacks and their hits stored as absolute paths.
-    const std::string declared =
+    std::string declared =
         w_->knowledge_->get(w_->current_game_id_, "executables", "");
+    const std::string blacklist =
+        Settings::instance().executables_blacklist().toStdString();
+    std::string external_loader;
+    if (const auto se =
+            engine::Game::Features::Registry::instance()
+                .resolve_feature<engine::ScriptExtenderFeature>(w_->current_game_id_)) {
+      const std::string candidate =
+          engine::script_extender_executable_candidate(*se, w_->current_game_dir_);
+      if (!candidate.empty()) {
+        const std::filesystem::path candidate_path(candidate);
+        if (candidate_path.is_absolute()) {
+          if (!engine::is_blacklisted_executable(candidate_path.filename().string(),
+                                                 blacklist))
+            external_loader = candidate;
+        } else {
+          if (!declared.empty())
+            declared += ",";
+          declared += candidate;
+        }
+      }
+    }
     const auto fallback_roots = engine::executable_fallback_roots();
     for (const auto &name : seed_executable_candidates(
-             w_->current_game_dir_, declared, fallback_roots,
-             Settings::instance().executables_blacklist().toStdString()))
+             w_->current_game_dir_, declared, fallback_roots, blacklist))
       exec_list.append(QString::fromStdString(name));
+    if (!external_loader.empty() &&
+        !exec_list.contains(QString::fromStdString(external_loader)))
+      exec_list.append(QString::fromStdString(external_loader));
   }
 
   auto icon_cache = w_->cache_thumbnails_dir_path();
@@ -705,6 +729,20 @@ void LaunchController::start_launch(
   trace.begin_flow("launch");
 
   auto exec_path = std::filesystem::path(full_path.toStdString());
+  std::error_code loader_ec;
+  if (!std::filesystem::exists(exec_path, loader_ec)) {
+    if (const auto se =
+            engine::Game::Features::Registry::instance()
+                .resolve_feature<engine::ScriptExtenderFeature>(session_.game_id)) {
+      if (se->matches_loader(exec_path)) {
+        const auto st = se->status();
+        if (!st.loader_path.empty() &&
+            std::filesystem::exists(st.loader_path, loader_ec)) {
+          exec_path = st.loader_path;
+        }
+      }
+    }
+  }
 
   // Executables blacklist (Workarounds): a blacklisted binary must never be
   // launched, even if it slipped into the saved list by hand. Checked here on
@@ -1182,6 +1220,15 @@ void LaunchController::on_launch_params_prepared(engine::LaunchParams lparams) {
       engine::Logger::instance().warn("Could not create session log directory: " + ec.message());
   }
   log_launch(lparams);
+  if (const auto se =
+          engine::Game::Features::Registry::instance()
+              .resolve_feature<engine::ScriptExtenderFeature>(session_.game_id)) {
+    const std::string se_log = engine::script_extender_launch_log(*se);
+    if (se->matches_loader(lparams.executable))
+      engine::Logger::instance().info(se_log);
+    else
+      engine::Logger::instance().debug(se_log);
+  }
   if (!engine::uses_launch_supervisor) {
     auto result = [&] {
       engine::GameProcessCapture capture;

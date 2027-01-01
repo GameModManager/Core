@@ -14,6 +14,7 @@
 #include <uibase/game_features/gameplugins.h>
 #include <uibase/game_features/igamefeatures.h>
 #include <uibase/game_features/localsavegames.h>
+#include <uibase/game_features/scriptextender.h>
 #include <uibase/game_features/unmanagedmods.h>
 
 #include "engine/log/logger.h"
@@ -162,6 +163,25 @@ void registerGameFeatures(Host &host, MOBase::IPluginGame &game,
         id, engine::UnmanagedModsFeature::type_key(), 5,
         std::make_shared<engine::UnmanagedModsFeature>(std::move(mods)), "plugin-v3",
         mine);
+  }
+
+  if (const auto extender = mine->gameFeature<MOBase::ScriptExtender>()) {
+    auto probe = [extender]() {
+      engine::ScriptExtenderFeature::Status st;
+      st.installed   = extender->isInstalled();
+      st.loader_path = extender->loaderPath().toStdString();
+      st.version     = extender->getExtenderVersion().toStdString();
+      st.arch        = static_cast<std::uint16_t>(extender->getArch());
+      return st;
+    };
+    registry.register_feature(
+        id, engine::ScriptExtenderFeature::type_key(), 5,
+        std::make_shared<engine::ScriptExtenderFeature>(
+            extender->BinaryName().toStdString(),
+            extender->PluginPath().toStdString(),
+            extender->loaderName().toStdString(),
+            extender->savegameExtension().toStdString(), std::move(probe)),
+        "plugin-v3", mine);
   }
 }
 

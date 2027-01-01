@@ -139,6 +139,22 @@ data_checker_for(const GameKnowledge &knowledge, const std::string &game_id);
 // the game manages itself (DLC/CC folders) that must show in the list.
 [[nodiscard]] std::vector<std::string> unmanaged_mods_for(const std::string &game_id);
 
+// Human-readable label for a PE COFF Machine architecture value returned by
+// MOBase::ScriptExtender::getArch().
+[[nodiscard]] std::string script_extender_arch_name(std::uint16_t arch);
+
+// Launch log line summarizing the registered script extender's loader, version,
+// and architecture.
+[[nodiscard]] std::string
+script_extender_launch_log(const ScriptExtenderFeature &extender);
+
+// Candidate executable path to seed for a registered ScriptExtenderFeature:
+// relative to `game_dir` when loaderPath lives inside it, the full loaderPath
+// when it lives outside and exists, or loaderName/binaryName as fallback.
+[[nodiscard]] std::string
+script_extender_executable_candidate(const ScriptExtenderFeature &extender,
+                                     const std::filesystem::path &game_dir);
+
 // Register a game feature whose payload is key/value pairs - the
 // register_game_feature_data ABI entry (and its pybind mirror) land here, so
 // the parse logic lives once and is directly testable. This is the path for

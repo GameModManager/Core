@@ -22,6 +22,7 @@
 // Qt-free.
 
 #include <algorithm>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <optional>
@@ -213,11 +214,21 @@ private:
 // Loader wiring / detection consume this in P2.3.
 class ScriptExtenderFeature : public GameFeature {
 public:
+  struct Status {
+    bool installed = false;
+    std::string loader_path;
+    std::string version;
+    std::uint16_t arch = 0;
+  };
+  using StatusFn = std::function<Status()>;
+
   ScriptExtenderFeature(std::string binary_name, std::string plugin_path,
-                        std::string loader_name, std::string savegame_extension)
+                        std::string loader_name, std::string savegame_extension,
+                        StatusFn status_fn = {})
       : binary_name_(std::move(binary_name)), plugin_path_(std::move(plugin_path)),
         loader_name_(std::move(loader_name)),
-        savegame_extension_(std::move(savegame_extension)) {}
+        savegame_extension_(std::move(savegame_extension)),
+        status_fn_(std::move(status_fn)) {}
 
   static constexpr const char *type_key() { return "script_extender"; }
   const char *type_name() const override { return type_key(); }
@@ -227,11 +238,18 @@ public:
   const std::string &loader_name() const { return loader_name_; }
   const std::string &savegame_extension() const { return savegame_extension_; }
 
+  Status status() const { return status_fn_ ? status_fn_() : Status{}; }
+  std::string effective_loader_name() const {
+    return !loader_name_.empty() ? loader_name_ : binary_name_;
+  }
+  bool matches_loader(const std::filesystem::path &executable) const;
+
 private:
   std::string binary_name_;
   std::string plugin_path_;
   std::string loader_name_;
   std::string savegame_extension_;
+  StatusFn status_fn_;
 };
 
 // Port of MO2's ISaveGameInfo: the file extensions a game's saves use

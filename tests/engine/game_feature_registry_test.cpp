@@ -301,6 +301,48 @@ static void test_all_feature_types() {
   auto se2 = reg.resolve_feature<engine::ScriptExtenderFeature>("skyrim");
   check(se2 && se2->binary_name() == "other.exe" && se2->savegame_extension() == "xse",
         "higher-priority script_extender overrides");
+  check(engine::script_extender_arch_name(0) == "unknown" &&
+            engine::script_extender_arch_name(0x014c) == "x86" &&
+            engine::script_extender_arch_name(0x8664) == "x64" &&
+            engine::script_extender_arch_name(0xaa64) == "ARM64",
+        "script_extender_arch_name formats PE machine types");
+  {
+    const auto tmp = fs::temp_directory_path() / "gmm_se_feature_test";
+    fs::remove_all(tmp);
+    const auto game_dir   = tmp / "game";
+    const auto ext_loader = tmp / "tools" / "custom_loader.exe";
+    fs::create_directories(game_dir);
+    fs::create_directories(ext_loader.parent_path());
+    { std::ofstream(ext_loader) << "stub"; }
+    engine::ScriptExtenderFeature probe(
+        "f4se_loader.exe", "f4se/plugins", "custom_loader.exe", "f4se", [&]() {
+          return engine::ScriptExtenderFeature::Status{true, ext_loader.string(),
+                                                       "0.7.2.0", 0x8664};
+        });
+    check(probe.matches_loader(ext_loader) &&
+              probe.matches_loader("CUSTOM_LOADER.EXE") &&
+              !probe.matches_loader(game_dir / "Fallout4.exe"),
+          "matches_loader checks loader_path and loader_name case-insensitively");
+    check(engine::script_extender_launch_log(probe) ==
+              "Launch: script extender custom_loader.exe | version: 0.7.2.0 | arch: x64",
+          "script_extender_launch_log includes loader, version, and arch");
+    check(engine::script_extender_executable_candidate(probe, game_dir) ==
+              ext_loader.string(),
+          "external loaderPath returned as absolute executable candidate");
+    const auto inside_loader = game_dir / "bin" / "custom_loader.exe";
+    engine::ScriptExtenderFeature inside(
+        "f4se_loader.exe", "f4se/plugins", "custom_loader.exe", "f4se", [&]() {
+          return engine::ScriptExtenderFeature::Status{false, inside_loader.string(),
+                                                       "", 0};
+        });
+    check(engine::script_extender_executable_candidate(inside, game_dir) ==
+              "bin/custom_loader.exe",
+          "in-tree loaderPath returned relative to game_dir");
+    check(engine::script_extender_launch_log(inside) ==
+              "Launch: script extender custom_loader.exe not installed",
+          "uninstalled script extender log reports not installed");
+    fs::remove_all(tmp);
+  }
 
   // save_game_info: extension csv.
   check(engine::register_game_feature_data("skyrim", "save_game_info", 0,
