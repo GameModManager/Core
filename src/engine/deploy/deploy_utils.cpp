@@ -725,9 +725,10 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
     if (folder == excluding)
       continue;
 
-    // Skip the special overwrite dir and merged dir
+    // Skip the special overwrite dir, merged dir, and MO2-style separators.
+    // Separators are UI-only folders and must never be deployed into a game.
     if (is_install_scratch(folder) || folder == "Overwrite" || folder == "MERGED" ||
-        folder == ".merged")
+        folder == ".merged" || toLower(folder).ends_with("_separator"))
       continue;
 
     // The marker is a compatibility fallback for callers without a profile.

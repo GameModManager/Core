@@ -121,6 +121,7 @@ TEST_CASE("direct strategy deploy_all and queries", "[engine]") {
   write_file(base / "mods" / "DisabledMod" / ".gmmdisabled", "x");
   write_file(base / "mods" / "Overwrite" / "stray.txt", "x");
   write_file(base / "mods" / "MERGED" / "merged.txt", "x");
+  write_file(base / "mods" / "Libs_separator" / "metadata.xml", "x");
 
   // DeployProgressFn is invoked from the executor's WORKER THREADS
   // (deploy_utils.h), so the collector needs a lock: two work items farmed to
@@ -149,6 +150,9 @@ TEST_CASE("direct strategy deploy_all and queries", "[engine]") {
   check(!fs::exists(base / "game" / "Data" / "SkyUI.esp"), "disabled mod not deployed");
   check(!fs::exists(base / "game" / "Data" / "Overwrite"), "Overwrite dir skipped");
   check(!fs::exists(base / "game" / "Data" / "MERGED"), "MERGED dir skipped");
+  check(!fs::exists(base / "game" / "Data" / "metadata.xml"), "separator dir skipped");
+  check(!fs::exists(base / "game" / "Data" / "Libs_separator"),
+        "separator dir not created");
 
   // Progress reported: exactly one report per work item, every report carrying
   // the work count, and the deploy reported completion at that count. Checked
