@@ -161,6 +161,17 @@ GmmDiagnosticProblem *diagnose(size_t *count, void *data, std::shared_ptr<void> 
 }
 
 // Feeds a game plugin into the registries the engine already reads.
+// A plugin's own code (a Python one especially) may throw. Whatever the answer
+// was for is then left out.
+template <class F>
+void ask_plugin(const std::string &game, F &&question) {
+  try {
+    question();
+  } catch (const std::exception &error) {
+    engine::Logger::instance().debug("Game plugin " + game + ": " + error.what());
+  }
+}
+
 void register_game(PluginLoader &loader, engine::PluginInfo &info, QObject *object,
                    MOBase::IPluginGame &game) {
   engine::RegistrationSink sink(loader, info);
@@ -204,19 +215,23 @@ void register_game(PluginLoader &loader, engine::PluginInfo &info, QObject *obje
   put("loot_game_id", game.lootGameName());
 
   QStringList executables;
-  for (const auto &exe : game.executables())
-    executables << exe.binary().fileName();
+  ask_plugin(id, [&] {
+    for (const auto &exe : game.executables())
+      executables << exe.binary().fileName();
+  });
   if (!game.binaryName().isEmpty() && !executables.contains(game.binaryName()))
     executables.prepend(game.binaryName());
   put("executables", executables.join(','));
 
   // dataDirectory() is only meaningful with a game path set
-  const QString placeholder = QDir::temp().filePath("gmm-no-game");
-  game.setGamePath(placeholder);
-  const auto data = QDir(placeholder).relativeFilePath(game.dataDirectory().absolutePath());
-  game.setGamePath(QString());
-  if (data != "." && !data.startsWith(".."))
-    put("mods_subpath", data);
+  ask_plugin(id, [&] {
+    const QString placeholder = QDir::temp().filePath("gmm-no-game");
+    game.setGamePath(placeholder);
+    const auto data = QDir(placeholder).relativeFilePath(game.dataDirectory().absolutePath());
+    game.setGamePath(QString());
+    if (data != "." && !data.startsWith(".."))
+      put("mods_subpath", data);
+  });
 
   if (const auto *layout = qobject_cast<MOBase::gmm::IGameLayout *>(object)) {
     const auto extra = layout->gameKnowledge();
@@ -366,7 +381,12 @@ Result Host::add(PluginLoader &loader, QObject *object, const std::string &path)
     const QDir folder = QFileInfo(QString::fromStdString(path)).dir();
     for (const auto &identifier : proxy->pluginList(folder)) {
       for (QObject *child : proxy->load(identifier)) {
-        const auto result = add(loader, child, str(identifier));
+        Result result{false, {}};
+        try {
+          result = add(loader, child, str(identifier));
+        } catch (const std::exception &error) {
+          result.detail = error.what();
+        }
         if (!result.loaded)
           engine::Logger::instance().warn("Plugin not loaded: " + str(identifier) +
                                           " - " + result.detail);
