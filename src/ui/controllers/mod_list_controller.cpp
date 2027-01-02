@@ -310,7 +310,7 @@ ModListController::ModListController(MainWindow *w, QObject *parent)
   mod_actions_->set_to_source_row([this](const QModelIndex &idx) {
     if (!w_->sort_proxy_)
       return idx.row();
-    return w_->sort_proxy_->mapToSource(idx).row();
+    return w_->sort_proxy_->mapToMods(idx).row();
   });
   mod_actions_->set_load_mods_from_game([this]() {
     load_mods_from_game();
@@ -426,7 +426,7 @@ void ModListController::setup_mod_list(QVBoxLayout *left_layout) {
             }
             const auto &mods  = w_->mod_model_->mods();
             const int src_row = w_->sort_proxy_
-                                    ? w_->sort_proxy_->mapToSource(current).row()
+                                    ? w_->sort_proxy_->mapToMods(current).row()
                                     : current.row();
             if (src_row >= 0 && src_row < mods.size() && !mods[src_row].is_separator &&
                 !mods[src_row].is_overwrite) {
@@ -530,15 +530,35 @@ void ModListController::setup_mod_list(QVBoxLayout *left_layout) {
     if (!idx.isValid() || idx.column() != ModList::Fold)
       return;
     const int row =
-        w_->sort_proxy_ ? w_->sort_proxy_->mapToSource(idx).row() : idx.row();
+        w_->sort_proxy_ ? w_->sort_proxy_->mapToMods(idx).row() : idx.row();
     if (row < 0 || row >= w_->mod_model_->mods().size())
       return;
     if (!w_->mod_model_->has_content(row))
       return;
 
-    const bool folded = w_->mod_model_->mods()[row].folded;
-    w_->mod_model_->set_folded(row, !folded);
+    toggle_separator(idx, row);
   });
+
+  // With a plugin's separator tree in the model the view does the folding;
+  // keep the arrow and the saved fold state in step with it.
+  const auto follow_tree = [this](const QModelIndex &idx, bool expanded) {
+    if (w_->sort_proxy_->sourceModel() == w_->mod_model_)
+      return;
+    const int row = w_->sort_proxy_->mapToMods(idx).row();
+    if (row < 0 || row >= w_->mod_model_->mods().size())
+      return;
+    // Later: the view is in the middle of changing its layout.
+    QTimer::singleShot(0, this, [this, id = w_->mod_model_->mods()[row].id,
+                                 expanded]() {
+      const int now = w_->mod_model_->row_of(id);
+      if (now >= 0 && w_->mod_model_->mods()[now].folded == expanded)
+        w_->mod_model_->set_folded(now, !expanded);
+    });
+  };
+  connect(w_->mod_view_, &QTreeView::expanded, this,
+          [follow_tree](const QModelIndex &idx) { follow_tree(idx, true); });
+  connect(w_->mod_view_, &QTreeView::collapsed, this,
+          [follow_tree](const QModelIndex &idx) { follow_tree(idx, false); });
 
   // Double-clicking the Overwrite row opens the shared info dialog (MO2's
   // default-action behavior for the Overwrite entry). Mod rows map the
@@ -564,7 +584,7 @@ void ModListController::setup_mod_list(QVBoxLayout *left_layout) {
             if (w_->mod_view_->checkbox_toggle_recent())
               return;
             const int row =
-                w_->sort_proxy_ ? w_->sort_proxy_->mapToSource(idx).row() : idx.row();
+                w_->sort_proxy_ ? w_->sort_proxy_->mapToMods(idx).row() : idx.row();
             if (row < 0 || row >= w_->mod_model_->mods().size())
               return;
             const auto &entry = w_->mod_model_->mods()[row];
@@ -585,8 +605,7 @@ void ModListController::setup_mod_list(QVBoxLayout *left_layout) {
             }
             if (entry.is_separator) {
               if (w_->mod_model_->has_content(row)) {
-                const bool folded = w_->mod_model_->mods()[row].folded;
-                w_->mod_model_->set_folded(row, !folded);
+                toggle_separator(idx, row);
               }
               return;
             }
@@ -606,7 +625,7 @@ void ModListController::setup_mod_list(QVBoxLayout *left_layout) {
             if (!idx.isValid())
               return;
             const int row =
-                w_->sort_proxy_ ? w_->sort_proxy_->mapToSource(idx).row() : idx.row();
+                w_->sort_proxy_ ? w_->sort_proxy_->mapToMods(idx).row() : idx.row();
             if (row < 0 || row >= w_->mod_model_->mods().size())
               return;
             const auto &entry = w_->mod_model_->mods()[row];
@@ -2372,7 +2391,7 @@ void ModListController::apply_scan(ModScanResult result, const MetadataBatch &ba
   if (same_target && selection) {
     auto id_for = [this](const QModelIndex &index) -> QString {
       const auto source =
-          w_->sort_proxy_ ? w_->sort_proxy_->mapToSource(index) : index;
+          w_->sort_proxy_ ? w_->sort_proxy_->mapToMods(index) : index;
       return source.isValid() ? w_->mod_model_->mods().at(source.row()).id : QString();
     };
     for (const auto &index : selection->selectedRows())
@@ -2477,7 +2496,7 @@ void ModListController::apply_scan(ModScanResult result, const MetadataBatch &ba
         continue;
       auto index = w_->mod_model_->index(row, 0);
       if (w_->sort_proxy_)
-        index = w_->sort_proxy_->mapFromSource(index);
+        index = w_->sort_proxy_->mapFromMods(index);
       if (!index.isValid())
         continue;
       if (selected_ids.contains(id))
@@ -2801,7 +2820,7 @@ void ModListController::focus_installed_mod(const std::string &folder_name) {
   const QModelIndex src_index = w_->mod_model_->index(row, 0);
   QModelIndex index           = src_index;
   if (w_->sort_proxy_)
-    index = w_->sort_proxy_->mapFromSource(src_index);
+    index = w_->sort_proxy_->mapFromMods(src_index);
   if (!index.isValid())
     return;
   view->scrollTo(index);
@@ -3693,7 +3712,7 @@ void ModListController::refresh_conflicts_tab() {
   const QModelIndex current = w_->mod_view_->selectionModel()->currentIndex();
   int cur_row               = current.isValid() ? current.row() : -1;
   if (w_->sort_proxy_ && current.isValid())
-    cur_row = w_->sort_proxy_->mapToSource(current).row();
+    cur_row = w_->sort_proxy_->mapToMods(current).row();
   const auto &mods = w_->mod_model_->mods();
   if (cur_row < 0 || cur_row >= mods.size() || mods[cur_row].is_separator ||
       mods[cur_row].is_overwrite) {
@@ -5847,6 +5866,16 @@ bool mod_list_text_matches(const QString &query, const QString &name,
   // If no segment had any terms at all, treat as no-op.
   // (Already handled by or_segments empty above; but guard anyway.)
   return any_segment_good;
+}
+
+void ModListController::toggle_separator(const QModelIndex &idx, int row) {
+  if (w_->sort_proxy_ && w_->sort_proxy_->sourceModel() != w_->mod_model_) {
+    const QModelIndex node = idx.siblingAtColumn(0);
+    w_->mod_view_->setExpanded(node, !w_->mod_view_->isExpanded(node));
+    return;
+  }
+  const bool folded = w_->mod_model_->mods()[row].folded;
+  w_->mod_model_->set_folded(row, !folded);
 }
 
 }  // namespace ui

@@ -1,3 +1,4 @@
+#include <QAbstractProxyModel>
 #include "ui/widgets/mod_list_sort_proxy.h"
 
 #include "ui/widgets/mod_list_model.h"
@@ -388,22 +389,56 @@ void ModListSortProxy::rebuild_rank_for(int column, Qt::SortOrder order) {
     rank_[flat[pos]] = pos;
 }
 
+QModelIndex ModListSortProxy::below_source(QModelIndex index) const {
+  while (index.isValid() && index.model() != mod_list_) {
+    const auto *proxy = qobject_cast<const QAbstractProxyModel *>(index.model());
+    if (!proxy)
+      return {};
+    index = proxy->mapToSource(index);
+  }
+  return index;
+}
+
+QModelIndex ModListSortProxy::mapToMods(const QModelIndex &index) const {
+  return below_source(mapToSource(index));
+}
+
+QModelIndex ModListSortProxy::mapFromMods(const QModelIndex &index) const {
+  QVector<QAbstractProxyModel *> between;
+  for (QAbstractItemModel *model = sourceModel(); model && model != mod_list_;) {
+    auto *proxy = qobject_cast<QAbstractProxyModel *>(model);
+    if (!proxy)
+      return {};
+    between.append(proxy);
+    model = proxy->sourceModel();
+  }
+  QModelIndex mapped = index;
+  for (int i = between.size() - 1; i >= 0; --i)
+    mapped = between[i]->mapFromSource(mapped);
+  return mapFromSource(mapped);
+}
+
 bool ModListSortProxy::lessThan(const QModelIndex &left, const QModelIndex &right) const {
   if (!mod_list_ || rank_.isEmpty())
     return QSortFilterProxyModel::lessThan(left, right);
-  const int lr = left.row();
-  const int rr = right.row();
+  const int lr = below_source(left).row();
+  const int rr = below_source(right).row();
   if (lr < 0 || lr >= rank_.size() || rr < 0 || rr >= rank_.size())
     return QSortFilterProxyModel::lessThan(left, right);
   return rank_[lr] < rank_[rr];
 }
 
 bool ModListSortProxy::filterAcceptsRow(int source_row, const QModelIndex &source_parent) const {
-  Q_UNUSED(source_parent);
   if (!mod_list_)
     return true;
-  // fold hidden
-  if (mod_list_->is_row_fold_hidden(source_row))
+  // A proxy in between owns the tree, and with it what is folded away.
+  const bool direct = sourceModel() == mod_list_;
+  if (!direct) {
+    source_row = below_source(sourceModel()->index(source_row, 0, source_parent)).row();
+    if (source_row < 0)
+      return true;
+  }
+  if (direct && mod_list_->is_row_fold_hidden(source_row))
     return false;
   if (mod_list_->has_view_visible()) {
     return mod_list_->is_row_view_visible(source_row);

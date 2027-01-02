@@ -172,7 +172,7 @@ void ModContextMenu::setup_mod_list_context_menu() {
 
         int row = idx.row();
         if (w_->sort_proxy_)
-          row = w_->sort_proxy_->mapToSource(idx).row();
+          row = w_->sort_proxy_->mapToMods(idx).row();
         if (row < 0 || row >= w_->mod_model_->mods().size()) {
           add_global_actions(menu);
           menu.exec(global_pos);

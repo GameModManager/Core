@@ -912,7 +912,7 @@ void ModActions::rename_mod_inline(int row) {
   QModelIndex src_idx  = w_->mod_model_->index(row, ModList::Name);
   QModelIndex view_idx = src_idx;
   if (w_->sort_proxy_)
-    view_idx = w_->sort_proxy_->mapFromSource(src_idx);
+    view_idx = w_->sort_proxy_->mapFromMods(src_idx);
   w_->mod_view_->edit(view_idx);
 }
 

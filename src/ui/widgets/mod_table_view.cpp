@@ -1,3 +1,4 @@
+#include "ui/widgets/mod_list_sort_proxy.h"
 #include "ui/widgets/mod_table_view.h"
 #include "engine/mod/archive/archive_extractor.h"
 #include "ui/widgets/mod_list_model.h"
@@ -517,8 +518,8 @@ void ModView::dragMoveEvent(QDragMoveEvent *event) {
   if (mod_list_) {
     const QModelIndex idx = indexAt(event->position().toPoint());
     int src_row = idx.row();
-    if (auto *proxy = qobject_cast<QAbstractProxyModel *>(model()))
-      src_row = proxy->mapToSource(idx).row();
+    if (auto *proxy = qobject_cast<ModListSortProxy *>(model()))
+      src_row = proxy->mapToMods(idx).row();
     mod_list_->hover_expand_separator(src_row);
   }
 
@@ -558,8 +559,8 @@ void ModView::dropEvent(QDropEvent *event) {
     if (!overwrite_paths.isEmpty()) {
       const QModelIndex idx = indexAt(event->position().toPoint());
       int row = idx.row();
-      if (auto *proxy = qobject_cast<QAbstractProxyModel *>(model()))
-        row = proxy->mapToSource(idx).row();
+      if (auto *proxy = qobject_cast<ModListSortProxy *>(model()))
+        row = proxy->mapToMods(idx).row();
       if (row >= 0) {
         emit overwrite_files_dropped(overwrite_paths, row);
         if (!archives.isEmpty()) {

@@ -260,6 +260,9 @@ public slots:
   void switch_profile(const QString &profile);
 
 private:
+  // Fold or unfold the separator at a view index; `row` is its mod list row.
+  void toggle_separator(const QModelIndex &idx, int row);
+
   friend class PluginV3Backend;
   struct MetadataBatch;
   void restore_order(ModList &model, const MetadataBatch *batch);

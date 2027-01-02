@@ -4,6 +4,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <QApplication>
+#include <QIdentityProxyModel>
 #include <QMimeData>
 #include <QHash>
 
@@ -263,4 +264,23 @@ TEST_CASE("ModListSortProxy: nested separator block", "[ui][sort]") {
   // Whole outer block (outer, inner, childX) moves together; inner follows outer
   REQUIRE(pos_of(rInner) == pos_of(rOuter) + 1);
   REQUIRE(pos_of(rX) == pos_of(rOuter) + 2);
+}
+
+// MO2 plugins (the separator overhaul) put their own proxy between the sort
+// proxy and the mod list.
+TEST_CASE("ModListSortProxy: a plugin's proxy in between", "[ui][sort]") {
+  AppGuard g;
+  ui::ModList m;
+  m.add_mod("a", "Charlie", "1.0");
+  m.add_mod("b", "Alpha", "1.0");
+  ui::ModListSortProxy proxy(&m);
+  QIdentityProxyModel between;
+  between.setSourceModel(&m);
+  proxy.setSourceModel(&between);
+  proxy.sort(ui::ModList::Name, Qt::AscendingOrder);
+
+  const QModelIndex first = proxy.index(0, ui::ModList::Name);
+  CHECK(proxy.mapToMods(first).row() == 1);
+  CHECK(proxy.mapFromMods(m.index(1, ui::ModList::Name)) == first);
+  CHECK_FALSE(m.flags(m.index(0, 0)).testFlag(Qt::ItemNeverHasChildren));
 }

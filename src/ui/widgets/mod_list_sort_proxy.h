@@ -37,11 +37,20 @@ public:
   // Access to the source model.
   ModList *mod_list() const { return mod_list_; }
 
+  // Between this proxy's indexes and the mod list's. Use these rather than
+  // mapToSource/mapFromSource: an MO2 plugin may put its own proxy (a nested
+  // separator tree) between the two.
+  QModelIndex mapToMods(const QModelIndex &index) const;
+  QModelIndex mapFromMods(const QModelIndex &index) const;
+
 signals:
   void drag_refused();
 
 private:
   void rebuild_rank_for(int column, Qt::SortOrder order);
+
+  // The mod list index behind an index of sourceModel().
+  QModelIndex below_source(QModelIndex index) const;
 
   ModList *mod_list_ = nullptr;
   int sort_column_   = ModList::Priority;
