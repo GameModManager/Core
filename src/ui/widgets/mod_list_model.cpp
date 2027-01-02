@@ -798,7 +798,10 @@ QVariant ModList::headerData(int section, Qt::Orientation, int role) const {
 }
 
 Qt::ItemFlags ModList::flags(const QModelIndex &index) const {
-  auto f = QAbstractTableModel::flags(index);
+  // Not ItemNeverHasChildren, which the table base class adds: an MO2 plugin's
+  // proxy passes these flags on to its separator tree, and the view would
+  // refuse to expand it.
+  auto f = QAbstractTableModel::flags(index) & ~Qt::ItemNeverHasChildren;
   if (!index.isValid())
     return f | Qt::ItemIsDropEnabled;
 
