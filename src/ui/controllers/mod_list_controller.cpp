@@ -402,6 +402,20 @@ void ModListController::setup_mod_list(QVBoxLayout *left_layout) {
   w_->mod_view_->set_mod_list(w_->mod_model_);
   w_->sort_proxy_ = new ModListSortProxy(w_->mod_model_, w_);
   w_->mod_view_->setModel(w_->sort_proxy_);
+  // A plugin puts its tree under the sort proxy (and takes it out again):
+  // what folding hides depends on which of the two owns the tree.
+  // A plugin's tree also needs its levels indented under the name, which is
+  // where MO2 draws them; GMM's own list is flat.
+  connect(w_->sort_proxy_, &QAbstractProxyModel::sourceModelChanged, this,
+          [this]() {
+            const bool tree = w_->sort_proxy_->sourceModel() != w_->mod_model_;
+            w_->mod_view_->setTreePosition(tree ? ModList::Name : -1);
+            w_->mod_view_->setIndentation(tree ? 20 : 0);
+            // The tree brings its own arrows.
+            w_->mod_view_->header()->setSectionHidden(ModList::Fold, tree);
+          });
+  connect(w_->sort_proxy_, &QAbstractProxyModel::sourceModelChanged, this,
+          [this]() { apply_mod_filter(); }, Qt::QueuedConnection);
   connect(w_->mod_model_, &ModList::fold_state_changed, w_->sort_proxy_, [this]() {
     if (w_->sort_proxy_)
       w_->sort_proxy_->invalidate();
@@ -730,6 +744,10 @@ void ModListController::setup_mod_list(QVBoxLayout *left_layout) {
               hidden_set.remove(name);
             Settings::instance().set_modlist_hidden_columns(key, hidden_set.values());
           });
+
+  // A restored header state never keeps the Fold column hidden: only a
+  // plugin's tree hides it, while it is up.
+  mod_header->setSectionHidden(ModList::Fold, false);
 
   // Non-negotiable: the Fold arrow column stays at the left edge. Other
   // columns stay draggable, but any drag that displaces Fold from visual
@@ -5604,7 +5622,10 @@ void ModListController::apply_mod_filter() {
   // hidden and must never be re-shown by the ancestor propagation below.
   QVector<bool> fold_hidden(mods.size(), false);
   for (int row = 0; row < mods.size(); ++row)
-    fold_hidden[row] = w_->mod_model_->is_row_fold_hidden(row);
+    // A plugin's tree folds for itself: GMM's bands are not its groups.
+    fold_hidden[row] = (!w_->sort_proxy_ ||
+                        w_->sort_proxy_->sourceModel() == w_->mod_model_) &&
+                       w_->mod_model_->is_row_fold_hidden(row);
 
   // First pass: compute visibility for each mod row
   QVector<bool> visible(mods.size(), false);
@@ -5866,6 +5887,24 @@ bool mod_list_text_matches(const QString &query, const QString &name,
   // If no segment had any terms at all, treat as no-op.
   // (Already handled by or_segments empty above; but guard anyway.)
   return any_segment_good;
+}
+
+void ModListController::match_tree_to_folds() {
+  if (!w_->sort_proxy_ || w_->sort_proxy_->sourceModel() == w_->mod_model_)
+    return;
+  // Copied first: the view reports each change back into the model.
+  QList<QPair<QModelIndex, bool>> wanted;
+  const auto &mods = w_->mod_model_->mods();
+  for (int row = 0; row < mods.size(); ++row) {
+    if (!mods[row].is_separator)
+      continue;
+    const QModelIndex node = w_->sort_proxy_->mapFromMods(
+        w_->mod_model_->index(row, ModList::Priority)).siblingAtColumn(0);
+    if (node.isValid())
+      wanted.append({node, !mods[row].folded});
+  }
+  for (const auto &[node, open] : wanted)
+    w_->mod_view_->setExpanded(node, open);
 }
 
 void ModListController::toggle_separator(const QModelIndex &idx, int row) {

@@ -384,6 +384,9 @@ ModView::ModView(QWidget *parent) : QTreeView(parent) {
                   "\"installation\" orders."));
   setRootIsDecorated(false);
   setIndentation(0);
+  // Double-click folding is the controller's; the view would undo it when a
+  // plugin's tree is in the model.
+  setExpandsOnDoubleClick(false);
   setAlternatingRowColors(true);
   setSelectionBehavior(QAbstractItemView::SelectRows);
   setSelectionMode(QAbstractItemView::ExtendedSelection);

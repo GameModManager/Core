@@ -51,6 +51,8 @@ struct SourceVisitInfo {
 class ModListController : public QObject {
   Q_OBJECT
 public:
+  // After a bulk fold: expand and collapse a plugin's tree to match.
+  void match_tree_to_folds();
   explicit ModListController(MainWindow *w, QObject *parent = nullptr);
 
   // Builds the mod-list area inside `left_layout` (called from the

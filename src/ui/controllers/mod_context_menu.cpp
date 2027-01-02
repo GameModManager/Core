@@ -76,10 +76,12 @@ void ModContextMenu::add_global_actions(QMenu &menu) {
   menu.addSeparator();
   auto *collapse_all = menu.addAction(QObject::tr("Collapse All Separators"), [this]() {
     w_->mod_model_->set_all_separators_folded(true);
+    w_->mod_list_->match_tree_to_folds();
   });
   collapse_all->setEnabled(any_unfolded);
   auto *expand_all = menu.addAction(QObject::tr("Expand All Separators"), [this]() {
     w_->mod_model_->set_all_separators_folded(false);
+    w_->mod_list_->match_tree_to_folds();
   });
   expand_all->setEnabled(any_folded);
 
@@ -272,11 +274,13 @@ void ModContextMenu::setup_mod_list_context_menu() {
           auto *expand_action =
               menu.addAction(QObject::tr("Expand All Separators"), [this]() {
                 w_->mod_model_->set_all_separators_folded(false);
+                w_->mod_list_->match_tree_to_folds();
               });
           expand_action->setEnabled(any_folded);
           auto *collapse_action =
               menu.addAction(QObject::tr("Collapse All Separators"), [this]() {
                 w_->mod_model_->set_all_separators_folded(true);
+                w_->mod_list_->match_tree_to_folds();
               });
           collapse_action->setEnabled(any_unfolded);
           // MO2's per-row "Collapse others"
@@ -285,6 +289,7 @@ void ModContextMenu::setup_mod_list_context_menu() {
           auto *collapse_others_action =
               menu.addAction(QObject::tr("Collapse Other Separators"), [this, row]() {
                 w_->mod_model_->set_all_separators_folded_except(true, row);
+                w_->mod_list_->match_tree_to_folds();
               });
           collapse_others_action->setEnabled(any_unfolded && !entry.folded);
           menu.exec(w_->mod_view_->viewport()->mapToGlobal(pos));
