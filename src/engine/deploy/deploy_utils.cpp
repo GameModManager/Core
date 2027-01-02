@@ -27,6 +27,7 @@
 #include <map>
 #include <exception>
 #include <mutex>
+#include <set>
 #include <system_error>
 #include <thread>
 #include <unordered_set>
@@ -882,6 +883,10 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
   };
 
   std::map<std::filesystem::path, std::filesystem::path> winners;  // target -> source
+  // CI-equal directory spellings seen across mods, keyed by folded relative
+  // path. Used in Phase F to alias every requested casing to the canonical
+  // merged directory, not just the lowercase spelling.
+  std::map<std::string, std::set<std::filesystem::path>> ci_spellings;
 
   // One PathResolver per deploy root: its index is a cache derived from the
   // on-disk tree (the ledger stays the source of truth). CI games route
@@ -911,8 +916,12 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
         auto base = deploy_root_for(m);
         for (const auto &[rel, src] : m.files) {
           auto p = (base / rel).parent_path().lexically_normal();
-          if (seen.insert(p.string()).second)
+          if (seen.insert(p.string()).second) {
             parents.push_back(p);
+            const auto folded =
+                resolver.normalize(p.lexically_relative(deploy_root).generic_string());
+            ci_spellings[folded].insert(p);
+          }
         }
       }
     }
@@ -1264,6 +1273,46 @@ bool deploy_impl(const path &mods_dir, const path &deploy_root,
     const std::size_t aliases = add_case_insensitive_aliases(deploy_root);
     if (aliases == 0)
       Logger::instance().debug("case-insensitive aliases: none needed");
+
+    // A mod may reference a directory with a different casing than the one
+    // the canonical merged directory ended up with (e.g. a shortcut using
+    // Foo/Tool.exe when the first mod created foo/). Alias every distinct
+    // spelling mods use to the canonical directory so any configured path
+    // resolves on a case-sensitive overlay mount. Shallowest first so nested
+    // aliases have their parents in place.
+    struct SpellingAlias {
+      std::filesystem::path canonical;
+      std::filesystem::path variant;
+    };
+    std::vector<SpellingAlias> alias_plan;
+    for (const auto &[folded, spellings] : ci_spellings) {
+      (void)folded;
+      const auto &representative = *spellings.begin();
+      const auto canonical =
+          resolver.resolve_dir((representative.lexically_relative(deploy_root) /
+                                ".gmmprobe")
+                                   .string());
+      for (const auto &variant : spellings)
+        if (variant != canonical)
+          alias_plan.push_back({canonical, variant});
+    }
+    std::sort(alias_plan.begin(), alias_plan.end(), [](const auto &a, const auto &b) {
+      return std::distance(a.variant.begin(), a.variant.end()) <
+             std::distance(b.variant.begin(), b.variant.end());
+    });
+    std::size_t spelling_aliases = 0;
+    for (const auto &item : alias_plan) {
+      std::error_code ec;
+      std::filesystem::create_directories(item.variant.parent_path(), ec);
+      if (ec)
+        continue;
+      std::filesystem::create_directory_symlink(item.canonical, item.variant, ec);
+      if (!ec)
+        ++spelling_aliases;
+    }
+    if (spelling_aliases)
+      Logger::instance().debug("case-insensitive spelling aliases created: " +
+                               std::to_string(spelling_aliases));
   }
 
   size_t file_count = 0;
