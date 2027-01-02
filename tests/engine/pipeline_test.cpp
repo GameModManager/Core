@@ -1335,3 +1335,32 @@ TEST_CASE("pipeline", "[engine]") {
     }
   }
 }
+
+
+// FOMOD game-version conditions need the game's canonical binary, not a
+// guess among the many .exe files in a modded game directory (#502).
+TEST_CASE("FOMOD game executable comes from the instance executables list",
+          "[engine][fomod]") {
+  TempDir tmp;
+  const auto game  = tmp.root / "game";
+  const auto inst  = tmp.root / "instance";
+  std::filesystem::create_directories(game);
+  std::filesystem::create_directories(inst);
+  for (const char *name : {"SkyrimSE.exe", "SkyrimSELauncher.exe", "skse64_loader.exe"})
+    std::ofstream(game / name) << "MZ";
+  std::ofstream(inst / "instance.toml")
+      << "game_id = 'SkyrimSpecialEdition'\n"
+      << "executables = [\n"
+      << "  { path = 'SkyrimSE.exe', title = 'SkyrimSE.exe' },\n"
+      << "  { path = 'SkyrimSELauncher.exe', title = '' },\n"
+      << "  { path = 'skse64_loader.exe', title = 'skse64_loader.exe' },\n"
+      << "]\n";
+
+  CHECK(engine::fomod_game_executable(game, inst) == game / "SkyrimSE.exe");
+  // Without an instance, several executables are ambiguous (no guessing).
+  CHECK(engine::fomod_game_executable(game, {}).empty());
+  // A sole executable in a bare game directory still works.
+  std::filesystem::remove(game / "SkyrimSELauncher.exe");
+  std::filesystem::remove(game / "skse64_loader.exe");
+  CHECK(engine::fomod_game_executable(game, {}) == game / "SkyrimSE.exe");
+}
