@@ -5,6 +5,7 @@
 #include "engine/mod/model/profile.h"
 #include "engine/deploy/deploy_utils.h"
 #include "engine/instance/instance.h"
+#include "engine/instance/toml_utils.h"
 #include "engine/mod/fomod/condition_tester.h"
 #include "engine/mod/fomod/file_installer.h"
 #include "engine/mod/fomod/fomod_utils.h"
@@ -126,9 +127,62 @@ namespace {
            "." + std::to_string(low >> 16) + "." + std::to_string(low & 0xffff);
   }
 
+}  // namespace
+
+std::filesystem::path fomod_game_executable(const std::filesystem::path &game_dir,
+                                            const std::filesystem::path &instance_root) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  if (game_dir.empty() || !fs::is_directory(game_dir, ec))
+    return {};
+
+  if (!instance_root.empty()) {
+    if (const auto tbl = parse_instance_toml(instance_root / "instance.toml")) {
+      if (const auto *arr = (*tbl)["executables"].as_array()) {
+        for (const auto &elem : *arr) {
+          const auto *entry = elem.as_table();
+          const auto path = entry ? (*entry)["path"].value<std::string>()
+                                  : elem.value<std::string>();
+          if (!path || path->empty())
+            continue;
+          if (toLower(fs::path(*path).extension().string()) != ".exe")
+            continue;
+          fs::path exe(*path);
+          if (!exe.is_absolute())
+            exe = game_dir / exe;
+          if (fs::is_regular_file(exe, ec))
+            return exe;
+        }
+      }
+    }
+  }
+
+  // No configured executable: only a sole .exe in a bare game directory is
+  // unambiguous enough to use for version detection.
+  fs::path exe;
+  for (fs::directory_iterator it(game_dir, ec), end; !ec && it != end;
+       it.increment(ec)) {
+    if (toLower(it->path().extension().string()) != ".exe")
+      continue;
+    if (!it->is_regular_file(ec)) {
+      if (ec)
+        return {};
+      continue;
+    }
+    if (!exe.empty()) {
+      Logger::instance().warn("FOMOD game version ambiguous: multiple executables");
+      return {};
+    }
+    exe = it->path();
+  }
+  return ec ? fs::path{} : exe;
+}
+
+namespace {
   class InstalledVersion final : public FomodGameVersionProvider {
   public:
-    explicit InstalledVersion(fs::path game) : game_(std::move(game)) {}
+    InstalledVersion(fs::path game, fs::path instance_root)
+        : game_(std::move(game)), instance_root_(std::move(instance_root)) {}
 
     std::string game_version() override {
       if (!version_)
@@ -138,29 +192,12 @@ namespace {
 
   private:
     std::string detect() const {
-      if (game_.empty())
-        return {};
-      fs::path exe;
-      std::error_code ec;
-      for (fs::directory_iterator it(game_, ec), end; !ec && it != end;
-           it.increment(ec)) {
-        if (toLower(it->path().extension().string()) != ".exe")
-          continue;
-        if (!it->is_regular_file(ec)) {
-          if (ec)
-            return {};
-          continue;
-        }
-        if (!exe.empty()) {
-          Logger::instance().warn("FOMOD game version ambiguous: multiple executables");
-          return {};
-        }
-        exe = it->path();
-      }
-      return ec || exe.empty() ? std::string{} : executable_version(exe);
+      const auto exe = fomod_game_executable(game_, instance_root_);
+      return exe.empty() ? std::string{} : executable_version(exe);
     }
 
     fs::path game_;
+    fs::path instance_root_;
     std::optional<std::string> version_;
   };
 
@@ -567,7 +604,8 @@ bool FomodStage::execute(Mod &mod, PipelineContext &ctx) {
       gameDataDir.clear();
   }
   StagingFileStateResolver resolver(contentRoot, gameDataDir, modsDir, ctx);
-  InstalledVersion version(ctx.game_dir);
+  InstalledVersion version(ctx.game_dir, ctx.instance ? ctx.instance->info().root
+                                                      : fs::path{});
   auto viewModel = FomodViewModel::create(&resolver, &version, std::move(moduleConfig),
                                           std::move(infoFile));
 
