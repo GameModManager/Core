@@ -11,11 +11,25 @@
 #include "ui/settings/settings.h"
 
 #include <QEventLoop>
+#include <QRunnable>
 #include <QScopeGuard>
+#include <QThreadPool>
 #include <chrono>
 #include <filesystem>
+#include <functional>
 
 namespace ui {
+
+namespace {
+  class QueuedNameProbe : public QRunnable {
+  public:
+    explicit QueuedNameProbe(std::function<void()> fn) : fn_(std::move(fn)) {}
+    void run() override { fn_(); }
+
+  private:
+    std::function<void()> fn_;
+  };
+}  // namespace
 
 // --- FetchRunner ---
 
@@ -428,6 +442,7 @@ void PipelineWorker::dispatch_fetch(PendingDownload &&pd) {
       !nexus_in_flight_.empty()) {
     engine::Logger::instance().debug(
         "[Pipeline] dispatch_fetch: QUEUED (nexus one-at-a-time) id=" + pd.id);
+    probe_queued_name(pd);
     pending_.push_back(std::move(pd));
     return;
   }
@@ -449,7 +464,34 @@ void PipelineWorker::dispatch_fetch(PendingDownload &&pd) {
   // (FIFO - earlier downloads keep their place over later ones).
   engine::Logger::instance().debug(
       "[Pipeline] dispatch_fetch: QUEUED (all slots busy) id=" + pd.id);
+  probe_queued_name(pd);
   pending_.push_back(std::move(pd));
+}
+
+void PipelineWorker::probe_queued_name(const PendingDownload &pd) {
+  // MO2 resolves download metadata on enqueue, so a queued row already shows
+  // its real name before any bytes flow. Run on the shared pool so a slow
+  // metadata request never blocks dispatch of other downloads.
+  if (pd.id.empty() || pd.mod.download_source_type.empty())
+    return;
+  const std::string id = pd.id;
+  engine::Mod mod      = pd.mod;
+  QThreadPool::globalInstance()->start(new QueuedNameProbe(
+      [this, id, mod = std::move(mod)]() mutable {
+        auto *provider = engine::fetch_provider_for(mod);
+        if (!provider)
+          return;
+        const auto info = provider->resolve_download_info(mod);
+        if (info.display_name.empty() && info.archive_name.empty())
+          return;
+        QMetaObject::invokeMethod(
+            this,
+            [this, id, archive = info.archive_name, display = info.display_name]() {
+              if (!stopping_.load())
+                emit download_meta(id, archive, display);
+            },
+            Qt::QueuedConnection);
+      }));
 }
 
 void PipelineWorker::start_fetch_on(FetchRunner *runner, PendingDownload &&pd) {
