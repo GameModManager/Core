@@ -4,9 +4,9 @@
 
 #include <QVBoxLayout>
 
-namespace ui {
+namespace ui::Instances {
 
-InstanceOptionsDialog::InstanceOptionsDialog(
+OptionsDialog::OptionsDialog(
     engine::Platform *platform, engine::PluginLoader *plugin_loader,
     const std::string &game_id, const std::string &game_display_name,
     const std::filesystem::path &game_dir, uint32_t steam_appid,
@@ -19,7 +19,7 @@ InstanceOptionsDialog::InstanceOptionsDialog(
       tr("Instance Options - %1").arg(QString::fromStdString(game_display_name)));
 
   auto *layout = new QVBoxLayout(this);
-  content_     = new InstanceOptionsWidget(
+  content_     = new OptionsWidget(
       platform, plugin_loader, game_id, game_display_name, game_dir, steam_appid,
       instance_root, current_runner, current_deploy_strategy, deploy_config,
       selected_executable_is_windows, executable_environment, this);
@@ -27,14 +27,14 @@ InstanceOptionsDialog::InstanceOptionsDialog(
 
   // The content widget's Save/Close buttons drive the dialog result; the
   // caller persists the selected runner after exec() returns Accepted.
-  connect(content_, &InstanceOptionsWidget::save_requested, this, &QDialog::accept);
-  connect(content_, &InstanceOptionsWidget::cancel_requested, this, &QDialog::reject);
+  connect(content_, &OptionsWidget::save_requested, this, &QDialog::accept);
+  connect(content_, &OptionsWidget::cancel_requested, this, &QDialog::reject);
 }
 
-InstanceOptionsDialog::~InstanceOptionsDialog() = default;
+OptionsDialog::~OptionsDialog() = default;
 
-std::string InstanceOptionsDialog::selected_runner() const {
+std::string OptionsDialog::selected_runner() const {
   return content_ ? content_->selected_runner() : std::string();
 }
 
-}  // namespace ui
+}  // namespace ui::Instances

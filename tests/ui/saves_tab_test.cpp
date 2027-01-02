@@ -1497,7 +1497,7 @@ TEST_CASE("saves tab rebuilds on profile switch", "[ui]") {
   const auto created = engine::profile::create_fresh_profile(profiles_dir, "Second");
   REQUIRE(created.success);
   ctrl->refresh_profiles();
-  auto *profile_bar = w.findChild<ui::ProfileBar *>();
+  auto *profile_bar = w.findChild<ui::Profile::Bar *>();
   REQUIRE(profile_bar != nullptr);
   auto *combo = profile_bar->findChild<QComboBox *>();
   REQUIRE(combo != nullptr);

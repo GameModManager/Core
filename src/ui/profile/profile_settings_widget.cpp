@@ -5,9 +5,9 @@
 #include <QCheckBox>
 #include <QVBoxLayout>
 
-namespace ui {
+namespace ui::Profile {
 
-ProfileSettingsWidget::ProfileSettingsWidget(QWidget *parent) : QWidget(parent) {
+SettingsWidget::SettingsWidget(QWidget *parent) : QWidget(parent) {
   auto *layout = new QVBoxLayout(this);
   layout->setContentsMargins(0, 0, 0, 0);
 
@@ -29,7 +29,7 @@ ProfileSettingsWidget::ProfileSettingsWidget(QWidget *parent) : QWidget(parent) 
   });
 }
 
-void ProfileSettingsWidget::set_profile(const std::filesystem::path &profile_dir) {
+void SettingsWidget::set_profile(const std::filesystem::path &profile_dir) {
   // Block signals so loading never triggers settings_changed().
   local_saves_box_->blockSignals(true);
   local_settings_box_->blockSignals(true);
@@ -57,16 +57,16 @@ void ProfileSettingsWidget::set_profile(const std::filesystem::path &profile_dir
   invalidation_box_->blockSignals(false);
 }
 
-bool ProfileSettingsWidget::local_saves() const {
+bool SettingsWidget::local_saves() const {
   return local_saves_box_->isChecked();
 }
 
-bool ProfileSettingsWidget::local_settings() const {
+bool SettingsWidget::local_settings() const {
   return local_settings_box_->isChecked();
 }
 
-bool ProfileSettingsWidget::archive_invalidation() const {
+bool SettingsWidget::archive_invalidation() const {
   return invalidation_box_->isChecked();
 }
 
-}  // namespace ui
+}  // namespace ui::Profile

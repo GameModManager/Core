@@ -8,10 +8,12 @@
 
 class QWidget;
 
-namespace ui {
+namespace ui::Instances {
+class OptionsWidget;
+class SwitcherContentWidget;
+}  // namespace ui::Instances
 
-class InstanceOptionsWidget;
-class InstanceSwitcherContentWidget;
+namespace ui {
 
 // Routes toolbar/menu actions to either popup dialogs or in-window tabs based
 // on the Full UI mode preference (Settings::full_ui_mode()).
@@ -46,7 +48,7 @@ public:
   // Routes the Instance Options panel: tab when Full UI mode is ON, modal
   // popup otherwise. In tab mode the panel has an explicit Save button that
   // persists the runner to instance.toml and closes the tab; popup mode keeps
-  // the modal InstanceOptionsDialog behavior.
+  // the modal ui::Instances::OptionsDialog behavior.
   void route_instance_options();
 
   // Cancel or a failed save vetoes the instance change.
@@ -57,7 +59,7 @@ public:
   // app reload) and drops the tab; the create button runs the
   // GameSelectionWidget create flow and drops the tab on success.
   void route_instance_switcher();
-  void bind_instance_switcher(InstanceSwitcherContentWidget *content);
+  void bind_instance_switcher(ui::Instances::SwitcherContentWidget *content);
 
   // Generic tab routing: opens `content` in a tab titled `title` (registered
   // under `key`) when Full UI mode is ON; shows it as a standalone popup
@@ -82,7 +84,7 @@ private:
   bool save_instance_options();
 
   MainWindow *w_ = nullptr;
-  QPointer<InstanceOptionsWidget> instance_options_;
+  QPointer<ui::Instances::OptionsWidget> instance_options_;
   // Last current tab page. QTabWidget::currentChanged only reports the NEW
   // index, so the previous page is tracked here to detect switching AWAY
   // from the Settings tab (where the dialog-equivalent post-close side

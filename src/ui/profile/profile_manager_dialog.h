@@ -8,8 +8,11 @@ class QListWidget;
 class QPushButton;
 
 namespace ui {
-class ProfileSettingsWidget;
 class TaskDialog;
+}  // namespace ui::Profile
+
+namespace ui::Profile {
+class SettingsWidget;
 
 // Testable seam for the Delete Profile confirmation (Workspace-iqry): fills
 // a TaskDialog with the Delete Profile title, the profile name plus the
@@ -36,14 +39,14 @@ void configure_delete_profile_dialog(TaskDialog &dlg, const QString &profile_nam
 // selected_profile() after exec() (or connects to the signals) and performs
 // the switch. profiles_changed() fires after every list mutation so the
 // caller can refresh the main-window selector.
-class ProfileManagerDialog : public QDialog {
+class ManagerDialog : public QDialog {
   Q_OBJECT
 public:
   // `profiles_dir` is the instance's profiles directory; `active_profile`
   // is the currently selected profile (cannot be deleted/renamed, shown
   // with an "(active)" marker); `default_profile` is the persisted startup
   // profile (shown with a "(default)" marker).
-  ProfileManagerDialog(const std::filesystem::path &profiles_dir,
+  ManagerDialog(const std::filesystem::path &profiles_dir,
                        const QString &active_profile,
                        const QString &default_profile = {}, QWidget *parent = nullptr);
 
@@ -76,7 +79,7 @@ private:
   QString selected_;
 
   QListWidget *list_                      = nullptr;
-  ProfileSettingsWidget *settings_widget_ = nullptr;
+  SettingsWidget *settings_widget_ = nullptr;
   QPushButton *copy_btn_                  = nullptr;
   QPushButton *rename_btn_                = nullptr;
   QPushButton *delete_btn_                = nullptr;
@@ -84,4 +87,4 @@ private:
   QPushButton *select_btn_                = nullptr;
 };
 
-}  // namespace ui
+}  // namespace ui::Profile

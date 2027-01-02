@@ -5,18 +5,18 @@
 class QComboBox;
 class QLineEdit;
 
-namespace ui {
+namespace ui::Profile {
 
 // Name + copy-source input for creating a profile (MO2's ProfileInputDialog).
 // The copy-source combo lists "(fresh)" plus every existing profile; a fresh
 // profile is created when copy_source() is empty.
-class ProfileCreateDialog : public QDialog {
+class CreateDialog : public QDialog {
   Q_OBJECT
 public:
   // `existing_profiles` are the current profile names (used both to offer
   // copy sources and to reject duplicate names). `copy_source` preselects
   // the copy source (used by the Copy button); empty = fresh.
-  explicit ProfileCreateDialog(const QStringList &existing_profiles,
+  explicit CreateDialog(const QStringList &existing_profiles,
                                const QString &copy_source = {},
                                QWidget *parent            = nullptr);
 
@@ -31,4 +31,4 @@ private:
   QComboBox *copy_combo_ = nullptr;
 };
 
-}  // namespace ui
+}  // namespace ui::Profile

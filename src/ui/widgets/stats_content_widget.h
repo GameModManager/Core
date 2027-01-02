@@ -14,7 +14,7 @@ namespace ui {
 
 // Read-only instance statistics (instance/mods/cache/downloads/logs sizes,
 // total mod count) plus an "Open in size explorer" action. Mode agnostic:
-// embedded in a QDialog (InstanceStatisticsDialog) or as a tab page
+// embedded in a QDialog (ui::Instances::StatisticsDialog) or as a tab page
 // (TabModeController::route_stats). Refreshes asynchronously on every show,
 // so tab activation re-reads the current sizes without blocking the UI thread.
 class StatsContentWidget : public QWidget {

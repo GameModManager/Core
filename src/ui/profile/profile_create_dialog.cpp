@@ -9,9 +9,9 @@
 #include <QMessageBox>
 #include <QPushButton>
 
-namespace ui {
+namespace ui::Profile {
 
-ProfileCreateDialog::ProfileCreateDialog(const QStringList &existing_profiles,
+CreateDialog::CreateDialog(const QStringList &existing_profiles,
                                          const QString &copy_source, QWidget *parent)
     : QDialog(parent) {
   setWindowTitle(tr("Create Profile"));
@@ -62,11 +62,11 @@ ProfileCreateDialog::ProfileCreateDialog(const QStringList &existing_profiles,
   update_ok_button();
 }
 
-QString ProfileCreateDialog::profile_name() const {
+QString CreateDialog::profile_name() const {
   return name_edit_->text().trimmed();
 }
 
-QString ProfileCreateDialog::copy_source() const {
+QString CreateDialog::copy_source() const {
   const QString text = copy_combo_->currentText();
   if (text == tr("(fresh)")) {
     return {};
@@ -74,7 +74,7 @@ QString ProfileCreateDialog::copy_source() const {
   return text;
 }
 
-void ProfileCreateDialog::update_ok_button() {
+void CreateDialog::update_ok_button() {
   // The button box is a child; find the OK button to gate it on a non-empty
   // name (the engine validates the full name on create).
   for (auto *btn : findChildren<QPushButton *>()) {
@@ -85,4 +85,4 @@ void ProfileCreateDialog::update_ok_button() {
   }
 }
 
-}  // namespace ui
+}  // namespace ui::Profile

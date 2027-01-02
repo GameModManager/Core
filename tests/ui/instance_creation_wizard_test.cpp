@@ -112,7 +112,7 @@ TEST_CASE("wizard name validation messages are specific", "[instance][wizard][na
   QCoreApplication::setApplicationName("GameModManager");
 
   engine::PluginLoader loader;
-  ui::InstanceCreationWizard w(&loader);
+  ui::Instances::CreationWizard w(&loader);
   // trigger name page population by navigating? name_edit_ exists after build.
   // set a name with illegal chars
   auto *edit = w.name_edit();

@@ -34,9 +34,9 @@
 #include <unordered_set>
 #include <filesystem>
 
-namespace ui {
+namespace ui::Instances {
 
-InstanceSwitcherContentWidget::InstanceSwitcherContentWidget(
+SwitcherContentWidget::SwitcherContentWidget(
     engine::PluginLoader *plugins, QWidget *parent)
     : QWidget(parent), plugins_(plugins) {
   auto *main_layout = new QVBoxLayout(this);
@@ -172,17 +172,17 @@ InstanceSwitcherContentWidget::InstanceSwitcherContentWidget(
 
   // Connections
   connect(create_btn, &QPushButton::clicked, this,
-          &InstanceSwitcherContentWidget::create_new_instance);
+          &SwitcherContentWidget::create_new_instance);
   connect(open_folder_btn, &QPushButton::clicked, this,
-          &InstanceSwitcherContentWidget::open_folder_selected);
+          &SwitcherContentWidget::open_folder_selected);
   connect(open_toml_btn, &QPushButton::clicked, this,
-          &InstanceSwitcherContentWidget::open_toml_selected);
+          &SwitcherContentWidget::open_toml_selected);
   connect(rename_btn, &QPushButton::clicked, this,
-          &InstanceSwitcherContentWidget::rename_selected);
+          &SwitcherContentWidget::rename_selected);
   connect(duplicate_btn, &QPushButton::clicked, this,
-          &InstanceSwitcherContentWidget::duplicate_selected);
+          &SwitcherContentWidget::duplicate_selected);
   connect(delete_btn, &QPushButton::clicked, this,
-          &InstanceSwitcherContentWidget::delete_selected);
+          &SwitcherContentWidget::delete_selected);
   connect(list_, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem *) {
     emit_selected();
   });
@@ -203,41 +203,41 @@ InstanceSwitcherContentWidget::InstanceSwitcherContentWidget(
 
   // Swap an async-downloaded icon into its row when it lands
   connect(&GameIconCache::instance(), &GameIconCache::icon_ready, this,
-          &InstanceSwitcherContentWidget::update_icons_for);
+          &SwitcherContentWidget::update_icons_for);
 
   // TODO: gate behind a Settings "Smooth scrolling" checkbox.
   if (Settings::instance().smooth_scrolling())
     ui::enable_smooth_scrolling(this);
 }
 
-void InstanceSwitcherContentWidget::set_immediate_switch(bool enabled) {
+void SwitcherContentWidget::set_immediate_switch(bool enabled) {
   immediate_switch_ = enabled;
 }
 
-void InstanceSwitcherContentWidget::set_active_instance(
+void SwitcherContentWidget::set_active_instance(
     const std::filesystem::path &root) {
   active_root_ = root;
   refresh_list();
 }
 
-void InstanceSwitcherContentWidget::set_active_instance_provider(
+void SwitcherContentWidget::set_active_instance_provider(
     std::function<std::filesystem::path()> provider) {
   active_instance_provider_ = std::move(provider);
   if (active_instance_provider_)
     set_active_instance(active_instance_provider_());
 }
 
-void InstanceSwitcherContentWidget::set_filter_text(const QString &text) {
+void SwitcherContentWidget::set_filter_text(const QString &text) {
   if (filter_)
     filter_->setText(text);
 }
 
-void InstanceSwitcherContentWidget::load_instances(const std::string &instances_dir) {
+void SwitcherContentWidget::load_instances(const std::string &instances_dir) {
   instances_dir_ = instances_dir;
   refresh_list();
 }
 
-QString InstanceSwitcherContentWidget::selected_instance() const {
+QString SwitcherContentWidget::selected_instance() const {
   auto *item = list_->currentItem();
   if (!item)
     return {};
@@ -251,13 +251,13 @@ QString InstanceSwitcherContentWidget::selected_instance() const {
   return {};
 }
 
-void InstanceSwitcherContentWidget::emit_selected() {
+void SwitcherContentWidget::emit_selected() {
   const QString name = selected_instance();
   if (!name.isEmpty())
     emit instance_selected(name);
 }
 
-void InstanceSwitcherContentWidget::refresh_list() {
+void SwitcherContentWidget::refresh_list() {
   // remember selection
   QString prev = selected_instance();
 
@@ -414,7 +414,7 @@ void InstanceSwitcherContentWidget::refresh_list() {
   update_details();
 }
 
-void InstanceSwitcherContentWidget::apply_filter() {
+void SwitcherContentWidget::apply_filter() {
   QString ft = filter_text_.trimmed().toLower();
   for (int i = 0; i < list_->count(); ++i) {
     auto *item   = list_->item(i);
@@ -434,7 +434,7 @@ void InstanceSwitcherContentWidget::apply_filter() {
   }
 }
 
-void InstanceSwitcherContentWidget::update_details() {
+void SwitcherContentWidget::update_details() {
   if (!details_)
     return;
   QString name = selected_instance();
@@ -485,7 +485,7 @@ void InstanceSwitcherContentWidget::update_details() {
     detail_game_dir_value_->setText(QString::fromStdString(game_dir));
 }
 
-void InstanceSwitcherContentWidget::update_icons_for(const QString &game_id) {
+void SwitcherContentWidget::update_icons_for(const QString &game_id) {
   std::string gid = game_id.toStdString();
   for (auto &entry : entries_) {
     if (entry.game_id == gid && entry.icon_label) {
@@ -497,7 +497,7 @@ void InstanceSwitcherContentWidget::update_icons_for(const QString &game_id) {
   }
 }
 
-void InstanceSwitcherContentWidget::delete_selected() {
+void SwitcherContentWidget::delete_selected() {
   QString name = selected_instance();
   if (name.isEmpty())
     return;
@@ -578,7 +578,7 @@ void InstanceSwitcherContentWidget::delete_selected() {
   emit instances_changed();
 }
 
-void InstanceSwitcherContentWidget::rename_selected() {
+void SwitcherContentWidget::rename_selected() {
   QString name = selected_instance();
   if (name.isEmpty())
     return;
@@ -606,7 +606,7 @@ void InstanceSwitcherContentWidget::rename_selected() {
   emit instances_changed();
 }
 
-void InstanceSwitcherContentWidget::duplicate_selected() {
+void SwitcherContentWidget::duplicate_selected() {
   QString name = selected_instance();
   if (name.isEmpty())
     return;
@@ -672,7 +672,7 @@ void InstanceSwitcherContentWidget::duplicate_selected() {
   progress->show();
 }
 
-void InstanceSwitcherContentWidget::open_folder_selected() {
+void SwitcherContentWidget::open_folder_selected() {
   QString name = selected_instance();
   if (name.isEmpty())
     return;
@@ -684,7 +684,7 @@ void InstanceSwitcherContentWidget::open_folder_selected() {
   }
 }
 
-void InstanceSwitcherContentWidget::open_toml_selected() {
+void SwitcherContentWidget::open_toml_selected() {
   QString name = selected_instance();
   if (name.isEmpty())
     return;
@@ -696,4 +696,4 @@ void InstanceSwitcherContentWidget::open_toml_selected() {
   }
 }
 
-}  // namespace ui
+}  // namespace ui::Instances

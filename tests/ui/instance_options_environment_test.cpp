@@ -78,7 +78,7 @@ TEST_CASE("instance options shows the effective environment without hiding value
   std::filesystem::create_directories(game_dir);
 
   qputenv("GMM_OPTIONS_TEST_INHERITED", "inherited value");
-  ui::InstanceOptionsWidget widget(
+  ui::Instances::OptionsWidget widget(
       nullptr, nullptr, "test-game", "Test Game", game_dir, 0, instance_root, {},
       "direct", engine::DeployConfig{}, false,
       {"GMM_OPTIONS_TEST_OVERRIDE=visible=value"}, nullptr);

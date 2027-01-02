@@ -5,9 +5,9 @@
 #include <QPushButton>
 #include <QVBoxLayout>
 
-namespace ui {
+namespace ui::Instances {
 
-InstanceSwitcherDialog::InstanceSwitcherDialog(engine::PluginLoader *plugins,
+SwitcherDialog::SwitcherDialog(engine::PluginLoader *plugins,
                                                QWidget *parent)
     : QDialog(parent) {
   setWindowTitle(tr("Switch Instance"));
@@ -19,7 +19,7 @@ InstanceSwitcherDialog::InstanceSwitcherDialog(engine::PluginLoader *plugins,
 
   // The mode-agnostic content: instance list + create button. The dialog
   // only adds the OK/Cancel row that carries the accept/reject semantics.
-  content_ = new InstanceSwitcherContentWidget(plugins, this);
+  content_ = new SwitcherContentWidget(plugins, this);
   main_layout->addWidget(content_, 1);
 
   auto *bottom_layout = new QHBoxLayout();
@@ -35,16 +35,16 @@ InstanceSwitcherDialog::InstanceSwitcherDialog(engine::PluginLoader *plugins,
   main_layout->addLayout(bottom_layout);
 
   // Connections
-  connect(ok_btn, &QPushButton::clicked, this, &InstanceSwitcherDialog::on_ok);
+  connect(ok_btn, &QPushButton::clicked, this, &SwitcherDialog::on_ok);
   connect(cancel_btn, &QPushButton::clicked, this, &QDialog::reject);
   // Double-click on an instance row accepts the dialog with that selection.
-  connect(content_, &InstanceSwitcherContentWidget::instance_selected, this,
+  connect(content_, &SwitcherContentWidget::instance_selected, this,
           [this](const QString &) {
             on_ok();
           });
   // Create button: remember the request and accept so the caller runs the
   // GameSelectionWidget create flow.
-  connect(content_, &InstanceSwitcherContentWidget::create_new_instance, this,
+  connect(content_, &SwitcherContentWidget::create_new_instance, this,
           [this]() {
             create_requested_ = true;
             emit create_new_instance();
@@ -52,21 +52,21 @@ InstanceSwitcherDialog::InstanceSwitcherDialog(engine::PluginLoader *plugins,
           });
 }
 
-void InstanceSwitcherDialog::load_instances(const std::string &instances_dir) {
+void SwitcherDialog::load_instances(const std::string &instances_dir) {
   content_->load_instances(instances_dir);
 }
 
-void InstanceSwitcherDialog::set_active_instance(const std::filesystem::path &root) {
+void SwitcherDialog::set_active_instance(const std::filesystem::path &root) {
   content_->set_active_instance(root);
 }
 
-QString InstanceSwitcherDialog::selected_instance() const {
+QString SwitcherDialog::selected_instance() const {
   return content_->selected_instance();
 }
 
-void InstanceSwitcherDialog::on_ok() {
+void SwitcherDialog::on_ok() {
   if (!content_->selected_instance().isEmpty())
     accept();
 }
 
-}  // namespace ui
+}  // namespace ui::Instances

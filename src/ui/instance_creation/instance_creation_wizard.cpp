@@ -36,7 +36,7 @@
 #include "ui/settings/settings.h"
 #include "ui/widgets/file_dialog_memory.h"
 
-namespace ui {
+namespace ui::Instances {
 
 namespace {
   QJsonObject read_metadata(const QString &path) {
@@ -165,7 +165,7 @@ namespace {
   }
 }  // namespace
 
-InstanceCreationWizard::InstanceCreationWizard(engine::PluginLoader *loader,
+CreationWizard::CreationWizard(engine::PluginLoader *loader,
                                                QWidget *parent,
                                                const GameEntry *preselected)
     : QDialog(parent), loader_(loader) {
@@ -226,10 +226,10 @@ InstanceCreationWizard::InstanceCreationWizard(engine::PluginLoader *loader,
   splitter->setStretchFactor(0, 3);
   splitter->setStretchFactor(1, 7);
 
-  connect(back_button_, &QPushButton::clicked, this, &InstanceCreationWizard::on_back);
-  connect(next_button_, &QPushButton::clicked, this, &InstanceCreationWizard::on_next);
+  connect(back_button_, &QPushButton::clicked, this, &CreationWizard::on_back);
+  connect(next_button_, &QPushButton::clicked, this, &CreationWizard::on_next);
   connect(cancel_button, &QPushButton::clicked, this,
-          &InstanceCreationWizard::on_cancel);
+          &CreationWizard::on_cancel);
 
   // Skip variants page when no variants registered for chosen game.
   // (Recomputed on game change; initial here.)
@@ -237,7 +237,7 @@ InstanceCreationWizard::InstanceCreationWizard(engine::PluginLoader *loader,
   refresh_chrome();
 }
 
-void InstanceCreationWizard::build_steps() {
+void CreationWizard::build_steps() {
   steps_.clear();
   auto add = [&](int id, const QString &title, bool skipped) {
     StepState s;
@@ -259,7 +259,7 @@ void InstanceCreationWizard::build_steps() {
   add(PageConfirm, tr("Confirmation"), false);
 }
 
-void InstanceCreationWizard::build_pages() {
+void CreationWizard::build_pages() {
   stack_->addWidget(build_game_page());
   stack_->addWidget(build_variants_page());
   stack_->addWidget(build_name_page());
@@ -268,7 +268,7 @@ void InstanceCreationWizard::build_pages() {
   stack_->addWidget(build_confirm_page());
 }
 
-void InstanceCreationWizard::go_to(int index) {
+void CreationWizard::go_to(int index) {
   if (index < 0 || index >= steps_.size())
     return;
   if (steps_[index].skipped)
@@ -280,7 +280,7 @@ void InstanceCreationWizard::go_to(int index) {
   refresh_chrome();
 }
 
-void InstanceCreationWizard::on_next() {
+void CreationWizard::on_next() {
   if (current_ == PageName && !name_valid()) {
     QMessageBox::information(this, tr("Name"),
                              tr("Please enter a valid instance name."));
@@ -419,7 +419,7 @@ void InstanceCreationWizard::on_next() {
   go_to(next);
 }
 
-void InstanceCreationWizard::on_back() {
+void CreationWizard::on_back() {
   int prev = current_ - 1;
   while (prev >= 0 && steps_[prev].skipped)
     --prev;
@@ -427,11 +427,11 @@ void InstanceCreationWizard::on_back() {
     go_to(prev);
 }
 
-void InstanceCreationWizard::on_cancel() {
+void CreationWizard::on_cancel() {
   reject();
 }
 
-void InstanceCreationWizard::refresh_chrome() {
+void CreationWizard::refresh_chrome() {
   const QPalette palette = this->palette();
   const QColor dim       = palette.color(QPalette::Disabled, QPalette::WindowText);
   for (int i = 0; i < steps_.size(); ++i) {
@@ -470,7 +470,7 @@ void InstanceCreationWizard::refresh_chrome() {
   refresh_next_enabled();
 }
 
-void InstanceCreationWizard::refresh_next_enabled() {
+void CreationWizard::refresh_next_enabled() {
   if (current_ == PageName) {
     next_button_->setEnabled(name_valid());
   } else if (current_ == PagePaths) {
@@ -483,7 +483,7 @@ void InstanceCreationWizard::refresh_next_enabled() {
   }
 }
 
-void InstanceCreationWizard::on_page_entered(int index) {
+void CreationWizard::on_page_entered(int index) {
   if (index == PageVariants && variant_combo_) {
     variant_combo_->clear();
     if (loader_ && !chosen_game_.game_id.empty()) {
@@ -550,7 +550,7 @@ void InstanceCreationWizard::on_page_entered(int index) {
   }
 }
 
-QString InstanceCreationWizard::name_validation_message() const {
+QString CreationWizard::name_validation_message() const {
   if (!name_edit_)
     return QString();
   QString text = name_edit_->text().trimmed();
@@ -589,11 +589,11 @@ QString InstanceCreationWizard::name_validation_message() const {
   return QString();
 }
 
-bool InstanceCreationWizard::name_valid() const {
+bool CreationWizard::name_valid() const {
   return name_validation_message().isEmpty();
 }
 
-bool InstanceCreationWizard::game_dir_valid() const {
+bool CreationWizard::game_dir_valid() const {
   if (!game_dir_edit_)
     return true;
   QString text = game_dir_edit_->text().trimmed();
@@ -608,7 +608,7 @@ bool InstanceCreationWizard::game_dir_valid() const {
   return true;
 }
 
-QWidget *InstanceCreationWizard::build_game_page() {
+QWidget *CreationWizard::build_game_page() {
   auto *page   = new QWidget(this);
   auto *layout = new QVBoxLayout(page);
   layout->addWidget(new QLabel(tr("Select a game:"), page));
@@ -683,7 +683,7 @@ QWidget *InstanceCreationWizard::build_game_page() {
   return page;
 }
 
-QWidget *InstanceCreationWizard::build_variants_page() {
+QWidget *CreationWizard::build_variants_page() {
   auto *page   = new QWidget(this);
   auto *layout = new QVBoxLayout(page);
   layout->addWidget(new QLabel(tr("Game variant:"), page));
@@ -693,7 +693,7 @@ QWidget *InstanceCreationWizard::build_variants_page() {
   return page;
 }
 
-QWidget *InstanceCreationWizard::build_name_page() {
+QWidget *CreationWizard::build_name_page() {
   auto *page   = new QWidget(this);
   auto *layout = new QVBoxLayout(page);
   layout->addWidget(new QLabel(tr("Instance name:"), page));
@@ -720,7 +720,7 @@ QWidget *InstanceCreationWizard::build_name_page() {
   return page;
 }
 
-QWidget *InstanceCreationWizard::build_profile_page() {
+QWidget *CreationWizard::build_profile_page() {
   auto *page   = new QWidget(this);
   auto *layout = new QVBoxLayout(page);
   layout->addWidget(new QLabel(tr("Profile settings:"), page));
@@ -736,7 +736,7 @@ QWidget *InstanceCreationWizard::build_profile_page() {
   return page;
 }
 
-QWidget *InstanceCreationWizard::build_paths_page() {
+QWidget *CreationWizard::build_paths_page() {
   auto *page   = new QWidget(this);
   auto *layout = new QVBoxLayout(page);
 
@@ -843,7 +843,7 @@ QWidget *InstanceCreationWizard::build_paths_page() {
   return page;
 }
 
-QWidget *InstanceCreationWizard::build_confirm_page() {
+QWidget *CreationWizard::build_confirm_page() {
   auto *page   = new QWidget(this);
   auto *layout = new QVBoxLayout(page);
   layout->addWidget(new QLabel(tr("Review and click Finish to create."), page));
@@ -854,4 +854,4 @@ QWidget *InstanceCreationWizard::build_confirm_page() {
   return page;
 }
 
-}  // namespace ui
+}  // namespace ui::Instances

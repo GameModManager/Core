@@ -16,7 +16,7 @@ namespace engine {
 class PluginLoader;
 }
 
-namespace ui {
+namespace ui::Instances {
 
 struct InstanceSwitcherEntry {
   std::string name;              // folder name (e.g. "The_Binding_of_Isaac_Rebirth")
@@ -28,9 +28,9 @@ struct InstanceSwitcherEntry {
                                  // the async icon fetch lands
 };
 
-// Mode-agnostic instance switcher. Extracted from InstanceSwitcherDialog so
+// Mode-agnostic instance switcher. Extracted from SwitcherDialog so
 // the same content can be embedded either in a popup QDialog
-// (InstanceSwitcherDialog) or as a tab page inside MainTabContainer (Full UI
+// (SwitcherDialog) or as a tab page inside MainTabContainer (Full UI
 // tab mode).
 //
 // The widget never switches anything by itself: activating an instance row
@@ -38,10 +38,10 @@ struct InstanceSwitcherEntry {
 // (QDialog::accept() in popup mode; switch_to_instance() + closing the tab in
 // Full UI tab mode). The create button emits create_new_instance() and the
 // host runs the GameSelectionWidget create flow.
-class InstanceSwitcherContentWidget : public QWidget {
+class SwitcherContentWidget : public QWidget {
   Q_OBJECT
 public:
-  explicit InstanceSwitcherContentWidget(engine::PluginLoader *plugins,
+  explicit SwitcherContentWidget(engine::PluginLoader *plugins,
                                          QWidget *parent = nullptr);
 
   // Populate from the global instances directory
@@ -110,9 +110,12 @@ private:
   QString filter_text_;
 };
 
+}  // namespace ui::Instances
+
 // ---------------------------------------------------------------------------
 // Pure helper for the instance-delete dialog (Workspace-xdv0).
 // ---------------------------------------------------------------------------
+namespace ui {
 namespace instance_delete {
 
   struct InstanceDeleteDialogContent {

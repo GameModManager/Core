@@ -359,7 +359,7 @@ TEST_CASE("with restart-on-switch off an identical switch stays live", "[ui]") {
   });
   Settings::instance().set_full_ui_mode(true);
   tabs->route_instance_switcher();
-  auto *switcher = w.findChild<ui::InstanceSwitcherContentWidget *>();
+  auto *switcher = w.findChild<ui::Instances::SwitcherContentWidget *>();
   REQUIRE(switcher);
   REQUIRE(switcher->selected_instance() == QStringLiteral("instA"));
 

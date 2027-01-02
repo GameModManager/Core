@@ -2270,7 +2270,7 @@ void LaunchController::show_instance_options() {
     return;
   }
 
-  ui::InstanceOptionsDialog dlg(
+  ui::Instances::OptionsDialog dlg(
       w_->platform_, w_->plugin_loader_, p.game_id, p.game_name, p.game_dir,
       p.steam_appid, p.instance_root, p.current_runner, p.deploy_strategy,
       p.deploy_config, p.selected_executable_is_windows, p.executable_environment, w_);

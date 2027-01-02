@@ -9,18 +9,18 @@ namespace engine {
 class PluginLoader;
 }
 
-namespace ui {
+namespace ui::Instances {
 
-class InstanceSwitcherContentWidget;
+class SwitcherContentWidget;
 
 // Instance switcher dialog. Thin QDialog wrapper around the mode-agnostic
-// InstanceSwitcherContentWidget: the instance list + create button mapped to
+// SwitcherContentWidget: the instance list + create button mapped to
 // accept/reject semantics. In Full UI tab mode the same widget is embedded
 // directly in MainTabContainer, so this dialog is only used for popup mode.
-class InstanceSwitcherDialog : public QDialog {
+class SwitcherDialog : public QDialog {
   Q_OBJECT
 public:
-  explicit InstanceSwitcherDialog(engine::PluginLoader *plugins,
+  explicit SwitcherDialog(engine::PluginLoader *plugins,
                                   QWidget *parent = nullptr);
 
   // Populate from the global instances directory
@@ -40,8 +40,8 @@ signals:
 private:
   void on_ok();
 
-  InstanceSwitcherContentWidget *content_ = nullptr;
+  SwitcherContentWidget *content_ = nullptr;
   bool create_requested_                  = false;
 };
 
-}  // namespace ui
+}  // namespace ui::Instances

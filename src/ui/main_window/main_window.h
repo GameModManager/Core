@@ -69,7 +69,9 @@ class ModListSortProxy;
 class ModView;
 class ColumnToggleHeaderView;
 class MainToolbar;
-class ProfileBar;
+namespace Profile {
+class Bar;
+}
 class ModFilterBar;
 class CategoryFilterPanel;
 class RightPanel;
@@ -320,7 +322,7 @@ private:
   AppMenuBar *menu_bar_     = nullptr;
   QToolBar *toolbar_area_   = nullptr;
   MainToolbar *toolbar_     = nullptr;
-  ProfileBar *profile_bar_  = nullptr;
+  Profile::Bar *profile_bar_ = nullptr;
   ModFilterBar *filter_bar_ = nullptr;
   // MO2-style category filter panel (checkable category tree + Clear/Edit).
   // Hidden by default; the << / >> toggle in the filter bar shows/hides it.

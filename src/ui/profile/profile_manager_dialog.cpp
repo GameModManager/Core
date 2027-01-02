@@ -19,7 +19,7 @@
 #include <QPushButton>
 #include <QVBoxLayout>
 
-namespace ui {
+namespace ui::Profile {
 
 namespace {
 
@@ -31,7 +31,7 @@ namespace {
 
 }  // namespace
 
-ProfileManagerDialog::ProfileManagerDialog(const std::filesystem::path &profiles_dir,
+ManagerDialog::ManagerDialog(const std::filesystem::path &profiles_dir,
                                            const QString &active_profile,
                                            const QString &default_profile,
                                            QWidget *parent)
@@ -48,7 +48,7 @@ ProfileManagerDialog::ProfileManagerDialog(const std::filesystem::path &profiles
   // Per-profile settings (MO2's ProfilesDialog checkboxes).
   auto *settings_group  = new QGroupBox(tr("Profile settings"), this);
   auto *settings_layout = new QVBoxLayout(settings_group);
-  settings_widget_      = new ProfileSettingsWidget(settings_group);
+  settings_widget_      = new SettingsWidget(settings_group);
   settings_layout->addWidget(settings_widget_);
   root->addWidget(settings_group);
 
@@ -76,14 +76,14 @@ ProfileManagerDialog::ProfileManagerDialog(const std::filesystem::path &profiles
   bottom->addWidget(close_btn);
   root->addLayout(bottom);
 
-  connect(create_btn, &QPushButton::clicked, this, &ProfileManagerDialog::on_create);
-  connect(copy_btn_, &QPushButton::clicked, this, &ProfileManagerDialog::on_copy);
-  connect(rename_btn_, &QPushButton::clicked, this, &ProfileManagerDialog::on_rename);
+  connect(create_btn, &QPushButton::clicked, this, &ManagerDialog::on_create);
+  connect(copy_btn_, &QPushButton::clicked, this, &ManagerDialog::on_copy);
+  connect(rename_btn_, &QPushButton::clicked, this, &ManagerDialog::on_rename);
   connect(delete_btn_, &QPushButton::clicked, this,
-          &ProfileManagerDialog::on_delete_profile);
+          &ManagerDialog::on_delete_profile);
   connect(default_btn_, &QPushButton::clicked, this,
-          &ProfileManagerDialog::on_set_default);
-  connect(select_btn_, &QPushButton::clicked, this, &ProfileManagerDialog::on_select);
+          &ManagerDialog::on_set_default);
+  connect(select_btn_, &QPushButton::clicked, this, &ManagerDialog::on_select);
   connect(close_btn, &QPushButton::clicked, this, &QDialog::reject);
   connect(list_, &QListWidget::currentItemChanged, this,
           [this](QListWidgetItem *current, QListWidgetItem *) {
@@ -95,7 +95,7 @@ ProfileManagerDialog::ProfileManagerDialog(const std::filesystem::path &profiles
   });
 
   // Per-profile settings toggles persist immediately (MO2 behavior).
-  connect(settings_widget_, &ProfileSettingsWidget::settings_changed, this, [this]() {
+  connect(settings_widget_, &SettingsWidget::settings_changed, this, [this]() {
     const QString name = current_item_name();
     if (name.isEmpty()) {
       return;
@@ -122,7 +122,7 @@ ProfileManagerDialog::ProfileManagerDialog(const std::filesystem::path &profiles
   refresh_list();
 }
 
-QString ProfileManagerDialog::current_item_name() const {
+QString ManagerDialog::current_item_name() const {
   auto *item = list_->currentItem();
   if (!item) {
     return {};
@@ -130,7 +130,7 @@ QString ProfileManagerDialog::current_item_name() const {
   return item->data(Qt::UserRole).toString();
 }
 
-void ProfileManagerDialog::refresh_list() {
+void ManagerDialog::refresh_list() {
   const QString previous = current_item_name();
   list_->clear();
 
@@ -169,13 +169,13 @@ void ProfileManagerDialog::refresh_list() {
   on_selection_changed();
 }
 
-void ProfileManagerDialog::on_create() {
+void ManagerDialog::on_create() {
   QStringList existing;
   for (int i = 0; i < list_->count(); ++i) {
     existing << list_->item(i)->data(Qt::UserRole).toString();
   }
 
-  ProfileCreateDialog dialog(existing, {}, this);
+  CreateDialog dialog(existing, {}, this);
   if (dialog.exec() != QDialog::Accepted) {
     return;
   }
@@ -193,7 +193,7 @@ void ProfileManagerDialog::on_create() {
   emit profiles_changed();
 }
 
-void ProfileManagerDialog::on_copy() {
+void ManagerDialog::on_copy() {
   const QString source = current_item_name();
   if (source.isEmpty()) {
     return;
@@ -203,7 +203,7 @@ void ProfileManagerDialog::on_copy() {
     existing << list_->item(i)->data(Qt::UserRole).toString();
   }
 
-  ProfileCreateDialog dialog(existing, source, this);
+  CreateDialog dialog(existing, source, this);
   dialog.setWindowTitle(tr("Copy Profile"));
   if (dialog.exec() != QDialog::Accepted) {
     return;
@@ -219,7 +219,7 @@ void ProfileManagerDialog::on_copy() {
   emit profiles_changed();
 }
 
-void ProfileManagerDialog::on_rename() {
+void ManagerDialog::on_rename() {
   const QString old_name = current_item_name();
   if (old_name.isEmpty()) {
     return;
@@ -292,7 +292,7 @@ bool profile_needs_broken_confirm(const std::filesystem::path &dir) {
          !std::filesystem::exists(dir / "settings.ini", ec);
 }
 
-void ProfileManagerDialog::on_delete_profile() {
+void ManagerDialog::on_delete_profile() {
   const QString name = current_item_name();
   if (name.isEmpty()) {
     return;
@@ -351,7 +351,7 @@ void ProfileManagerDialog::on_delete_profile() {
   emit profiles_changed();
 }
 
-void ProfileManagerDialog::on_set_default() {
+void ManagerDialog::on_set_default() {
   const QString name = current_item_name();
   if (name.isEmpty()) {
     return;
@@ -361,7 +361,7 @@ void ProfileManagerDialog::on_set_default() {
   refresh_list();
 }
 
-void ProfileManagerDialog::on_select() {
+void ManagerDialog::on_select() {
   const QString name = current_item_name();
   if (name.isEmpty()) {
     return;
@@ -377,7 +377,7 @@ void ProfileManagerDialog::on_select() {
   accept();
 }
 
-void ProfileManagerDialog::on_selection_changed() {
+void ManagerDialog::on_selection_changed() {
   const QString name       = current_item_name();
   const bool has_selection = !name.isEmpty();
   copy_btn_->setEnabled(has_selection);
@@ -388,7 +388,7 @@ void ProfileManagerDialog::on_selection_changed() {
   load_settings_for(name);
 }
 
-void ProfileManagerDialog::load_settings_for(const QString &name) {
+void ManagerDialog::load_settings_for(const QString &name) {
   // The widget blocks its own signals while loading, so this never triggers
   // the save-on-toggle handler.
   const auto dir = profiles_dir_ / name.toStdString();
@@ -402,4 +402,4 @@ void ProfileManagerDialog::load_settings_for(const QString &name) {
   settings_widget_->set_profile(dir);
 }
 
-}  // namespace ui
+}  // namespace ui::Profile

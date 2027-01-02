@@ -11,7 +11,7 @@
 #include <QStyle>
 #include <QToolButton>
 
-namespace ui {
+namespace ui::Profile {
 
 namespace {
   // Sentinel entry at the top of the profile dropdown that opens the profile
@@ -19,7 +19,7 @@ namespace {
   constexpr const char *kManageProfilesText = "<Manage...>";
 }  // namespace
 
-ProfileBar::ProfileBar(QWidget *parent) : QWidget(parent) {
+Bar::Bar(QWidget *parent) : QWidget(parent) {
   auto *layout = new QHBoxLayout(this);
   layout->setContentsMargins(4, 2, 4, 2);
   layout->setSpacing(4);
@@ -121,9 +121,9 @@ ProfileBar::ProfileBar(QWidget *parent) : QWidget(parent) {
       m->exec(import_export_btn_->mapToGlobal(QPoint(0, import_export_btn_->height())));
   });
   connect(export_action, &QAction::triggered, this,
-          &ProfileBar::export_modlist_clicked);
+          &Bar::export_modlist_clicked);
   connect(import_action, &QAction::triggered, this,
-          &ProfileBar::import_modlist_clicked);
+          &Bar::import_modlist_clicked);
 
   // Create dropdown (icon only, no text)
   create_btn_ = new QToolButton(this);
@@ -136,9 +136,9 @@ ProfileBar::ProfileBar(QWidget *parent) : QWidget(parent) {
   create_menu->addAction(tr("Create Separator"));
   create_menu->addAction(tr("Create Empty Mod"));
   connect(create_menu->actions()[0], &QAction::triggered, this,
-          &ProfileBar::create_separator_clicked);
+          &Bar::create_separator_clicked);
   connect(create_menu->actions()[1], &QAction::triggered, this,
-          &ProfileBar::create_empty_mod_clicked);
+          &Bar::create_empty_mod_clicked);
   create_btn_->setMenu(create_menu);
   layout->addWidget(create_btn_);
 
@@ -166,7 +166,7 @@ ProfileBar::ProfileBar(QWidget *parent) : QWidget(parent) {
           });
 }
 
-void ProfileBar::set_profiles(const QStringList &profiles, const QString &current) {
+void Bar::set_profiles(const QStringList &profiles, const QString &current) {
   profile_combo_->blockSignals(true);
   profile_combo_->clear();
   // '<Manage...>' is always the first entry so it never shifts position
@@ -186,7 +186,7 @@ void ProfileBar::set_profiles(const QStringList &profiles, const QString &curren
   profile_combo_->blockSignals(false);
 }
 
-QString ProfileBar::current_profile() const {
+QString Bar::current_profile() const {
   const QString text = profile_combo_->currentText();
   if (text == tr(kManageProfilesText)) {
     return {};
@@ -194,4 +194,4 @@ QString ProfileBar::current_profile() const {
   return text;
 }
 
-}  // namespace ui
+}  // namespace ui::Profile

@@ -1651,14 +1651,14 @@ void SettingsController::show_instance_statistics() {
       ++total_mods;
   }
 
-  if (auto *existing = w_->findChild<InstanceStatisticsDialog *>(
+  if (auto *existing = w_->findChild<ui::Instances::StatisticsDialog *>(
           QStringLiteral("__instanceStatisticsDialog"))) {
     existing->show();
     existing->raise();
     existing->activateWindow();
     return;
   }
-  auto *dlg = new InstanceStatisticsDialog(w_->current_instance_root_, cache_dir,
+  auto *dlg = new ui::Instances::StatisticsDialog(w_->current_instance_root_, cache_dir,
                                            total_mods, w_);
   dlg->setObjectName(QStringLiteral("__instanceStatisticsDialog"));
   dlg->setAttribute(Qt::WA_DeleteOnClose);
@@ -1724,9 +1724,9 @@ void SettingsController::show_debug_window() {
 void SettingsController::show_instance_switcher() {
   auto instances_dir = engine::default_instances_dir();
 
-  InstanceSwitcherDialog dlg(w_->plugin_loader_, w_);
+  ui::Instances::SwitcherDialog dlg(w_->plugin_loader_, w_);
   dlg.load_instances(instances_dir.string());
-  if (auto *content = dlg.findChild<InstanceSwitcherContentWidget *>())
+  if (auto *content = dlg.findChild<ui::Instances::SwitcherContentWidget *>())
     w_->tab_mode_->bind_instance_switcher(content);
   else
     dlg.set_active_instance(w_->current_instance_root_);
@@ -1854,7 +1854,7 @@ bool SettingsController::create_instance_wizard(const GameEntry *preselected) {
   QScopedValueRollback<bool> switching(switching_, true);
   if (!w_->tab_mode_->close_instance_options_for_switch())
     return false;
-  ui::InstanceCreationWizard dlg(w_->plugin_loader_, w_, preselected);
+  ui::Instances::CreationWizard dlg(w_->plugin_loader_, w_, preselected);
   add_discovery_guidance(&dlg, w_->plugin_loader_);
   if (dlg.exec() != QDialog::Accepted)
     return false;

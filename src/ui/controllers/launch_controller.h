@@ -52,7 +52,7 @@ void configure_launch_failed_dialog(TaskDialog &dlg, const QString &exec_path);
 // single source of truth for direct-symlink deploys). Shared by the popup
 // path (show_instance_options) and the Full UI tab path
 // (TabModeController::route_instance_options) so both embed the exact same
-// InstanceOptionsWidget.
+// ui::Instances::OptionsWidget.
 struct InstanceOptionsParams {
   std::string game_id;
   std::string game_name;

@@ -24,18 +24,18 @@ class QComboBox;
 class QCheckBox;
 #include "engine/plugin_host/plugin_loader.h"
 
-namespace ui {
+namespace ui::Instances {
 
 // Guided instance creation wizard (Workspace-ffei). QDialog + QStackedWidget
 // following the ModpackInstallWizard chrome. Pages: Game, Variants, Name,
 // Profile, Paths, Confirmation.
-class InstanceCreationWizard : public QDialog {
+class CreationWizard : public QDialog {
   Q_OBJECT
 public:
-  explicit InstanceCreationWizard(engine::PluginLoader *loader,
+  explicit CreationWizard(engine::PluginLoader *loader,
                                   QWidget *parent              = nullptr,
                                   const GameEntry *preselected = nullptr);
-  ~InstanceCreationWizard() override = default;
+  ~CreationWizard() override = default;
 
   // Name of the instance created on accept (empty on cancel/failure).
   [[nodiscard]] QString created_instance_name() const { return created_name_; }
@@ -126,4 +126,4 @@ private:
   QString created_name_;
 };
 
-}  // namespace ui
+}  // namespace ui::Instances

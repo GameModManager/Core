@@ -4,9 +4,9 @@
 
 #include "ui/widgets/stats_content_widget.h"
 
-namespace ui {
+namespace ui::Instances {
 
-InstanceStatisticsDialog::InstanceStatisticsDialog(
+StatisticsDialog::StatisticsDialog(
     const std::filesystem::path &instance_root, const std::filesystem::path &cache_dir,
     int total_mods, QWidget *parent)
     : QDialog(parent) {
@@ -24,4 +24,4 @@ InstanceStatisticsDialog::InstanceStatisticsDialog(
   connect(content_, &StatsContentWidget::close_requested, this, &QDialog::accept);
 }
 
-}  // namespace ui
+}  // namespace ui::Instances

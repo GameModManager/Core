@@ -25,10 +25,12 @@ enum class FolderKind {
   Logs,     // GMM data dir (gamemodmanager.log lives here)
 };
 
-class ProfileBar : public QWidget {
+namespace Profile {
+
+class Bar : public QWidget {
   Q_OBJECT
 public:
-  explicit ProfileBar(QWidget *parent = nullptr);
+  explicit Bar(QWidget *parent = nullptr);
 
   // Repopulate the profile dropdown. `profiles` are the existing profile
   // names (from engine::profile::list_profiles); `current` is the active
@@ -46,7 +48,7 @@ signals:
   // Emitted when the user picks the '<Manage...>' entry; the controller
   // opens the profile manager dialog.
   void manage_profiles_requested();
-  void open_folder_requested(ui::FolderKind kind);
+  void open_folder_requested(FolderKind kind);
   void export_clicked();
   void export_modlist_clicked();
   void import_modlist_clicked();
@@ -64,4 +66,5 @@ private:
   QString last_profile_ = QStringLiteral("Default");
 };
 
+}  // namespace Profile
 }  // namespace ui

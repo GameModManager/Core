@@ -30,7 +30,7 @@ class Platform;
 class PluginLoader;
 }  // namespace engine
 
-namespace ui {
+namespace ui::Instances {
 
 // Mode-agnostic Instance Options panel: per-instance runner selector plus the
 // game's recommended wine packages (wine.json shipped with the game plugin).
@@ -59,15 +59,15 @@ namespace ui {
 // including inherited values, the selected executable's overrides, and
 // Proton defaults. Values are intentionally visible and are never logged.
 //
-// Extracted from InstanceOptionsDialog so the same content can be embedded
-// either in a popup QDialog (InstanceOptionsDialog) or as a tab page inside
+// Extracted from OptionsDialog so the same content can be embedded
+// either in a popup QDialog (OptionsDialog) or as a tab page inside
 // MainTabContainer (Full UI tab mode). The widget never applies the runner
 // selection by itself: the bottom Save/Close buttons emit save_requested() /
 // cancel_requested() and the host decides what saving means.
-class InstanceOptionsWidget : public QWidget {
+class OptionsWidget : public QWidget {
   Q_OBJECT
 public:
-  InstanceOptionsWidget(engine::Platform *platform, engine::PluginLoader *plugin_loader,
+  OptionsWidget(engine::Platform *platform, engine::PluginLoader *plugin_loader,
                         const std::string &game_id,
                         const std::string &game_display_name,
                         const std::filesystem::path &game_dir, uint32_t steam_appid,
@@ -79,7 +79,7 @@ public:
                         const std::vector<std::string> &executable_environment,
                         QWidget *parent = nullptr);
 
-  ~InstanceOptionsWidget() override;
+  ~OptionsWidget() override;
 
   // Runner selected in the widget (display name or absolute path).
   // Empty = automatic (Steam per-game override, then latest).
@@ -177,4 +177,4 @@ private:
   std::function<void()> flush_deferred_disable_queue_;
 };
 
-}  // namespace ui
+}  // namespace ui::Instances

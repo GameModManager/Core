@@ -45,9 +45,9 @@
 #include <set>
 #include <utility>
 
-namespace ui {
+namespace ui::Instances {
 
-InstanceOptionsWidget::InstanceOptionsWidget(
+OptionsWidget::OptionsWidget(
     engine::Platform *platform, engine::PluginLoader *plugin_loader,
     const std::string &game_id, const std::string &game_display_name,
     const std::filesystem::path &game_dir, uint32_t steam_appid,
@@ -86,7 +86,7 @@ InstanceOptionsWidget::InstanceOptionsWidget(
   options_layout_->addWidget(runtime_group);
 
   connect(runner_combo_, &QComboBox::currentIndexChanged, this,
-          &InstanceOptionsWidget::update_runner_detail);
+          &OptionsWidget::update_runner_detail);
 
   // --- Recommended packages (wine.json shipped with the game plugin) ---
   auto *packages_group  = new QGroupBox(tr("Recommended Wine Packages"), options_page);
@@ -129,8 +129,8 @@ InstanceOptionsWidget::InstanceOptionsWidget(
   auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, this);
   auto *save    = buttons->addButton(tr("Save"), QDialogButtonBox::AcceptRole);
   connect(buttons, &QDialogButtonBox::rejected, this,
-          &InstanceOptionsWidget::cancel_requested);
-  connect(save, &QPushButton::clicked, this, &InstanceOptionsWidget::save_requested);
+          &OptionsWidget::cancel_requested);
+  connect(save, &QPushButton::clicked, this, &OptionsWidget::save_requested);
   root->addWidget(buttons);
 
   refresh_runners(current_runner);
@@ -139,7 +139,7 @@ InstanceOptionsWidget::InstanceOptionsWidget(
   refresh_environment_view();
 }
 
-InstanceOptionsWidget::~InstanceOptionsWidget() {
+OptionsWidget::~OptionsWidget() {
   // A deploy/remove task may still be running when the widget is destroyed
   // (tab closed mid-task). We deliberately do NOT quit()+wait() here: that
   // would block the UI thread until the deploy finishes (potentially minutes
@@ -153,12 +153,12 @@ InstanceOptionsWidget::~InstanceOptionsWidget() {
   // than aborting a deploy mid-way.
 }
 
-void InstanceOptionsWidget::set_flush_deferred_disable_queue(
+void OptionsWidget::set_flush_deferred_disable_queue(
     std::function<void()> flush) {
   flush_deferred_disable_queue_ = std::move(flush);
 }
 
-std::string InstanceOptionsWidget::selected_runner() const {
+std::string OptionsWidget::selected_runner() const {
   if (!runner_combo_)
     return {};
   // Item 0 is "Automatic"; everything else is a discovered runner name.
@@ -168,7 +168,7 @@ std::string InstanceOptionsWidget::selected_runner() const {
   return runner_combo_->itemText(idx).toStdString();
 }
 
-void InstanceOptionsWidget::refresh_runners(const std::string &current_runner) {
+void OptionsWidget::refresh_runners(const std::string &current_runner) {
   runner_combo_->clear();
   runner_combo_->addItem(tr("Automatic (Steam default)"));
 
@@ -192,7 +192,7 @@ void InstanceOptionsWidget::refresh_runners(const std::string &current_runner) {
   update_runner_detail();
 }
 
-void InstanceOptionsWidget::update_runner_detail() {
+void OptionsWidget::update_runner_detail() {
   if (!runner_detail_ || !platform_)
     return;
 
@@ -215,7 +215,7 @@ void InstanceOptionsWidget::update_runner_detail() {
   runner_detail_->setText(tr("Resolves to: %1").arg(resolved));
 }
 
-void InstanceOptionsWidget::build_environment_tab() {
+void OptionsWidget::build_environment_tab() {
   auto *page    = new QWidget(tabs_);
   auto *layout  = new QVBoxLayout(page);
   auto *details = new QLabel(
@@ -256,9 +256,9 @@ void InstanceOptionsWidget::build_environment_tab() {
   tabs_->addTab(page, tr("Environment"));
 
   connect(environment_filter_, &QLineEdit::textChanged, this,
-          &InstanceOptionsWidget::filter_environment_rows);
+          &OptionsWidget::filter_environment_rows);
   connect(refresh, &QPushButton::clicked, this,
-          &InstanceOptionsWidget::refresh_environment_view);
+          &OptionsWidget::refresh_environment_view);
   connect(copy, &QPushButton::clicked, this, [this]() {
     QStringList lines{QStringLiteral("Variable\tValue\tSource")};
     for (int row = 0; row < environment_table_->rowCount(); ++row) {
@@ -271,7 +271,7 @@ void InstanceOptionsWidget::build_environment_tab() {
   });
 }
 
-void InstanceOptionsWidget::refresh_environment_view() {
+void OptionsWidget::refresh_environment_view() {
   if (!environment_table_)
     return;
 
@@ -351,7 +351,7 @@ void InstanceOptionsWidget::refresh_environment_view() {
                                               : QString());
 }
 
-void InstanceOptionsWidget::filter_environment_rows(const QString &filter) {
+void OptionsWidget::filter_environment_rows(const QString &filter) {
   if (!environment_table_)
     return;
   const QString needle = filter.trimmed();
@@ -365,7 +365,7 @@ void InstanceOptionsWidget::filter_environment_rows(const QString &filter) {
   }
 }
 
-std::filesystem::path InstanceOptionsWidget::recommended_packages_path() const {
+std::filesystem::path OptionsWidget::recommended_packages_path() const {
   if (!plugin_loader_ || game_id_.empty())
     return {};
   for (const auto &p : plugin_loader_->plugins()) {
@@ -381,7 +381,7 @@ std::filesystem::path InstanceOptionsWidget::recommended_packages_path() const {
   return {};
 }
 
-void InstanceOptionsWidget::load_recommended_packages() {
+void OptionsWidget::load_recommended_packages() {
   if (!packages_layout_)
     return;
   pkg_install_btns_.clear();
@@ -465,7 +465,7 @@ void InstanceOptionsWidget::load_recommended_packages() {
   }
 }
 
-void InstanceOptionsWidget::install_packages(const QStringList &verbs) {
+void OptionsWidget::install_packages(const QStringList &verbs) {
   if (verbs.isEmpty() || packages_thread_)
     return;
 
@@ -536,7 +536,7 @@ void InstanceOptionsWidget::install_packages(const QStringList &verbs) {
   // winetricks blocks (downloads, wineserver spin-up), so it runs on a
   // worker: same QPointer-guarded pattern as run_proton_tweaks(), safe if
   // the tab closes mid-run.
-  QPointer<InstanceOptionsWidget> self(this);
+  QPointer<OptionsWidget> self(this);
   auto *thread = QThread::create([self, tool, tool_args, prefix_str, steam_root_str,
                                   runner_override, verbs, use_winetricks]() {
     QProcess proc;
@@ -594,7 +594,7 @@ void InstanceOptionsWidget::install_packages(const QStringList &verbs) {
   thread->start();
 }
 
-void InstanceOptionsWidget::finish_install_packages(const QStringList &verbs, bool ok,
+void OptionsWidget::finish_install_packages(const QStringList &verbs, bool ok,
                                                     const QString &error) {
   packages_thread_ = nullptr;
   if (packages_progress_)
@@ -615,7 +615,7 @@ void InstanceOptionsWidget::finish_install_packages(const QStringList &verbs, bo
   }
 }
 
-void InstanceOptionsWidget::build_proton_tweaks() {
+void OptionsWidget::build_proton_tweaks() {
   if (!options_layout_)
     return;
 
@@ -645,7 +645,7 @@ void InstanceOptionsWidget::build_proton_tweaks() {
   auto *btn_row     = new QHBoxLayout;
   apply_tweaks_btn_ = new QPushButton(tr("Apply Proton Tweaks"), this);
   connect(apply_tweaks_btn_, &QPushButton::clicked, this,
-          &InstanceOptionsWidget::run_proton_tweaks);
+          &OptionsWidget::run_proton_tweaks);
   btn_row->addWidget(apply_tweaks_btn_);
   btn_row->addStretch(1);
   layout->addLayout(btn_row);
@@ -657,7 +657,7 @@ void InstanceOptionsWidget::build_proton_tweaks() {
   options_layout_->addWidget(tweaks_group_);
 }
 
-void InstanceOptionsWidget::run_proton_tweaks() {
+void OptionsWidget::run_proton_tweaks() {
   if (tweaks_thread_)
     return;  // a run is already in progress
   if (!platform_ || steam_appid_ == 0) {
@@ -700,7 +700,7 @@ void InstanceOptionsWidget::run_proton_tweaks() {
   // Registry writes + corefonts install block (wineserver spin-up,
   // downloads), so they run on a worker: same QPointer-guarded pattern as
   // run_deploy_task(), safe if the tab closes mid-run.
-  QPointer<InstanceOptionsWidget> self(this);
+  QPointer<OptionsWidget> self(this);
   const uint32_t appid = steam_appid_;
   auto *thread         = QThread::create([self, prefix, appid, smoothing, dpi_arg]() {
     const bool core = engine::proton::ensure_corefonts(prefix, appid);
@@ -724,7 +724,7 @@ void InstanceOptionsWidget::run_proton_tweaks() {
   thread->start();
 }
 
-void InstanceOptionsWidget::finish_proton_tweaks(bool core, bool smooth, bool dpi,
+void OptionsWidget::finish_proton_tweaks(bool core, bool smooth, bool dpi,
                                                  int dpi_value) {
   tweaks_thread_ = nullptr;
   if (apply_tweaks_btn_)
@@ -740,7 +740,7 @@ void InstanceOptionsWidget::finish_proton_tweaks(bool core, bool smooth, bool dp
                               .arg(part(dpi)));
 }
 
-void InstanceOptionsWidget::build_deploy_management() {
+void OptionsWidget::build_deploy_management() {
   if (!options_layout_)
     return;
 
@@ -800,7 +800,7 @@ void InstanceOptionsWidget::build_deploy_management() {
   update_deploy_actions_enabled();
 }
 
-void InstanceOptionsWidget::update_deploy_actions_enabled() {
+void OptionsWidget::update_deploy_actions_enabled() {
   // The direct-deploy actions (re-deploy / remove links) only make sense for
   // strategies that touch game_dir: Symlink and Direct. OverlayFS never
   // touches game_dir. While a task runs, the whole deploy section is locked
@@ -817,7 +817,7 @@ void InstanceOptionsWidget::update_deploy_actions_enabled() {
     deploy_strategy_combo_->setEnabled(!deploy_task_running_);
 }
 
-void InstanceOptionsWidget::run_deploy_task(DeployTaskKind kind) {
+void OptionsWidget::run_deploy_task(DeployTaskKind kind) {
   if (deploy_thread_)
     return;  // a task is already running
 
@@ -862,7 +862,7 @@ void InstanceOptionsWidget::run_deploy_task(DeployTaskKind kind) {
   // mid-deploy): the worker captures a QPointer instead of a raw `this`, so
   // once the widget is gone the pointer is null and every queued callback is
   // a no-op instead of a use-after-free.
-  QPointer<InstanceOptionsWidget> self(this);
+  QPointer<OptionsWidget> self(this);
   auto *thread = QThread::create([self, kind, config, remove_only, root]() {
     const auto on_progress = [self](int done, int total) {
       if (!self)
@@ -936,7 +936,7 @@ void InstanceOptionsWidget::run_deploy_task(DeployTaskKind kind) {
   thread->start();
 }
 
-void InstanceOptionsWidget::finish_deploy_task(DeployTaskKind kind, bool ok) {
+void OptionsWidget::finish_deploy_task(DeployTaskKind kind, bool ok) {
   deploy_thread_       = nullptr;
   deploy_task_running_ = false;
   deploy_progress_->hide();
@@ -966,4 +966,4 @@ void InstanceOptionsWidget::finish_deploy_task(DeployTaskKind kind, bool ok) {
   box->open();
 }
 
-}  // namespace ui
+}  // namespace ui::Instances

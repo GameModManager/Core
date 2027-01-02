@@ -43,12 +43,12 @@ TabModeController::TabModeController(MainWindow *w, QObject *parent)
             } else if (auto *exec = qobject_cast<Executables::ContentWidget *>(page)) {
               exec->deleteLater();
             } else if (auto *instance_options =
-                           qobject_cast<InstanceOptionsWidget *>(page)) {
+                           qobject_cast<ui::Instances::OptionsWidget *>(page)) {
               if (instance_options_ == instance_options)
                 instance_options_.clear();
               instance_options->deleteLater();
             } else if (auto *switcher =
-                           qobject_cast<InstanceSwitcherContentWidget *>(page)) {
+                           qobject_cast<ui::Instances::SwitcherContentWidget *>(page)) {
               switcher->deleteLater();
             }
           });
@@ -190,7 +190,7 @@ void TabModeController::route_exec_entry() {
 
 void TabModeController::route_instance_options() {
   if (!Settings::instance().full_ui_mode()) {
-    // Popup mode: unchanged behavior (modal InstanceOptionsDialog).
+    // Popup mode: unchanged behavior (modal ui::Instances::OptionsDialog).
     w_->launch_->show_instance_options();
     return;
   }
@@ -208,12 +208,12 @@ void TabModeController::route_instance_options() {
     return;
   }
 
-  // Tab mode: embed a fresh InstanceOptionsWidget. The widget never persists
+  // Tab mode: embed a fresh ui::Instances::OptionsWidget. The widget never persists
   // the runner on its own - the explicit Save button persists it to
   // instance.toml and closes the tab; Close just closes the tab, discarding
   // the runner change (the deploy strategy persists immediately on change,
   // matching the popup behavior).
-  auto *content = new InstanceOptionsWidget(
+  auto *content = new ui::Instances::OptionsWidget(
       w_->platform_, w_->plugin_loader_, params.game_id, params.game_name,
       params.game_dir, params.steam_appid, params.instance_root, params.current_runner,
       params.deploy_strategy, params.deploy_config,
@@ -225,11 +225,11 @@ void TabModeController::route_instance_options() {
     w_->launch_->flush_deferred_disable_queue();
   });
   instance_options_ = content;
-  connect(content, &InstanceOptionsWidget::save_requested, this, [this, content]() {
+  connect(content, &ui::Instances::OptionsWidget::save_requested, this, [this, content]() {
     if (instance_options_ == content)
       save_instance_options();
   });
-  connect(content, &InstanceOptionsWidget::cancel_requested, this, [this, key, content]() {
+  connect(content, &ui::Instances::OptionsWidget::cancel_requested, this, [this, key, content]() {
     if (instance_options_ == content)
       close_tab(key);
   });
@@ -282,7 +282,7 @@ bool TabModeController::close_instance_options_for_switch() {
   return true;
 }
 
-void TabModeController::bind_instance_switcher(InstanceSwitcherContentWidget *content) {
+void TabModeController::bind_instance_switcher(ui::Instances::SwitcherContentWidget *content) {
   content->set_active_instance_provider([window = w_]() {
     return window->current_instance_root_;
   });
@@ -296,7 +296,7 @@ void TabModeController::bind_instance_switcher(InstanceSwitcherContentWidget *co
 
 void TabModeController::route_instance_switcher() {
   if (!Settings::instance().full_ui_mode()) {
-    // Popup mode: unchanged behavior (modal InstanceSwitcherDialog).
+    // Popup mode: unchanged behavior (modal ui::Instances::SwitcherDialog).
     w_->settings_->show_instance_switcher();
     return;
   }
@@ -307,27 +307,27 @@ void TabModeController::route_instance_switcher() {
     return;
   }
 
-  // Tab mode: embed a fresh InstanceSwitcherContentWidget. Selecting an
+  // Tab mode: embed a fresh ui::Instances::SwitcherContentWidget. Selecting an
   // instance switches immediately (single click) and drops the tab; the
   // create button runs the GameSelectionWidget create flow and drops the tab
   // on success. The tab stays open when the user cancels the create flow or
   // the switch fails.
   auto instances_dir = engine::default_instances_dir();
-  auto *content      = new InstanceSwitcherContentWidget(w_->plugin_loader_, w_);
+  auto *content      = new ui::Instances::SwitcherContentWidget(w_->plugin_loader_, w_);
   content->set_immediate_switch(true);
   bind_instance_switcher(content);
   content->load_instances(instances_dir.string());
-  connect(content, &InstanceSwitcherContentWidget::instance_selected, this,
+  connect(content, &ui::Instances::SwitcherContentWidget::instance_selected, this,
           [this, key](const QString &name) {
             if (w_->settings_->switch_to_instance(name))
               close_tab(key);
           });
-  connect(content, &InstanceSwitcherContentWidget::create_new_instance, this,
+  connect(content, &ui::Instances::SwitcherContentWidget::create_new_instance, this,
           [this, key]() {
             if (w_->settings_->create_new_instance())
               close_tab(key);
           });
-  connect(content, &InstanceSwitcherContentWidget::instances_changed, this, [this]() {
+  connect(content, &ui::Instances::SwitcherContentWidget::instances_changed, this, [this]() {
     w_->settings_->refresh_recent_instances();
   });
   open_in_tab(content, tr("Switch Instance"), key);

@@ -38,7 +38,7 @@ TEST_CASE("instance switcher details value labels are not clipped",
   QCoreApplication::setApplicationName("GameModManager");
 
   engine::PluginLoader loader;
-  ui::InstanceSwitcherContentWidget w(&loader);
+  ui::Instances::SwitcherContentWidget w(&loader);
   w.load_instances((root / "instances").string());
   w.show();
 

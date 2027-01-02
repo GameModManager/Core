@@ -13,23 +13,23 @@ class Platform;
 class PluginLoader;
 }  // namespace engine
 
-namespace ui {
+namespace ui::Instances {
 
-class InstanceOptionsWidget;
+class OptionsWidget;
 
 // Modal "Instance Options" dialog: thin QDialog wrapper around the
-// mode-agnostic InstanceOptionsWidget. The dialog's Save/Close buttons map to
+// mode-agnostic OptionsWidget. The dialog's Save/Close buttons map to
 // the widget's save_requested()/cancel_requested() signals; the caller
 // persists the selected runner to instance.toml after exec() returns
 // (MainWindow / LaunchController), following the SettingsDialog pattern.
 //
 // All content (runner selector, recommended wine packages, deploy management
-// with inline progress) lives in InstanceOptionsWidget, so the same panel can
+// with inline progress) lives in OptionsWidget, so the same panel can
 // be embedded as a tab page in Full UI tab mode.
-class InstanceOptionsDialog : public QDialog {
+class OptionsDialog : public QDialog {
   Q_OBJECT
 public:
-  InstanceOptionsDialog(engine::Platform *platform, engine::PluginLoader *plugin_loader,
+  OptionsDialog(engine::Platform *platform, engine::PluginLoader *plugin_loader,
                         const std::string &game_id,
                         const std::string &game_display_name,
                         const std::filesystem::path &game_dir, uint32_t steam_appid,
@@ -41,7 +41,7 @@ public:
                         const std::vector<std::string> &executable_environment,
                         QWidget *parent = nullptr);
 
-  ~InstanceOptionsDialog() override;
+  ~OptionsDialog() override;
 
   // Runner selected in the panel (display name or absolute path).
   // Empty = automatic (Steam per-game override, then latest).
@@ -49,10 +49,10 @@ public:
 
   // The embedded content widget, so the host can wire host-owned
   // capabilities (e.g. the deferred disable queue flush) onto it.
-  [[nodiscard]] InstanceOptionsWidget *content() const { return content_; }
+  [[nodiscard]] OptionsWidget *content() const { return content_; }
 
 private:
-  InstanceOptionsWidget *content_ = nullptr;
+  OptionsWidget *content_ = nullptr;
 };
 
-}  // namespace ui
+}  // namespace ui::Instances

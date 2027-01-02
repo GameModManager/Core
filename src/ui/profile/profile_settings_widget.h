@@ -6,7 +6,7 @@
 
 class QCheckBox;
 
-namespace ui {
+namespace ui::Profile {
 
 // Per-profile settings editor (MO2's ProfilesDialog checkboxes): Local Saves,
 // Local Settings and Archive Invalidation. Values are read from and written
@@ -15,10 +15,10 @@ namespace ui {
 // set_profile() loads the values for a profile directory; toggling a checkbox
 // emits settings_changed() so the owner can persist the change (the widget
 // itself does not write - the owner knows which profile is selected).
-class ProfileSettingsWidget : public QWidget {
+class SettingsWidget : public QWidget {
   Q_OBJECT
 public:
-  explicit ProfileSettingsWidget(QWidget *parent = nullptr);
+  explicit SettingsWidget(QWidget *parent = nullptr);
 
   // Load the settings for `profile_dir`. An empty path clears and disables
   // the checkboxes. Never emits settings_changed().
@@ -39,4 +39,4 @@ private:
   QCheckBox *invalidation_box_   = nullptr;
 };
 
-}  // namespace ui
+}  // namespace ui::Profile

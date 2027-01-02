@@ -365,30 +365,30 @@ ModListController::ModListController(MainWindow *w, QObject *parent)
 }
 
 void ModListController::setup_mod_list(QVBoxLayout *left_layout) {
-  w_->profile_bar_ = new ProfileBar(w_);
+  w_->profile_bar_ = new ui::Profile::Bar(w_);
   left_layout->addWidget(w_->profile_bar_);
 
-  connect(w_->profile_bar_, &ProfileBar::create_separator_clicked, this, [this]() {
+  connect(w_->profile_bar_, &ui::Profile::Bar::create_separator_clicked, this, [this]() {
     create_separator();
   });
-  connect(w_->profile_bar_, &ProfileBar::create_empty_mod_clicked, this, [this]() {
+  connect(w_->profile_bar_, &ui::Profile::Bar::create_empty_mod_clicked, this, [this]() {
     create_empty_mod();
   });
 
-  connect(w_->profile_bar_, &ProfileBar::profile_changed, this,
+  connect(w_->profile_bar_, &ui::Profile::Bar::profile_changed, this,
           [this](const QString &profile) {
             switch_profile(profile);
           });
-  connect(w_->profile_bar_, &ProfileBar::manage_profiles_requested, this, [this]() {
+  connect(w_->profile_bar_, &ui::Profile::Bar::manage_profiles_requested, this, [this]() {
     open_profile_manager();
   });
 
-  connect(w_->profile_bar_, &ProfileBar::open_folder_requested, this,
+  connect(w_->profile_bar_, &ui::Profile::Bar::open_folder_requested, this,
           &ModListController::open_folder);
-  connect(w_->profile_bar_, &ProfileBar::export_modlist_clicked, this, [this]() {
+  connect(w_->profile_bar_, &ui::Profile::Bar::export_modlist_clicked, this, [this]() {
     export_modlist();
   });
-  connect(w_->profile_bar_, &ProfileBar::import_modlist_clicked, this, [this]() {
+  connect(w_->profile_bar_, &ui::Profile::Bar::import_modlist_clicked, this, [this]() {
     import_modlist();
   });
 
@@ -903,13 +903,13 @@ void ModListController::open_profile_manager() {
   if (profiles_dir.empty())
     return;
 
-  ui::ProfileManagerDialog dlg(profiles_dir,
+  ui::Profile::ManagerDialog dlg(profiles_dir,
                                QString::fromStdString(w_->current_profile_name_),
                                Settings::instance().default_profile(), w_);
-  connect(&dlg, &ProfileManagerDialog::profiles_changed, this, [this]() {
+  connect(&dlg, &ui::Profile::ManagerDialog::profiles_changed, this, [this]() {
     refresh_profiles();
   });
-  connect(&dlg, &ProfileManagerDialog::default_profile_changed, this,
+  connect(&dlg, &ui::Profile::ManagerDialog::default_profile_changed, this,
           [](const QString &name) {
             Settings::instance().set_default_profile(name);
           });
