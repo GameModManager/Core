@@ -836,6 +836,7 @@ void PluginView::apply_filter(const QString &text) {
 }
 
 void PluginView::set_plugins(const std::vector<engine::GamePlugin> &plugins) {
+  plugins_ = plugins;
   wire_header();
   syncing_ = true;
   // Disable sorting while rebuilding so inserting rows does not auto-sort
@@ -1092,6 +1093,7 @@ void PluginView::update_drag_flags() {
 }
 
 void PluginView::sync_enabled(const std::vector<engine::GamePlugin> &plugins) {
+  plugins_ = plugins;
   syncing_ = true;
   for (int i = 0; i < table_->rowCount(); ++i) {
     auto *item = table_->item(i, 0);

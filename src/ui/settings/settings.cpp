@@ -97,6 +97,14 @@ void Settings::set_auto_collapse_on_hover(bool on) {
   settings_.setValue("interface/auto_collapse_on_hover", on);
 }
 
+bool Settings::auto_number_separators() const {
+  return settings_.value("interface/auto_number_separators", false).toBool();
+}
+
+void Settings::set_auto_number_separators(bool on) {
+  settings_.setValue("interface/auto_number_separators", on);
+}
+
 bool Settings::collapsible_separators_per_profile() const {
   return settings_.value("interface/collapsible_separators_per_profile", true).toBool();
 }
@@ -306,6 +314,14 @@ void Settings::set_modlist_filter_specials(const QStringList &names) {
   settings_.setValue("interface/filter_specials", names);
 }
 
+QStringList Settings::modlist_filter_contents() const {
+  return settings_.value("interface/filter_contents").toStringList();
+}
+
+void Settings::set_modlist_filter_contents(const QStringList &ids) {
+  settings_.setValue("interface/filter_contents", ids);
+}
+
 bool Settings::modlist_filter_any_mode() const {
   return settings_.value("interface/filter_any_mode", false).toBool();
 }
@@ -349,7 +365,7 @@ void Settings::set_use_prereleases(bool on) {
 }
 
 bool Settings::extraction_low_priority() const {
-  return settings_.value("extraction/low_priority", true).toBool();
+  return settings_.value("extraction/low_priority", false).toBool();
 }
 
 void Settings::set_extraction_low_priority(bool on) {
@@ -727,6 +743,43 @@ bool Settings::center_separator_text() const {
 
 void Settings::set_center_separator_text(bool on) {
   settings_.setValue("appearance/center_separator_text", on);
+}
+
+bool Settings::scrollbar_markers_on_top() const {
+  return settings_.value("appearance/scrollbar_markers_on_top", true).toBool();
+}
+
+void Settings::set_scrollbar_markers_on_top(bool on) {
+  settings_.setValue("appearance/scrollbar_markers_on_top", on);
+}
+
+int Settings::scrollbar_marker_thickness() const {
+  return std::clamp(settings_.value("appearance/scrollbar_marker_thickness", 3).toInt(),
+                    1, 8);
+}
+
+void Settings::set_scrollbar_marker_thickness(int px) {
+  settings_.setValue("appearance/scrollbar_marker_thickness", std::clamp(px, 1, 8));
+}
+
+int Settings::scrollbar_marker_width_mode() const {
+  return std::clamp(
+      settings_.value("appearance/scrollbar_marker_width_mode", 0).toInt(), 0, 4);
+}
+
+void Settings::set_scrollbar_marker_width_mode(int mode) {
+  settings_.setValue("appearance/scrollbar_marker_width_mode",
+                     std::clamp(mode, 0, 4));
+}
+
+int Settings::scrollbar_marker_opacity() const {
+  return std::clamp(settings_.value("appearance/scrollbar_marker_opacity", 100).toInt(),
+                    15, 100);
+}
+
+void Settings::set_scrollbar_marker_opacity(int percent) {
+  settings_.setValue("appearance/scrollbar_marker_opacity",
+                     std::clamp(percent, 15, 100));
 }
 
 std::optional<QColor> Settings::previous_separator_color() const {

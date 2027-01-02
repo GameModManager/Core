@@ -6,6 +6,7 @@
 #include "engine/util/fs_utils.h"
 #include "ui/profile/profile_create_dialog.h"
 #include "ui/profile/profile_settings_widget.h"
+#include "ui/settings/settings.h"
 #include "ui/widgets/task_dialog.h"
 
 #include <QDialogButtonBox>
@@ -179,7 +180,11 @@ void ProfileManagerDialog::on_create() {
     return;
   }
   const std::string name = dialog.profile_name().toStdString();
-  auto result            = engine::profile::create_fresh_profile(profiles_dir_, name);
+  const auto &s          = Settings::instance();
+  const engine::profile::ProfileSeed seed{
+      s.local_inis(), s.local_saves(), s.archive_invalidation()};
+  auto result =
+      engine::profile::create_fresh_profile(profiles_dir_, name, {}, &seed);
   if (!result.success) {
     show_error(this, tr("Create Profile"), result.error);
     return;

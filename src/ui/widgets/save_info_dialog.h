@@ -37,8 +37,10 @@ public:
                           const std::vector<engine::GamePlugin> &plugins_snapshot,
                           const std::vector<engine::SaveMissingAsset> &missing,
                           QWidget *parent = nullptr);
+  ~SaveInfoDialog() override;
 
   int exec() override;  // saves/restores geometry
+  void restore_geometry_and_center();
 
 private:
   void build_thumbnail(QLabel *target) const;

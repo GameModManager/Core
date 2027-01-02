@@ -42,6 +42,11 @@ public:
   /// Re-sync enabled checkboxes from engine state without rebuilding rows.
   void sync_enabled(const std::vector<engine::GamePlugin> &plugins);
 
+  /// Last plugin snapshot loaded into the view.
+  [[nodiscard]] const std::vector<engine::GamePlugin> &plugins() const {
+    return plugins_;
+  }
+
   /// MO2-style plugin counter (PluginListView::updatePluginCount parity).
   void refresh_counters();
 
@@ -158,6 +163,7 @@ private:
   QPushButton *backup_button_    = nullptr;
   QPushButton *restore_button_   = nullptr;
   QLCDNumber *counter_display_   = nullptr;
+  std::vector<engine::GamePlugin> plugins_;
   std::vector<std::string> names_;
   // Mod folder providing each row's plugin ("" = game Data), parallel to
   // names_. The double-click handlers need it: a plugin's own name says

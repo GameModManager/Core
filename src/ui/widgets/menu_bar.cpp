@@ -487,6 +487,7 @@ constexpr auto kIssueUrl         = "https://github.com/GameModManager/Core/issue
 
 void AppMenuBar::build_help_menu() {
   auto *menu = addMenu(tr("&Help"));
+  help_menu_ = menu;
   // MO2 binds Ctrl+H on the Help action itself, so the key pops the menu open
   // rather than firing one of its entries. QMenu has no setShortcut in Qt 6 -
   // the key rides on the menu's QAction, which is what QMenuBar watches.

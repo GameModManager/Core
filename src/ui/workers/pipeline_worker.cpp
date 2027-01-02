@@ -12,8 +12,8 @@
 
 #include <QEventLoop>
 #include <QScopeGuard>
+#include <chrono>
 #include <filesystem>
-#include <future>
 
 namespace ui {
 
@@ -226,10 +226,25 @@ void PipelineWorker::install_mod(const std::string &id, const std::string &zip_p
       ctx.archive_digest = {};
     });
 
-    // Route engine install-stage progress (extract/copy) to the UI. The
-    // callback runs on this worker thread; the signal is auto-queued to the
-    // main thread's progress dialog.
-    ctx.on_stage_progress = [this, id](int percent, const std::string &status) {
+    // Route engine install-stage progress (extract/fomod/copy) to the UI
+    // through one shared throttle so small-file archives cannot flood the
+    // main thread with queued Qt signals regardless of which backend ran.
+    auto last_progress_time = std::chrono::steady_clock::time_point{};
+    int last_percent        = -2;
+    std::string last_status;
+    ctx.on_stage_progress = [this, id, last_progress_time, last_percent,
+                             last_status](int percent,
+                                          const std::string &status) mutable {
+      const auto now      = std::chrono::steady_clock::now();
+      const bool critical = status != last_status || percent <= 0 || percent >= 100;
+      if (!critical && percent == last_percent)
+        return;
+      if (!critical && last_progress_time != std::chrono::steady_clock::time_point{} &&
+          now - last_progress_time < std::chrono::milliseconds(50))
+        return;
+      last_progress_time = now;
+      last_percent       = percent;
+      last_status        = status;
       emit install_progress(id, percent, status);
     };
 
@@ -249,32 +264,10 @@ void PipelineWorker::install_mod(const std::string &id, const std::string &zip_p
       return stopping_.load() || state == CancelState::Requested;
     };
 
-    // Overlap the archive read with extraction. Never reuse a result across
-    // runs, even if a later download has the same name.
-    namespace fs = std::filesystem;
-    std::error_code ec;
-    const auto size = fs::file_size(zip_path, ec);
-    if (!ec && size > 0) {
-      const auto time = fs::last_write_time(zip_path, ec);
-      if (!ec) {
-        auto digest = std::async(std::launch::async | std::launch::deferred,
-                                 [path = std::string(zip_path)] {
-                                   return engine::Source::compute_file_sha256(path);
-                                 }).share();
-        ctx.archive_digest =
-            [path = std::string(zip_path), size, time, digest](
-                const std::string &archive, std::uintmax_t bytes) -> std::string {
-          if (path != archive || size != bytes)
-            return {};
-          const auto &hash = digest.get();
-          std::error_code error;
-          if (fs::last_write_time(path, error) != time || error ||
-              fs::file_size(path, error) != size || error)
-            return {};
-          return hash;
-        };
-      }
-    }
+    // Skip background archive SHA-256 during install: export computes it on
+    // demand from downloads_dir (gmmpack packer::resolve_download_identity),
+    // so avoiding it here keeps CPU and disk I/O free for extraction.
+    ctx.archive_digest = {};
     result = pipeline_->run(mod);
   }
 

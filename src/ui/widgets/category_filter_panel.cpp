@@ -84,6 +84,27 @@ CategoryFilterPanel::CategoryFilterPanel(QWidget *parent) : QWidget(parent) {
   tree_->setMinimumWidth(160);
   layout->addWidget(tree_, 1);
 
+  // Content filters (MO2 FilterList::addContentCriteria), including
+  // filter-only types such as Optional Plugins and Script Extender Files.
+  // Hidden until a game supplies a ModDataContent catalog.
+  content_label_ = new QLabel(tr("Contains content:"), this);
+  content_label_->setEnabled(false);
+  content_label_->hide();
+  layout->addWidget(content_label_);
+
+  content_tree_ = new QTreeWidget(this);
+  content_tree_->setHeaderHidden(true);
+  content_tree_->setMinimumWidth(160);
+  content_tree_->hide();
+  layout->addWidget(content_tree_, 1);
+  connect(content_tree_, &QTreeWidget::itemChanged, this,
+          [this](QTreeWidgetItem *, int) {
+            if (rebuilding_)
+              return;
+            save_state();
+            emit filters_changed();
+          });
+
   // AND/OR mode (MO2's filtersAnd / filtersOr radios). Applies to every
   // filter on the mod list - text, group, categories and the special
   // filters above - so it lives here, next to the filters it joins.
@@ -223,9 +244,54 @@ void CategoryFilterPanel::collect_checked(QTreeWidgetItem *node, QSet<int> &out)
 void CategoryFilterPanel::clear_filter() {
   rebuilding_ = true;
   set_all_unchecked(tree_->invisibleRootItem());
+  if (content_tree_)
+    set_all_unchecked(content_tree_->invisibleRootItem());
   rebuilding_ = false;
   save_state();
   emit category_filter_changed();
+}
+
+void CategoryFilterPanel::set_content_catalog(
+    const std::vector<engine::ModDataContentFeature::Content> &catalog) {
+  if (!content_tree_ || !content_label_)
+    return;
+  QSet<int> keep = checked_content_ids();
+  if (keep.isEmpty() && Settings::instance().save_filters()) {
+    for (const auto &raw : Settings::instance().modlist_filter_contents()) {
+      bool ok      = false;
+      const int id = raw.trimmed().toInt(&ok);
+      if (ok)
+        keep.insert(id);
+    }
+  }
+  rebuilding_ = true;
+  content_tree_->clear();
+  for (const auto &c : catalog) {
+    auto *item = new QTreeWidgetItem(content_tree_->invisibleRootItem());
+    item->setText(0, QString::fromStdString(c.name));
+    item->setData(0, Qt::UserRole, c.id);
+    item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
+    item->setCheckState(0, keep.contains(c.id) ? Qt::Checked : Qt::Unchecked);
+  }
+  const bool show = !catalog.empty();
+  content_label_->setVisible(show);
+  content_tree_->setVisible(show);
+  rebuilding_ = false;
+}
+
+QSet<int> CategoryFilterPanel::checked_content_ids() const {
+  QSet<int> out;
+  if (content_tree_)
+    collect_checked(content_tree_->invisibleRootItem(), out);
+  return out;
+}
+
+void CategoryFilterPanel::set_checked_content_ids(const QSet<int> &ids) {
+  if (!content_tree_)
+    return;
+  rebuilding_ = true;
+  apply_checked(content_tree_->invisibleRootItem(), ids);
+  rebuilding_ = false;
 }
 
 // Settings > Mod List > "Remember filter settings". Written on every change
@@ -250,6 +316,13 @@ void CategoryFilterPanel::save_state() {
   }
   specials.sort();
   Settings::instance().set_modlist_filter_specials(specials);
+  if (content_tree_ && content_tree_->topLevelItemCount() > 0) {
+    QStringList content_ids;
+    for (int id : checked_content_ids())
+      content_ids.append(QString::number(id));
+    content_ids.sort();
+    Settings::instance().set_modlist_filter_contents(content_ids);
+  }
   Settings::instance().set_modlist_filter_any_mode(filter_mode() ==
                                                    engine::filter::Mode::Or);
 }
@@ -273,6 +346,16 @@ void CategoryFilterPanel::restore_state() {
   const auto remembered = Settings::instance().modlist_filter_specials();
   for (const auto &[which, box] : special_boxes_)
     box->setChecked(remembered.contains(special_key(which)));
+  if (content_tree_ && content_tree_->topLevelItemCount() > 0) {
+    QSet<int> cids;
+    for (const auto &raw : Settings::instance().modlist_filter_contents()) {
+      bool ok      = false;
+      const int id = raw.trimmed().toInt(&ok);
+      if (ok)
+        cids.insert(id);
+    }
+    apply_checked(content_tree_->invisibleRootItem(), cids);
+  }
   set_filter_mode(Settings::instance().modlist_filter_any_mode()
                       ? engine::filter::Mode::Or
                       : engine::filter::Mode::And);

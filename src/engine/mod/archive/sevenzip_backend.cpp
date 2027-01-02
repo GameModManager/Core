@@ -208,9 +208,10 @@ namespace {
     // this stream from GetStream and releases it when the entry is written,
     // which is also what closes the handle in the destructor below.
     FileOutStream(std::FILE *f, Output &output, int64_t total,
-                  const ExtractProgressFn &on_progress, bool &close_failed)
+                  const ExtractProgressFn &on_progress, int64_t &last_reported,
+                  bool &close_failed)
         : file_(f), output_(output), total_(total), on_progress_(on_progress),
-          close_failed_(close_failed) {
+          last_reported_(last_reported), close_failed_(close_failed) {
       AddRef();
     }
 
@@ -248,11 +249,10 @@ namespace {
         return E_FAIL;
       auto &written = output_.written;
       written += static_cast<int64_t>(size);
-      // Throttled to roughly one report per 128 KiB: a solid archive delivers
-      // data in small blocks and an unthrottled callback would flood the UI
-      // thread. The same threshold the libarchive path uses.
+      // Throttled across the whole archive (shared last_reported_) rather than
+      // resetting per file; the pipeline sink applies time/percent coalescing.
       if (on_progress_ && total_ > 0) {
-        const int64_t step = 128 * 1024;
+        const int64_t step = 256 * 1024;
         if (written - last_reported_ >= step) {
           last_reported_ = written;
           on_progress_(written, total_);
@@ -267,7 +267,7 @@ namespace {
     int64_t total_;
     const ExtractProgressFn &on_progress_;
     bool &close_failed_;
-    int64_t last_reported_ = 0;
+    int64_t &last_reported_;
   };
 
   // The archive stream this function opened. Holder-owned, so its Release
@@ -458,7 +458,7 @@ namespace {
       if (!f)
         return output_.error.empty() ? S_OK : E_FAIL;
       FileOutStream *stream = new (std::nothrow)
-          FileOutStream(f, output_, total_, on_progress_, close_failed_);
+          FileOutStream(f, output_, total_, on_progress_, last_reported_, close_failed_);
       if (!stream) {
         std::fclose(f);
         return E_OUTOFMEMORY;
@@ -557,6 +557,7 @@ namespace {
     const ExtractProgressFn &on_progress_;
     bool close_failed_     = false;
     int64_t total_         = 0;
+    int64_t last_reported_ = 0;
     std::string error_;
     std::map<UInt32, ExtractedFile> entries_;
   };
@@ -811,6 +812,20 @@ bool archive_detail::sevenzip(const std::filesystem::path &archive, Output &outp
   }
 
   const int64_t total = output.known ? output.declared : -1;
+  // Best-effort multi-threaded decompression for handlers that support it (e.g. 7z).
+  {
+    ISetProperties *set_props = nullptr;
+    if (SUCCEEDED(in_archive->QueryInterface(IID_ISetProperties,
+                                             reinterpret_cast<void **>(&set_props))) &&
+        set_props) {
+      const wchar_t *names[] = {L"MT"};
+      PROPVARIANT vals[1]{};
+      vals[0].vt      = VT_BOOL;
+      vals[0].boolVal = VARIANT_TRUE;
+      set_props->SetProperties(names, vals, 1);
+      set_props->Release();
+    }
+  }
   ComHolder<ExtractCallback> extract_cb(new ExtractCallback(
       in_archive, output, archive_name, ask_password, on_progress));
   extract_cb->set_total(total);

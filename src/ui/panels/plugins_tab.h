@@ -35,6 +35,9 @@ public:
 
   void set_plugins(const std::vector<engine::GamePlugin> &plugins);
   void sync_enabled(const std::vector<engine::GamePlugin> &plugins);
+  [[nodiscard]] const std::vector<engine::GamePlugin> &plugins() const {
+    return view_->plugins();
+  }
   void refresh_counters();
   /// Name filter over the table, driven by the shared RightFilterBar text.
   /// See PluginView::apply_filter.

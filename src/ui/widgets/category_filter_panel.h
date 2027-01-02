@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine/filter/filter_combine.h"
+#include "engine/game/registry/game_features/game_feature.h"
 
 #include <QSet>
 #include <QWidget>
@@ -10,6 +11,7 @@
 
 class QButtonGroup;
 class QCheckBox;
+class QLabel;
 class QTreeWidget;
 class QTreeWidgetItem;
 
@@ -80,6 +82,17 @@ public:
     return !checked_specials().isEmpty();
   }
 
+  // Populate the content filter list from the active game's ModDataContent
+  // catalog (including filter-only entries). Passing an empty catalog hides
+  // the section.
+  void set_content_catalog(
+      const std::vector<engine::ModDataContentFeature::Content> &catalog);
+  [[nodiscard]] QSet<int> checked_content_ids() const;
+  void set_checked_content_ids(const QSet<int> &ids);
+  [[nodiscard]] bool has_active_content_filter() const {
+    return !checked_content_ids().isEmpty();
+  }
+
   // How the filters combine: And keeps a mod only when every ticked filter
   // matches it, Or when any one does (MO2 FilterAnd / FilterOr). And is the
   // default, and the only mode GMM persisted settings can describe.
@@ -107,7 +120,9 @@ private:
   void set_all_unchecked(QTreeWidgetItem *node);
   void on_item_changed(QTreeWidgetItem *item, int column);
 
-  QTreeWidget *tree_ = nullptr;
+  QTreeWidget *tree_         = nullptr;
+  QLabel *content_label_     = nullptr;
+  QTreeWidget *content_tree_ = nullptr;
   // One entry per Special, paired with its checkbox so the enum value never
   // has to be recovered from an index.
   std::vector<std::pair<Special, QCheckBox *>> special_boxes_;

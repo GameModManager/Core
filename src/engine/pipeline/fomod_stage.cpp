@@ -672,12 +672,20 @@ bool FomodStage::execute(Mod &mod, PipelineContext &ctx) {
     }
   }
 
-  if ((!ctx.fomod_query_cb && !unchanged()) || !valid_wrapper(stagingRoot, contentRoot))
+  const bool verified = !ctx.fomod_query_cb ? unchanged() : true;
+  if (!verified || !valid_wrapper(stagingRoot, contentRoot))
     return changed();
   FomodFileInstaller installer(contentRoot, viewModel);
   std::vector<std::string> missing;
+  std::function<void(int)> fomod_progress;
+  if (ctx.on_stage_progress) {
+    const std::string status = "Installing FOMOD files for " + mod.name + "…";
+    fomod_progress = [&ctx, status](int percent) {
+      ctx.on_stage_progress(percent, status);
+    };
+  }
   if (!installer.apply_to(&missing, stagingRoot, parentMatches, matches,
-                          &approvedMissing)) {
+                          &approvedMissing, fomod_progress, true)) {
     if (!missing.empty()) {
       ctx.error_message = describe_missing(missing) +
                           " missing from the archive - re-run the installer and "

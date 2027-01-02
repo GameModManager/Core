@@ -230,6 +230,10 @@ private:
   // resolves and stays editable; legacy per-shortcut icons recorded by
   // add_toolbar_shortcut_from_path are folded into the referenced entry.
   void materialize_toolbar_shortcuts();
+  // MO2 MainWindow::updatePinnedExecutables parity: keep pinned toolbar
+  // shortcuts ordered by the executable dropdown list (and refresh their
+  // titles/icons when the list is edited or reordered).
+  void rebuild_toolbar_shortcuts_in_exec_order(bool save_if_changed = true);
   void preparation_failed(const QString &message);
   quint64 pending_generation_ = 0;
   quint64 pending_scan_generation_ = 0;
@@ -242,6 +246,7 @@ private:
   QElapsedTimer empty_group_timer_;
   bool tracking_error_ = false;
   bool launch_unconfirmed_ = false;
+  bool rebuilding_shortcuts_ = false;
   std::filesystem::path session_stderr_;
   std::shared_ptr<void> game_process_;
   // Transient legacy-icon handoff between load_order() (toolbar restore runs

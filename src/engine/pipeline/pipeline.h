@@ -247,8 +247,9 @@ struct PipelineContext {
   // monopolize the system. The engine is Qt-free and never reads QSettings
   // directly, so the UI layer reads the "extraction/low_priority" setting on
   // each install and supplies it here; ExtractStage forwards it to
-  // ArchiveExtractor::extract. Defaults to true (most users want this).
-  bool low_priority_extraction = true;
+  // ArchiveExtractor::extract. Defaults to false for full-speed extraction
+  // unless the user opts in via Settings.
+  bool low_priority_extraction = false;
 
   // Per-fetch outcomes. Metadata-only providers never own a partial archive.
   bool metadata_only = false;

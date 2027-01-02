@@ -27,6 +27,7 @@ set(UI_SOURCES
     controllers/launch_controller.cpp
     controllers/queue_controller.cpp
     controllers/overwrite_controller.cpp
+    controllers/notifications_controller.cpp
     controllers/downloads_controller.cpp
     controllers/mod_list_controller.cpp
     controllers/mod_actions.cpp
@@ -61,6 +62,7 @@ set(UI_SOURCES
     widgets/game_path_banner.cpp
     widgets/instance_statistics_dialog.cpp
     widgets/stats_content_widget.cpp
+    widgets/notifications_dialog.cpp
     widgets/debug_window.cpp
     widgets/pipeline_content_widget.cpp
     widgets/pipeline_window.cpp

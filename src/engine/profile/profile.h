@@ -195,6 +195,10 @@ public:
   // keys/sections are preserved on save (read-before-write).
   void set_root_setting(const std::string &key, const std::string &value);
 
+  // Re-read settings.ini from disk into the in-memory cache. Returns false
+  // if the file exists but could not be read.
+  bool reload_settings();
+
   // Atomically write settings.ini. Returns true on success.
   bool save_settings();
 

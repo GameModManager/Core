@@ -32,6 +32,13 @@ void ExeIconWorker::extract(const QString &key, const QString &exe_path,
   const auto exe_std = exe_path.toStdString();
   bool ok            = false;
 
+  if (!QFileInfo::exists(exe_path)) {
+    log.debug("ExeIconWorker: executable does not exist on disk, keeping placeholder for " +
+              exe_std);
+    emit extracted(key, cache_file_path, false, ticket);
+    return;
+  }
+
   const auto wrestool = findWrestool();
   if (wrestool.isEmpty()) {
     log.debug("ExeIconWorker: wrestool not found, keeping placeholder for " + exe_std);
@@ -49,8 +56,8 @@ void ExeIconWorker::extract(const QString &key, const QString &exe_path,
       } else if (proc.exitCode() != 0) {
         const auto stderr_out =
             QString::fromUtf8(proc.readAllStandardError()).trimmed();
-        log.warn("ExeIconWorker: wrestool failed for " + exe_std + " (exit " +
-                 std::to_string(proc.exitCode()) + "): " + stderr_out.toStdString());
+        log.debug("ExeIconWorker: wrestool found no icon for " + exe_std + " (exit " +
+                  std::to_string(proc.exitCode()) + "): " + stderr_out.toStdString());
       } else {
         // QImage (not QIcon/QPixmap) for the validity check: image loading
         // is thread-safe, pixmaps are GUI-thread-only. The receiver builds

@@ -279,6 +279,8 @@ public:
   void set_save_filters(bool on);
   bool auto_collapse_on_hover() const;
   void set_auto_collapse_on_hover(bool on);
+  bool auto_number_separators() const;
+  void set_auto_number_separators(bool on);
   bool collapsible_separators_per_profile() const;
   void set_collapsible_separators_per_profile(bool on);
   bool collapsible_separators_highlight_from() const;
@@ -349,6 +351,8 @@ public:
   // remembers the whole flyout and not just its categories.
   QStringList modlist_filter_specials() const;  // key: interface/filter_specials
   void set_modlist_filter_specials(const QStringList &names);
+  QStringList modlist_filter_contents() const;  // key: interface/filter_contents
+  void set_modlist_filter_contents(const QStringList &ids);
   bool modlist_filter_any_mode() const;  // key: interface/filter_any_mode
   void set_modlist_filter_any_mode(bool on);
 
@@ -380,6 +384,17 @@ public:
   // centers separator text by default; off restores left-alignment.
   bool center_separator_text() const;
   void set_center_separator_text(bool on);
+
+  // Mod-list scrollbar marker appearance (Settings > Theme > Scrollbar Markers).
+  bool scrollbar_markers_on_top() const;
+  void set_scrollbar_markers_on_top(bool on);
+  int scrollbar_marker_thickness() const;
+  void set_scrollbar_marker_thickness(int px);
+  // 0=full groove, 1=left edge, 2=right edge, 3=centered, 4=MO2 handle width.
+  int scrollbar_marker_width_mode() const;
+  void set_scrollbar_marker_width_mode(int mode);
+  int scrollbar_marker_opacity() const;
+  void set_scrollbar_marker_opacity(int percent);
 
   // Transparency checkerboard style for image previews (PreviewWindow and
   // the Mod Info image viewer): 0=off, 1=light, 2=medium, 3=dark.

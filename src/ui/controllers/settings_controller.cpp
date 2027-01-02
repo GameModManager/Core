@@ -181,11 +181,21 @@ void show_plugin_discovery(QWidget *parent, engine::PluginLoader &loader) {
     }
     return QString();
   };
-  QDialog dialog(parent);
-  dialog.setWindowTitle(QObject::tr("Plugin discovery"));
-  dialog.resize(720, 480);
-  auto *layout = new QVBoxLayout(&dialog);
-  auto *scroll = new QScrollArea(&dialog);
+  if (parent) {
+    if (auto *existing = parent->findChild<QDialog *>(QStringLiteral("__pluginDiscoveryDialog"))) {
+      existing->show();
+      existing->raise();
+      existing->activateWindow();
+      return;
+    }
+  }
+  auto *dialog = new QDialog(parent);
+  dialog->setObjectName(QStringLiteral("__pluginDiscoveryDialog"));
+  dialog->setAttribute(Qt::WA_DeleteOnClose);
+  dialog->setWindowTitle(QObject::tr("Plugin discovery"));
+  dialog->resize(720, 480);
+  auto *layout = new QVBoxLayout(dialog);
+  auto *scroll = new QScrollArea(dialog);
   scroll->setWidgetResizable(true);
   auto *content = new QWidget(scroll);
   auto *rows = new QVBoxLayout(content);
@@ -210,7 +220,7 @@ void show_plugin_discovery(QWidget *parent, engine::PluginLoader &loader) {
         auto *retry = new QPushButton(QObject::tr("Retry on next launch"), content);
         retry->setAutoDefault(false);
         rows->addWidget(retry, 0, Qt::AlignLeft);
-        QObject::connect(retry, &QPushButton::clicked, &dialog,
+        QObject::connect(retry, &QPushButton::clicked, dialog,
                          [retry, row, title, &loader, i] {
           if (!loader.retry_on_restart(i)) {
             QMessageBox::warning(retry, QObject::tr("Retry unavailable"),
@@ -224,10 +234,13 @@ void show_plugin_discovery(QWidget *parent, engine::PluginLoader &loader) {
     }
   }
   rows->addStretch();
-  auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, &dialog);
-  QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+  auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, dialog);
+  QObject::connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::close);
+  QObject::connect(dialog, &QDialog::finished, dialog, &QObject::deleteLater);
   layout->addWidget(buttons);
-  dialog.exec();
+  dialog->show();
+  dialog->raise();
+  dialog->activateWindow();
 }
 
 void add_discovery_guidance(QWidget *parent, engine::PluginLoader *loader) {
@@ -1546,10 +1559,28 @@ void SettingsController::offer_nxm_registration(const std::string &runtime_defau
 }
 
 void SettingsController::show_settings_dialog() {
-  SettingsDialog dlg(w_->style_manager_, w_->native_style_name_,
-                     w_->current_instance_root_, w_->plugin_loader_, this, w_);
-  dlg.exec();
-  apply_settings_changes();
+  if (auto *existing =
+          w_->findChild<SettingsDialog *>(QStringLiteral("__settingsDialog"))) {
+    existing->show();
+    existing->raise();
+    existing->activateWindow();
+    return;
+  }
+  // Modeless singleton so opening DebugWindow from the Diagnostics tab is not
+  // input-blocked by an ApplicationModal exec() loop.
+  auto *dlg = new SettingsDialog(w_->style_manager_, w_->native_style_name_,
+                                 w_->current_instance_root_, w_->plugin_loader_, this, w_);
+  dlg->setObjectName(QStringLiteral("__settingsDialog"));
+  dlg->setAttribute(Qt::WA_DeleteOnClose);
+  QPointer<SettingsController> self(this);
+  connect(dlg, &QDialog::finished, this, [self, dlg](int) {
+    if (self)
+      self->apply_settings_changes();
+    dlg->deleteLater();
+  });
+  dlg->show();
+  dlg->raise();
+  dlg->activateWindow();
 }
 
 void SettingsController::apply_settings_changes() {
@@ -1620,8 +1651,21 @@ void SettingsController::show_instance_statistics() {
       ++total_mods;
   }
 
-  InstanceStatisticsDialog dlg(w_->current_instance_root_, cache_dir, total_mods, w_);
-  dlg.exec();
+  if (auto *existing = w_->findChild<InstanceStatisticsDialog *>(
+          QStringLiteral("__instanceStatisticsDialog"))) {
+    existing->show();
+    existing->raise();
+    existing->activateWindow();
+    return;
+  }
+  auto *dlg = new InstanceStatisticsDialog(w_->current_instance_root_, cache_dir,
+                                           total_mods, w_);
+  dlg->setObjectName(QStringLiteral("__instanceStatisticsDialog"));
+  dlg->setAttribute(Qt::WA_DeleteOnClose);
+  connect(dlg, &QDialog::finished, dlg, &QObject::deleteLater);
+  dlg->show();
+  dlg->raise();
+  dlg->activateWindow();
 }
 
 void SettingsController::show_pipeline_window() {

@@ -29,6 +29,7 @@
 #include "ui/controllers/downloads_controller.h"
 #include "ui/controllers/launch_controller.h"
 #include "ui/controllers/mod_list_controller.h"
+#include "ui/controllers/notifications_controller.h"
 #include "ui/controllers/overwrite_controller.h"
 #include "ui/controllers/queue_controller.h"
 #include "ui/controllers/settings_controller.h"
@@ -69,6 +70,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
   launch_    = std::make_unique<LaunchController>(this, this);
   queue_     = std::make_unique<QueueController>(this, this);
   overwrite_ = std::make_unique<OverwriteController>(this, this);
+  notifications_ = std::make_unique<NotificationsController>(this, this);
   downloads_ = std::make_unique<DownloadsController>(this, this);
   mod_list_  = std::make_unique<ModListController>(this, this);
   settings_  = std::make_unique<SettingsController>(this, this);
@@ -94,6 +96,8 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
 
   // --- Toolbar: QToolBar handles docking, orientation, and sizing natively ---
   toolbar_      = new MainToolbar(this);
+  if (menu_bar_)
+    toolbar_->set_help_menu(menu_bar_->help_menu());
   toolbar_area_ = new QToolBar(this);
   toolbar_area_->setObjectName("MainToolbar");
   toolbar_area_->setMovable(true);
@@ -123,6 +127,8 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
   connect(toolbar_, &MainToolbar::check_updates_clicked, this, [this]() {
     mod_list_->check_mod_updates(true);
   });
+  connect(toolbar_, &MainToolbar::notifications_clicked, notifications_.get(),
+          &NotificationsController::open_dialog);
   connect(menu_bar_, &AppMenuBar::sort_mods_requested, mod_list_.get(),
           &ModListController::sort_mods);
   connect(toolbar_, &MainToolbar::shortcut_removed, this, [this](const QString &path) {
@@ -248,6 +254,8 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
       tr("Shows what the app is doing, and the sources the active instance draws "
          "mods from."));
   statusBar()->addWidget(status_bar_, 1);
+  connect(status_bar_, &StatusBar::notifications_clicked, notifications_.get(),
+          &NotificationsController::open_dialog);
 
   // Global event filter for Konami code (child widgets may eat arrow keys).
   // The filter logic lives in SettingsController::handle_global_event.
@@ -479,6 +487,8 @@ void MainWindow::set_game_info(const std::string &game_id,
   // Only accept links after instance reconciliation and pipeline setup.
   if (!nxm_ipc_)
     downloads_->setup_nxm_ipc();
+  if (notifications_)
+    notifications_->schedule_check();
 }
 
 void MainWindow::set_active_profile(

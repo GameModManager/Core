@@ -154,7 +154,7 @@ DebugWindow::DebugWindow(const fs::path &instance_root, const std::string &game_
                          const std::string &game_name,
                          engine::PluginLoader *plugin_loader,
                          std::function<void()> on_reload_ui, QWidget *parent)
-    : QMainWindow(parent, Qt::Window | Qt::WindowStaysOnTopHint),
+    : QMainWindow(parent, Qt::Window),
       instance_root_(instance_root), game_id_(game_id), game_name_(game_name),
       plugin_loader_(plugin_loader) {
 

@@ -57,6 +57,10 @@ public:
   [[nodiscard]] QString update_notice() const { return update_notice_; }
   [[nodiscard]] bool update_notice_is_warning() const { return update_warning_; }
 
+  // Persistent notification indicator synced with the toolbar badge (U026).
+  void set_notifications(bool active);
+  [[nodiscard]] bool has_notifications() const { return has_notifications_; }
+
   QString context_text() const { return context_; }
   // The sources that have a readout, and what each currently reads.
   QStringList source_names() const;
@@ -64,6 +68,7 @@ public:
 
 signals:
   void pipeline_clicked();
+  void notifications_clicked();
 
 private:
   void refresh_pipeline_indicator();
@@ -83,8 +88,10 @@ private:
   QString context_;
   QList<QLabel *> source_labels_;
   QMap<QString, QLabel *> source_labels_by_name_;
-  QFrame *separator_            = nullptr;
-  QToolButton *pipeline_button_ = nullptr;
+  QFrame *separator_                = nullptr;
+  QToolButton *notifications_btn_   = nullptr;
+  bool has_notifications_           = false;
+  QToolButton *pipeline_button_     = nullptr;
   // MO2 statusbar.cpp:31-37: 0-100, percent visible, capped at 300px wide so
   // it cannot crowd the meters beside it. Hidden until set_progress() is
   // called, so it never advertises work that is not running.

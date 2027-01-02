@@ -507,20 +507,50 @@ void LaunchController::materialize_toolbar_shortcuts() {
     }
   }
 
-  if (!changed)
-    return;
+  if (changed) {
+    // Rebuild the combo preserving the selection, then persist.
+    auto prev = bar->current_executable();
+    bar->clear_executables();
+    for (const auto &e : entries)
+      bar->add_entry(e);
+    if (!prev.isEmpty())
+      bar->select_executable(prev);
+    if (save_executables()) {
+      engine::Logger::instance().debug(
+          "Toolbar shortcuts: materialized executable entries from pins");
+    }
+  }
+  rebuild_toolbar_shortcuts_in_exec_order(/*save_if_changed=*/true);
+}
 
-  // Rebuild the combo preserving the selection, then persist.
-  auto prev = bar->current_executable();
-  bar->clear_executables();
-  for (const auto &e : entries)
-    bar->add_entry(e);
-  if (!prev.isEmpty())
-    bar->select_executable(prev);
-  if (!save_executables())
+void LaunchController::rebuild_toolbar_shortcuts_in_exec_order(bool save_if_changed) {
+  if (rebuilding_shortcuts_ || !w_ || !w_->toolbar_ || !w_->right_panel_)
     return;
-  engine::Logger::instance().debug(
-      "Toolbar shortcuts: materialized executable entries from pins");
+  const QStringList previous = w_->toolbar_shortcut_paths_;
+  if (previous.isEmpty()) {
+    w_->toolbar_->clear_exec_buttons();
+    return;
+  }
+
+  QStringList ordered;
+  ordered.reserve(previous.size());
+  for (const auto &e : w_->right_panel_->exec_controls()->executable_entries()) {
+    if (previous.contains(e.path) && !ordered.contains(e.path))
+      ordered.append(e.path);
+  }
+  for (const auto &rel_path : previous) {
+    if (!ordered.contains(rel_path))
+      ordered.append(rel_path);
+  }
+
+  QScopedValueRollback<bool> guard(rebuilding_shortcuts_, true);
+  w_->toolbar_->clear_exec_buttons();
+  w_->toolbar_shortcut_paths_.clear();
+  for (const auto &rel_path : ordered)
+    add_toolbar_shortcut_from_path(rel_path);
+
+  if (save_if_changed && !w_->loading_ && ordered != previous)
+    w_->mod_list_->save_order();
 }
 
 bool LaunchController::launch_busy() const {
@@ -1691,8 +1721,10 @@ void LaunchController::add_toolbar_shortcut_from_path(const QString &rel_path,
     launch_toolbar_shortcut(rel_path);
   });
   w_->toolbar_shortcut_paths_.append(rel_path);
-  if (!w_->loading_)
+  if (!rebuilding_shortcuts_ && !w_->loading_) {
+    rebuild_toolbar_shortcuts_in_exec_order(/*save_if_changed=*/false);
     w_->mod_list_->save_order();
+  }
 }
 
 void LaunchController::launch_toolbar_shortcut(const QString &rel_path) {
@@ -1972,6 +2004,7 @@ void LaunchController::publish_exec_entries(const QVector<Executables::Entry> &e
   }
   if (!prev_selection.isEmpty())
     bar->select_executable(prev_selection);
+  rebuild_toolbar_shortcuts_in_exec_order(/*save_if_changed=*/true);
 }
 
 void LaunchController::create_game_lock_overlay() {

@@ -4,6 +4,7 @@
 #include "engine/util/fs_utils.h"
 
 #include <algorithm>
+#include <filesystem>
 #include <sstream>
 #include <utility>
 
@@ -325,6 +326,153 @@ std::vector<int> ModDataContentFeature::contents_for(
   return out;
 }
 
+namespace {
+  std::filesystem::path find_dir_ci(const std::filesystem::path &base,
+                                    const std::string &rel_path) {
+    namespace fs = std::filesystem;
+    fs::path cur = base;
+    size_t pos   = 0;
+    while (pos < rel_path.size()) {
+      const size_t slash    = rel_path.find_first_of("/\\", pos);
+      const size_t end      = (slash == std::string::npos) ? rel_path.size() : slash;
+      const std::string seg = rel_path.substr(pos, end - pos);
+      pos = (slash == std::string::npos) ? rel_path.size() : slash + 1;
+      if (seg.empty() || seg == ".")
+        continue;
+      const std::string seg_lc = toLower(seg);
+      std::error_code ec;
+      fs::path next;
+      for (fs::directory_iterator it(cur, ec), it_end; !ec && it != it_end;
+           it.increment(ec)) {
+        if (!it->is_directory(ec))
+          continue;
+        if (toLower(it->path().filename().string()) == seg_lc) {
+          next = it->path();
+          break;
+        }
+      }
+      if (next.empty())
+        return {};
+      cur = std::move(next);
+    }
+    return cur;
+  }
+
+  bool dir_has_any_entry(const std::filesystem::path &dir) {
+    std::error_code ec;
+    std::filesystem::directory_iterator it(dir, ec), end;
+    return !ec && it != end;
+  }
+
+  bool dir_has_dll(const std::filesystem::path &dir) {
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end;
+         it.increment(ec)) {
+      if (!it->is_regular_file(ec))
+        continue;
+      const std::string name = it->path().filename().string();
+      const auto dot         = name.find_last_of('.');
+      if (dot != std::string::npos && toLower(name.substr(dot + 1)) == "dll")
+        return true;
+    }
+    return false;
+  }
+
+  void push_unique_id(std::vector<int> &out, const std::vector<int> &enabled, int id) {
+    if (!content_enabled(enabled, id))
+      return;
+    if (std::find(out.begin(), out.end(), id) == out.end())
+      out.push_back(id);
+  }
+}  // namespace
+
+std::vector<int> ModDataContentFeature::contents_for_folder(
+    const std::filesystem::path &folder,
+    const std::string &script_extender_plugin_path) const {
+  std::vector<int> out;
+  std::error_code ec;
+  if (folder.empty() || !std::filesystem::is_directory(folder, ec))
+    return out;
+
+  bool has_meshes   = false;
+  bool has_textures = false;
+  std::string se_top_lc;
+  if (!script_extender_plugin_path.empty()) {
+    const size_t slash = script_extender_plugin_path.find_first_of("/\\");
+    se_top_lc = toLower(slash == std::string::npos
+                            ? script_extender_plugin_path
+                            : script_extender_plugin_path.substr(0, slash));
+  }
+  bool has_se_top = false;
+
+  for (std::filesystem::directory_iterator it(folder, ec), end; !ec && it != end;
+       it.increment(ec)) {
+    const std::string name = it->path().filename().string();
+    const std::string lc   = toLower(name);
+    if (it->is_regular_file(ec)) {
+      const auto dot = lc.find_last_of('.');
+      if (dot == std::string::npos)
+        continue;
+      const std::string suf = lc.substr(dot + 1);
+      if (suf == "esp" || suf == "esm" || suf == "esl") {
+        push_unique_id(out, enabled_ids_, ModContentId::Plugin);
+      } else if (suf == "bsa" || suf == "ba2") {
+        push_unique_id(out, enabled_ids_, ModContentId::Bsa);
+      } else if (suf == "ini" && lc != "meta.ini") {
+        push_unique_id(out, enabled_ids_, ModContentId::Ini);
+      } else if (suf == "modgroups") {
+        push_unique_id(out, enabled_ids_, ModContentId::Modgroup);
+      }
+    } else if (it->is_directory(ec)) {
+      if (lc == "textures" || lc == "icons" || lc == "bookart") {
+        push_unique_id(out, enabled_ids_, ModContentId::Texture);
+        if (lc == "textures")
+          has_textures = true;
+      } else if (lc == "meshes") {
+        push_unique_id(out, enabled_ids_, ModContentId::Mesh);
+        has_meshes = true;
+      } else if (lc == "interface" || lc == "menus") {
+        push_unique_id(out, enabled_ids_, ModContentId::Interface);
+      } else if (lc == "music" || lc == "sound") {
+        push_unique_id(out, enabled_ids_, ModContentId::Sound);
+      } else if (lc == "scripts") {
+        push_unique_id(out, enabled_ids_, ModContentId::Script);
+      } else if (lc == "skyproc patchers") {
+        push_unique_id(out, enabled_ids_, ModContentId::Skyproc);
+      } else if (lc == "mcm") {
+        push_unique_id(out, enabled_ids_, ModContentId::Mcm);
+      } else if (lc == "optional") {
+        if (dir_has_any_entry(it->path()))
+          push_unique_id(out, enabled_ids_, ModContentId::Optional);
+      }
+      if (!se_top_lc.empty() && lc == se_top_lc)
+        has_se_top = true;
+    }
+  }
+
+  if (content_enabled(enabled_ids_, ModContentId::Facegen)) {
+    const bool mesh_fg =
+        has_meshes && !find_dir_ci(folder, "meshes/actors/character/facegendata").empty();
+    const bool tex_fg =
+        !mesh_fg && has_textures &&
+        !find_dir_ci(folder, "textures/actors/character/facegendata").empty();
+    if (mesh_fg || tex_fg)
+      push_unique_id(out, enabled_ids_, ModContentId::Facegen);
+  }
+
+  if (has_se_top && !script_extender_plugin_path.empty()) {
+    const auto se_dir = find_dir_ci(folder, script_extender_plugin_path);
+    if (!se_dir.empty()) {
+      push_unique_id(out, enabled_ids_, ModContentId::SkseFiles);
+      if (content_enabled(enabled_ids_, ModContentId::Skse) && dir_has_dll(se_dir))
+        push_unique_id(out, enabled_ids_, ModContentId::Skse);
+    }
+  }
+
+  std::sort(out.begin(), out.end());
+  return out;
+}
+
 // -- register_game_feature_data (the 7 structured-data feature types) --
 
 namespace {
@@ -366,6 +514,43 @@ data_checker_for(const GameKnowledge &knowledge, const std::string &game_id) {
     return nullptr;
   return std::make_shared<const ModDataCheckerFeature>(std::move(folders),
                                                        std::move(extensions));
+}
+
+std::shared_ptr<const ModDataContentFeature>
+mod_data_content_for(const GameKnowledge &knowledge, const std::string &game_id) {
+  if (auto feature =
+          Game::Features::Registry::instance().resolve_feature<ModDataContentFeature>(
+              game_id)) {
+    return feature;
+  }
+  std::vector<std::string> extensions;
+  split_csv(knowledge.get(game_id, "mod_valid_exts", ""), extensions);
+  bool is_bethesda = false;
+  for (const auto &ext : extensions) {
+    const std::string lc = toLower(ext);
+    if (lc == "esp" || lc == "esm" || lc == "esl") {
+      is_bethesda = true;
+      break;
+    }
+  }
+  if (!is_bethesda)
+    return nullptr;
+  std::vector<int> enabled;
+  enabled.reserve(ModContentId::Count);
+  for (int id = 0; id < ModContentId::Count; ++id)
+    enabled.push_back(id);
+  return std::make_shared<const ModDataContentFeature>(std::move(enabled));
+}
+
+std::string script_extender_plugin_path_for(const GameKnowledge &knowledge,
+                                            const std::string &game_id) {
+  if (auto feature =
+          Game::Features::Registry::instance().resolve_feature<ScriptExtenderFeature>(
+              game_id)) {
+    if (!feature->plugin_path().empty())
+      return feature->plugin_path();
+  }
+  return knowledge.get(game_id, "script_extender_plugin_path", "");
 }
 
 bool register_game_feature_data(

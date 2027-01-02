@@ -12,6 +12,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace engine {
 
@@ -19,11 +20,39 @@ FomodFileInstaller::FomodFileInstaller(const std::filesystem::path &modRoot,
                                        const std::shared_ptr<FomodViewModel> &viewModel)
     : mModRoot(modRoot), mViewModel(viewModel) {}
 
-static bool copy_file_to(const std::filesystem::path &src,
-                         const std::filesystem::path &dst, std::error_code &ec) {
-  std::filesystem::create_directories(dst.parent_path(), ec);
+using CreatedDirs = std::unordered_set<std::string>;
+
+static bool ensure_parent_dir(const std::filesystem::path &parent,
+                              CreatedDirs &created, std::error_code &ec) {
+  if (parent.empty())
+    return true;
+  const std::string key = parent.string();
+  if (created.find(key) != created.end())
+    return true;
+  std::filesystem::create_directories(parent, ec);
   if (ec)
     return false;
+  created.insert(key);
+  return true;
+}
+
+static bool place_file_to(const std::filesystem::path &src,
+                          const std::filesystem::path &dst, CreatedDirs &created,
+                          bool allow_move, std::error_code &ec) {
+  if (!ensure_parent_dir(dst.parent_path(), created, ec))
+    return false;
+  if (allow_move) {
+    // Move instead of byte-copying when the source is consumed once on the
+    // same filesystem. Falls back to copy on EXDEV or unexpected failure.
+    std::error_code mv_ec;
+    if (std::filesystem::exists(dst, mv_ec))
+      std::filesystem::remove(dst, mv_ec);
+    mv_ec.clear();
+    std::filesystem::rename(src, dst, mv_ec);
+    if (!mv_ec)
+      return true;
+    ec.clear();
+  }
   return std::filesystem::copy_file(
       src, dst, std::filesystem::copy_options::overwrite_existing, ec);
 }
@@ -54,7 +83,8 @@ static std::filesystem::path first_dest_path(DestPaths &paths,
 static bool copy_dir_children(const std::filesystem::path &srcDir,
                               const std::filesystem::path &dstRel,
                               const std::filesystem::path &installTmp,
-                              DestPaths &paths) {
+                              DestPaths &paths, CreatedDirs &created,
+                              bool allow_move) {
   std::error_code traversal;
   for (std::filesystem::directory_iterator it(srcDir, traversal), end;
        !traversal && it != end; it.increment(traversal)) {
@@ -64,11 +94,11 @@ static bool copy_dir_children(const std::filesystem::path &srcDir,
       break;
     const auto childRel = first_dest_path(paths, dstRel / src.filename());
     if (std::filesystem::is_directory(status)) {
-      if (!copy_dir_children(src, childRel, installTmp, paths))
+      if (!copy_dir_children(src, childRel, installTmp, paths, created, allow_move))
         return false;
     } else if (std::filesystem::is_regular_file(status)) {
       std::error_code copyError;
-      if (!copy_file_to(src, installTmp / childRel, copyError)) {
+      if (!place_file_to(src, installTmp / childRel, created, allow_move, copyError)) {
         Logger::instance().error("FomodFileInstaller: failed to copy " +
                                  src.string() + ": " + copyError.message());
         return false;
@@ -134,10 +164,12 @@ bool FomodFileInstaller::apply(std::vector<std::string> *missing) {
 bool FomodFileInstaller::apply_to(std::vector<std::string> *missing,
                                   const std::filesystem::path &staging,
                                   const std::function<bool()> &parentMatches,
-                                  Match &stagingMatches, const Sources *approved) {
+                                  Match &stagingMatches, const Sources *approved,
+                                  const std::function<void(int percent)> &on_progress,
+                                  bool staging_verified) {
   const auto original = stagingMatches;
   const auto valid = [&] { return parentMatches() && original && original(staging); };
-  if (!valid() || !plain_tree(staging))
+  if (!valid() || (!staging_verified && !plain_tree(staging)))
     return false;
 
   auto leaf = staging.lexically_normal();
@@ -172,10 +204,15 @@ bool FomodFileInstaller::apply_to(std::vector<std::string> *missing,
                           std::to_string(filesToInstall.size()) + " files");
 
   const vfs::PathResolver resolver(mModRoot);
-  DestPaths destPaths;
+  struct ResolvedEntry {
+    engine::File file;
+    std::filesystem::path source_path;
+    std::filesystem::path target_path;
+  };
+  std::vector<ResolvedEntry> resolved;
+  resolved.reserve(filesToInstall.size());
+  std::unordered_map<std::string, size_t> source_counts;
   for (const auto &file : filesToInstall) {
-    if (!valid() || !output(installTmp))
-      return false;
     // FOMOD sources are Windows-native (backslash separators, arbitrary
     // case). PathResolver normalizes separators and matches each component
     // case-insensitively against the on-disk tree.
@@ -224,34 +261,79 @@ bool FomodFileInstaller::apply_to(std::vector<std::string> *missing,
     if (!targetPath) {
       continue;
     }
+    ++source_counts[toLower(sourcePath.lexically_normal().string())];
+    resolved.push_back(ResolvedEntry{file, sourcePath, *targetPath});
+  }
 
-    if (file.isFolder) {
-      // Copy the contents of the folder, not the folder itself. An empty
+  // Collect only folder keys so overlap detection stays fast even on FOMODs
+  // with thousands of individual <file> entries (no O(N^2) scan).
+  std::vector<std::string> folder_keys;
+  for (const auto &entry : resolved) {
+    if (entry.file.isFolder)
+      folder_keys.push_back(toLower(entry.source_path.lexically_normal().string()));
+  }
+  auto is_unique_source = [&](const ResolvedEntry &entry) {
+    const std::string key = toLower(entry.source_path.lexically_normal().string());
+    if (source_counts[key] != 1)
+      return false;
+    auto overlaps = [](const std::string &a, const std::string &b) {
+      if (a == b)
+        return false;
+      return (a.size() > b.size() && a.compare(0, b.size(), b) == 0 &&
+              a[b.size()] == '/') ||
+             (b.size() > a.size() && b.compare(0, a.size(), a) == 0 &&
+              b[a.size()] == '/');
+    };
+    for (const auto &fkey : folder_keys) {
+      if (overlaps(key, fkey))
+        return false;
+    }
+    if (entry.file.isFolder) {
+      for (const auto &[other_key, _] : source_counts) {
+        if (overlaps(key, other_key))
+          return false;
+      }
+    }
+    return true;
+  };
+
+  DestPaths destPaths;
+  CreatedDirs createdDirs;
+  if (!valid() || !output(installTmp))
+    return false;
+  for (size_t i = 0; i < resolved.size(); ++i) {
+    const auto &entry = resolved[i];
+    const bool allow_move = is_unique_source(entry);
+    if (entry.file.isFolder) {
+      // Move/copy the contents of the folder, not the folder itself. An empty
       // destination puts the children at the install root; a non-empty
       // one prefixes them (FOMOD Plus FileInstaller.cpp:58-64).
       std::filesystem::path dstRel;
-      if (file.destination.has_value() && !file.destination->empty()) {
+      if (entry.file.destination.has_value() && !entry.file.destination->empty()) {
         const auto safeDest =
-            safe_join(mModRoot, normalize_separators(*file.destination));
+            safe_join(mModRoot, normalize_separators(*entry.file.destination));
         if (!safeDest) {
           continue;
         }
         dstRel = safeDest->lexically_relative(mModRoot);
       }
-      if (!copy_dir_children(sourcePath, dstRel, installTmp, destPaths))
+      if (!copy_dir_children(entry.source_path, dstRel, installTmp, destPaths,
+                             createdDirs, allow_move))
         return false;
     } else {
       // The destination relative path (from the mod root) is what ends up
       // inside the install tree, at the spelling first written for it.
       const auto dstRel =
-          first_dest_path(destPaths, targetPath->lexically_relative(mModRoot));
+          first_dest_path(destPaths, entry.target_path.lexically_relative(mModRoot));
       const auto dst = installTmp / dstRel;
-      if (!copy_file_to(sourcePath, dst, ec)) {
-        Logger::instance().error("FomodFileInstaller: failed to copy " + file.source +
-                                 ": " + ec.message());
+      if (!place_file_to(entry.source_path, dst, createdDirs, allow_move, ec)) {
+        Logger::instance().error("FomodFileInstaller: failed to copy " +
+                                 entry.file.source + ": " + ec.message());
         return false;
       }
     }
+    if (on_progress)
+      on_progress(static_cast<int>((i + 1) * 100 / resolved.size()));
   }
 
   // Keep the reservation in place and never replace a competing entry.

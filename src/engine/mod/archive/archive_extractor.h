@@ -54,9 +54,10 @@ public:
   // `on_progress`, when set, reports done/total bytes (see ExtractProgressFn);
   // it is invoked on the calling thread and is throttled to avoid flooding
   // the UI on archives with many small files.
-  // `low_priority`, when true (the default), lowers the calling thread/process
+  // `low_priority`, when true, lowers the calling thread/process
   // priority before extracting so large archives don't monopolize the CPU
-  // (see engine::set_low_priority). The engine is Qt-free, so the value is
+  // (see engine::set_low_priority). Defaults to false so extraction runs at
+  // full speed unless opted in. The engine is Qt-free, so the value is
   // supplied by the caller (the UI reads the QSettings toggle and passes it
   // through PipelineContext); it is read on every call, never cached.
   // `on_passphrase`, when set, is asked for a password if (and only if) a
@@ -75,7 +76,7 @@ public:
                       const std::filesystem::path &dest_dir,
                       std::vector<ExtractedFile> &out_files, std::string &error,
                       const ExtractProgressFn &on_progress    = {},
-                      bool low_priority                       = true,
+                      bool low_priority                       = false,
                       const PassphraseFn &on_passphrase       = {},
                       bool *canceled                          = nullptr);
 };

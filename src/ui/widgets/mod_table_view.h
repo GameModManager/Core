@@ -163,7 +163,8 @@ class IndentDelegate : public QStyledItemDelegate {
   Q_OBJECT
 public:
   explicit IndentDelegate(int indent_depth_role, int is_last_child_role,
-                          int is_separator_role, QWidget *parent = nullptr);
+                          int is_separator_role, int separator_number_role = 0,
+                          QWidget *parent = nullptr);
 
   // The nested row's checkbox rect: sized from the style's own indicator
   // metrics (PM_IndicatorWidth / PM_IndicatorHeight), placed at the cell's
@@ -187,6 +188,7 @@ private:
   int indent_depth_role_           = Qt::UserRole;
   int is_last_child_role_          = Qt::UserRole;
   int is_separator_role_           = Qt::UserRole;
+  int separator_number_role_       = 0;
   static constexpr int kIndentStep = 20;  // px per nesting level (visible at depth 1)
   static constexpr int kCenterOffset =
       kIndentStep / 2;  // center of each indentation zone

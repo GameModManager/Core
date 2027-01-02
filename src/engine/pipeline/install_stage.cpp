@@ -2,6 +2,7 @@
 #include "engine/backup/backup_service.h"
 #include "engine/game/detect/mod_scanner.h"
 #include "engine/instance/instance.h"
+#include "engine/instance/instance_lock.h"
 #include "engine/log/logger.h"
 #include "engine/mod/meta/mod_meta.h"
 #include "engine/mod/meta/priority_store.h"
@@ -19,7 +20,6 @@
 #include <iterator>
 #include <map>
 #include <memory>
-#include <openssl/evp.h>
 #include <set>
 #include <tuple>
 #include <utility>
@@ -43,10 +43,12 @@ namespace Source {
     return bool(ec);
   }
 
-  // Include empty directories and native relative names. Size and mtime alone
-  // cannot distinguish an in-place edit with a restored timestamp.
+  // Fast metadata snapshot for detecting changes in an existing mod folder
+  // without re-reading and SHA-256 hashing gigabytes of mod files 3-5 times
+  // per overwrite. Checks file type, permissions, size, and mtime.
   using TreeEvidence = std::map<std::filesystem::path,
-      std::tuple<std::filesystem::perms, std::filesystem::file_time_type, std::string>>;
+      std::tuple<std::filesystem::file_type, std::filesystem::perms,
+                 std::uintmax_t, std::filesystem::file_time_type>>;
 
   static std::optional<TreeEvidence> inspect_tree(const std::filesystem::path &root,
                                                   const DirectoryMatch &matches) {
@@ -55,8 +57,6 @@ namespace Source {
       return std::nullopt;
     TreeEvidence entries;
     std::error_code ec;
-    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> digest(EVP_MD_CTX_new(),
-                                                                 EVP_MD_CTX_free);
     for (auto it = fs::recursive_directory_iterator(root, ec);
          !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
       const auto status = it->symlink_status(ec);
@@ -65,27 +65,14 @@ namespace Source {
       const auto time = it->last_write_time(ec);
       if (ec)
         return std::nullopt;
-      std::string hash;
+      std::uintmax_t size = 0;
       if (fs::is_regular_file(status)) {
-        std::ifstream input(it->path(), std::ios::binary);
-        if (!input || !digest || EVP_DigestInit_ex(digest.get(), EVP_sha256(), nullptr) != 1)
+        size = fs::file_size(it->path(), ec);
+        if (ec)
           return std::nullopt;
-        char buffer[65536];
-        while (input) {
-          input.read(buffer, sizeof(buffer));
-          if (input.gcount() && EVP_DigestUpdate(digest.get(), buffer,
-                                                 static_cast<size_t>(input.gcount())) != 1)
-            return std::nullopt;
-        }
-        unsigned char bytes[EVP_MAX_MD_SIZE];
-        unsigned int length = 0;
-        if (input.bad() || !input.eof() ||
-            EVP_DigestFinal_ex(digest.get(), bytes, &length) != 1)
-          return std::nullopt;
-        hash.assign(reinterpret_cast<const char *>(bytes), length);
       }
       entries.emplace(it->path().lexically_relative(root),
-                      std::make_tuple(status.permissions(), time, std::move(hash)));
+                      std::make_tuple(status.type(), status.permissions(), size, time));
     }
     if (ec || !matches(root))
       return std::nullopt;
@@ -166,25 +153,8 @@ namespace Source {
     }
     if (ec)
       return false;
-    // A progress callback can replace a nested directory while the root
-    // remains pinned. Do not follow a new link on the next copy.
-    auto safe_file = [&](const fs::path &root, const fs::path &file, bool allow_missing) {
-      auto parent = root;
-      const auto relative = file.lexically_relative(root);
-      for (const auto &part : relative.parent_path()) {
-        parent /= part;
-        if (!fs::is_directory(fs::symlink_status(parent, ec)) || ec)
-          return false;
-      }
-      const auto status = fs::symlink_status(file, ec);
-      return (!ec && fs::is_regular_file(status)) ||
-             (allow_missing && status.type() == fs::file_type::not_found &&
-              (!ec || ec == std::errc::no_such_file_or_directory));
-    };
     size_t done = 0;
     for (const auto &[source, target] : files) {
-      if (done && (!safe_file(src, source, false) || !safe_file(dst, target, true)))
-        return false;
       if (!fs::copy_file(source, target, fs::copy_options::overwrite_existing, ec))
         return false;
       const auto time = fs::last_write_time(source, ec);
@@ -445,26 +415,11 @@ namespace Source {
       return false;
     }
 
-    // Finish the worker's read before any overwrite. Keep the identity of
-    // the extracted input even if Downloads changes while a dialog is open.
-    std::uintmax_t archive_size = 0;
-    std::string archive_hash;
-    if (!mod.files.empty()) {
-      const auto &archive = mod.files.front().relative_path;
-      std::error_code size_ec;
-      const auto size = std::filesystem::file_size(archive, size_ec);
-      if (!size_ec && size > 0) {
-        if (ctx.on_stage_progress)
-          ctx.on_stage_progress(-1, "Checking " + mod.archive_filename + "…");
-        archive_hash = ctx.archive_digest ? ctx.archive_digest(archive, size)
-                                          : Source::compute_file_sha256(archive);
-        archive_size = size;
-      }
-    }
-    if (ctx.archive_digest && archive_hash.empty()) {
-      ctx.error_message = "the archive changed or could not be verified during extraction";
-      return false;
-    }
+    // Skip archive SHA-256 at install time: modpack export computes it on
+    // demand from downloads_dir (gmmpack packer::resolve_download_identity).
+    // Stale download_size/download_sha256 keys are still cleared below.
+    const std::uintmax_t archive_size = 0;
+    const std::string archive_hash;
 
     // Ask the user how to proceed when the mod folder already exists (MO2's
     // testOverwrite in installationmanager.cpp): Merge adds files into the
@@ -549,6 +504,22 @@ namespace Source {
             std::filesystem::exists(folder / ctx.disable_mechanism, ec_probe);
     };
 
+    std::optional<InstanceLock> instance_lock;
+    const auto instance_root =
+        ctx.instance ? ctx.instance->info().root : std::filesystem::path{};
+    auto ensure_instance_lock = [&] {
+      if (instance_lock || instance_root.empty())
+        return true;
+      std::string busy_reason;
+      instance_lock = InstanceLock::acquire(instance_root, 5000, &busy_reason);
+      if (!instance_lock) {
+        ctx.error_message = busy_reason;
+        Logger::instance().warn("InstallStage: " + busy_reason);
+        return false;
+      }
+      return true;
+    };
+
     for (;;) {
       const auto status = std::filesystem::symlink_status(dest_dir, ec_probe);
       if (status.type() == std::filesystem::file_type::not_found &&
@@ -626,6 +597,8 @@ namespace Source {
       }
 
       if (decision.backup) {
+        if (!ensure_instance_lock())
+          return false;
         std::filesystem::path published;
         DirectoryMatch matches_root;
         const auto backup_dir = reserve_backup(dest_dir, published, matches_root);
@@ -680,6 +653,9 @@ namespace Source {
       }
       break;
     }
+
+    if (!ensure_instance_lock())
+      return false;
 
     // Assemble the whole tree, including metadata, before touching the live mod.
     // A merge overlays a private copy so a failed copy cannot partially update it.

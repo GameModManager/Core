@@ -358,6 +358,15 @@ QWidget *SettingsContentWidget::build_general_tab() {
   profile_layout->addWidget(saves_box);
   profile_layout->addWidget(inis_box);
   profile_layout->addWidget(archinv_box);
+  auto *profile_hint = new QLabel(
+      tr("Defaults for newly created profiles. Edit existing profiles in Profile Manager."),
+      profile_group);
+  profile_hint->setWordWrap(true);
+  QPalette hint_pal = profile_hint->palette();
+  hint_pal.setColor(QPalette::WindowText,
+                    hint_pal.color(QPalette::PlaceholderText));
+  profile_hint->setPalette(hint_pal);
+  profile_layout->addWidget(profile_hint);
   layout->addWidget(profile_group);
 
   connect(saves_box, &QCheckBox::toggled, this, [&s](bool on) {
@@ -641,6 +650,72 @@ QWidget *SettingsContentWidget::build_theme_tab() {
   });
   layout->addWidget(design_group);
 
+  // -- Scrollbar Markers -----------------------------------------------
+  auto *markers_group = new QGroupBox(tr("Scrollbar Markers"), page);
+  markers_group->setToolTip(
+      tr("Controls how separator and highlight color bands are painted on the "
+         "mod list scrollbar. Toggle separator coloring under Mod List > Color "
+         "the scrollbar at separators."));
+  auto *markers_form = new QFormLayout(markers_group);
+  markers_form->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
+
+  auto *order_combo = new QComboBox(markers_group);
+  order_combo->addItem(tr("Over scrollbar handle (MO2)"), true);
+  order_combo->addItem(tr("Under scrollbar handle"), false);
+  order_combo->setCurrentIndex(s.scrollbar_markers_on_top() ? 0 : 1);
+  order_combo->setToolTip(
+      tr("Choose whether color bands paint on top of the scrollbar thumb (MO2 "
+         "behavior) or underneath it."));
+  markers_form->addRow(tr("Band order:"), order_combo);
+  connect(order_combo, &QComboBox::currentIndexChanged, this,
+          [&s, order_combo](int index) {
+            s.set_scrollbar_markers_on_top(order_combo->itemData(index).toBool());
+          });
+
+  auto *width_combo = new QComboBox(markers_group);
+  width_combo->addItem(tr("Full groove"), 0);
+  width_combo->addItem(tr("Left edge"), 1);
+  width_combo->addItem(tr("Right edge"), 2);
+  width_combo->addItem(tr("Centered"), 3);
+  width_combo->addItem(tr("MO2 handle width"), 4);
+  const int width_idx = width_combo->findData(s.scrollbar_marker_width_mode());
+  width_combo->setCurrentIndex(width_idx >= 0 ? width_idx : 0);
+  width_combo->setToolTip(
+      tr("Controls the horizontal span and alignment of color bands inside the "
+         "scrollbar groove."));
+  markers_form->addRow(tr("Band width:"), width_combo);
+  connect(width_combo, &QComboBox::currentIndexChanged, this,
+          [&s, width_combo](int index) {
+            s.set_scrollbar_marker_width_mode(width_combo->itemData(index).toInt());
+          });
+
+  auto *thickness_spin = new QSpinBox(markers_group);
+  thickness_spin->setRange(1, 8);
+  thickness_spin->setSuffix(tr(" px"));
+  thickness_spin->setValue(s.scrollbar_marker_thickness());
+  thickness_spin->setToolTip(
+      tr("Height of each color band (default 3 px; MO2's stroked rect renders "
+         "4 px tall)."));
+  markers_form->addRow(tr("Band thickness:"), thickness_spin);
+  connect(thickness_spin, &QSpinBox::valueChanged, this, [&s](int px) {
+    s.set_scrollbar_marker_thickness(px);
+  });
+
+  auto *opacity_spin = new QSpinBox(markers_group);
+  opacity_spin->setRange(15, 100);
+  opacity_spin->setSingleStep(5);
+  opacity_spin->setSuffix(tr("%"));
+  opacity_spin->setValue(s.scrollbar_marker_opacity());
+  opacity_spin->setToolTip(
+      tr("Opacity multiplier applied to scrollbar color bands (100% matches "
+         "MO2). Lower values let the handle show through."));
+  markers_form->addRow(tr("Band opacity:"), opacity_spin);
+  connect(opacity_spin, &QSpinBox::valueChanged, this, [&s](int pct) {
+    s.set_scrollbar_marker_opacity(pct);
+  });
+
+  layout->addWidget(markers_group);
+
   layout->addStretch(1);
   return page;
 }
@@ -676,6 +751,13 @@ QWidget *SettingsContentWidget::build_modlist_tab() {
   auto *sep_scrollbar_box =
       new QCheckBox(tr("Color the scrollbar at separators"), page);
   sep_scrollbar_box->setChecked(s.color_separator_scrollbar());
+  auto *auto_number_sep_box =
+      new QCheckBox(tr("Automatic separator numbering"), page);
+  auto_number_sep_box->setChecked(s.auto_number_separators());
+  auto_number_sep_box->setToolTip(
+      tr("Displays a zero-padded index starting at 0 on the left edge of each "
+         "separator, right after the collapse arrow. Padding widens "
+         "automatically to match the highest separator number."));
   auto *check_update_box =
       new QCheckBox(tr("Check for mods for updates after install"), page);
   check_update_box->setChecked(s.check_update_after_mod_install());
@@ -695,6 +777,7 @@ QWidget *SettingsContentWidget::build_modlist_tab() {
   layout->addWidget(save_filters_box);
   layout->addWidget(hover_box);
   layout->addWidget(sep_scrollbar_box);
+  layout->addWidget(auto_number_sep_box);
   layout->addWidget(check_update_box);
   layout->addWidget(enable_on_install_box);
 
@@ -709,6 +792,9 @@ QWidget *SettingsContentWidget::build_modlist_tab() {
   });
   connect(sep_scrollbar_box, &QCheckBox::toggled, this, [&s](bool on) {
     s.set_color_separator_scrollbar(on);
+  });
+  connect(auto_number_sep_box, &QCheckBox::toggled, this, [&s](bool on) {
+    s.set_auto_number_separators(on);
   });
   connect(check_update_box, &QCheckBox::toggled, this, [&s](bool on) {
     s.set_check_update_after_mod_install(on);

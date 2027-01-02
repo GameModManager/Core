@@ -54,6 +54,7 @@
 #include "ui/panels/plugins_tab.h"
 #include "ui/panels/saves_tab.h"
 #include "ui/settings/settings.h"
+#include "ui/theme/icon_manager.h"
 #include "ui/widgets/category_filter_panel.h"
 #include "ui/widgets/console_panel.h"
 #include "ui/widgets/debug_window.h"
@@ -955,9 +956,100 @@ TEST_CASE("ModList double-click column maps to Mod Info tab", "[ui][dblclick]") 
   // Everything else opens the dialog on the last-used tab (-1).
   CHECK(ModListController::mod_info_tab_for_column(ModList::Fold) == -1);
   CHECK(ModListController::mod_info_tab_for_column(ModList::Name) == -1);
+  CHECK(ModListController::mod_info_tab_for_column(ModList::Content) == -1);
   CHECK(ModListController::mod_info_tab_for_column(ModList::Installation) == -1);
   CHECK(ModListController::mod_info_tab_for_column(ModList::Changed) == -1);
   CHECK(ModListController::mod_info_tab_for_column(ModList::Priority) == -1);
+}
+
+TEST_CASE("ModList Content column icons, tooltips, sort key and filter",
+          "[ui][content]") {
+  using engine::ModContentId;
+  using engine::ModDataContentFeature;
+  using ui::CategoryFilterPanel;
+  using ui::ModEntry;
+  using ui::ModList;
+
+  const fs::path root = make_case_root("gmm_qs50_content");
+  qputenv("QT_QPA_PLATFORM", "offscreen");
+  int app_argc     = 1;
+  char app_argv0[] = "main_window_harness_test";
+  char *app_argv[] = {app_argv0, nullptr};
+  QApplication app(app_argc, app_argv);
+
+  engine::IconManager::instance().discover_packs(
+      fs::path(QCoreApplication::applicationDirPath().toStdString()).parent_path());
+
+  ModList model;
+  const std::vector<ModDataContentFeature::Content> catalog = {
+      {ModContentId::Plugin, "Plugins (ESP/ESM/ESL)", "plugin", false},
+      {ModContentId::Optional, "Optional Plugins", "", true},
+      {ModContentId::Texture, "Textures", "texture", false},
+  };
+  model.set_content_catalog(catalog);
+
+  QVector<ModEntry> rows;
+  ModEntry sep;
+  sep.id           = QStringLiteral("Group_separator");
+  sep.name         = QStringLiteral("Group");
+  sep.is_separator = true;
+  sep.folded       = true;
+  rows.push_back(sep);
+
+  ModEntry a;
+  a.id          = QStringLiteral("ModA");
+  a.name        = QStringLiteral("Mod A");
+  a.content_ids = {ModContentId::Plugin, ModContentId::Optional};
+  rows.push_back(a);
+
+  ModEntry b;
+  b.id          = QStringLiteral("ModB");
+  b.name        = QStringLiteral("Mod B");
+  b.content_ids = {ModContentId::Texture};
+  rows.push_back(b);
+
+  model.reset_with_order(rows);
+
+  const int row_sep = model.row_of(QStringLiteral("Group_separator"));
+  const int row_a   = model.row_of(QStringLiteral("ModA"));
+  const int row_b   = model.row_of(QStringLiteral("ModB"));
+  REQUIRE(row_sep >= 0);
+  REQUIRE(row_a >= 0);
+  REQUIRE(row_b >= 0);
+
+  // Regular row: non-filter-only icon resolves and tooltip matches; Optional is excluded.
+  const auto a_icons =
+      model.data(model.index(row_a, ModList::Content), ModList::kContentIconsRole)
+          .value<QList<QIcon>>();
+  const auto a_tips =
+      model.data(model.index(row_a, ModList::Content), ModList::kContentTooltipsRole)
+          .value<QStringList>();
+  REQUIRE(a_icons.size() == 1);
+  CHECK_FALSE(a_icons[0].isNull());
+  REQUIRE(a_tips.size() == 1);
+  CHECK(a_tips[0] == QStringLiteral("Plugins (ESP/ESM/ESL)"));
+
+  // Folded separator aggregates child contents (excluding filter-only).
+  const auto sep_tips =
+      model.data(model.index(row_sep, ModList::Content), ModList::kContentTooltipsRole)
+          .value<QStringList>();
+  REQUIRE(sep_tips.size() == 2);
+  CHECK(sep_tips[0] == QStringLiteral("Plugins (ESP/ESM/ESL)"));
+  CHECK(sep_tips[1] == QStringLiteral("Textures"));
+
+  // Bitmask sort keys differ and ignore filter-only IDs.
+  CHECK(model.content_sort_key(model.mods()[row_a]) !=
+        model.content_sort_key(model.mods()[row_b]));
+  CHECK(model.content_sort_key(model.mods()[row_a]) ==
+        (1ULL << static_cast<unsigned>(ModContentId::Plugin)));
+
+  // Filter panel exposes filter-only entries too.
+  CategoryFilterPanel panel;
+  panel.set_content_catalog(catalog);
+  panel.set_checked_content_ids({ModContentId::Optional});
+  CHECK(panel.checked_content_ids().contains(ModContentId::Optional));
+  CHECK(panel.has_active_content_filter());
+  fs::remove_all(root);
 }
 
 // ---------------------------------------------------------------------------

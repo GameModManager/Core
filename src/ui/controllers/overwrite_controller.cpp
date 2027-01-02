@@ -1,5 +1,6 @@
 #include "ui/controllers/overwrite_controller.h"
 #include "ui/controllers/mod_list_controller.h"
+#include "ui/controllers/notifications_controller.h"
 
 #include <QDesktopServices>
 #include <QInputDialog>
@@ -49,6 +50,8 @@ void OverwriteController::clear_overwrite() {
   if (cleared > 0) {
     engine::Logger::instance().debug("Overwrite cleared (" + std::to_string(cleared) +
                                      " file(s))");
+    if (w_->notifications_)
+      w_->notifications_->schedule_check();
     QMessageBox::information(w_, tr("Overwrite"), tr("Overwrite folder cleared."));
   } else {
     QMessageBox::warning(w_, tr("Overwrite"), tr("Failed to clear Overwrite folder."));
@@ -87,6 +90,8 @@ void OverwriteController::create_mod_from_overwrite() {
     auto id = name;
     w_->mod_model_->add_mod(id, name, "");
     engine::Logger::instance().debug("Promote Overwrite to mod: " + name.toStdString());
+    if (w_->notifications_)
+      w_->notifications_->schedule_check();
     QMessageBox::information(w_, tr("Create Mod"),
                              tr("Overwrite contents promoted to mod: %1").arg(name));
   } else {

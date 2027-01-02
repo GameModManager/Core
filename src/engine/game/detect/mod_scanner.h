@@ -66,6 +66,8 @@ struct ScannedMod {
   bool content_unknown = false;
   std::string xml_tags_csv;
   bool has_native_name = false;
+  // Classified ModDataContent IDs (shallow top-level scan, sorted unique).
+  std::vector<int> content_ids;
 };
 
 // Generic mod scanner - reads ALL game-specific config from GameKnowledge.

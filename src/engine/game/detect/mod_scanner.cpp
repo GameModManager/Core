@@ -271,6 +271,10 @@ struct ScanConfig {
   // rootOverride flag on a managed (non-Workshop) mod would scatter its
   // files into the mods root. Tracked here so the scanner can drop it.
   bool deploy_include_mod_id = false;
+  // Content classifier (MO2 ModDataContent) and script extender plugin subpath,
+  // resolved once per scan instead of per mod.
+  std::shared_ptr<const ModDataContentFeature> content_feature;
+  std::string script_extender_plugin_path;
 };
 
 // MO2's GamebryoModDataChecker::dataLooksValid analogue: a folder has valid
@@ -389,6 +393,9 @@ static ScanConfig make_scan_config(const GameKnowledge &knowledge,
     cfg.valid_dirs = split_csv(knowledge.get(game_id, "mod_valid_dirs", ""));
     cfg.valid_exts = split_csv(knowledge.get(game_id, "mod_valid_exts", ""));
   }
+  cfg.content_feature = mod_data_content_for(knowledge, game_id);
+  cfg.script_extender_plugin_path =
+      script_extender_plugin_path_for(knowledge, game_id);
   return cfg;
 }
 
@@ -751,6 +758,11 @@ scan_entry(const std::filesystem::path &entry_path, const ScanConfig &cfg,
   }
   mod.no_metadata  = mod.no_metadata && !mod.validated;
   mod.invalid_data = !mod.validated && !content_looks_valid(cfg, entry_path);
+  if (cfg.content_feature && !mod.is_separator && !mod.is_overwrite &&
+      !mod.is_game_native) {
+    mod.content_ids = cfg.content_feature->contents_for_folder(
+        entry_path, cfg.script_extender_plugin_path);
+  }
 
   // Mirror/backup marker (Workspace-0pi5): [Mirror] in the folder's own
   // meta.ini. Read for every game (an XML game's meta.ini is GMM-owned, so

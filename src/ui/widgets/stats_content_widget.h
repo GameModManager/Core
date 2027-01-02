@@ -4,7 +4,10 @@
 #include <QPushButton>
 #include <QWidget>
 
+#include <atomic>
+#include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <string>
 
 namespace ui {
@@ -12,17 +15,18 @@ namespace ui {
 // Read-only instance statistics (instance/mods/cache/downloads/logs sizes,
 // total mod count) plus an "Open in size explorer" action. Mode agnostic:
 // embedded in a QDialog (InstanceStatisticsDialog) or as a tab page
-// (TabModeController::route_stats). Refreshes on every show, so tab
-// activation re-reads the current sizes.
+// (TabModeController::route_stats). Refreshes asynchronously on every show,
+// so tab activation re-reads the current sizes without blocking the UI thread.
 class StatsContentWidget : public QWidget {
   Q_OBJECT
 public:
   explicit StatsContentWidget(const std::filesystem::path &instance_root,
                               const std::filesystem::path &cache_dir, int total_mods,
                               QWidget *parent = nullptr);
+  ~StatsContentWidget() override;
 
-  // Recomputes directory sizes, updates the labels and rewrites
-  // statistics.ini in the cache dir.
+  // Starts a background directory scan, sets labels to "Calculating...",
+  // and updates labels and statistics.ini when complete if still current.
   void refresh();
 
 signals:
@@ -35,12 +39,12 @@ protected:
   void showEvent(QShowEvent *event) override;
 
 private:
-  static uint64_t dir_size(const std::filesystem::path &dir);
   static std::string format_size(uint64_t bytes);
 
   std::filesystem::path instance_root_;
   std::filesystem::path cache_dir_;
   int total_mods_ = 0;
+  std::shared_ptr<std::atomic<uint64_t>> generation_;
 
   QLabel *instance_size_label_  = nullptr;
   QLabel *mods_size_label_      = nullptr;

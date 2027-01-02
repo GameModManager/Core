@@ -664,6 +664,14 @@ gmm_catch2_test(instance_options_environment_test
     UI
     LIBS gmm_ui)
 
+gmm_catch2_test(builtin_diagnostics_test
+    engine/builtin_diagnostics_test.cpp)
+
+gmm_catch2_test(notifications_test
+    ui/notifications_test.cpp
+    UI
+    LIBS gmm_ui Qt6::Test)
+
 # Last-used directory per named file dialog (MO2 FileDialogMemory).
 
 

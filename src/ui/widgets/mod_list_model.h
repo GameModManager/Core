@@ -2,6 +2,7 @@
 
 #include <utility>
 
+#include "engine/game/registry/game_features/game_feature.h"
 #include "engine/mod/model/mod_info.h"
 #include <QAbstractTableModel>
 #include <QColor>
@@ -118,6 +119,8 @@ struct ModEntry {
   // tracks the current failure rather than every failure the mod ever had.
   QString toggle_error;
   QVector<int> category_ids;
+  // Classified ModDataContent IDs (from ModScanner, sorted unique).
+  QVector<int> content_ids;
   // Source update state, owned by the engine's update sweeps and read
   // straight out of the mod's meta.ini. `update_available` is the ENGINE's
   // verdict (a newer file exists at the source); `newest_version` is that
@@ -211,6 +214,7 @@ public:
     Name,
     Conflicts,
     Flags,
+    Content,
     Category,
     Source,
     SourceId,
@@ -302,6 +306,17 @@ public:
   // own rows.
   static constexpr int kIsSeparatorRole = Qt::UserRole + 5;
 
+  // Per-icon artwork and parallel hover labels for the Content column
+  // (MO2 COL_CONTENT), rendered through the existing FlagsDelegate.
+  // Numbered past +8 so merging with plugin-api-v3 does not collide.
+  static constexpr int kContentIconsRole    = Qt::UserRole + 9;
+  static constexpr int kContentTooltipsRole = Qt::UserRole + 10;
+
+  // Zero-padded 0-based separator index shown in its own left-edge slot of
+  // the Name cell (right after the Fold tick), outside the text alignment rect.
+  // Empty when the setting is off or the row is not a separator.
+  static constexpr int kSeparatorNumberRole = Qt::UserRole + 11;
+
   explicit ModList(QObject *parent = nullptr);
 
   int rowCount(const QModelIndex &parent = {}) const override;
@@ -357,6 +372,13 @@ public:
   void set_hidden_files(const QString &id, bool has_hidden);
   void set_empty(const QString &id, bool on);
   void set_fomod(const QString &id, bool on);
+  // Active game's ModDataContent catalog (resolves icons via IconManager).
+  // Emits dataChanged on the Content column so rows repaint immediately.
+  void set_content_catalog(
+      const std::vector<engine::ModDataContentFeature::Content> &catalog);
+  // Bitmask sort key matching MO2 ModListSortProxy::COL_CONTENT (non-filter-
+  // only content IDs present on the mod).
+  [[nodiscard]] quint64 content_sort_key(const ModEntry &mod) const;
   // Version string of an already-listed mod. A reinstall/overwrite rewrites
   // the mod's own meta.ini, so a row that was not re-added has to be told the
   // version the folder now carries. No-op for unknown ids and when unchanged.
@@ -581,6 +603,8 @@ private:
   // row shows what is inside it. The badges are the same ones a mod row draws
   // from its own entry, so the two never disagree.
   void band_flag_badges(int row, QList<QIcon> &out) const;
+  void content_icons_and_tips(int row, QList<QIcon> &icons,
+                              QStringList &tips) const;
   // "Categories: " + every category name, " , " apart (MO2's COL_CATEGORY
   // cell tooltip). Empty when the mod has no categories, which is what MO2
   // returns for an uncategorized mod.
@@ -648,6 +672,13 @@ private:
   QIcon update_icon_;
   // source icon-key ("nexusmods", "loverslab", "steam", "moddb") -> badge.
   QHash<QString, QIcon> vendor_icons_;
+  struct ContentMeta {
+    int id = 0;
+    QString name;
+    QIcon icon;
+    bool filter_only = false;
+  };
+  QVector<ContentMeta> content_catalog_;
   QAbstractItemView *mod_view_  = nullptr;
   bool conflict_order_reversed_ = false;
   bool uses_merged_             = false;

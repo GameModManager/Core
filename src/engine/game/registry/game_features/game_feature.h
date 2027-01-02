@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <filesystem>
 #include <functional>
 #include <optional>
 
@@ -136,6 +137,14 @@ public:
   std::vector<int>
   contents_for(const std::shared_ptr<const FileTree> &tree,
                const std::string &script_extender_plugin_path = "") const;
+
+  // Shallow filesystem classifier for mod scanning: reads top-level entries
+  // once (no recursive FileTree build), probing facegendata and
+  // script_extender_plugin_path only when the matching top-level directory
+  // exists and the category is enabled. Returns deduplicated, sorted IDs.
+  [[nodiscard]] std::vector<int>
+  contents_for_folder(const std::filesystem::path &folder,
+                      const std::string &script_extender_plugin_path = "") const;
 
 private:
   std::vector<int> enabled_ids_;

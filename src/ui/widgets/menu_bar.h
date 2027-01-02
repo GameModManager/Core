@@ -82,6 +82,7 @@ public:
   // it is non-empty (MO2 gates the entry the same way). Passing an empty
   // string takes the entry back out of the menu.
   void set_game_support_url(const QString &url);
+  [[nodiscard]] QMenu *help_menu() const { return help_menu_; }
 
   // The Help > Tutorials entries, as (title, address) pairs. The submenu is
   // offered only while the list is non-empty; passing an empty list takes it
@@ -157,6 +158,7 @@ private:
   std::vector<QMenu *> tool_group_menus_;
   QMenu *run_menu_   = nullptr;
   QMenu *icons_menu_ = nullptr;
+  QMenu *help_menu_  = nullptr;
   RunMenuProvider run_menu_provider_;
   // Help > Tutorials. Hidden until set_tutorials() has entries to put in it.
   QMenu *tutorials_menu_    = nullptr;

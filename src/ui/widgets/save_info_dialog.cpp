@@ -309,11 +309,19 @@ void SaveInfoDialog::build_plugin_list(QListWidget *target) const {
   }
 }
 
-int SaveInfoDialog::exec() {
+SaveInfoDialog::~SaveInfoDialog() {
+  Settings::instance().set_saveinfo_window_geometry(saveGeometry());
+}
+
+void SaveInfoDialog::restore_geometry_and_center() {
   const auto geo = Settings::instance().saveinfo_window_geometry();
   if (!geo.isEmpty())
     restoreGeometry(geo);
   center_dialog_on_screen(this);
+}
+
+int SaveInfoDialog::exec() {
+  restore_geometry_and_center();
   const int rc = QDialog::exec();
   Settings::instance().set_saveinfo_window_geometry(saveGeometry());
   return rc;

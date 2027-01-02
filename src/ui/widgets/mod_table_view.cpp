@@ -115,9 +115,11 @@ static bool is_supported_archive(const QString &path) {
 }
 
 IndentDelegate::IndentDelegate(int indent_depth_role, int is_last_child_role,
-                               int is_separator_role, QWidget *parent)
+                               int is_separator_role, int separator_number_role,
+                               QWidget *parent)
     : QStyledItemDelegate(parent), indent_depth_role_(indent_depth_role),
-      is_last_child_role_(is_last_child_role), is_separator_role_(is_separator_role) {}
+      is_last_child_role_(is_last_child_role), is_separator_role_(is_separator_role),
+      separator_number_role_(separator_number_role) {}
 
 QRect IndentDelegate::check_indicator_rect(const QStyle *style, const QRect &cell,
                                            const QWidget *widget, int indent_shift) {
@@ -129,6 +131,9 @@ QRect IndentDelegate::check_indicator_rect(const QStyle *style, const QRect &cel
 void IndentDelegate::paint(QPainter *painter, const QStyleOptionViewItem &option,
                            const QModelIndex &index) const {
   const int depth = index.data(indent_depth_role_).toInt();
+  const QString sep_number =
+      separator_number_role_ != 0 ? index.data(separator_number_role_).toString()
+                                  : QString();
 
   // Resolve the full option exactly like QStyledItemDelegate::paint would,
   // but ONCE, so each pass below controls which pieces it draws. (Calling
@@ -140,9 +145,22 @@ void IndentDelegate::paint(QPainter *painter, const QStyleOptionViewItem &option
   const QWidget *widget = opt.widget ? opt.widget : nullptr;
   QStyle *style         = widget ? widget->style() : QApplication::style();
 
-  if (depth <= 0) {
+  if (depth <= 0 && sep_number.isEmpty()) {
     style->drawControl(QStyle::CE_ItemViewItem, &opt, painter, widget);
     return;
+  }
+
+  // Dedicated left-edge slot for automatic separator numbering (right after
+  // the Fold arrow column). Sized from the widest digit times the zero-padded
+  // length so all rows align and centered separator text never enters it.
+  int num_w = 0;
+  if (!sep_number.isEmpty()) {
+    constexpr int kNumPadX = 6;
+    const QFontMetrics fm(opt.font);
+    int digit_w = 0;
+    for (char d = '0'; d <= '9'; ++d)
+      digit_w = std::max(digit_w, fm.horizontalAdvance(QLatin1Char(d)));
+    num_w = digit_w * sep_number.size() + kNumPadX * 2;
   }
 
   // indentShift is the pure gutter width (depth * kIndentStep). The checkbox
@@ -176,8 +194,21 @@ void IndentDelegate::paint(QPainter *painter, const QStyleOptionViewItem &option
   bg.features &= ~QStyleOptionViewItem::HasDisplay;
   bg.features &= ~QStyleOptionViewItem::HasCheckIndicator;
   bg.state &= ~QStyle::State_HasFocus;
-  bg.rect.setWidth(std::min(shift + checkboxWidth, opt.rect.width()));
+  bg.rect.setWidth(std::min(num_w + shift + checkboxWidth, opt.rect.width()));
   style->drawControl(QStyle::CE_ItemViewItem, &bg, painter, widget);
+
+  if (num_w > 0) {
+    painter->save();
+    painter->setFont(opt.font);
+    const QPalette::ColorRole fg_role =
+        (opt.state & QStyle::State_Selected) ? QPalette::HighlightedText
+                                             : QPalette::Text;
+    painter->setPen(opt.palette.color(fg_role));
+    const QRect num_rect(opt.rect.left(), opt.rect.top(),
+                         std::min(num_w, opt.rect.width()), opt.rect.height());
+    painter->drawText(num_rect, Qt::AlignCenter, sep_number);
+    painter->restore();
+  }
 
   // Pass 2: the theme's native checkbox indicator, shifted right by the indent
   // gutter width. The checkbox moves WITH the name text so nested rows look
@@ -188,7 +219,8 @@ void IndentDelegate::paint(QPainter *painter, const QStyleOptionViewItem &option
   // nested checkbox as a dot.
   if (checkboxWidth > 0) {
     QStyleOptionButton checkOpt;
-    checkOpt.rect        = check_indicator_rect(style, opt.rect, widget, indentShift);
+    checkOpt.rect =
+        check_indicator_rect(style, opt.rect, widget, num_w + indentShift);
     checkOpt.state       = opt.state & ~QStyle::State_HasFocus;
     checkOpt.palette     = opt.palette;
     checkOpt.direction   = opt.direction;
@@ -212,7 +244,7 @@ void IndentDelegate::paint(QPainter *painter, const QStyleOptionViewItem &option
   // every pixel of the cell is washed exactly once. Checkbox suppressed -
   // Pass 2 already drew it at the shifted position.
   QStyleOptionViewItem content = opt;
-  content.rect.setLeft(content.rect.left() + shift + checkboxWidth);
+  content.rect.setLeft(content.rect.left() + num_w + shift + checkboxWidth);
   if (content.rect.width() > 0) {
     content.features &= ~QStyleOptionViewItem::HasCheckIndicator;
     style->drawControl(QStyle::CE_ItemViewItem, &content, painter, widget);
@@ -350,22 +382,65 @@ void ModMarkingScrollBar::paintEvent(QPaintEvent *event) {
     return;
 
   const qreal scale = static_cast<qreal>(groove.height()) / visible_rows.size();
+  const auto &settings = Settings::instance();
+  const bool on_top    = settings.scrollbar_markers_on_top();
+  const int thickness  = std::clamp(settings.scrollbar_marker_thickness(), 1, 8);
+  const int width_mode = std::clamp(settings.scrollbar_marker_width_mode(), 0, 4);
+  const qreal opacity  = std::clamp(settings.scrollbar_marker_opacity(), 15, 100) / 100.0;
+
+  const QRect handle = style()->subControlRect(QStyle::CC_ScrollBar, &style_option,
+                                               QStyle::SC_ScrollBarSlider, this);
+  int mark_x = groove.left() + 3;
+  int mark_w = std::max(1, groove.width() - 6);
+  switch (width_mode) {
+  case 1:  // Left edge
+    mark_w = std::clamp(groove.width() / 3, 3, std::max(3, groove.width() - 2));
+    mark_x = groove.left() + 1;
+    break;
+  case 2:  // Right edge
+    mark_w = std::clamp(groove.width() / 3, 3, std::max(3, groove.width() - 2));
+    mark_x = groove.right() - mark_w;
+    break;
+  case 3:  // Centered
+    mark_w = std::clamp(groove.width() / 2, 4, std::max(4, groove.width() - 4));
+    mark_x = groove.left() + (groove.width() - mark_w) / 2;
+    break;
+  case 4:  // MO2 handle width
+    mark_x = groove.left() + 2;
+    mark_w = std::max(1, handle.width() - 5);
+    break;
+  default:  // Full groove
+    break;
+  }
 
   // The model gates separator marks behind color_separator_scrollbar(); this
   // pass draws whatever valid marks it reports (separators and/or
   // plugin-selected highlights), so highlights are navigable in huge lists
   // even with separator coloring off.
   QPainter painter(this);
+  painter.save();
+  painter.setClipRect(groove);
   for (int i = 0; i < visible_rows.size(); ++i) {
     const QVariant color_variant =
         view_->model()->index(visible_rows[i], 0).data(ModList::kScrollMarkRole);
     if (!color_variant.canConvert<QColor>())
       continue;
-    const QColor color = color_variant.value<QColor>();
+    QColor color = color_variant.value<QColor>();
     if (!color.isValid())
       continue;
+    if (opacity < 1.0)
+      color.setAlphaF(color.alphaF() * opacity);
     const int y = groove.top() + static_cast<int>(i * scale);
-    painter.fillRect(QRect(groove.left() + 3, y, groove.width() - 6, 3), color);
+    painter.fillRect(QRect(mark_x, y, mark_w, thickness), color);
+  }
+  painter.restore();
+
+  if (!on_top) {
+    QStyleOptionSlider slider_option = style_option;
+    slider_option.subControls        = QStyle::SC_ScrollBarSlider;
+    slider_option.activeSubControls =
+        style_option.activeSubControls & QStyle::SC_ScrollBarSlider;
+    style()->drawComplexControl(QStyle::CC_ScrollBar, &slider_option, &painter, this);
   }
 }
 
@@ -403,6 +478,10 @@ ModView::ModView(QWidget *parent) : QTreeView(parent) {
                            new FlagsDelegate(ModList::kFlagIconsRole, 0, this));
   setItemDelegateForColumn(ModList::Flags,
                            new FlagsDelegate(ModList::kFlagIconsRole, 0, this));
+  // Content column: icons + per-icon tooltips via the existing FlagsDelegate.
+  setItemDelegateForColumn(ModList::Content,
+                           new FlagsDelegate(ModList::kContentIconsRole,
+                                             ModList::kContentTooltipsRole, this));
   // Source column: a mod can carry more than one badge (a Nexus download AND
   // a git upstream), and Qt renders exactly one DecorationRole icon per cell,
   // so the badges arrive as a QList under kSourceIconsRole and this delegate
@@ -412,16 +491,21 @@ ModView::ModView(QWidget *parent) : QTreeView(parent) {
   // Name column: nesting indentation (shifts the name right under its parent,
   // purely visual). Depth 0 renders exactly like the default cell. Tree
   // connector lines are drawn in the indent gutter for depth > 0.
-  setItemDelegateForColumn(ModList::Name,
-                           new IndentDelegate(ModList::kIndentDepthRole,
-                                              ModList::kIsLastChildRole,
-                                              ModList::kIsSeparatorRole, this));
+  setItemDelegateForColumn(
+      ModList::Name,
+      new IndentDelegate(ModList::kIndentDepthRole, ModList::kIsLastChildRole,
+                         ModList::kIsSeparatorRole, ModList::kSeparatorNumberRole,
+                         this));
 }
 
 void ModView::apply_scrollbar_policy() {
   setVerticalScrollBarPolicy(Settings::instance().color_separator_scrollbar()
                                  ? Qt::ScrollBarAlwaysOn
                                  : Qt::ScrollBarAsNeeded);
+  if (auto *sb = verticalScrollBar())
+    sb->update();
+  if (viewport())
+    viewport()->update();
 }
 
 void ModView::setModel(QAbstractItemModel *model) {
@@ -438,7 +522,8 @@ void ModView::setHeader(QHeaderView *header) {
   // row), so the cached row heights must follow the section while the user
   // drags it.
   connect(header, &QHeaderView::sectionResized, this, [this](int logical, int, int) {
-    if (logical == ModList::Conflicts || logical == ModList::Flags)
+    if (logical == ModList::Conflicts || logical == ModList::Flags ||
+        logical == ModList::Content)
       scheduleDelayedItemsLayout();
   });
 }

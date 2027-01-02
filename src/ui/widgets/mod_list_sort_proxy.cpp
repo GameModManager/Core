@@ -18,7 +18,8 @@ bool is_fixed_row(const ModEntry &m) {
 }
 
 // Compare two ModEntry by the requested column. Returns negative/0/positive.
-int compare_mods(const ModEntry &a, const ModEntry &b, int column, int srcA, int srcB) {
+int compare_mods(const ModEntry &a, const ModEntry &b, int column, int srcA, int srcB,
+                 const ModList *model) {
   auto empty_last_asc = [](const QString &x, const QString &y) -> int {
     const bool xe = x.isEmpty();
     const bool ye = y.isEmpty();
@@ -142,6 +143,13 @@ int compare_mods(const ModEntry &a, const ModEntry &b, int column, int srcA, int
       return (fa.first < fb.first) ? -1 : 1;
     if (fa.second != fb.second)
       return (fa.second < fb.second) ? -1 : 1;
+    break;
+  }
+  case ModList::Content: {
+    const quint64 ka = model ? model->content_sort_key(a) : 0;
+    const quint64 kb = model ? model->content_sort_key(b) : 0;
+    if (ka != kb)
+      return (ka < kb) ? -1 : 1;
     break;
   }
   case ModList::Category: {
@@ -355,7 +363,7 @@ void ModListSortProxy::rebuild_rank_for(int column, Qt::SortOrder order) {
     // sort band movable units by comparator with direction
     std::stable_sort(band.begin(), band.end(), [&](int ua, int ub) {
       int cmp = compare_mods(mods[units[ua][0]], mods[units[ub][0]], column,
-                             units[ua][0], units[ub][0]);
+                             units[ua][0], units[ub][0], mod_list_);
       if (order == Qt::DescendingOrder)
         cmp = -cmp;
       if (cmp != 0)

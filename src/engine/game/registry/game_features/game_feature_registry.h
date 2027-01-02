@@ -133,6 +133,19 @@ using GameFeatureRegistry = Game::Features::Registry;
 [[nodiscard]] std::shared_ptr<const ModDataCheckerFeature>
 data_checker_for(const GameKnowledge &knowledge, const std::string &game_id);
 
+// The game's mod-content classifier, resolved registry-first: a registered
+// "mod_data_content" feature (MO2 ModDataContent), else the standard Gamebryo
+// catalog when the game declares ESP/ESM/ESL plugin extensions in
+// mod_valid_exts. nullptr when the game has neither.
+[[nodiscard]] std::shared_ptr<const ModDataContentFeature>
+mod_data_content_for(const GameKnowledge &knowledge, const std::string &game_id);
+
+// Script extender plugin subpath for `game_id`, resolved from a registered
+// "script_extender" feature first, then the "script_extender_plugin_path"
+// knowledge hook. Empty when unavailable.
+[[nodiscard]] std::string script_extender_plugin_path_for(const GameKnowledge &knowledge,
+                                                          const std::string &game_id);
+
 // The registered UnmanagedModsFeature's internal mod names (MO2
 // IUnmanagedMods::mods(false)), empty when none is registered. ModScanWorker
 // merges these into its unmanaged-row synthesis so a plugin can declare mods

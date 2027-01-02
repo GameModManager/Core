@@ -177,6 +177,14 @@ static ModScanResult scan_mods(const ModScanRequest &request) {
             inst.xml_tags_csv = m.xml_tags_csv;
           inst.is_empty         = inst.is_empty && m.is_empty;
           inst.has_hidden_files = inst.has_hidden_files || m.has_hidden_files;
+          if (!m.content_ids.empty()) {
+            inst.content_ids.insert(inst.content_ids.end(), m.content_ids.begin(),
+                                    m.content_ids.end());
+            std::sort(inst.content_ids.begin(), inst.content_ids.end());
+            inst.content_ids.erase(
+                std::unique(inst.content_ids.begin(), inst.content_ids.end()),
+                inst.content_ids.end());
+          }
           // Preserve the backup's own verified source and missing flag.
         }
       }

@@ -3,10 +3,12 @@
 #include "engine/source/registry.h"
 #include "engine/trace/trace_recorder.h"
 #include "ui/settings/settings.h"
+#include "ui/theme/icon_manager.h"
 
 #include <QCoreApplication>
 #include <QFrame>
 #include <QProgressBar>
+#include <QStyle>
 #include <QToolButton>
 
 namespace ui {
@@ -87,6 +89,18 @@ StatusBar::StatusBar(QWidget *parent) : QWidget(parent) {
   progress_->setVisible(false);
   layout_->addWidget(progress_);
 
+  // Notification indicator synced with the toolbar badge (U026).
+  notifications_btn_ = new QToolButton(this);
+  notifications_btn_->setObjectName(QStringLiteral("notificationsIndicator"));
+  notifications_btn_->setIcon(engine::IconManager::instance().resolve_icon(
+      "dialog-warning", QStyle::SP_MessageBoxWarning));
+  notifications_btn_->setToolTip(tr("There are notifications to read"));
+  notifications_btn_->setAutoRaise(true);
+  notifications_btn_->setVisible(false);
+  layout_->addWidget(notifications_btn_);
+  connect(notifications_btn_, &QToolButton::clicked, this,
+          &StatusBar::notifications_clicked);
+
   // Pipeline activity indicator - click to open the pipeline window
   pipeline_button_ = new QToolButton(this);
   pipeline_button_->setObjectName("pipelineIndicator");
@@ -124,6 +138,15 @@ void StatusBar::set_context(const QString &text) {
 void StatusBar::set_status(const QString &text) {
   status_label_->setText(text);
   status_timer_->start();
+}
+
+void StatusBar::set_notifications(bool active) {
+  has_notifications_ = active;
+  if (!notifications_btn_)
+    return;
+  notifications_btn_->setIcon(engine::IconManager::instance().resolve_icon(
+      "dialog-warning", QStyle::SP_MessageBoxWarning));
+  notifications_btn_->setVisible(active);
 }
 
 void StatusBar::set_update_notice(const QString &text, bool warning) {

@@ -97,6 +97,7 @@ instance/mod_state.cpp
     plugin_host/category_factory.cpp
     plugin_host/diagnostics_registry.cpp
     plugin_host/diagnose_registry.cpp
+    plugin_host/builtin_diagnostics.cpp
     plugin_host/file_mapper_registry.cpp
     plugin_host/save_parser_registry.cpp
     plugin_host/requirements_registry.cpp

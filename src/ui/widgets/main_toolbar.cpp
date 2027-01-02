@@ -2,13 +2,60 @@
 
 #include "ui/theme/icon_manager.h"
 
-#include <QFrame>
+#include <QApplication>
 #include <QBoxLayout>
+#include <QFont>
+#include <QFrame>
 #include <QIcon>
 #include <QMenu>
+#include <QPainter>
+#include <QPalette>
+#include <QPixmap>
 #include <QStyle>
 
 namespace ui {
+
+QIcon compose_notification_icon(const QIcon &base, size_t count) {
+  if (count == 0)
+    return base;
+
+  QPixmap merged = base.pixmap(64, 64);
+  if (merged.isNull()) {
+    merged = QPixmap(64, 64);
+    merged.fill(Qt::transparent);
+  } else {
+    merged = merged.scaled(64, 64, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+  }
+
+  QPainter painter(&merged);
+  painter.setRenderHint(QPainter::Antialiasing, true);
+  painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+
+  const QString badge_key =
+      count < 10 ? QStringLiteral("badge_%1").arg(count) : QStringLiteral("badge_more");
+  const QIcon badge_icon = engine::IconManager::instance().resolve_icon(badge_key);
+  if (!badge_icon.isNull()) {
+    painter.drawPixmap(32, 32, 32, 32, badge_icon.pixmap(32, 32));
+    painter.end();
+    return QIcon(merged);
+  }
+
+  const QPalette pal = QApplication::palette();
+  const QRect badge_rect(28, 28, 34, 34);
+  painter.setPen(QPen(pal.color(QPalette::Window), 2));
+  painter.setBrush(pal.color(QPalette::Highlight));
+  painter.drawEllipse(badge_rect);
+
+  QFont font = painter.font();
+  font.setBold(true);
+  font.setPixelSize(count < 10 ? 22 : 16);
+  painter.setFont(font);
+  painter.setPen(pal.color(QPalette::HighlightedText));
+  const QString label = count < 10 ? QString::number(count) : QStringLiteral("9+");
+  painter.drawText(badge_rect, Qt::AlignCenter, label);
+  painter.end();
+  return QIcon(merged);
+}
 
 MainToolbar::MainToolbar(QWidget *parent) : QWidget(parent) {
   setWhatsThis(
@@ -38,11 +85,23 @@ MainToolbar::MainToolbar(QWidget *parent) : QWidget(parent) {
   // their limits.
   auto *check_updates_btn =
       add_gmm_button("Check every mod for updates", "update-available");
+  notifications_button_ =
+      add_gmm_button(tr("There are no notifications"), "dialog-warning");
+  notifications_button_->setObjectName(QStringLiteral("notificationsButton"));
+  set_notification_count(0);
+
+  help_button_ = add_gmm_button(tr("Help"), "help-browser");
+  help_button_->setObjectName(QStringLiteral("helpButton"));
+  help_button_->setIcon(engine::IconManager::instance().resolve_icon(
+      "help-browser", QStyle::SP_DialogHelpButton));
+  help_button_->setPopupMode(QToolButton::InstantPopup);
 
   connect(settings_btn, &QToolButton::clicked, this, &MainToolbar::settings_clicked);
   connect(instances_btn, &QToolButton::clicked, this, &MainToolbar::instances_clicked);
   connect(check_updates_btn, &QToolButton::clicked, this,
           &MainToolbar::check_updates_clicked);
+  connect(notifications_button_, &QToolButton::clicked, this,
+          &MainToolbar::notifications_clicked);
 
   separator_ = new QFrame();
   separator_->setFrameShape(QFrame::VLine);
@@ -53,17 +112,29 @@ MainToolbar::MainToolbar(QWidget *parent) : QWidget(parent) {
   layout_->setSpacing(2);
 
   for (auto *btn : gmm_buttons_) {
+    if (btn == notifications_button_ || btn == help_button_)
+      continue;
     btn->setToolButtonStyle(Qt::ToolButtonIconOnly);
     layout_->addWidget(btn);
   }
 
   layout_->addStretch(1);
 
-  layout_->addWidget(separator_);
-
   for (auto *btn : exec_buttons_) {
     btn->setToolButtonStyle(Qt::ToolButtonIconOnly);
     layout_->addWidget(btn);
+  }
+
+  layout_->addWidget(separator_);
+
+  if (notifications_button_) {
+    notifications_button_->setToolButtonStyle(Qt::ToolButtonIconOnly);
+    layout_->addWidget(notifications_button_);
+  }
+
+  if (help_button_) {
+    help_button_->setToolButtonStyle(Qt::ToolButtonIconOnly);
+    layout_->addWidget(help_button_);
   }
 }
 
@@ -115,9 +186,34 @@ QToolButton *MainToolbar::add_gmm_button(const QString &tooltip,
   return btn;
 }
 
+void MainToolbar::set_notification_count(size_t count) {
+  notification_count_ = count;
+  if (!notifications_button_)
+    return;
+  const QIcon base = engine::IconManager::instance().resolve_icon(
+      "dialog-warning", QStyle::SP_MessageBoxWarning);
+  notifications_button_->setIcon(compose_notification_icon(base, count));
+  notifications_button_->setEnabled(count > 0);
+  if (count > 0) {
+    const QString tip = tr("There are notifications to read (%1)").arg(count);
+    notifications_button_->setToolTip(tip);
+    notifications_button_->setText(tr("Notifications (%1)").arg(count));
+  } else {
+    notifications_button_->setToolTip(tr("There are no notifications"));
+    notifications_button_->setText(tr("Notifications"));
+  }
+}
+
+void MainToolbar::set_help_menu(QMenu *menu) {
+  if (!help_button_)
+    return;
+  help_button_->setMenu(menu);
+}
+
 void MainToolbar::reapply_icons() {
   for (auto *btn : gmm_buttons_) {
-    if (btn == instance_options_button_)
+    if (btn == instance_options_button_ || btn == notifications_button_ ||
+        btn == help_button_)
       continue;
     const QString name = btn->property("gmm_icon_name").toString();
     if (name.isEmpty())
@@ -129,6 +225,11 @@ void MainToolbar::reapply_icons() {
     instance_options_button_->setIcon(engine::IconManager::instance().resolve_icon(
         "proton", QStyle::SP_ComputerIcon));
   }
+  if (help_button_) {
+    help_button_->setIcon(engine::IconManager::instance().resolve_icon(
+        "help-browser", QStyle::SP_DialogHelpButton));
+  }
+  set_notification_count(notification_count_);
 }
 
 QToolButton *MainToolbar::add_instance_options_button(const QIcon &icon) {
@@ -184,7 +285,13 @@ QToolButton *MainToolbar::add_exec_button(const QString &tooltip, const QIcon &i
   btn->setIconSize(QSize(current_icon_size_, current_icon_size_));
   btn->setToolButtonStyle(current_tool_button_style_);
   exec_buttons_.append(btn);
-  layout_->addWidget(btn);
+  // Insert user shortcuts before the divider so Notifications and Help stay
+  // pinned at the far right edge (MO2 order).
+  const int sep_idx = layout_ ? layout_->indexOf(separator_) : -1;
+  if (sep_idx >= 0)
+    layout_->insertWidget(sep_idx, btn);
+  else
+    layout_->addWidget(btn);
 
   // Right-click context menu to remove the shortcut. MO2 names the action it
   // is about to remove in the entry itself

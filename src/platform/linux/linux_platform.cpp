@@ -1118,7 +1118,38 @@ static std::string desktop_string(const std::string &value) {
   return out;
 }
 
+// Freedesktop Desktop Entry Exec reserved characters. Only quote when needed
+// because xdg-mime's desktop_file_to_binary does not strip quotes around Exec=.
+static bool needs_exec_quoting(std::string_view value) {
+  if (value.empty())
+    return true;
+  for (char ch : value) {
+    const auto c = static_cast<unsigned char>(ch);
+    if (c <= 0x20 || c == 0x7f)
+      return true;
+    switch (ch) {
+    case '"': case '\'': case '\\': case '>': case '<': case '~':
+    case '|': case '&': case ';': case '$': case '*': case '?':
+    case '#': case '(': case ')': case '`':
+      return true;
+    default:
+      break;
+    }
+  }
+  return false;
+}
+
 static std::string desktop_argument(const std::string &value) {
+  if (!needs_exec_quoting(value)) {
+    std::string out;
+    out.reserve(value.size());
+    for (char c : value) {
+      if (c == '%')
+        out += '%';
+      out += c;
+    }
+    return out;
+  }
   std::string quoted = "\"";
   for (char c : value) {
     if (c == '"' || c == '\\' || c == '$' || c == '`')
@@ -1232,13 +1263,21 @@ static bool write_handler_entry(const std::filesystem::path &desktop,
     if (command.starts_with("flatpak run ")) {
       if (command.find_first_of(" \t", 12) != std::string::npos)
         return false;
-    } else {
-      if (!command.starts_with("\"/") || !command.ends_with('"'))
-        return false;
+    } else if (command.starts_with("\"/") && command.ends_with('"')) {
       for (size_t i = 1; i + 1 < command.size(); ++i) {
         if (command[i] == '"' && command[i - 1] != '\\')
           return false;
       }
+    } else if (command.starts_with('/') && !needs_exec_quoting(command)) {
+      for (size_t i = 0; i < command.size(); ++i) {
+        if (command[i] == '%') {
+          if (i + 1 >= command.size() || command[i + 1] != '%')
+            return false;
+          ++i;
+        }
+      }
+    } else {
+      return false;
     }
   }
   file.groups = {{handler_entry(scheme, exe, current_appimage()), {}}};

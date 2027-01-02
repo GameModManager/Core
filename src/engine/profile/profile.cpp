@@ -428,6 +428,14 @@ void ProfileManager::set_root_setting(const std::string &key,
   set_setting(key, value);
 }
 
+bool ProfileManager::reload_settings() {
+  std::string refreshed;
+  settings_readable_ = read_file(settings_path(), refreshed);
+  if (settings_readable_)
+    ini_ = std::move(refreshed);
+  return settings_readable_;
+}
+
 bool ProfileManager::save_settings() {
   if (!settings_readable_ || !safe_write_file(settings_path(), ini_)) {
     Logger::instance().error("failed to write settings.ini: " +

@@ -173,6 +173,17 @@ QVariant ModList::data(const QModelIndex &index, int role) const {
     return QVariant::fromValue(icons);
   }
 
+  // Content column icons and parallel per-icon hover text (FlagsDelegate).
+  if ((role == kContentIconsRole || role == kContentTooltipsRole) &&
+      index.column() == Content) {
+    QList<QIcon> icons;
+    QStringList tips;
+    content_icons_and_tips(index.row(), icons, tips);
+    if (role == kContentIconsRole)
+      return QVariant::fromValue(icons);
+    return QVariant::fromValue(tips);
+  }
+
   const auto &mod = mods_[index.row()];
 
   // --- Scroll mark color for the separator-marking scrollbar ---
@@ -241,6 +252,30 @@ QVariant ModList::data(const QModelIndex &index, int role) const {
   if (role == kIsSeparatorRole && index.column() == Name)
     return mod.is_separator;
 
+  // Automatic zero-padded separator number (0..N-1), padded to the digit width
+  // of the highest separator index. Rendered in a dedicated left-edge slot so
+  // centered separator names never shift or overlap it.
+  if (role == kSeparatorNumberRole && index.column() == Name) {
+    if (!mod.is_separator || !Settings::instance().auto_number_separators())
+      return {};
+    int ordinal = 0;
+    int total   = 0;
+    for (int i = 0; i < mods_.size(); ++i) {
+      if (!mods_[i].is_separator)
+        continue;
+      if (i < index.row())
+        ++ordinal;
+      ++total;
+    }
+    int max_num = std::max(0, total - 1);
+    int digits  = 1;
+    while (max_num >= 10) {
+      max_num /= 10;
+      ++digits;
+    }
+    return QString::number(ordinal).rightJustified(digits, QLatin1Char('0'));
+  }
+
   // --- Separator: colored background spans all columns ---
   if (mod.is_separator) {
     if (role == Qt::BackgroundRole) {
@@ -298,6 +333,8 @@ QVariant ModList::data(const QModelIndex &index, int role) const {
         return QString();
       case Flags:
         return QString();  // icons come via kFlagIconsRole
+      case Content:
+        return QString();  // icons come via kContentIconsRole
       case Priority:
         return QVariant();  // separators have a fixed priority
       }
@@ -395,6 +432,8 @@ QVariant ModList::data(const QModelIndex &index, int role) const {
       return QString();  // icon via kFlagIconsRole
     case Flags:
       return QString();  // icon via kFlagIconsRole
+    case Content:
+      return QString();  // icon via kContentIconsRole
     case Category:
       return mod.category;
     case Source:
@@ -686,6 +725,8 @@ QString ModList::column_name(int column) {
     return QStringLiteral("Conflicts");
   case Flags:
     return QStringLiteral("Flags");
+  case Content:
+    return QStringLiteral("Content");
   case Category:
     return QStringLiteral("Category");
   case Source:
@@ -733,6 +774,7 @@ QStringList ModList::header_tooltips() {
       tr("Name of your mods"),
       tr("Indicators of file conflicts between mods."),
       tr("Emblems to highlight things that might require attention."),
+      tr("Depicts the content of the mod."),
       tr("Primary category of the mod."),
       tr("Site the mod was downloaded from"),
       tr("Mod/file ID on the source site"),
@@ -750,8 +792,9 @@ QStringList ModList::default_hidden_column_names() {
   // that is Source ID and Installation, both below. Source and Changed are
   // ours and stay hidden as they always were. Category is deliberately NOT
   // here: MO2 shows it and we have the data for it.
-  return {QStringLiteral("Source"), QStringLiteral("Source ID"),
-          QStringLiteral("Installation"), QStringLiteral("Changed")};
+  return {QStringLiteral("Content"), QStringLiteral("Source"),
+          QStringLiteral("Source ID"), QStringLiteral("Installation"),
+          QStringLiteral("Changed")};
 }
 
 QVariant ModList::headerData(int section, Qt::Orientation, int role) const {
@@ -764,6 +807,8 @@ QVariant ModList::headerData(int section, Qt::Orientation, int role) const {
     return tr("Conflicts");
   case Flags:
     return tr("Flags");
+  case Content:
+    return tr("Content");
   case Category:
     return tr("Category");
   case Source:
@@ -2647,6 +2692,72 @@ void ModList::band_flag_badges(int row, QList<QIcon> &out) const {
     out << toggle_error_icon_;
   if (invalid)
     out << invalid_icon_;
+}
+
+void ModList::set_content_catalog(
+    const std::vector<engine::ModDataContentFeature::Content> &catalog) {
+  content_catalog_.clear();
+  content_catalog_.reserve(static_cast<int>(catalog.size()));
+  auto &icons = engine::IconManager::instance();
+  for (const auto &c : catalog) {
+    ContentMeta meta;
+    meta.id          = c.id;
+    meta.name        = QString::fromStdString(c.name);
+    meta.filter_only = c.filter_only;
+    if (!c.filter_only && !c.icon.empty())
+      meta.icon = icons.resolve_icon(QString::fromStdString(c.icon));
+    content_catalog_.push_back(std::move(meta));
+  }
+  if (!mods_.isEmpty()) {
+    emit dataChanged(index(0, Content), index(mods_.size() - 1, Content),
+                     {Qt::SizeHintRole, kContentIconsRole, kContentTooltipsRole});
+  }
+}
+
+quint64 ModList::content_sort_key(const ModEntry &mod) const {
+  if (mod.content_ids.isEmpty() || content_catalog_.isEmpty())
+    return 0;
+  quint64 key = 0;
+  for (const auto &c : content_catalog_) {
+    if (c.filter_only || c.id < 0 || c.id >= 63)
+      continue;
+    if (mod.content_ids.contains(c.id))
+      key |= (1ULL << static_cast<unsigned>(c.id));
+  }
+  return key;
+}
+
+void ModList::content_icons_and_tips(int row, QList<QIcon> &icons,
+                                     QStringList &tips) const {
+  if (row < 0 || row >= mods_.size() || content_catalog_.isEmpty())
+    return;
+  const auto &mod = mods_[row];
+  if (mod.is_overwrite || mod.is_merged || mod.is_game_native)
+    return;
+  QSet<int> present;
+  if (mod.is_separator) {
+    if (!mod.folded)
+      return;
+    for (int i = row + 1; i < mods_.size(); ++i) {
+      if (mods_[i].is_separator)
+        break;
+      for (int cid : mods_[i].content_ids)
+        present.insert(cid);
+    }
+  } else {
+    for (int cid : mod.content_ids)
+      present.insert(cid);
+  }
+  if (present.isEmpty())
+    return;
+  for (const auto &c : content_catalog_) {
+    if (c.filter_only || c.icon.isNull())
+      continue;
+    if (!present.contains(c.id))
+      continue;
+    icons << c.icon;
+    tips << c.name;
+  }
 }
 
 void ModList::set_conflict_pairs(const QMap<QString, ConflictPairs> &pairs) {

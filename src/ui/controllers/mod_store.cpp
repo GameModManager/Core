@@ -1,11 +1,13 @@
 #include "ui/controllers/mod_store.h"
 
 #include "engine/events/event_bus.h"
+#include "engine/instance/instance_lock.h"
 #include "engine/instance/instance_utils.h"
 #include "engine/log/logger.h"
 #include "engine/mod/meta/mod_meta.h"
 #include "engine/util/fs_utils.h"
 #include "ui/controllers/downloads_controller.h"
+#include "ui/controllers/notifications_controller.h"
 #include "ui/main_window/main_window.h"
 #include "ui/panels/downloads_tab.h"
 #include "ui/widgets/mod_list_model.h"
@@ -13,6 +15,7 @@
 
 #include <QCoreApplication>
 #include <filesystem>
+#include <optional>
 #include <set>
 #include <string>
 
@@ -49,6 +52,9 @@ ModStore::RemoveResult ModStore::remove(const QStringList &ids) {
   const auto mods_dir = w_->mods_dir_path();
 
   std::set<std::string> uninstalled_archives;
+  std::optional<engine::InstanceLock> instance_lock;
+  std::string lock_error;
+  bool lock_failed = false;
 
   for (const QString &id : ids) {
     const auto *entry = w_->mod_model_->find_mod(id);
@@ -104,6 +110,21 @@ ModStore::RemoveResult ModStore::remove(const QStringList &ids) {
       archive   = meta.get("General", "installationFile");
       if (archive.empty())
         archive = meta.get("General", "installationfile");
+    }
+
+    if (!w_->current_instance_root_.empty() && !instance_lock) {
+      if (!lock_failed) {
+        instance_lock = engine::InstanceLock::acquire(w_->current_instance_root_, 5000,
+                                                      &lock_error);
+        if (!instance_lock) {
+          lock_failed = true;
+          engine::Logger::instance().warn("ModStore::remove: " + lock_error);
+        }
+      }
+      if (lock_failed) {
+        result.failed.append({id, QString::fromStdString(lock_error)});
+        continue;
+      }
     }
 
     if (!entry->is_separator && !w_->current_instance_root_.empty()) {
@@ -169,6 +190,8 @@ ModStore::RemoveResult ModStore::remove(const QStringList &ids) {
         w_->downloads_->save_download_manifest();
     }
   }
+  if (!result.removed.isEmpty() && w_->notifications_)
+    w_->notifications_->schedule_check();
   return result;
 }
 

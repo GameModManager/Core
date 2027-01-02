@@ -944,12 +944,16 @@ void DownloadsController::on_save_information_requested(int row) {
   if (!save)
     return;
 
-  // ponytail: stack-alloc the dialog, run modal exec(); the dialog's
-  // geometry is persisted via Settings so it remembers size/position.
-  ui::SaveInfoDialog dlg(*save, w_->plugins_db_.plugins(),
-                         missing ? *missing : std::vector<engine::SaveMissingAsset>{},
-                         w_);
-  dlg.exec();
+  // Modeless snapshot dialog: geometry is persisted in SaveInfoDialog's dtor.
+  auto *dlg = new ui::SaveInfoDialog(
+      *save, w_->plugins_db_.plugins(),
+      missing ? *missing : std::vector<engine::SaveMissingAsset>{}, w_);
+  dlg->setAttribute(Qt::WA_DeleteOnClose);
+  connect(dlg, &QDialog::finished, dlg, &QObject::deleteLater);
+  dlg->restore_geometry_and_center();
+  dlg->show();
+  dlg->raise();
+  dlg->activateWindow();
 }
 
 // MO2 SavesTab::fixMods (savestab.cpp:280-305): show what the save needs,

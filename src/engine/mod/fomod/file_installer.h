@@ -37,9 +37,13 @@ public:
   using Match = std::function<bool(const std::filesystem::path &)>;
   using Sources = std::set<std::string>;
   // The pipeline supplies an explicit allowlist, empty for headless installs.
+  // When `staging_verified` is true the caller already ran plain_tree(staging)
+  // immediately prior, avoiding a duplicate full recursive walk.
   bool apply_to(std::vector<std::string> *missing, const std::filesystem::path &staging,
                 const std::function<bool()> &parentMatches, Match &stagingMatches,
-                const Sources *approved = nullptr);
+                const Sources *approved                           = nullptr,
+                const std::function<void(int percent)> &on_progress = {},
+                bool staging_verified                             = false);
   // Transient wizard response field, removed before persisting choices.
   static constexpr auto approved_field = "_gmmApprovedMissing";
   static bool plain_tree(const std::filesystem::path &root);

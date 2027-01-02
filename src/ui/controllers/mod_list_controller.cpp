@@ -1,4 +1,5 @@
 #include "ui/controllers/mod_list_controller.h"
+#include "ui/controllers/notifications_controller.h"
 #include "engine/deploy/deploy_utils.h"
 #include "engine/plugin_host/diagnostics_registry.h"
 #include "engine/plugin_host/hook_registry.h"
@@ -643,9 +644,11 @@ void ModListController::setup_mod_list(QVBoxLayout *left_layout) {
           });
 
   auto *mod_header = new ColumnToggleHeaderView(Qt::Horizontal, w_->mod_view_);
-  mod_header->set_column_labels({"", "Name", "Conflicts", "Flags", "Category", "Source",
-                                 "Source ID", "Version", "Installation", "Changed",
-                                 "Priority"});
+  QStringList column_labels;
+  column_labels.reserve(ModList::ColumnCount);
+  for (int c = 0; c < ModList::ColumnCount; ++c)
+    column_labels.append(ModList::column_name(c));
+  mod_header->set_column_labels(column_labels);
   mod_header->set_section_tooltips(ModList::header_tooltips());
   w_->mod_view_->setHeader(mod_header);
   w_->mod_header_ = mod_header;
@@ -662,6 +665,7 @@ void ModListController::setup_mod_list(QVBoxLayout *left_layout) {
     mod_header->setSectionResizeMode(c, QHeaderView::Interactive);
   mod_header->resizeSection(ModList::Conflicts, 80);
   mod_header->resizeSection(ModList::Flags, 80);
+  mod_header->resizeSection(ModList::Content, 120);
   mod_header->resizeSection(ModList::Category, 120);
   mod_header->resizeSection(ModList::Source, 40);
   mod_header->resizeSection(ModList::SourceId, 70);
@@ -917,6 +921,8 @@ void ModListController::open_profile_manager() {
       switch_profile(selected);
     }
   }
+  if (w_->active_profile_)
+    w_->active_profile_->reload_settings();
   refresh_profiles();
 }
 
@@ -2383,6 +2389,10 @@ void ModListController::apply_scan(ModScanResult result, const MetadataBatch &ba
     entry.has_hidden_files = mod.has_hidden_files;
     entry.is_empty = mod.is_empty;
     entry.enabled = mod.enabled;
+    entry.content_ids.clear();
+    entry.content_ids.reserve(static_cast<int>(mod.content_ids.size()));
+    for (int cid : mod.content_ids)
+      entry.content_ids.push_back(cid);
   }
   incoming.reset_with_order(entries);
   incoming.clear_dirty_priority_ids();  // Provisional rows have no persisted rank.
@@ -2411,6 +2421,16 @@ void ModListController::apply_scan(ModScanResult result, const MetadataBatch &ba
       incoming.set_priority(m.id, batch.priority(m.id));
   }
   restore_order(incoming, &batch);
+  {
+    const auto content_feature =
+        engine::mod_data_content_for(*w_->knowledge_, w_->current_game_id_);
+    const auto catalog =
+        content_feature ? content_feature->all_contents()
+                        : std::vector<engine::ModDataContentFeature::Content>{};
+    w_->mod_model_->set_content_catalog(catalog);
+    if (w_->category_filter_panel_)
+      w_->category_filter_panel_->set_content_catalog(catalog);
+  }
   w_->mod_model_->adopt_scan(incoming, same_target);
   if (w_->active_profile_)
     w_->queue_->restore_toggles();
@@ -2475,6 +2495,8 @@ void ModListController::apply_scan(ModScanResult result, const MetadataBatch &ba
 
   // Populate the Plugins tab from the (now loaded) mod list.
   refresh_plugins_tab();
+  if (w_->notifications_)
+    w_->notifications_->schedule_check();
   // Workspace-k53a: the original code re-ran on_saves_refresh_requested here
   // "because the Saves tab snapshot may predate this load". Since
   // Workspace-ugm3 the saves scan is lazy (first tab show), so there is no
@@ -3916,6 +3938,8 @@ void ModListController::display_plugins() {
 
   // P1.3 event bus: mirror MO2 onRefreshed (plugin list rebuilt).
   engine::EventBus::instance().dispatch(engine::events::kPluginListRefreshed, "{}");
+  if (w_->notifications_)
+    w_->notifications_->schedule_check();
 }
 
 void ModListController::refresh_archives_tab() {
@@ -4859,15 +4883,19 @@ void ModListController::open_folder(ui::FolderKind kind) {
     target = w_->current_game_dir_;
     break;
   case ui::FolderKind::MyGames:
-  case ui::FolderKind::Inis:
+  case ui::FolderKind::Inis: {
     // INIs live in the profile folder when local INIs are on, else in the
     // game's My Games folder (MO2's openIniFolder semantics).
-    if (kind == ui::FolderKind::Inis && Settings::instance().local_inis()) {
+    const bool local_inis = w_->active_profile_
+                                ? w_->active_profile_->local_settings()
+                                : Settings::instance().local_inis();
+    if (kind == ui::FolderKind::Inis && local_inis) {
       target = w_->profiles_dir_path() / w_->current_profile_name_;
     } else {
       target = w_->game_mygames_dir();
     }
     break;
+  }
   case ui::FolderKind::Instance:
     target = w_->current_instance_root_;
     break;
@@ -5509,6 +5537,10 @@ void ModListController::apply_mod_filter() {
       w_->category_filter_panel_ ? w_->category_filter_panel_->checked_specials()
                                  : QSet<CategoryFilterPanel::Special>();
   const bool special_filter_active = !checked_specials.isEmpty();
+  const QSet<int> checked_contents =
+      w_->category_filter_panel_ ? w_->category_filter_panel_->checked_content_ids()
+                                 : QSet<int>();
+  const bool content_filter_active = !checked_contents.isEmpty();
   const engine::filter::Mode mode  = w_->category_filter_panel_
                                          ? w_->category_filter_panel_->filter_mode()
                                          : engine::filter::Mode::And;
@@ -5595,6 +5627,18 @@ void ModListController::apply_mod_filter() {
       }
     }
 
+    // Content filter (OR semantics within the group, MO2 parity).
+    bool content_match = true;
+    if (content_filter_active) {
+      content_match = false;
+      for (int cid : m.content_ids) {
+        if (checked_contents.contains(cid)) {
+          content_match = true;
+          break;
+        }
+      }
+    }
+
     // AND/OR join. An untouched criterion stays out of it, so an empty
     // filter box and an "All" group never read as filters that matched
     // nothing.
@@ -5603,6 +5647,7 @@ void ModListController::apply_mod_filter() {
         {group != "All", group_match},
         {category_filter_active, category_match},
         {special_filter_active, special_match},
+        {content_filter_active, content_match},
     };
     visible[row] =
         foreign_match && engine::filter::matches(mode, criteria, std::size(criteria));
@@ -5623,7 +5668,7 @@ void ModListController::apply_mod_filter() {
     if (group == "Separators") {
       visible[row] = true;
     } else if (raw_text.isEmpty() && !category_filter_active &&
-               !special_filter_active &&
+               !special_filter_active && !content_filter_active &&
                (group == "All" || group == "Enabled" || group == "Disabled" ||
                 group == "Conflicts")) {
       visible[row] = true;

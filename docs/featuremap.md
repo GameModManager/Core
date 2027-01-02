@@ -434,7 +434,7 @@ port - their cited GMM symbol names were invented, the features are not.
 | U171 Categories dialog (Refresh from Nexus, import column, drag-assign pane) (NEXUS-LENS: genericize/provider-scope) | ✅ `categoriesdialog.ui` | ⚠️ CRUD exists, Nexus pane unproven - `categories_dialog.h:21` | ⚠️ · |
 | U172 Category import dialog (Merge/Replace strategy + mapping options) | ✅ `categoryimportdialog.ui` | ✅ MO2's dialog, asked before the import: strategy, "Assign nexus mappings", "Remap existing mappings", plus MO2's two enable rules - `category_import_dialog.cpp:15`, `categories_dialog.cpp:363` | ✅ ✔ |
 | U196 "No category found" install dialog (Proceed / Disable / Stop && Configure) (NEXUS-LENS: genericize/provider-scope) | ✅ `installationmanager.cpp:672-682` | ❌ | ❌ · |
-| U229 Category menu commits on aboutToHide | ✅ `modlistcontextmenu.cpp:145-151`; MO2 holds categories in an unordered `std::set<int>` (`:136`) with the primary separate via `setPrimaryCategory` | ✅ both submenus commit on aboutToHide, so N ticks write one CSV and an un-tick before leaving cancels; opening and leaving writes nothing because the id list is seeded from the current primary-first CSV and only the checkbox deltas are applied - `mod_context_menu.cpp:706`, covered by `change_categories_test.cpp:107`. MO2 has no CSV order to normalise, so the primary-first order is ours alone | ✅ ✔ |
+| U229 Category menu commits on aboutToHide | ✅ `modlistcontextmenu.cpp:145-151`; MO2 holds categories in an unordered `std::set<int>` (`:136`) with the primary separate via `setPrimaryCategory` | ✅ both submenus commit on aboutToHide, so N ticks write one CSV and an un-tick before leaving cancels; opening and leaving writes nothing because the id list is seeded from the current primary-first CSV and only the checkbox deltas are applied - `mod_context_menu.cpp:828`. MO2 has no CSV order to normalise, so the primary-first order is ours alone | ✅ ✔ |
 
 ## 8. Mod Conflict Detection
 
@@ -702,7 +702,7 @@ port - their cited GMM symbol names were invented, the features are not.
 | Mark installed / mark uninstalled | ✅ `markInstalled()` `downloadmanager.cpp:1540` | ✅ both; uninstalled re-lands on Complete, archive still on disk - `downloads_tab.cpp:577` | ✅ ✔ |
 | Install from download (double-click / context menu) | ✅ `downloadlistview.cpp` install action | ✅ row double-click + menu; origin provenance via `source_info_for` - `downloads_tab.cpp:922` | ✅ ✔ |
 | Download status color coding | ✅ `downloadlist.cpp:205-211` (darkGreen/Yellow/Red) | ⚠️ 6 states to 3 colours, hex not palette - `downloads_tab.cpp:522` | ⚠️ ✔ |
-| Remaining time estimation | ✅ `downloadmanager.cpp` ETA calculation | ✅ `format_remaining_time()` picks the largest unit that fits and returns nothing when no estimate is possible, so the row bar drops the segment rather than print a rate it cannot make - `downloads_tab.cpp:202`, used at `:704`; the consumer is asserted by a real row's progress-bar format in `downloads_shortcut_test.cpp` | ✅ ✔ |
+| Remaining time estimation | ✅ `downloadmanager.cpp` ETA calculation | ✅ `format_remaining_time()` picks the largest unit that fits and returns nothing when no estimate is possible, so the row bar drops the segment rather than print a rate it cannot make - `downloads_tab.cpp:344`, used at `:854` | ✅ ✔ |
 | Batch delete operations (all/installed/uninstalled) | ✅ `downloadlistview.cpp:300-306` | ✅ three scoped actions, one confirm listing the rows, to trash with a restore note - `downloads_tab.cpp:201` | ✅ ✔ |
 | Batch hide operations + un-hide all | ✅ `downloadlistview.cpp:312-322` (4 batch actions) | ✅ Hide Installed/Uninstalled/All + Un-Hide All, persisted per row - `downloads_tab.h:80` | ✅ ✔ |
 | Filter widget for downloads | ✅ `FilterWidget` (fuzzy match) | ⚠️ shared right-panel bar, composed with the installed filter - `right_panel.cpp:175` | ⚠️ ✔ |
@@ -877,7 +877,7 @@ port - their cited GMM symbol names were invented, the features are not.
 | Remove mod | ✅ | ✅ `remove_selected_mods()` (folder to trash) - `mod_actions.cpp:158` | ✅ · |
 | Root override toggle | ✅ | ✅ `toggle_root_override()` - `mod_list_controller.h:142` | ✅ · |
 | U052 listOptionsBtn hosts ModListGlobalContextMenu | ✅ `mainwindow.cpp:374-376` | ⚠️ the whole-list menu ships and opens on the mod list's empty space, but not from a toolbar button - `mod_context_menu.cpp:49` | ⚠️ ✔ |
-| U071 ModListGlobalContextMenu full tree (install/create above-below-inside, collapse, enable-matching, update, auto-categories, refresh, csv) | ✅ `modlistcontextmenu.cpp:33-102` | ⚠️ create empty mod / create separator / collapse+expand all / enable+disable all (filter-aware labels, acts on the filter-matched set walked on the model, so mods inside folded separators are reached - `folded_separator_bulk_toggle_test.cpp`) / refresh / Nexus update check; no install, position entries, auto-categories or csv - `mod_context_menu.cpp:49`, `mod_context_menu.cpp:128`, `mod_actions.cpp:391` | ⚠️ ✔ |
+| U071 ModListGlobalContextMenu full tree (install/create above-below-inside, collapse, enable-matching, update, auto-categories, refresh, csv) | ✅ `modlistcontextmenu.cpp:33-102` | ⚠️ create empty mod / create separator / collapse+expand all / enable+disable all (filter-aware labels, acts on the filter-matched set walked on the model, so mods inside folded separators are reached - `main_window_harness_test.cpp:1712`) / refresh / Nexus update check; no install, position entries, auto-categories or csv - `mod_context_menu.cpp:49`, `mod_context_menu.cpp:128`, `mod_actions.cpp:391` | ⚠️ ✔ |
 | U072 Type-dispatched context menus (Overwrite/Backup/Separator/Foreign/Regular trees) | ✅ `modlistcontextmenu.cpp:225-245` | ❌ no per-row-type menu variants | ❌ · |
 | U073 "All Mods" submenu (global menu nested in row menu) | ✅ `modlistcontextmenu.cpp:230-234` | ✅ first entry of every row menu, whatever the row type - `mod_context_menu.cpp:121` | ✅ ✔ |
 | U075 "Information..." default (bold) action, omitted for foreign | ✅ `modlistcontextmenu.cpp:247-255` | ⚠️ action exists, bolding unproven - `mod_context_menu.cpp:114` | ⚠️ · |
@@ -928,7 +928,7 @@ port - their cited GMM symbol names were invented, the features are not.
 | Archive file tree representation | ✅ `ArchiveFileTree`, `ArchiveFileEntry` | ✅ `ArchiveFileTree` - `engine/mod/filetree/archive_file_tree.h:19` | ✅ ✔ |
 | U194 Installer error/progress strings (extraction failed, invalid name, no installer plugins, password prompt...) | ✅ `installationmanager.cpp:73-880` | ⚠️ most shipped; "no installer plugins" is unreachable - `downloads_controller.cpp:170` | ⚠️ ✔ |
 | U195 7z error code strings (9 exact) | ✅ `installationmanager.cpp:886-913` (3 name `7z.dll`/COM) | ❌ keyed on MO2's in-process COM archiver; we use lib7zip reasons - `sevenzip_backend.cpp:604` - Workspace-U195 | ❌ ✔ |
-| U282 VirtualFileTree/qdirfiletree/archivefiletree abstractions | ✅ `virtualfiletree.cpp`, `qdirfiletree.cpp`, `archivefiletree.cpp` | ⚠️ 2 of 3: `DirFileTree` + `ArchiveFileTree`, no memoized virtual tree - `filetree_test.cpp:3` | ⚠️ ✔ |
+| U282 VirtualFileTree/qdirfiletree/archivefiletree abstractions | ✅ `virtualfiletree.cpp`, `qdirfiletree.cpp`, `archivefiletree.cpp` | ⚠️ 2 of 3: `DirFileTree` + `ArchiveFileTree`, no memoized virtual tree - `dir_file_tree.h`, `archive_file_tree.h` | ⚠️ ✔ |
 
 ## 22. Deploy System
 
@@ -1370,9 +1370,9 @@ app can never end up unreachable - see `tray_decision.h:66`.
 
 | Feature | MO2 | GMM | Status |
 |---------|-----|-----|--------|
-| U026 Notifications action badge (badge_0..9/more pixmap, disabled at 0, tooltips, statusbar sync) | ✅ `mainwindow.cpp:926-991`, `mainwindow.ui:1820-1837` | ❌ | ❌ · |
-| U056 Problems check (500ms debounce + QtConcurrent + mutex + recheck flag) | ✅ `mainwindow.cpp:926-931`, `:1024-1054` | ❌ | ❌ · |
-| U181 Notifications/Problems dialog (per-item Fix button, empty placeholder) | ✅ `problemsdialog.cpp:60-75` | ❌ | ❌ · |
+| U026 Notifications action badge (badge_0..9/more pixmap, disabled at 0, tooltips, statusbar sync) | ✅ `mainwindow.cpp:926-991`, `mainwindow.ui:1820-1837` | ✅ `compose_notification_icon()` composites `badge_1`..`badge_9`/`badge_more` via `IconManager` (with `QPalette` pill fallback), disabled at 0 with tooltips, synced to `StatusBar::set_notifications()` - `main_toolbar.cpp`, `status_bar.cpp` | ✅ ✔ |
+| U056 Problems check (500ms debounce + QtConcurrent + mutex + recheck flag) | ✅ `mainwindow.cpp:926-931`, `:1024-1054` | ✅ 500ms single-shot debounce on `QThreadPool` with mutex + `check_required` recheck flag coalescing overlapping triggers; collects `DiagnoseRegistry` + built-in checks (Form 43, missing masters, dual light+medium, Overwrite, failed plugins) - `notifications_controller.cpp`, `builtin_diagnostics.cpp` | ✅ ✔ |
+| U181 Notifications/Problems dialog (per-item Fix button, empty placeholder) | ✅ `problemsdialog.cpp:60-75` | ✅ two-column tree with per-row `Fix` button (or `No guided fix`), italic empty state, rich-text detail pane with safe link opening, geometry persistence, refreshes after fix - `notifications_dialog.cpp` | ✅ ✔ |
 
 ## 47. Backup / Restore (Load Order + Mod List)
 
@@ -1421,21 +1421,21 @@ column.
 
 | Section | ✅ | ⚠️ | 🚀 | ❌ | 🚫 | ⏳ | `[win]` |
 |---------|---|---|---|---|---|---|---|
-| 1. Virtual Filesystem | 5 | 2 | 4 | 1 | 0 | 5 | 5 |
+| 1. Virtual Filesystem | 5 | 1 | 4 | 2 | 0 | 5 | 5 |
 | 2. Launch Pipeline | 6 | 5 | 5 | 14 | 0 | 2 | 17 |
 | 3. Error Handling & Diagnostics | 8 | 10 | 0 | 0 | 27 | 11 | 35 |
-| 4. Settings & Configuration | 38 | 23 | 6 | 0 | 12 | 19 | 0 |
+| 4. Settings & Configuration | 39 | 22 | 6 | 1 | 12 | 19 | 0 |
 | 5. Executable Management | 12 | 4 | 4 | 7 | 0 | 0 | 0 |
-| 6. Mod Management | 24 | 5 | 9 | 8 | 0 | 0 | 1 |
+| 6. Mod Management | 25 | 4 | 9 | 8 | 0 | 0 | 1 |
 | 7. Mod Categories | 10 | 5 | 0 | 5 | 0 | 0 | 0 |
 | 8. Mod Conflict Detection | 5 | 2 | 3 | 6 | 0 | 0 | 0 |
 | 9. Mod Content Analysis | 9 | 6 | 0 | 11 | 0 | 0 | 0 |
 | 10. Mod Info Dialog | 13 | 0 | 1 | 0 | 0 | 0 | 0 |
 | 11. Version & Update Management | 5 | 2 | 2 | 9 | 0 | 0 | 0 |
-| 12. Plugin Management | 32 | 5 | 3 | 11 | 0 | 0 | 0 |
+| 12. Plugin Management | 32 | 6 | 3 | 11 | 0 | 0 | 0 |
 | 13. LOOT Integration | 11 | 3 | 1 | 5 | 0 | 0 | 0 |
-| 14. Profile Management | 30 | 5 | 3 | 3 | 0 | 0 | 0 |
-| 15. Download Management | 31 | 12 | 7 | 13 | 8 | 0 | 0 |
+| 14. Profile Management | 29 | 5 | 3 | 4 | 0 | 0 | 0 |
+| 15. Download Management | 33 | 13 | 7 | 10 | 8 | 0 | 0 |
 | 16. Nexus Integration | 9 | 9 | 2 | 20 | 0 | 0 | 0 |
 | 17. Source Providers | 4 | 0 | 7 | 1 | 0 | 0 | 0 |
 | 18. Mod List Features | 27 | 13 | 3 | 8 | 0 | 0 | 0 |
@@ -1449,7 +1449,7 @@ column.
 | 26. Pipeline System | 0 | 0 | 16 | 0 | 0 | 0 | 0 |
 | 27. Plugin Host System | 0 | 1 | 12 | 3 | 0 | 0 | 0 |
 | 28. Sort System | 0 | 0 | 5 | 0 | 0 | 0 | 0 |
-| 29. Instance Management | 3 | 1 | 6 | 7 | 0 | 0 | 0 |
+| 29. Instance Management | 3 | 2 | 6 | 6 | 0 | 0 | 0 |
 | 30. UI Layer | 30 | 9 | 17 | 8 | 2 | 0 | 2 |
 | 31. Log System | 9 | 2 | 4 | 1 | 0 | 0 | 0 |
 | 32. System Tray | 4 | 1 | 0 | 0 | 0 | 0 | 0 |
@@ -1466,23 +1466,23 @@ column.
 | 43. CLI Command System | 6 | 2 | 0 | 4 | 0 | 0 | 0 |
 | 44. Tutorial System | 0 | 0 | 0 | 4 | 0 | 0 | 0 |
 | 45. TaskDialog Component | 1 | 0 | 0 | 0 | 0 | 0 | 0 |
-| 46. Notifications / Problems System | 0 | 0 | 0 | 3 | 0 | 0 | 0 |
+| 46. Notifications / Problems System | 3 | 0 | 0 | 0 | 0 | 0 | 0 |
 | 47. Backup / Restore (Load Order + Mod List) | 0 | 0 | 3 | 0 | 0 | 0 | 0 |
 | 48. File Tree Menu Protocol | 1 | 1 | 0 | 1 | 0 | 0 | 0 |
 | 49. CLI Help Grammar | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
 | 50. My Games Resolution | 1 | 0 | 0 | 0 | 0 | 0 | 0 |
 | 51. Conflict Scan Refresh | 1 | 0 | 0 | 0 | 0 | 0 | 0 |
-| **TOTAL** | **424** | **154** | **178** | **198** | **51** | **38** | **62** |
+| **TOTAL** | **430** | **154** | **178** | **194** | **51** | **38** | **62** |
 
 ### The arithmetic
 
 ```
-rows in file                          1043
-scored rows (ok + part + miss)         776
+rows in file                          1045
+scored rows (ok + part + miss)         778
 
-MO2 parity        ok   / scored        424 /  776  = 54.6%
-partial           part / scored        154 /  776  = 19.8%
-missing           miss / scored        198 /  776  = 25.5%
+MO2 parity        ok   / scored        430 /  778  = 55.3%
+partial           part / scored        154 /  778  = 19.8%
+missing           miss / scored        194 /  778  = 24.9%
 GMM-exclusive     surp / all rows      178 / 1043  = 17.1%   (not scored)
 ```
 

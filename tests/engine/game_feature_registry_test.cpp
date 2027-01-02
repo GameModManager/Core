@@ -452,6 +452,54 @@ static void test_mod_data_content_classifier() {
             !has(ids3, engine::ModContentId::SkseFiles),
         "no plugin path -> no skse categories");
 
+  // Shallow filesystem classifier matches the FileTree classifier without
+  // walking subdirectories unnecessarily.
+  write_file(root / "meta.ini", "[General]\n");
+  write_file(root / "sample.esp", "");
+  write_file(root / "extra.ini", "");
+  fs::create_directories(root / "Optional");
+  auto folder_ids = mdc ? mdc->contents_for_folder(root, "SKSE/Plugins")
+                        : std::vector<int>{};
+  check(has(folder_ids, engine::ModContentId::Plugin),
+        "contents_for_folder finds plugin");
+  check(has(folder_ids, engine::ModContentId::Texture),
+        "contents_for_folder finds textures/");
+  check(has(folder_ids, engine::ModContentId::Mesh),
+        "contents_for_folder finds meshes/");
+  check(has(folder_ids, engine::ModContentId::Script),
+        "contents_for_folder finds scripts/");
+  check(has(folder_ids, engine::ModContentId::Facegen),
+        "contents_for_folder finds facegendata");
+  check(has(folder_ids, engine::ModContentId::Skse) &&
+            has(folder_ids, engine::ModContentId::SkseFiles),
+        "contents_for_folder matches script extender path case-insensitively");
+  check(has(folder_ids, engine::ModContentId::Ini),
+        "contents_for_folder finds non-meta ini");
+  check(!has(folder_ids, engine::ModContentId::Optional),
+        "contents_for_folder ignores empty Optional/");
+  write_file(root / "Optional" / "alt.esp", "");
+  auto folder_ids_opt = mdc ? mdc->contents_for_folder(root, "skse/plugins")
+                            : std::vector<int>{};
+  check(has(folder_ids_opt, engine::ModContentId::Optional),
+        "contents_for_folder detects non-empty Optional/");
+
+  // Deduplication: two plugins still produce one Plugin ID.
+  int plugin_count = 0;
+  for (int id : folder_ids_opt)
+    if (id == engine::ModContentId::Plugin)
+      ++plugin_count;
+  check(plugin_count == 1, "contents_for_folder deduplicates repeated IDs");
+
+  // Default fallback: Bethesda games get the standard catalog; others get none.
+  engine::GameKnowledge k;
+  k.set("bethesda_test", "mod_valid_exts", "esp,esm,esl");
+  k.set("other_test", "mod_valid_exts", "lua,xml");
+  check(engine::mod_data_content_for(k, "bethesda_test") != nullptr,
+        "mod_data_content_for provides default catalog for esp/esm/esl games");
+  check(engine::mod_data_content_for(k, "other_test") == nullptr,
+        "mod_data_content_for returns null for non-Bethesda games");
+
+  fs::remove_all(root);
   reg.clear();
 }
 

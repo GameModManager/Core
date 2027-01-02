@@ -85,6 +85,7 @@ class SystemTrayManager;
 class ModListController;
 class LaunchController;
 class OverwriteController;
+class NotificationsController;
 class QueueController;
 class SettingsController;
 class DownloadsController;
@@ -679,6 +680,7 @@ private:
   friend class ModListController;
   friend class LaunchController;
   friend class OverwriteController;
+  friend class NotificationsController;
   friend class QueueController;
   friend class SettingsController;
   friend class DownloadsController;
@@ -693,6 +695,7 @@ private:
   std::unique_ptr<ModListController> mod_list_;
   std::unique_ptr<LaunchController> launch_;
   std::unique_ptr<OverwriteController> overwrite_;
+  std::unique_ptr<NotificationsController> notifications_;
   std::unique_ptr<QueueController> queue_;
   std::unique_ptr<SettingsController> settings_;
   std::unique_ptr<DownloadsController> downloads_;

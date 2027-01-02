@@ -438,6 +438,8 @@ namespace {
       if (on_progress)
         on_progress(written, total_bytes);
     };
+    // 256 KiB read buffer cuts syscall/decode loop overhead on large archives.
+    std::vector<char> buf(256 * 1024);
     while ((r = archive_read_next_header(a, &entry)) == ARCHIVE_OK) {
       ++entry_count;
       if (entry_count > 100000) {
@@ -466,22 +468,21 @@ namespace {
         break;
       }
 
-      char buf[32768];
       la_int64_t nread;
-      while ((nread = archive_read_data(a, buf, sizeof(buf))) > 0) {
+      while ((nread = archive_read_data(a, buf.data(), buf.size())) > 0) {
         if (!output.fits(nread)) {
           error = output.error;
           failed = true;
           break;
         }
         const auto size = static_cast<size_t>(nread);
-        if (std::fwrite(buf, 1, size, out.get()) != size) {
+        if (std::fwrite(buf.data(), 1, size, out.get()) != size) {
           error = "write failed for " + utf8(dest_path) + ": " + std::strerror(errno);
           failed = true;
           break;
         }
         written += nread;
-        if (on_progress && written - last_reported >= (128 * 1024)) {
+        if (on_progress && written - last_reported >= (256 * 1024)) {
           last_reported = written;
           report_progress();
         }
@@ -505,7 +506,6 @@ namespace {
       if (archive_entry_mtime_is_set(entry) && sec >= -8500000000LL && sec <= 8500000000LL)
         mtime = sys_seconds{seconds{sec}} + nanoseconds{archive_entry_mtime_nsec(entry)};
       output.metadata(dest_path, (archive_entry_perm(entry) & 0111) != 0, mtime);
-      report_progress();
 
       ExtractedFile ef;
       ef.archive_path = name_str;
@@ -524,8 +524,10 @@ namespace {
 
     archive_read_close(a);
     archive_read_free(a);
-    if (!failed)
+    if (!failed) {
+      report_progress();
       return true;
+    }
 
     // No second reader is tried here. A RAR never reaches this function at all:
     // route_archive sends every RAR to 7-Zip, which reads the large

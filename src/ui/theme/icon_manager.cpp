@@ -138,6 +138,10 @@ QIcon IconManager::resolve_icon(const QString &key, QStyle::StandardPixmap sp) c
     // root icons dir stays free of dead leftovers.
     if (bundled.isNull())
       bundled = load_from_dir(resources_dir_ / "icons" / "vendor", key);
+    // Mod content column badges live in resources/icons/content/<key>.* for
+    // the same reason.
+    if (bundled.isNull())
+      bundled = load_from_dir(resources_dir_ / "icons" / "content", key);
   }
   // Platform-native artwork first (SF Symbols on macOS), then the semantic key.
   QIcon theme_icon;

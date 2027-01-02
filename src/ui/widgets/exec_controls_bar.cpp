@@ -83,8 +83,11 @@ PendingIcon resolveEntryIconFast(const ui::Executables::Entry &entry,
         full = QString::fromStdString(staged.string());
     }
   }
-  if (full.isEmpty())
+  if (full.isEmpty()) {
+    if (!entry.path.isEmpty())
+      out.icon = placeholderIcon(entry.path);
     return out;
+  }
 
   if (cache_file.isEmpty()) {
     // No cache dir (tests, ad-hoc bars): keep the exact old synchronous
@@ -126,44 +129,49 @@ QIcon extractExeIcon(const QString &exePath,
   }
 
   if (QFileInfo(exePath).suffix().compare("exe", Qt::CaseInsensitive) == 0) {
-    auto wrestool = findWrestool();
-    if (wrestool.isEmpty()) {
-      log.debug("wrestool not found, using QFileIconProvider fallback");
+    if (!QFileInfo::exists(exePath)) {
+      log.debug("Executable does not exist on disk, using placeholder icon: " + exe_std);
     } else {
-      log.debug("Using wrestool: " + wrestool.toStdString() + " for " + exe_std);
-      QTemporaryDir tmpDir;
-      if (!tmpDir.isValid()) {
-        log.warn("Failed to create temp dir for icon extraction: " + exe_std);
+      auto wrestool = findWrestool();
+      if (wrestool.isEmpty()) {
+        log.debug("wrestool not found, using QFileIconProvider fallback");
       } else {
-        auto outIco = tmpDir.filePath("icon.ico");
-        QProcess proc;
-        proc.start(wrestool, {"-x", "-t", "14", exePath, "-o", outIco});
-        if (!proc.waitForFinished(3000)) {
-          log.warn("wrestool timed out for: " + exe_std);
-        } else if (proc.exitCode() != 0) {
-          auto stderr_out = QString::fromUtf8(proc.readAllStandardError()).trimmed();
-          log.warn("wrestool failed for " + exe_std + " (exit " +
-                   std::to_string(proc.exitCode()) + "): " + stderr_out.toStdString());
+        log.debug("Using wrestool: " + wrestool.toStdString() + " for " + exe_std);
+        QTemporaryDir tmpDir;
+        if (!tmpDir.isValid()) {
+          log.warn("Failed to create temp dir for icon extraction: " + exe_std);
         } else {
-          QIcon ico(outIco);
-          if (ico.isNull()) {
-            log.debug("wrestool produced ico but QIcon failed to load: " + exe_std);
+          auto outIco = tmpDir.filePath("icon.ico");
+          QProcess proc;
+          proc.start(wrestool, {"-x", "-t", "14", exePath, "-o", outIco});
+          if (!proc.waitForFinished(3000)) {
+            log.warn("wrestool timed out for: " + exe_std);
+          } else if (proc.exitCode() != 0) {
+            auto stderr_out = QString::fromUtf8(proc.readAllStandardError()).trimmed();
+            log.debug("wrestool found no icon for " + exe_std + " (exit " +
+                      std::to_string(proc.exitCode()) + "): " +
+                      stderr_out.toStdString());
           } else {
-            log.debug("Icon extracted via wrestool: " + exe_std);
-            if (!icon_cache_dir.empty()) {
-              std::error_code ec;
-              std::filesystem::create_directories(icon_cache_dir, ec);
-              std::filesystem::copy_file(
-                  outIco.toStdString(), cache_path.string(),
-                  std::filesystem::copy_options::overwrite_existing, ec);
-              if (ec) {
-                log.warn("Failed to cache icon to " + cache_path.string() + ": " +
-                         ec.message());
-              } else {
-                log.debug("Icon cached to: " + cache_path.string());
+            QIcon ico(outIco);
+            if (ico.isNull()) {
+              log.debug("wrestool produced ico but QIcon failed to load: " + exe_std);
+            } else {
+              log.debug("Icon extracted via wrestool: " + exe_std);
+              if (!icon_cache_dir.empty()) {
+                std::error_code ec;
+                std::filesystem::create_directories(icon_cache_dir, ec);
+                std::filesystem::copy_file(
+                    outIco.toStdString(), cache_path.string(),
+                    std::filesystem::copy_options::overwrite_existing, ec);
+                if (ec) {
+                  log.warn("Failed to cache icon to " + cache_path.string() + ": " +
+                           ec.message());
+                } else {
+                  log.debug("Icon cached to: " + cache_path.string());
+                }
               }
+              return ico;
             }
-            return ico;
           }
         }
       }
