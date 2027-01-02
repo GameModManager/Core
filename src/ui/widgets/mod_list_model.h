@@ -271,12 +271,12 @@ public:
   static constexpr int kScrollMarkRole = Qt::UserRole + 5;
 
   // Individual flag icons for the Flags column (conflict status, hidden-files,
-  // FOMOD saved badge), as QList<QIcon>. The FlagsDelegate paints each at
+  // FOMOD saved badge), as a QVariantList of QIcon. The FlagsDelegate paints each at
   // native size and wraps to extra lines (growing the row) when they exceed the
   // column width, instead of stacking them into one squeezed icon.
   static constexpr int kFlagIconsRole = Qt::UserRole + 2;
 
-  // Every icon the Source column should wear, as QList<QIcon>: the download
+  // Every icon the Source column should wear, as a QVariantList of QIcon: the download
   // source's vendor badge (when it has one) followed by the git badge when the
   // mod is also a git working copy. A QList rather than a single QIcon because
   // Qt renders exactly one DecorationRole icon per cell - the FlagsDelegate

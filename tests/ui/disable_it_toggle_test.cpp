@@ -378,7 +378,7 @@ TEST_CASE("A toggle that cannot reach disk leaves the reason on the row",
   // in the Flags tooltip, not a dialog over the list.
   const auto icons = model->data(model->index(row, ui::ModList::Flags),
                                  ui::ModList::kFlagIconsRole)
-                         .value<QList<QIcon>>();
+                         .toList();
   CHECK(!icons.isEmpty());
   const QString tip = model->data(model->index(row, ui::ModList::Flags),
                                   Qt::ToolTipRole)

@@ -98,6 +98,16 @@ int ModList::columnCount(const QModelIndex &parent) const {
   return parent.isValid() ? 0 : ColumnCount;
 }
 
+// A plain list: Python plugins read every role, and PyQt cannot convert a
+// QList<QIcon>.
+static QVariant icon_list(const QList<QIcon> &icons) {
+  QVariantList list;
+  list.reserve(icons.size());
+  for (const QIcon &icon : icons)
+    list.append(QVariant::fromValue(icon));
+  return list;
+}
+
 QVariant ModList::data(const QModelIndex &index, int role) const {
   if (!index.isValid() || index.row() >= mods_.size())
     return {};
@@ -119,7 +129,7 @@ QVariant ModList::data(const QModelIndex &index, int role) const {
         // aggregate of the band's own conflict state, off means the separator
         // row shows no icon even when its band has wins or losses.
         if (!Settings::instance().collapsible_separators_icons_conflicts())
-          return QVariant::fromValue(icons);
+          return icon_list(icons);
         auto flag = compute_separator_flags(index.row());
         if (flag == "+")
           icons << overwrite_icon_;
@@ -127,7 +137,7 @@ QVariant ModList::data(const QModelIndex &index, int role) const {
           icons << overwritten_icon_;
         else if (flag == QString("\u00B1"))
           icons << mixed_icon_;
-        return QVariant::fromValue(icons);
+        return icon_list(icons);
       }
       if (m.redundant) {
         icons << redundant_icon_;
@@ -138,7 +148,7 @@ QVariant ModList::data(const QModelIndex &index, int role) const {
       } else if (m.conflict_losses > 0) {
         icons << overwritten_icon_;
       }
-      return QVariant::fromValue(icons);
+      return icon_list(icons);
     }
     if (m.is_separator) {
       // Settings > Mod List > Collapsible Separators > "flags": a separator row
@@ -147,7 +157,7 @@ QVariant ModList::data(const QModelIndex &index, int role) const {
       // badges, so a separator would otherwise show an empty Flags cell always.
       if (Settings::instance().collapsible_separators_icons_flags())
         band_flag_badges(index.row(), icons);
-      return QVariant::fromValue(icons);
+      return icon_list(icons);
     }
     if (m.has_hidden_files)
       icons << hidden_icon_;
@@ -170,7 +180,7 @@ QVariant ModList::data(const QModelIndex &index, int role) const {
       icons << toggle_error_icon_;
     if (m.invalid_data || m.no_metadata)
       icons << invalid_icon_;
-    return QVariant::fromValue(icons);
+    return icon_list(icons);
   }
 
   const auto &mod = mods_[index.row()];
@@ -447,7 +457,7 @@ QVariant ModList::data(const QModelIndex &index, int role) const {
   // with a cell the default painter had an opinion about. The Flags column
   // already answers no DecorationRole for the same reason.
   if (role == kSourceIconsRole && index.column() == Source && !mod.is_separator)
-    return QVariant::fromValue(source_icons(mod));
+    return icon_list(source_icons(mod));
   // Name cell (MO2 ModInfoRegular::getDescription). MO2's "description" is
   // not a text description: an invalid mod reports what it lacks, and a
   // valid one lists its categories - the same list the Category cell shows.

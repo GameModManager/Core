@@ -27,7 +27,15 @@
 namespace ui {
 
 static QList<QIcon> flags_for_index(const QModelIndex &index, int role) {
-  return index.data(role).value<QList<QIcon>>();
+  const QVariant value = index.data(role);
+  // A plugin's model in between (a Python one) hands the list back untyped.
+  if (value.typeId() == QMetaType::QVariantList) {
+    QList<QIcon> icons;
+    for (const QVariant &icon : value.toList())
+      icons.append(icon.value<QIcon>());
+    return icons;
+  }
+  return value.value<QList<QIcon>>();
 }
 
 FlagsDelegate::FlagsDelegate(int flag_icons_role, int flag_tooltips_role,
