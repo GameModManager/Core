@@ -350,6 +350,7 @@ QList<ModData> PluginV3Backend::mods(const QString &profile) const {
     if (m.is_merged)
       continue;
     ModData d;
+    d.row         = static_cast<int>(&m - w_->mod_model_->mods().constData());
     d.id          = m.id;
     d.displayName = m.name;
     d.enabled     = m.enabled;

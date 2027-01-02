@@ -25,6 +25,7 @@ struct ModData {
   QStringList categories;
   QList<QPair<int, int>> installedFiles;  // Nexus mod id, file id
   QColor color;
+  int row             = -1;  // in the mod list's model
   int primaryCategory = -1;
   int nexusId         = 0;
   int endorsed        = 2;  // MOBase::EndorsedState

@@ -175,6 +175,11 @@ TEST_CASE("Mod list", "[plugin_v3]") {
   auto *mods = f.o().modList();
 
   CHECK(mods->allMods() == QStringList{"A", "B"});
+  // the mod list's row order, not priority order
+  f.backend.list[0].row = 1;
+  f.backend.list[1].row = 0;
+  CHECK(mods->allMods() == QStringList{"B", "A"});
+  f.backend.list[0].row = f.backend.list[1].row = -1;
   CHECK(mods->priority("B") == 1);
   CHECK(mods->priority("nope") == -1);
   CHECK(mods->state("A").testFlag(IModList::STATE_ACTIVE));

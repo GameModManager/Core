@@ -132,11 +132,18 @@ QString Mods::displayName(const QString &id) const {
   return data && !data->displayName.isEmpty() ? data->displayName : id;
 }
 
+// In the mod list's row order, as MO2 has it: plugins that read the model pair
+// row i with allMods()[i].
 QStringList Mods::allMods() const {
+  auto mods = backend_.mods();
+  std::stable_sort(mods.begin(), mods.end(), [](const ModData &a, const ModData &b) {
+    if (a.row != b.row)
+      return a.row < b.row;
+    return a.id.compare(b.id, Qt::CaseInsensitive) < 0;
+  });
   QStringList names;
-  for (const auto &mod : backend_.mods())
+  for (const auto &mod : mods)
     names << mod.id;
-  names.sort(Qt::CaseInsensitive);
   return names;
 }
 
