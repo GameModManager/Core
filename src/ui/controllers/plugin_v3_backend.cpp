@@ -504,7 +504,16 @@ bool PluginV3Backend::renameMod(const QString &id, const QString &name) {
   const int row = w_->mod_model_->row_of(id);
   if (row < 0)
     return false;
-  w_->mod_list_->apply_rename(row, name);
+  // MO2 names are folder names; apply_rename wants the label and adds the
+  // separator suffix itself.
+  QString label = name;
+  if (w_->mod_model_->mods()[row].is_separator && w_->knowledge_) {
+    const auto suffix = QString::fromStdString(w_->knowledge_->get(
+        w_->current_game_id_, "separator_suffix", "_separator"));
+    if (label.endsWith(suffix, Qt::CaseInsensitive))
+      label.chop(suffix.size());
+  }
+  w_->mod_list_->apply_rename(row, label);
   cache_.reset();
   sync();
   return w_->mod_model_->row_of(id) < 0;

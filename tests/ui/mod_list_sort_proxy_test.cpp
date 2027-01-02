@@ -284,3 +284,20 @@ TEST_CASE("ModListSortProxy: a plugin's proxy in between", "[ui][sort]") {
   CHECK(proxy.mapFromMods(m.index(1, ui::ModList::Name)) == first);
   CHECK_FALSE(m.flags(m.index(0, 0)).testFlag(Qt::ItemNeverHasChildren));
 }
+
+// Saved priorities are keyed by folder name: a renamed row has to be rewritten.
+TEST_CASE("ModList: a rename rewrites the priority and is announced", "[ui]") {
+  AppGuard g;
+  ui::ModList m;
+  m.add_mod("a", "Charlie", "1.0");
+  m.clear_dirty_priority_ids();
+  QString from, to;
+  QObject::connect(&m, &ui::ModList::modRenamed,
+                   [&](const QString &o, const QString &n) { from = o; to = n; });
+
+  m.rename_mod_in_place(0, "b", "Bravo");
+
+  CHECK(m.dirty_priority_ids().contains("b"));
+  CHECK(from == "a");
+  CHECK(to == "b");
+}

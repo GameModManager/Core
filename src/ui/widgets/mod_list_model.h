@@ -566,6 +566,9 @@ public:
 signals:
   void mod_list_changed();
   void fold_state_changed();
+  // MO2's signal, by name and signature: plugins that keep state per mod
+  // (the separator overhaul) follow renames through it.
+  void modRenamed(const QString &oldName, const QString &newName);
   // Emitted by setData(Qt::EditRole) on the Name column. The window handler
   // performs the disk rename (folder rename + metadata); on failure it must
   // restore the row and emit dataChanged so the editor is reverted.

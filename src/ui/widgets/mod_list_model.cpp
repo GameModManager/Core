@@ -1317,7 +1317,13 @@ void ModList::rename_mod_in_place(int row, const QString &new_id,
   }
   emit dataChanged(index(row, Name), index(row, Version),
                    {Qt::DisplayRole, Qt::EditRole});
+  // The saved priorities are keyed by folder name: rewrite them, or the row
+  // comes back at the bottom after a restart.
+  if (old_id != new_id)
+    dirty_priority_ids_.insert(new_id);
   emit mod_list_changed();
+  if (old_id != new_id)
+    emit modRenamed(old_id, new_id);
 }
 
 void ModList::set_mod_color(const QString &id, const QColor &color) {
