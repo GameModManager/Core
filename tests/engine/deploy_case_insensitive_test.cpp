@@ -203,3 +203,46 @@ TEST_CASE("deploy case insensitive", "[engine]") {
 
   fs::remove_all(base);
 }
+
+// Distinct case spellings of the SAME directory across mods (e.g. ToolBox,
+// toolbox, TOOLBOX) must all resolve to the single merged directory, so a
+// configured shortcut using any of those spellings reaches the deployed files.
+TEST_CASE("deploy case insensitive aliases every mod spelling", "[engine]") {
+  if (!is_case_sensitive_fs()) {
+    WARN("Skipping: filesystem is case-insensitive (macOS APFS default)");
+    return;
+  }
+  const fs::path base =
+      fs::current_path() / ("gmm_deploy_spell_" + std::to_string(getpid()));
+  fs::remove_all(base);
+  const fs::path root  = base / "instance";
+  const fs::path mods  = root / "mods";
+  const fs::path staging = root / ".gmm_staging";
+
+  write_file(mods / "ModA" / "Data" / "Tools" / "ToolBox" / "a.txt", "A");
+  write_file(mods / "ModB" / "Data" / "tools" / "toolbox" / "b.txt", "B");
+  write_file(mods / "ModC" / "Data" / "Tools" / "TOOLBOX" / "c.txt", "C");
+
+  REQUIRE(engine::deploy_all_enabled_mods(
+      mods, staging, "", /*deploy_include_mod_id=*/false, "",
+      /*case_sensitive=*/false));
+
+  // One canonical real directory, with aliases for every distinct spelling.
+  const fs::path tools = staging / "Data" / "Tools";
+  REQUIRE(fs::is_directory(fs::symlink_status(tools)));
+  for (const char *spelling : {"ToolBox", "toolbox", "TOOLBOX"}) {
+    const fs::path variant = tools / spelling;
+    INFO(spelling);
+    CHECK(fs::exists(variant));
+    CHECK(fs::exists(variant / "a.txt"));
+    CHECK(fs::exists(variant / "b.txt"));
+    CHECK(fs::exists(variant / "c.txt"));
+  }
+  int real_dirs = 0;
+  for (fs::directory_iterator it(fs::canonical(tools)), end; it != end; ++it)
+    if (is_real_dir(it->path()))
+      ++real_dirs;
+  CHECK(real_dirs == 1);
+
+  fs::remove_all(base);
+}
