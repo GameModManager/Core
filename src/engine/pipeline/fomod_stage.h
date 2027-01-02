@@ -1,5 +1,6 @@
 #pragma once
 
+#include <filesystem>
 #include <string>
 
 #include "engine/pipeline/stage.h"
@@ -12,6 +13,15 @@ namespace engine {
 // previously persisted choices headlessly), apply the chosen options to the
 // extracted staging dir, and pass the choices JSON on to InstallStage for
 // meta.ini persistence.
+// Canonical game executable used for FOMOD game-version conditions, mirroring
+// MO2's IPluginGame::gameVersion()/binaryName(): the first .exe in the
+// instance's configured executables (seeded from the game plugin's
+// "executables" hook), else the sole .exe in a bare game directory. Never
+// guesses among several executables in a modded game folder.
+[[nodiscard]] std::filesystem::path
+fomod_game_executable(const std::filesystem::path &game_dir,
+                      const std::filesystem::path &instance_root);
+
 class FomodStage : public Stage {
 public:
   bool execute(Mod &mod, PipelineContext &ctx) override;
