@@ -1,6 +1,9 @@
 #include "engine/mod/meta/mod_meta.h"
 #include "engine/profile/safe_write_file.h"
 
+#include <vector>
+#include <string_view>
+#include <cctype>
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -50,7 +53,15 @@ static std::string trim(std::string s) {
 // followed by 'n'), not a real newline. This is intentionally minimal - we
 // don't need to escape " or ' or anything else that the INI grammar accepts
 // in values.
+// QSettings' own encoding (MO2's separator colors). It is one line already, and
+// has to stay byte for byte for MO2 and its plugins to read it back.
+static bool is_qsettings_value(const std::string &v) {
+  return v.starts_with("@Variant(") || v.starts_with("\"@Variant(");
+}
+
 static std::string ini_escape_value(const std::string &v) {
+  if (is_qsettings_value(v))
+    return v;
   std::string out;
   out.reserve(v.size());
   for (char c : v) {
@@ -73,6 +84,8 @@ static std::string ini_escape_value(const std::string &v) {
 }
 
 static std::string ini_unescape_value(const std::string &v) {
+  if (is_qsettings_value(v))
+    return v;
   std::string out;
   out.reserve(v.size());
   for (size_t i = 0; i < v.size(); ++i) {
@@ -97,6 +110,49 @@ static std::string ini_unescape_value(const std::string &v) {
     }
     out += v[i];
   }
+  return out;
+}
+
+std::string ModMeta::color_from_ini(const std::string &value) {
+  const auto start = value.find("@Variant(");
+  if (start == std::string::npos)
+    return value;
+  // The QDataStream bytes of a QColor: u32 type, i8 spec, u16 alpha, red,
+  // green, blue, pad.
+  std::vector<unsigned char> bytes;
+  const auto hex = [](char c) {
+    return std::isxdigit(static_cast<unsigned char>(c)) != 0;
+  };
+  for (size_t i = start + 9; i < value.size() && bytes.size() < 15; ++i) {
+    if (value[i] != '\\') {
+      bytes.push_back(static_cast<unsigned char>(value[i]));
+      continue;
+    }
+    // GMM once doubled the backslashes when it rewrote a meta.ini.
+    while (i + 1 < value.size() && value[i + 1] == '\\')
+      ++i;
+    if (++i >= value.size())
+      break;
+    const char c = value[i];
+    if (c == 'x') {
+      unsigned byte = 0;
+      while (i + 1 < value.size() && hex(value[i + 1]))
+        byte = byte * 16 +
+               static_cast<unsigned>(std::stoi(std::string(1, value[++i]), nullptr, 16));
+      bytes.push_back(static_cast<unsigned char>(byte));
+      continue;
+    }
+    static constexpr std::string_view codes = "0abfnrtv";
+    static constexpr char values[] = {0, 7, 8, 12, 10, 13, 9, 11};
+    const auto code = codes.find(c);
+    bytes.push_back(static_cast<unsigned char>(
+        code == std::string_view::npos ? c : values[code]));
+  }
+  // type 67 is QColor, spec 1 is RGB
+  if (bytes.size() < 13 || bytes[3] != 67 || bytes[4] != 1)
+    return {};
+  char out[8];
+  std::snprintf(out, sizeof out, "#%02x%02x%02x", bytes[7], bytes[9], bytes[11]);
   return out;
 }
 

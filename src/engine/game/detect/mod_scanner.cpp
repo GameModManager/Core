@@ -565,7 +565,8 @@ scan_entry(const std::filesystem::path &entry_path, const ScanConfig &cfg,
     if (!meta_content.empty()) {
       engine::ModMeta meta;
       if (meta.parse(meta_content)) {
-        mod.separator_color = meta.get("General", "color");
+        mod.separator_color =
+            engine::ModMeta::color_from_ini(meta.get("General", "color"));
       }
     }
     mod.raw_name = folder_name;

@@ -1,3 +1,4 @@
+#include "engine/mod/meta/mod_meta.h"
 #include "ui/widgets/mod_list_model.h"
 #include "ui/widgets/mod_list_sort_proxy.h"
 
@@ -300,4 +301,13 @@ TEST_CASE("ModList: a rename rewrites the priority and is announced", "[ui]") {
   CHECK(m.dirty_priority_ids().contains("b"));
   CHECK(from == "a");
   CHECK(to == "b");
+}
+
+// MO2 writes separator colors as QSettings' "@Variant(...)".
+TEST_CASE("ModMeta: MO2 separator colors", "[meta]") {
+  const std::string mo2 =
+      R"(@Variant(\0\0\0\x43\x1\xff\xff\x33\x33\x66\x66\xcc\xcc\0\0))";
+  CHECK(engine::ModMeta::color_from_ini(mo2) == "#3366cc");
+  CHECK(engine::ModMeta::color_from_ini("#112233") == "#112233");
+  CHECK(engine::ModMeta::color_from_ini("@Variant(\\0\\0)").empty());
 }

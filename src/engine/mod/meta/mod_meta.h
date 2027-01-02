@@ -35,6 +35,10 @@ public:
   static ModMeta from_mo2_import(const std::string &content,
                                  const std::string &folder_name);
 
+  // A meta.ini color value as "#rrggbb". MO2 stores QSettings' "@Variant(...)";
+  // anything else is returned unchanged.
+  static std::string color_from_ini(const std::string &value);
+
   // Create fresh meta for a newly added mod (no MO2 history).
   static ModMeta from_default(const std::string &folder_name,
                               const std::string &source_type,
