@@ -244,6 +244,9 @@ private:
   // Route a new download to a free pool slot; if every slot is busy, park it
   // in pending_ and let on_fetch_finished drain the queue in order.
   void dispatch_fetch(PendingDownload &&pd);
+  // Resolve a queued download's name off-thread as soon as it is parked, so
+  // the row shows the real title before its transfer starts (MO2 parity).
+  void probe_queued_name(const PendingDownload &pd);
   // Mark the slot busy, reset its pause flag, record the id->slot mapping and
   // dispatch run() onto the slot's thread.
   void start_fetch_on(FetchRunner *runner, PendingDownload &&pd);
